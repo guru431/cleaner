@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
-from cleaner.core.restore import RestoreLimit, SecretGuard, _unclosed_link, originals, safe_cut
+from cleaner.core.restore import RestoreLimit, SecretGuard, _open_link, originals, safe_cut
 from cleaner.core.types import ChatState, EntityType, Settings
 
 _TYPES = "|".join(t.value.replace("_", r"\\?_") for t in sorted(EntityType, key=lambda t: -len(t.value)))
@@ -24,6 +24,7 @@ _LABEL_TAIL = re.compile(
 )
 RESTORED_BYTES = 32 * 1024 * 1024
 ARGUMENT_BYTES = 2 * 1024 * 1024
+LINK_BYTES = 32 * 1024          # удержание незакрытой ссылки в тексте для браузера (ключ client), дальше — без восстановления
 
 
 class RestorationBudget:
@@ -69,7 +70,10 @@ class DeltaRestorer:
     finish — остаток. Склейка отданного равна восстановлению всего текста одним куском.
 
     links — текст для браузера (ключ client): граница ещё и не заходит в незакрытую ссылку (атрибут, цель Markdown, url()
-    могут содержать пробелы), и наша ли ссылка, решается по ней целой, как в StreamRestorer."""
+    могут содержать пробелы), и наша ли ссылка, решается по ней целой, как в StreamRestorer. Провайдера ключа client
+    выбирает пользователь, поэтому удержание ссылки ограничено: пока не пришёл её закрывающий знак, дельта только
+    копится (без разбора всего удержанного на каждой — иначе квадратичное время), а сверх LINK_BYTES удержанное
+    отдаётся как прислала модель, без восстановления, и так — до конца ссылки: метки внутри остаются метками (FR-7.8)."""
 
     def __init__(
         self, state: ChatState, settings: Settings, original: Callable[[str], str] | None = None, *, links: bool = False,
@@ -77,8 +81,28 @@ class DeltaRestorer:
         self.original = original or originals(state, settings, links=links)
         self.links = links
         self.text = ""
+        self._parts: list[str] = []     # пришедшее после text, пока ссылка в его начале ждёт закрывающего знака
+        self._closer = ""               # этот знак: пока его нет, граница не сдвинется
+        self._held = 0                  # байт удержанной незакрытой ссылки
+        self._raw = ""                  # ссылка длиннее LINK_BYTES: до её закрывающего знака — как пришло
 
     def feed(self, chunk: str) -> str:
+        if self._raw:
+            end = chunk.find(self._raw)
+            if end < 0:
+                return chunk
+            self._raw = ""
+            return chunk[:end + 1] + self.feed(chunk[end + 1:])
+        if self._closer:
+            self._held += len(chunk.encode("utf-8"))
+            if self._closer not in chunk:
+                if self._held <= LINK_BYTES:
+                    self._parts.append(chunk)
+                    return ""
+                piece = self.text + "".join(self._parts) + chunk
+                self.text, self._parts, self._raw, self._closer = "", [], self._closer, ""
+                return piece
+            chunk, self._parts, self._closer = "".join(self._parts) + chunk, [], ""
         self.text += chunk
         cut = safe_cut(self.text)
         # Пробелы внутри допустимой метки не ограничены фиксированным окном: её начало нужно удержать,
@@ -87,14 +111,16 @@ class DeltaRestorer:
         if tail is not None:
             cut = tail.start()
         if self.links:
-            cut = _unclosed_link(self.text[:cut])
+            cut, opened, closer = _open_link(self.text[:cut])
+            if closer and self.text.find(closer, opened) < 0:
+                self._closer, self._held = closer, len(self.text[cut:].encode("utf-8"))
         if not cut:
             return ""
         piece, self.text = self.text[:cut], self.text[cut:]
         return self.original(piece)
 
     def finish(self) -> str:
-        piece, self.text = self.text, ""
+        piece, self.text, self._parts, self._closer, self._raw = self.text + "".join(self._parts), "", [], "", ""
         return self.original(piece) if piece else ""
 
 

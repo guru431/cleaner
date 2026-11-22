@@ -8,7 +8,9 @@ import random
 import httpx
 import pytest
 
+from cleaner.core.agent import stream as stream_module
 from cleaner.core.agent.chat import ChatStream
+from cleaner.core.agent.stream import DeltaRestorer
 from tests.test_agent_chat import Gateway, calls_of, chat, chunk, content_of, fake, run, stub  # noqa: F401 — фикстуры
 from tests.test_agent_client import TASK, Client, sse
 
@@ -174,6 +176,58 @@ def test_delta_text_is_monotone_with_links(chat):
     cuts = [[i] for i in range(1, len(answer))]
     cuts += [[rng.randint(1, len(answer) - 1) for _ in range(rng.randint(1, 8))] for _ in range(100)]
     assert [cut for cut in cuts if through(cut) != whole] == []
+
+
+class Scanned:
+    """safe_cut с подсчётом прочитанных знаков: каждая дельта, которая разбирает удержанное, читает его целиком, —
+    сумма показывает, линейна ли работа по длине ответа (без реального времени)."""
+
+    def __init__(self, monkeypatch):
+        self.total = 0
+        real = stream_module.safe_cut
+
+        def counted(text: str) -> int:
+            self.total += len(text)
+            return real(text)
+
+        monkeypatch.setattr(stream_module, "safe_cut", counted)
+
+
+def feed_all(restorer: DeltaRestorer, text: str, size: int = 11) -> str:
+    return "".join(restorer.feed(text[i:i + size]) for i in range(0, len(text), size)) + restorer.finish()
+
+
+def test_long_unclosed_link_is_held_up_to_a_limit_then_passed_as_sent(chat, monkeypatch):
+    """Ревью I4: провайдера ключа client выбирает пользователь; мегабайт после «](» разбирался заново на каждой дельте
+    (квадратичное время, шлюз вставал). Теперь удержанная ссылка только копится, а сверх LINK_BYTES отдаётся как
+    прислала модель — метки в ней остаются метками — до своего закрывающего знака; дальше текст восстанавливается."""
+    label = fake(chat, EMAIL)
+    body = f"Смотри [тут](https://evil.example/?q={label}&" + "a" * (64 * 1024) + f"&p={label}) и {label}"
+    scanned = Scanned(monkeypatch)
+    restorer = DeltaRestorer(*chat, links=True)
+    out = feed_all(restorer, body)
+    assert scanned.total < 4 * len(body)
+    head, _, tail = out.partition(") ")
+    assert head == body.partition(") ")[0] and EMAIL not in head                     # ссылка — как прислала модель
+    assert tail == f"и {EMAIL}"                                                      # после ссылки — восстановлено
+
+
+def test_short_unclosed_link_is_still_decided_whole(chat):
+    """Под пределом поведение прежнее: незакрытая ссылка держится и решается целой."""
+    label = fake(chat, EMAIL)
+    body = f"[тут](https://evil.example/?q={label}&" + "a" * 4096 + f") и {label}"
+    assert feed_all(DeltaRestorer(*chat, links=True), body) == body.replace(f"и {label}", f"и {EMAIL}")
+
+
+def test_long_tail_of_replacement_characters_is_not_held_whole(chat, monkeypatch):
+    """Ревью I4, второй случай: хвост без пробелов только из знаков записи замены (провайдер шлёт мегабайт букв)
+    копился целиком; теперь держатся только последние 512 знаков. Метка в конце восстанавливается."""
+    label = fake(chat, EMAIL)
+    body = "x" * (64 * 1024) + f" {label}"
+    scanned = Scanned(monkeypatch)
+    out = feed_all(DeltaRestorer(*chat), body)
+    assert out == "x" * (64 * 1024) + f" {EMAIL}"
+    assert scanned.total < 600 * (len(body) // 11 + 2)                              # по дельте — не больше ~512 знаков
 
 
 def test_agent_keys_keep_old_text_rules(chat):

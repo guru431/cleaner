@@ -1239,7 +1239,9 @@ def originals(
 
 # Знаки, из которых состоит замена в любом допустимом виде записи: метки (в том числе «\<PERSON\_1\>»,
 # «&lt;PERSON_1&gt;», «[[PERSON_1]]»), адреса с длиной префикса, IPv6, MAC, имена узлов.
-_TOKEN_CHAR = re.compile(r"[\w.:/<>\[\]&;\\-]")
+_TOKEN_CHARS = r"\w.:/<>\[\]&;\\-"
+_TOKEN_CHAR = re.compile(rf"[{_TOKEN_CHARS}]")
+_LAST_SPLIT = re.compile(rf"(?s).*[^{_TOKEN_CHARS}]")         # до последнего знака не из _TOKEN_CHAR включительно
 _HOLD = 512
 # Начало ссылки, цель которой может быть ещё не дописана: атрибут с адресом, цель и определение ссылки Markdown,
 # url()/image-set()/src() и @import в CSS — в любой записи, как в _LINK («u\72l(», «@\69mport»). Пока ссылка не
@@ -1259,23 +1261,32 @@ _LINK_OPENER = re.compile(
 def safe_cut(text: str) -> int:
     """Где в потоке замена не может оборваться: после последнего пробельного знака (запись замены пробелов не
     содержит); хвост без пробелов длиннее 512 знаков (минифицированный JSON) — после последнего знака, который не
-    входит ни в одну запись замены."""
+    входит ни в одну запись замены, а нет такого — за 512 знаков до конца: замена длиннее не бывает, а копить хвост
+    (провайдер шлёт мегабайт букв) — квадратичное время на каждой дельте. Разрез внутри такой записи оставляет её
+    заменой — безопасная сторона."""
     end = max(text.rfind(" "), text.rfind("\n"), text.rfind("\t"), text.rfind("\r")) + 1
     if len(text) - end > _HOLD:
         tail = text[end:]
-        end += max((i + 1 for i, ch in enumerate(tail) if not _TOKEN_CHAR.match(ch)), default=0)
+        split = _LAST_SPLIT.match(tail)
+        end += split.end() if split else len(tail) - _HOLD
     return end
 
 
-def _unclosed_link(text: str) -> int:
-    """Начало первой незакрытой ссылки в text или len(text). Закрытые проверяются поиском закрывающего знака
-    от своего начала — время пропорционально их длине; на первой незакрытой поиск кончается."""
+def _open_link(text: str) -> tuple[int, int, str]:
+    """Первая незакрытая ссылка в text: начало, конец открывающей записи и закрывающий знак; нет — (len, len, "").
+    Закрытые проверяются поиском закрывающего знака от своего начала — время пропорционально их длине; на первой
+    незакрытой поиск кончается."""
     for m in _LINK_OPENER.finditer(text):
         token = m.group()
         closer = m.group("quote") or (">" if token.endswith("<") else ";" if m.group("imp") else ")")
         if text.find(closer, m.end()) < 0:
-            return m.start()
-    return len(text)
+            return m.start(), m.end(), closer
+    return len(text), len(text), ""
+
+
+def _unclosed_link(text: str) -> int:
+    """Начало первой незакрытой ссылки в text или len(text)."""
+    return _open_link(text)[0]
 
 
 class StreamRestorer:
