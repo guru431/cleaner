@@ -11,7 +11,9 @@ import socket
 import json
 import sys
 import threading
-from collections.abc import Iterator
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from urllib.parse import urlsplit
 
@@ -34,32 +36,87 @@ EVENT_LINES = 32_768
 # источник scheme://host:port, общий для потоков пула шлюза. Вход агента по подписке — заголовок запроса, не клиента.
 _clients: dict[str, httpx.Client] = {}
 _clients_lock = threading.Lock()
+# Клиенты проверенных адресов ключа client — отдельно и с пределом: адрес выбирает пользователь Studio, и каждое новое
+# имя или IP (wildcard DNS, сеть доставки) иначе добавляло бы клиент со своим SSL-контекстом навсегда.
+PINNED_CLIENTS = 64
 
 
-def _client(url: str, address: str | None = None) -> httpx.Client:
-    """address — проверенный адрес (pinned.Target): пул httpx сверяет соединения по адресу запроса, а он тогда — IP, поэтому
-    клиент — на имя и адрес: соединение с SNI одного имени не достаётся другому, смена адреса не берёт старое."""
+@dataclass
+class _Lease:
+    client: httpx.Client
+    users: int = 0              # идущие запросы и ответы: вытесненный клиент закрывается после последнего
+    evicted: bool = False
+
+
+_pinned: OrderedDict[str, _Lease] = OrderedDict()           # старые первыми
+
+
+def _origin(url: str) -> tuple[str, str]:
     parts = urlsplit(url)
-    origin = f"{parts.scheme}://{parts.hostname}:{parts.port or (443 if parts.scheme == 'https' else 80)}"
-    if address is not None:
-        origin = f"{origin}@{address}"
+    return parts.scheme, f"{parts.scheme}://{parts.hostname}:{parts.port or (443 if parts.scheme == 'https' else 80)}"
+
+
+def _new_client(scheme: str) -> httpx.Client:
+    # Cookie провайдера (__cf_bm и другие) не хранятся: общий клиент отдал бы их запросам других агентов и входов.
+    return httpx.Client(
+        trust_env=False, follow_redirects=False, timeout=_TIMEOUT, limits=_LIMITS,
+        verify=scheme != "http",  # HTTP разрешён только на петле: TLS и загрузка CA ему не нужны.
+        cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
+    )
+
+
+def _client(url: str) -> httpx.Client:
+    scheme, origin = _origin(url)
     with _clients_lock:
         client = _clients.get(origin)
         if client is None:
-            # Cookie провайдера (__cf_bm и другие) не хранятся: общий клиент отдал бы их запросам других агентов и входов.
-            client = _clients[origin] = httpx.Client(
-                trust_env=False, follow_redirects=False, timeout=_TIMEOUT, limits=_LIMITS,
-                verify=parts.scheme != "http",  # HTTP разрешён только на петле: TLS и загрузка CA ему не нужны.
-                cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
-            )
+            client = _clients[origin] = _new_client(scheme)
         return client
+
+
+def _lease(url: str, address: str) -> tuple[httpx.Client, Callable[[], None]]:
+    """Клиент проверенного адреса (pinned.Target) и release — один раз по концу запроса или ответа. Пул httpx сверяет
+    соединения по адресу запроса, а он тогда — IP, поэтому клиент — на имя и адрес: соединение с SNI одного имени не
+    достаётся другому, смена адреса не берёт старое. Сверх PINNED_CLIENTS вытесняется давно не нужный: свободный
+    закрывается сразу, занятый — своим последним release (close оборвал бы идущий поток)."""
+    scheme, origin = _origin(url)
+    origin = f"{origin}@{address}"
+    with _clients_lock:
+        lease = _pinned.get(origin)
+        if lease is None:
+            lease = _pinned[origin] = _Lease(_new_client(scheme))
+        _pinned.move_to_end(origin)
+        lease.users += 1
+        idle = []
+        while len(_pinned) > PINNED_CLIENTS:
+            _, old = _pinned.popitem(last=False)
+            old.evicted = True
+            if old.users == 0:
+                idle.append(old.client)
+    for client in idle:
+        client.close()
+    released = False
+
+    def release() -> None:
+        nonlocal released
+        with _clients_lock:
+            if released:
+                return
+            released = True
+            lease.users -= 1
+            close = lease.evicted and lease.users == 0
+        if close:
+            lease.client.close()
+
+    return lease.client, release
 
 
 def close_clients() -> None:
     """Закрыть клиенты пула — при остановке службы (после пула шлюза) и в тестах."""
     with _clients_lock:
-        clients = list(_clients.values())
+        clients = [*_clients.values(), *(lease.client for lease in _pinned.values())]
         _clients.clear()
+        _pinned.clear()
     for client in clients:
         client.close()
 
@@ -110,14 +167,16 @@ def _pin(url: str, target: Target) -> tuple[httpx.URL, dict[str, str], dict[str,
 
 class Upstream:
     """Ответ провайдера: код, разрешённые заголовки и тело — строками потока или байтами. owns_client — клиент свой
-    (тесты с transport) и закрывается с ответом; клиент пула общий и не закрывается."""
+    (тесты с transport) и закрывается с ответом; клиент пула общий и не закрывается. release — конец ответа для
+    ограниченного пула проверенных адресов (_lease)."""
 
     def __init__(
         self, client: httpx.Client, response: httpx.Response, secrets: tuple[str, ...], passed: tuple[str, ...] = _PASSED,
-        *, owns_client: bool,
+        *, owns_client: bool, release: Callable[[], None] | None = None,
     ):
         self._client = client
         self._owns_client = owns_client
+        self._release = release
         self._response = response
         self._lock = threading.Lock()
         self._closed = False
@@ -198,6 +257,8 @@ class Upstream:
         self._response.close()
         if self._owns_client:
             self._client.close()
+        if self._release is not None:
+            self._release()
 
 
 _REACH_TIMEOUT = httpx.Timeout(10.0)
@@ -219,10 +280,14 @@ def reach(base_url: str, *, transport: httpx.BaseTransport | None = None) -> int
         raise ProviderError("соединение с провайдером не удалось") from None
 
 
-def _pinned_client(url: str, target: Target, transport: httpx.BaseTransport | None) -> tuple[httpx.Client, bool]:
+def _pinned_client(
+    url: str, target: Target, transport: httpx.BaseTransport | None,
+) -> tuple[httpx.Client, Callable[[], None]]:
+    """Клиент проверенного адреса и его release: свой клиент тестов закрывается, клиент пула отпускается."""
     if transport is not None:
-        return httpx.Client(transport=transport, trust_env=False, follow_redirects=False, timeout=_TIMEOUT), True
-    return _client(url, target.address), False
+        client = httpx.Client(transport=transport, trust_env=False, follow_redirects=False, timeout=_TIMEOUT)
+        return client, client.close
+    return _lease(url, target.address)
 
 
 def get(
@@ -232,8 +297,8 @@ def get(
     разрешённые заголовки и тело до limit байт (больше — ProviderLimit); Authorization клиента, если провайдер его
     повторил, — прочь. Переадресации не выполняются."""
     pinned, host, extensions = _pin(url, target)
-    client, owns = _pinned_client(url, target, transport)
-    logins = [value for name, value in headers.items() if name.lower() == "authorization"]
+    client, release = _pinned_client(url, target, transport)
+    logins =[value for name, value in headers.items() if name.lower() == "authorization"]
     secrets = _wire_secrets((*logins, *(login.partition(" ")[2] for login in logins)))
     try:
         sent = {name: value for name, value in headers.items() if name.lower() != "host"}
@@ -257,8 +322,7 @@ def get(
     except (httpx.HTTPError, httpx.StreamError):
         raise ProviderError("соединение с провайдером не удалось") from None
     finally:
-        if owns:
-            client.close()
+        release()
 
 
 def forward(
@@ -279,32 +343,39 @@ def forward(
     url = f"{connection.base_url.rstrip('/')}{out.path}" + (f"?{query}" if query else "")
     headers = {**dict(out.headers), **_headers(connection)}
     extensions: dict[str, str] = {}
+    release: Callable[[], None] | None = None
     if target is not None:
         pinned, host, extensions = _pin(url, target)
-        client, owns = _pinned_client(url, target, transport)
+        client, release = _pinned_client(url, target, transport)
         headers = {name: value for name, value in headers.items() if name.lower() != "host"} | host
     else:
-        pinned, owns = url, transport is not None
-        if owns:
+        pinned = url
+        if transport is not None:
             client = httpx.Client(transport=transport, trust_env=False, follow_redirects=False, timeout=_TIMEOUT,
                                  verify=urlsplit(url).scheme != "http")
+            release = client.close
         else:
             client = _client(url)
     try:
         request = client.build_request("POST", pinned, content=out.body, headers=headers, extensions=extensions)
         response = client.send(request, stream=True)
     except httpx.TimeoutException:
-        if owns:
-            client.close()
+        if release is not None:
+            release()
         raise ProviderTimeout() from None
     except httpx.HTTPError:
-        if owns:
-            client.close()
+        if release is not None:
+            release()
         raise ProviderError("соединение с провайдером не удалось") from None
+    except BaseException:
+        if release is not None:
+            release()
+        raise
     if 300 <= response.status_code < 400:
         response.close()
-        if owns:
-            client.close()
+        if release is not None:
+            release()
         raise ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code)
     agent = dict(out.headers).get("authorization", "")        # вход агента по подписке
-    return Upstream(client, response, (connection.api_key, agent, agent.partition(" ")[2]), passed, owns_client=owns)
+    return Upstream(client, response, (connection.api_key, agent, agent.partition(" ")[2]), passed, owns_client=False,
+                    release=release)

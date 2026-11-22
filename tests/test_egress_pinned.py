@@ -98,11 +98,68 @@ def test_pool_separates_pinned_addresses():
     соединение с SNI одного имени досталось бы другому, а смена адреса имени — старому соединению."""
     egress.close_clients()
     try:
-        first = egress._client(f"https://{NAME}/v1", "8.8.8.8")
-        assert egress._client(f"https://{NAME}/v1/models", "8.8.8.8") is first
-        assert egress._client(f"https://{NAME}/v1", "8.8.4.4") is not first
-        assert egress._client("https://other.provider.example/v1", "8.8.8.8") is not first
+        first, _ = egress._lease(f"https://{NAME}/v1", "8.8.8.8")
+        assert egress._lease(f"https://{NAME}/v1/models", "8.8.8.8")[0] is first
+        assert egress._lease(f"https://{NAME}/v1", "8.8.4.4")[0] is not first
+        assert egress._lease("https://other.provider.example/v1", "8.8.8.8")[0] is not first
         assert egress._client(f"https://{NAME}/v1") is not first
+    finally:
+        egress.close_clients()
+
+
+def test_pinned_pool_is_bounded_and_closes_evicted_clients_after_use(monkeypatch):
+    """Ревью I3: адрес выбирает пользователь Studio — клиентов проверенных адресов не больше PINNED_CLIENTS. Вытесненный
+    свободный клиент закрывается сразу, занятый — после своего последнего ответа, а не посреди потока."""
+    egress.close_clients()
+    monkeypatch.setattr(egress, "PINNED_CLIENTS", 4)
+    try:
+        busy, release_busy = egress._lease(f"https://{NAME}/v1", "8.8.8.8")          # идёт поток ответа
+        idle, release_idle = egress._lease(f"https://{NAME}/v1", "8.8.4.4")
+        release_idle()
+        for n in range(1, 10):
+            egress._lease(f"https://h{n}.provider.example/v1", "8.8.8.8")[1]()
+        assert len(egress._pinned) == 4
+        assert idle.is_closed and not busy.is_closed
+        release_busy()
+        release_busy()                                                              # повтор release — ничего
+        assert busy.is_closed
+        assert egress._lease(f"https://{NAME}/v1", "8.8.8.8")[0] is not busy         # вытесненный не возвращается
+    finally:
+        egress.close_clients()
+
+
+def test_pinned_lease_is_released_by_get_and_by_the_upstream(state, settings, monkeypatch):
+    """Каждый запрос get и каждый ответ forward отпускает клиент пула ровно один раз — и при ошибке соединения."""
+    leases = []
+    real = egress._lease
+
+    def counting(url, address):
+        client, release = real(url, address)
+        lease = egress._pinned[f"https://{NAME}:443@{address}"]
+        leases.append(lease)
+        return client, release
+
+    def reply(request):
+        return httpx.Response(200, json={})
+
+    egress.close_clients()
+    monkeypatch.setattr(egress, "_lease", counting)
+    monkeypatch.setattr(httpx.Client, "send", lambda self, request, **kwargs: reply(request))
+    try:
+        get(f"https://{NAME}/v1/models", {}, TARGET, limit=1024)
+        out, _ = outgoing(state, settings)
+        upstream = forward(out, connection(TARGET.url), state, settings, target=TARGET)
+        assert leases[-1].users == 1
+        upstream.close()
+        upstream.close()
+
+        def fail(self, request, **kwargs):
+            raise httpx.ConnectError("нет связи", request=request)
+
+        monkeypatch.setattr(httpx.Client, "send", fail)
+        with pytest.raises(ProviderError):
+            forward(out, connection(TARGET.url), state, settings, target=TARGET)
+        assert [lease.users for lease in leases] == [0, 0, 0] and leases[0] is leases[2]
     finally:
         egress.close_clients()
 
