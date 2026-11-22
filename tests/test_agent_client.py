@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from cleaner.agent_service import AgentCall, AgentRefused, AgentService
+from cleaner.core.restore import SecretGuard
 from cleaner.core.types import EntityType as T
 from cleaner.egress import forward as egress
 from cleaner.egress import watch
@@ -239,6 +240,16 @@ def test_request_that_did_not_reach_the_provider_has_no_sent(gw, repo, monkeypat
     assert "sent" not in repo.agent_receipt(gw.chat_id, leaked.value.headers["x-cleaner-request"])
 
 
+def test_client_key_holds_secrets_even_if_the_stored_flag_is_off(gw, repo, monkeypatch):
+    """Ревью M9: hold_secrets ключа client — по спецификации (6.2 п. 6), а не по сохранённому флагу."""
+    from cleaner import agent_service
+    repo.conn.execute("UPDATE api_keys SET hold_secrets = 0 WHERE id = ?", (gw.key_id,))
+    assert repo.api_key(gw.key_id).hold_secrets is False
+    guards = []
+    monkeypatch.setattr(agent_service, "SecretGuard", lambda trusted: guards.append(trusted) or SecretGuard(trusted))
+    assert gw.run().status == 200 and len(guards) == 1
+
+
 def test_busy_refusals_carry_their_own_request_id(gw, repo, monkeypatch):
     """Ревью I5: отказ 503 с общим Retry-After (_RETRY) получал X-Cleaner-Request записью в сам модульный словарь — и
     каждый следующий 503 любого ключа нёс id чужого запроса."""
@@ -350,6 +361,12 @@ def test_check_with_upstream_probes_the_provider(web):
     assert found["upstream"] is True and found["provider"] is True
     [sent] = web.seen
     assert sent.url.path == "/v1/models" and sent.headers["authorization"] == f"Bearer {PROVIDER_KEY}"
+    from cleaner.agent_service import MODELS_BYTES
+    # Ревью M3: самопроверка не обещает того, чего не сделает /models: больше предела — 502, 404 — неверная база.
+    for reply in (lambda: httpx.Response(200, content=b"x" * (MODELS_BYTES + 1)), lambda: httpx.Response(404)):
+        web.replies["/v1/models"] = reply
+        checked = web.get("/agent/openai/v1/cleaner/check", headers=headers).json()
+        assert {item["name"]: item["ok"] for item in checked["checks"]}["provider"] is False and checked["ok"] is False
     bad = web.get("/agent/openai/v1/cleaner/check", headers={**headers, "x-cleaner-upstream": "https://10.0.0.5/v1"}).json()
     assert {item["name"]: item["ok"] for item in bad["checks"]}["upstream"] is False and bad["ok"] is False
     assert PROVIDER_KEY not in json.dumps(bad)

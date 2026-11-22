@@ -35,6 +35,15 @@ def test_impact_is_read_only_private_and_can_be_rolled_back(repo):
     assert repo.policies()[T.EMAIL] is Policy.MASK
 
 
+def test_preview_skips_studio_contexts(repo):
+    """Ревью M7: контексты Studio (чаты client) предпросмотр не читает — их тысячи, а текст интерфейс не показывает."""
+    admin = repo.create_user("admin", "hash", "admin")
+    chat = repo.create_chat(admin, "Studio", kind="client")
+    ChatService(repo).add_input(chat, admin, "mail private.person@contoso.ru")
+    shown = settings_impact.preview(repo, admin, {"kind": "policies", "policies": {"EMAIL": "block"}})
+    assert shown["mine"]["chats"] == 0 and shown["own"] == [] and "private.person" not in str(shown)
+
+
 def test_changed_settings_invalidate_confirmation_but_chat_activity_does_not(repo):
     """Ходы агентов и новые тексты поднимают версии чатов; подтверждение связано с настройками и эталоном."""
     owner = repo.create_user("admin", "hash", "admin")

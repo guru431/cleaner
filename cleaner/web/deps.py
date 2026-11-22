@@ -15,7 +15,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from cleaner import version
-from cleaner.agent_service import CLIENT
+from cleaner.agent_service import CLIENT, AgentRefused
 from cleaner.queueing import Reservation
 from cleaner.service import ChatService
 from cleaner.storage.repo import ApiKey, Chat, Repository, Session, User
@@ -126,6 +126,15 @@ def _presented_key(request: Request) -> str:
     return next((value for value in presented if value.startswith(auth.API_KEY_PREFIX)), presented[0] if presented else "")
 
 
+def _client_refused(request: Request, status: int, code: str, message: str) -> Exception:
+    """Отказ ключу client: на маршрутах шлюза — в форме OpenAI с code (контракт Studio), на /api/v1 — как у прочих."""
+    if request.url.path.startswith("/agent/"):
+        refused = AgentRefused(status, "authentication_error" if status == 401 else "permission_error", f"Cleaner: {message}")
+        refused.code = code
+        return refused
+    return HTTPException(status, message[:1].upper() + message[1:])
+
+
 def get_api_caller(request: Request) -> ApiCaller:
     """Ключ из X-Cleaner-Key или Authorization: Bearer; cookie сессии /api/v1 не открывает. После пяти неверных
     ключей с одного адреса — нарастающая пауза, как у входа; в паузе ключ не проверяется. Ключ отозван или его
@@ -144,6 +153,15 @@ def get_api_caller(request: Request) -> ApiCaller:
         repo.audit("api_auth_failed")          # без адреса и ключа: присланное — не для журнала (FR-11.2)
         raise HTTPException(401, "Нужен действующий ключ доступа")
     throttle.succeeded(host)
+    if key.upstream == CLIENT:
+        # Ключ Studio — только в X-Cleaner-Key: Authorization и x-api-key принадлежат провайдеру (спецификация Studio
+        # 6.2 п. 1). Роль администратора — на момент запроса, как у подписки (SEC-20): учётка без роли ключ теряет.
+        if request.headers.get("x-cleaner-key", "").strip() != presented:
+            raise _client_refused(request, 401, "client_login",
+                                  "ключ Cleaner — в X-Cleaner-Key, ключ провайдера — в Authorization: Bearer")
+        if user.role != "admin":
+            repo.audit("agent_refused", user.id, key=key.id, reason="client_role")
+            raise _client_refused(request, 403, "client_role", "ключ Studio действует только у администратора")
     repo.touch_api_key(key.id)
     return ApiCaller(user, key)
 

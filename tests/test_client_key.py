@@ -95,6 +95,29 @@ def test_other_keys_do_not_see_client_chats(api, api_client):
     assert api_client.repo.chat(chat_id) is not None
 
 
+def test_client_key_is_taken_only_from_x_cleaner_key(api_client):
+    """Ревью M5: Authorization и x-api-key принадлежат провайдеру — ключ client в них не принимается и на /api/v1, и на
+    маршрутах шлюза без провайдера."""
+    client, key = api_client.client, api_client.key
+    for headers in ({"Authorization": f"Bearer {key}"}, {"x-api-key": key}):
+        assert client.post("/api/v1/chats", json={"title": "Studio"}, headers=headers).status_code == 401
+        response = client.get("/agent/openai/v1/cleaner/chats/x/requests/y", headers=headers)
+        assert response.status_code == 401 and response.json()["error"]["code"] == "client_login"
+    assert api_client.post("/api/v1/chats", json={"title": "Studio"}).status_code == 201
+
+
+def test_client_key_needs_the_admin_role_on_every_request(api_client):
+    """Ревью M6: как у подписки (SEC-20) — учётка, лишённая роли администратора, ключ Studio теряет."""
+    repo = api_client.repo
+    boss = repo.user_by_login("boss")
+    repo.create_user("other", "hash", "admin")                  # последнего администратора роли не лишить
+    assert repo.set_role(boss.id, "user")
+    assert api_client.post("/api/v1/chats", json={"title": "Studio"}).status_code == 403
+    response = api_client.client.get("/agent/openai/v1/cleaner/check", headers={"X-Cleaner-Key": api_client.key})
+    assert response.status_code == 403 and response.json()["error"]["code"] == "client_role"
+    assert repo.audit_events("agent_refused")[0].details["reason"] == "client_role"
+
+
 def test_keys_page_offers_client_mode_only_to_admin(ivan, boss, repo):
     label = "Studio: адрес провайдера в запросе"
     assert 'value="client"' in boss.get("/keys").text and label in boss.get("/keys").text

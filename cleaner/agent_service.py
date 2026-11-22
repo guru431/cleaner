@@ -429,14 +429,17 @@ class AgentService:
                 )
             except egress.ProviderTimeout:
                 add("provider", False, "провайдер не ответил вовремя")
-            except egress.ProviderLimit:
-                add("provider", True, "провайдер ответил")
+            except egress.ProviderLimit:          # /models ответит 502: самопроверка не обещает обратного
+                add("provider", False, f"список моделей больше {MODELS_BYTES // (1024 * 1024)} МиБ")
             except (ProviderError, ValueError):
                 add("provider", False, "провайдер недоступен")
             else:
                 rejected = bool(authorization) and status in (401, 403)
-                add("provider", status < 500 and not rejected,
-                    "провайдер не принял ключ" if rejected else f"провайдер ответил HTTP {status}")
+                if status == 404:
+                    add("provider", False, "маршрута /models у провайдера нет — проверьте базовый адрес")
+                else:
+                    add("provider", status < 500 and not rejected,
+                        "провайдер не принял ключ" if rejected else f"провайдер ответил HTTP {status}")
 
     @staticmethod
     def _client_scope(upstream: str) -> AbstractContextManager[None]:
@@ -816,7 +819,7 @@ class AgentService:
                 if withheld:
                     result.withheld[withheld] += 1
             body = proto.rebuild(call.body, replaced)
-            if call.key.hold_secrets:
+            if call.key.hold_secrets or access.id == CLIENT:     # ключу client — всегда (спецификация Studio 6.2 п. 6)
                 result.trusted = _trusted_text(proto, body)
             frozen = [coverage.identity(unit) for unit in proto.units(body) if unit.path in repeated]
             instruction = pipeline.system_prompt(state.label_style)
@@ -967,7 +970,7 @@ class AgentService:
         if access.id == CLIENT:
             # Studio (спецификация Studio 6.2 п. 5–6): веб-инструменты получают аргументы с заменами, текст — браузеру.
             stream.hold, stream.links = access.hold, True
-        if call.key.hold_secrets:
+        if call.key.hold_secrets or access.id == CLIENT:
             stream.budget.guard = prepared.guard = SecretGuard(prepared.trusted)
         if not call.body.get("stream"):
             try:

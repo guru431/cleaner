@@ -192,6 +192,8 @@ def preview(repo, user_id, operation):
         for user in snap.users():
             counts = mine if user.id == user_id else others
             for chat in snap.chats(user.id):
+                if chat.kind == "client":       # контексты Studio: их тысячи, а текст интерфейс не показывает (6.2 п. 11)
+                    continue
                 if chat.kind == "agent":
                     frozen += 1
                     continue
