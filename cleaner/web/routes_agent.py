@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Receive, Scope, Send
 
-from cleaner.agent_service import SUBSCRIPTIONS, AgentCall, AgentRefused, AgentReply, AgentService
+from cleaner.agent_service import CLIENT, SUBSCRIPTIONS, AgentCall, AgentRefused, AgentReply, AgentService
 from cleaner.web.deps import AGENT_BODY_BYTES, ApiCaller, get_api_caller, repo_of
 
 router = APIRouter(prefix="/agent/anthropic")
@@ -171,6 +171,8 @@ def _model_names(request: Request, caller: ApiCaller) -> list[str]:
     его у шлюза не спрашивают (проверки 18.1a 5Б и 5В), а модели подписки знает провайдер."""
     if caller.key.upstream in SUBSCRIPTIONS:
         raise AgentRefused(404, "not_found_error", "Cleaner: у ключа с подпиской списка моделей нет")
+    if caller.key.upstream == CLIENT:       # Anthropic: ключ Studio — только Chat Completions
+        raise AgentRefused(404, "not_found_error", "Cleaner: ключу Studio список моделей — /agent/openai/v1/models")
     kind, _, provider_id = (caller.key.upstream or "").partition(":")
     provider = repo_of(request).provider(provider_id) if kind == "provider" else None
     if provider is None:
@@ -190,10 +192,12 @@ def models(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Res
 def _check(request: Request, caller: ApiCaller, family: str) -> Response:
     """Самопроверка агента (раздел 14): ключ, доступ, протокол, модель (?model=…), слои, TLS и доступность провайдера —
     без текста пользователя. Вход подписки — Authorization, если это не сам ключ Cleaner."""
-    login = request.headers.get("authorization", "").strip().partition(" ")[2].strip()
+    authorization = request.headers.get("authorization", "").strip()
+    login = authorization.partition(" ")[2].strip()
     result = _agent(request).check(
         caller.key, caller.user, family, model=request.query_params.get("model", "")[:200],
         tls=request.url.scheme == "https", login=bool(login) and not login.startswith("ck_"),
+        upstream=request.headers.get("x-cleaner-upstream", "").strip(), authorization=authorization,
     )
     return JSONResponse(result, headers={"cache-control": "no-store"})
 
@@ -227,5 +231,9 @@ async def responses(request: Request, caller: ApiCaller = Depends(get_api_caller
 
 @openai_router.get("/v1/models")
 def openai_models(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Response:
+    if caller.key.upstream == CLIENT:      # список провайдера из X-Cleaner-Upstream, как есть
+        call = AgentCall(caller.key, caller.user, "chat", "/models", "", dict(request.headers.items()), {})
+        reply = _agent(request).client_models(call)
+        return Response(reply.body or b"", status_code=reply.status, headers=reply.headers)
     data = [{"id": name, "object": "model", "created": 0, "owned_by": "cleaner"} for name in _model_names(request, caller)]
     return JSONResponse({"object": "list", "data": data})

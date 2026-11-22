@@ -1136,10 +1136,11 @@ class Repository:
         )
         return [(self._ledger_entry(row, key), row["first_seen"]) for row in rows]
 
-    def add_agent_receipt(self, chat_id: str, conversation: str, receipt: dict) -> str:
+    def add_agent_receipt(self, chat_id: str, conversation: str, receipt: dict, receipt_id: str | None = None) -> str:
         """Квитанция перечисляет отпечатки всех блоков запроса, и повторённых, — объём разговора растёт как квадрат числа
-        ходов; JSON сжимается zlib перед шифрованием (спецификация 2026-10-28, 10.4)."""
-        request_id = uuid.uuid4().hex
+        ходов; JSON сжимается zlib перед шифрованием (спецификация 2026-10-28, 10.4). receipt_id — id запроса, выданный
+        клиенту до отправки (ключ client, X-Cleaner-Request); без него — новый."""
+        request_id = receipt_id or uuid.uuid4().hex
         data = zlib.compress(json.dumps(receipt, ensure_ascii=False).encode("utf-8"))
         self._run(
             "INSERT INTO agent_receipts(id, conversation, created_at, content_enc) VALUES (?, ?, ?, ?)",

@@ -11,8 +11,10 @@ import logging
 import re
 import threading
 import time
+import uuid
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -25,7 +27,7 @@ from cleaner.core.detect import dictionary
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.restore import RestoreLimit, SecretGuard
 from cleaner.core.types import ChatState, Entity, Policy, Settings
-from cleaner.egress import ProviderError, cloud, forward as egress
+from cleaner.egress import ProviderError, cloud, forward as egress, pinned, watch
 from cleaner.storage.repo import ApiKey, CheckpointBusy, LedgerEntry, Repository, StaleState, User
 
 AGENT_CHAT_DAYS = 30            # текущий чат ключа сменяется новым (6.3); постоянные, а не настройки: менять их некому
@@ -46,6 +48,10 @@ SUBSCRIPTIONS = {
 # Доступ Studio (план 2026-11-22): адрес провайдера и его ключ присылает клиент в каждом запросе. На /api/v1 ключу открыты
 # только создание и удаление контекстов (чатов вида client); выпускает его только администратор.
 CLIENT = "client"
+HOLD_TOOLS = 128                                    # X-Cleaner-Hold-Tools: имён не больше, каждое — _TOOL_NAME
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+MODELS_BYTES = 2 * 1024 * 1024                      # ответ провайдера на /models для ключа client
+_UPSTREAM_REFUSED = "Cleaner: адрес провайдера должен быть публичным https-адресом"
 
 
 @dataclass(frozen=True)
@@ -66,6 +72,8 @@ class _Access:
     id: str                             # id подключения или вид подписки
     connection: cloud.Connection
     headers: frozenset[str]             # заголовки агента к провайдеру
+    target: pinned.Target | None = None             # ключ client: проверенный адрес провайдера из X-Cleaner-Upstream
+    hold: frozenset[str] = frozenset()              # ключ client: X-Cleaner-Hold-Tools
 
 
 @dataclass
@@ -85,6 +93,7 @@ class AgentRefused(Exception):
     def __init__(self, status: int, kind: str, message: str, headers: dict[str, str] | None = None):
         super().__init__(message)
         self.status, self.kind, self.message, self.headers = status, kind, message, headers or {}
+        self.code: str | None = None    # code ошибки OpenAI — причина отказа ключу client (контракт Studio)
 
 
 class _LayerDown(Exception):
@@ -216,12 +225,16 @@ class AgentService:
     def __init__(
         self, repo: Repository, engines: Any, clock: Clock, forward: Callable[..., egress.Upstream] = egress.forward,
         subscription_urls: Mapping[str, str] | None = None, reach: Callable[[str], int] = egress.reach,
+        client_target: Callable[[str], pinned.Target] = pinned.public_target,
+        get: Callable[..., tuple[int, dict[str, str], bytes]] = egress.get,
     ):
         self.repo = repo
         self.engines = engines          # cleaner.engines.Engines или заглушка тестов; None — без слоёв 4–5
         self.clock = clock
         self.forward = forward
         self.reach = reach              # самопроверка: доступен ли провайдер (GET без данных)
+        self.client_target = client_target      # ключ client: проверка X-Cleaner-Upstream (тесты — свой резолвер)
+        self.get = get                  # ключ client: /models и самопроверка по проверенному адресу
         # Только для тестов: заглушка вместо закреплённых адресов подписок.
         self.subscription_urls = {access: url for access, (_, url) in SUBSCRIPTIONS.items()} | dict(subscription_urls or {})
         self._guard = threading.Lock()
@@ -290,14 +303,21 @@ class AgentService:
         self.repo.audit("agent_refused", call.user.id, chat_id, key=call.key.id, reason=reason)
         refused = AgentRefused(status, kind, message, headers)
         refused.reason = reason
+        if call.key.upstream == CLIENT:
+            refused.code = reason
         return refused
 
     # --- самопроверка агента ------------------------------------------------------------
 
-    def check(self, key: ApiKey, user: User, family: str, *, model: str = "", tls: bool, login: bool) -> dict:
+    def check(
+        self, key: ApiKey, user: User, family: str, *, model: str = "", tls: bool, login: bool, upstream: str = "",
+        authorization: str = "",
+    ) -> dict:
         """Самопроверка (маршрут …/v1/cleaner/check, раздел 14): ключ, доступ, протокол, модель, слои, TLS и доступность
         провайдера. Текста пользователя нет ни в запросе, ни в ответе: провайдеру уходит только GET по адресу подключения,
-        без ключа. family — anthropic | openai (путь маршрута); ok у проверки: True, False или None — не проверить отсюда."""
+        без ключа. family — anthropic | openai (путь маршрута); ok у проверки: True, False или None — не проверить отсюда.
+        Ключ client: адрес провайдера (upstream — X-Cleaner-Upstream) и GET {адрес}/models с authorization клиента —
+        только если адрес прислан (login — это ключ провайдера, а не ключ Cleaner)."""
         checks: list[dict] = []
 
         def add(name: str, ok: bool | None, detail: str) -> None:
@@ -306,7 +326,10 @@ class AgentService:
         add("key", True, "ключ действует")
         url, protocol, allowed = "", "", ()
         unrestricted = False
-        if not key.upstream:
+        if key.upstream == CLIENT:
+            add("access", True, "ключ Studio: адрес и ключ провайдера — в запросе")
+            add("protocol", family == "openai", "агенту — /agent/openai/v1/chat/completions")
+        elif not key.upstream:
             add("access", False, "у ключа нет доступа к модели — он только для /api/v1")
         elif key.upstream in SUBSCRIPTIONS:
             protocol, url = SUBSCRIPTIONS[key.upstream][0], self.subscription_urls[key.upstream]
@@ -346,6 +369,8 @@ class AgentService:
             except DetectorError:
                 add("layers", False, "включённый для ключа слой очистки недоступен — запросы получат 503")
         add("tls", True if tls else None, "соединение по TLS: сертификат службы принят" if tls else "служба работает без TLS")
+        if key.upstream == CLIENT and upstream:
+            self._check_client(add, upstream, authorization if login else "")
         if url:
             try:
                 status = self.reach(url)
@@ -356,6 +381,87 @@ class AgentService:
             else:
                 add("provider", status < 500, f"провайдер ответил HTTP {status}")
         return {"ok": all(item["ok"] is not False for item in checks), "checks": checks}
+
+    def _check_client(self, add: Callable[[str, bool | None, str], None], upstream: str, authorization: str) -> None:
+        """Адрес провайдера ключа client (правила pinned.public_target) и его ответ на GET {адрес}/models. Ключ
+        провайдера уходит, только если клиент его прислал: так видно, принят ли он."""
+        with self._client_scope(upstream):
+            try:
+                target = self.client_target(upstream)
+            except ValueError:
+                add("upstream", False, _UPSTREAM_REFUSED.removeprefix("Cleaner: "))
+                return
+            add("upstream", True, "адрес провайдера публичный")
+            try:
+                status, _, _ = self.get(
+                    f"{upstream.rstrip('/')}/models", {"authorization": authorization} if authorization else {}, target,
+                    limit=MODELS_BYTES,
+                )
+            except egress.ProviderTimeout:
+                add("provider", False, "провайдер не ответил вовремя")
+            except egress.ProviderLimit:
+                add("provider", True, "провайдер ответил")
+            except (ProviderError, ValueError):
+                add("provider", False, "провайдер недоступен")
+            else:
+                rejected = bool(authorization) and status in (401, 403)
+                add("provider", status < 500 and not rejected,
+                    "провайдер не принял ключ" if rejected else f"провайдер ответил HTTP {status}")
+
+    @staticmethod
+    def _client_scope(upstream: str) -> AbstractContextManager[None]:
+        """Сторож пускает имя из X-Cleaner-Upstream и адреса из ответа DNS только в этом контексте и этом потоке: проверка
+        адреса (client_target) и соединение с ним (forward, get) — внутри одного контекста."""
+        return watch.request_scope(pinned.host_name(upstream))
+
+    def _client(self, call: AgentCall, proto: GatewayProtocol) -> _Access:
+        """Ключ client (план 2026-11-22): только Chat Completions; ключ Cleaner — только X-Cleaner-Key, ключ провайдера —
+        Authorization (на его месте ключ Cleaner ушёл бы провайдеру); адрес — X-Cleaner-Upstream, проверенный
+        client_target. Вызывается внутри _client_scope. Ключ провайдера и ключ Cleaner живут только в памяти запроса:
+        ключ Cleaner — ключом подключения passthrough, он не отправляется, но вычищается из ответа провайдера."""
+        if proto.name != "chat":
+            raise self._refuse(
+                call, 400, "invalid_request_error", "Cleaner: ключ Studio работает только с /chat/completions", "protocol",
+            )
+        cleaner_key = str(call.headers.get("x-cleaner-key", "")).strip()
+        login = str(call.headers.get("authorization", "")).partition(" ")[2].strip()
+        if not cleaner_key.startswith(_CLEANER_KEY) or not login or login.startswith(_CLEANER_KEY):
+            raise self._refuse(
+                call, 401, "authentication_error",
+                "Cleaner: ключ Cleaner — в X-Cleaner-Key, ключ провайдера — в Authorization: Bearer", "client_login",
+            )
+        raw = str(call.headers.get("x-cleaner-hold-tools", "")).strip()
+        names = [name.strip() for name in raw.split(",")] if raw else []
+        if len(names) > HOLD_TOOLS or not all(_TOOL_NAME.fullmatch(name) for name in names):
+            raise self._refuse(
+                call, 400, "invalid_request_error",
+                f"Cleaner: X-Cleaner-Hold-Tools — до {HOLD_TOOLS} имён инструментов через запятую", "hold_tools",
+            )
+        url = str(call.headers.get("x-cleaner-upstream", "")).strip()
+        try:
+            target = self.client_target(url)
+        except ValueError:
+            raise self._refuse(call, 400, "invalid_request_error", _UPSTREAM_REFUSED, "upstream") from None
+        connection = cloud.Connection(proto.provider_protocol, url, "passthrough", cleaner_key, 0)
+        return _Access(CLIENT, connection, proto.headers | {"authorization"}, target, frozenset(names))
+
+    def client_models(self, call: AgentCall) -> AgentReply:
+        """GET /agent/openai/v1/models ключом client: {X-Cleaner-Upstream}/models с Authorization клиента, ответ
+        провайдера как есть (данных пользователя в нём нет); сеть — 502/504 в форме OpenAI."""
+        with self._client_scope(str(call.headers.get("x-cleaner-upstream", ""))):
+            access = self._client(call, PROTOCOLS["chat"])
+            try:
+                status, headers, body = self.get(
+                    f"{access.connection.base_url.rstrip('/')}/models", {"authorization": call.headers["authorization"]},
+                    access.target, limit=MODELS_BYTES,
+                )
+            except egress.ProviderTimeout:
+                raise AgentRefused(504, "api_error", "Cleaner: провайдер не ответил вовремя") from None
+            except egress.ProviderLimit:
+                raise AgentRefused(502, "api_error", "Cleaner: список моделей провайдера больше предела") from None
+            except (ProviderError, ValueError):
+                raise AgentRefused(502, "api_error", "Cleaner: провайдер недоступен") from None
+        return AgentReply(status, headers, body=body)
 
     # --- запрос ------------------------------------------------------------------------
 
@@ -384,6 +490,8 @@ class AgentService:
             )
         if upstream in SUBSCRIPTIONS:
             return self._subscription(call, proto, upstream)
+        if upstream == CLIENT:
+            return self._client(call, proto)
         kind, _, provider_id = upstream.partition(":")
         provider = self.repo.provider(provider_id) if kind == "provider" else None
         if provider is None or not provider.enabled:
@@ -445,66 +553,103 @@ class AgentService:
             self.repo.touch_conversation(conv_id, session)
             return conversation.chat_id
 
+    def _client_chat(self, call: AgentCall, conv_id: str) -> str:
+        """Контекст ключа client — чат из X-Cleaner-Chat: владельца ключа и вида client, иначе 404 (чужой и несуществующий
+        не различаются). В нём один разговор шлюза; смены чата по сроку и размеру нет (спецификация Studio 6.2 п. 4)."""
+        chat_id = str(call.headers.get("x-cleaner-chat", "")).strip()
+        with self.repo.lock:
+            chat = self.repo.chat(chat_id) if chat_id else None
+            if chat is None or chat.user_id != call.key.user_id or chat.kind != CLIENT:
+                raise self._refuse(call, 404, "not_found_error", "Cleaner: контекст Studio не найден", "chat")
+            if self.repo.conversation(conv_id) is None:
+                self.repo.add_conversation(conv_id, chat_id, call.key.id, "")
+            self.repo.touch_conversation(conv_id, "")
+        return chat_id
+
     def handle(self, call: AgentCall) -> AgentReply:
+        if call.key.upstream != CLIENT:
+            return self._handle(call)
+        # Проверка адреса провайдера и соединение с ним — в одном контексте сторожа (watch.request_scope).
+        with self._client_scope(str(call.headers.get("x-cleaner-upstream", ""))):
+            return self._handle(call)
+
+    def _handle(self, call: AgentCall) -> AgentReply:
         started = time.perf_counter()
         self._prune()
         proto = PROTOCOLS[call.protocol]
         access = self._access(call, proto)
-        identity = call.headers.get("x-cleaner-conversation-id", "") or (
-            call.headers.get("thread-id", "") if proto.name == "responses" else ""
-        ) or call.headers.get(proto.session_header, "")
-        if not isinstance(identity, str) or len(identity) > 1024:
-            raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный идентификатор разговора", "session")
-        if identity and proto.name == "anthropic":
-            identity = _json([identity, call.headers.get("x-claude-code-agent-id", ""), call.headers.get("x-claude-code-parent-agent-id", "")])
-        conv_id = ledger.conversation_id(
-            ledger.conversation_secret(self.repo.global_key), call.key.id, proto.first_user(call.body),
-            session=identity, epoch=self.repo.api_key(call.key.id).agent_epoch,
-        )
-        # Upgrade compatibility: versions through 31.10 ignored session ids in the digest but retained the first
-        # supplied id in the conversation row. Adopt that history only when its actual client id matches; a new
-        # session with an identical first message must never inherit it. Explicit Cleaner ids always start a namespace.
-        legacy_safe = not (proto.name == "anthropic" and call.headers.get("x-claude-code-agent-id"))
-        if identity and legacy_safe and not call.headers.get("x-cleaner-conversation-id") and self.repo.conversation(conv_id) is None:
-            legacy_id = ledger.conversation_id(ledger.conversation_secret(self.repo.global_key), call.key.id, proto.first_user(call.body))
-            legacy = self.repo.conversation(legacy_id)
-            client_ids = {call.headers.get(proto.session_header, ""), call.headers.get("thread-id", "")}
-            if legacy is not None and legacy.session and legacy.session in client_ids:
-                conv_id = legacy_id
-        session = f"session:{conv_id[:12]}" if identity else ""
+        client = access.id == CLIENT
+        if client:
+            # Разговор — по чату, а не по первому сообщению: Studio правит и сжимает историю диалога.
+            chat_id = str(call.headers.get("x-cleaner-chat", "")).strip()
+            conv_id = ledger.conversation_id(
+                ledger.conversation_secret(self.repo.global_key), call.key.id, chat_id, session=chat_id,
+            )
+        else:
+            identity = call.headers.get("x-cleaner-conversation-id", "") or (
+                call.headers.get("thread-id", "") if proto.name == "responses" else ""
+            ) or call.headers.get(proto.session_header, "")
+            if not isinstance(identity, str) or len(identity) > 1024:
+                raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный идентификатор разговора", "session")
+            if identity and proto.name == "anthropic":
+                identity = _json([identity, call.headers.get("x-claude-code-agent-id", ""), call.headers.get("x-claude-code-parent-agent-id", "")])
+            conv_id = ledger.conversation_id(
+                ledger.conversation_secret(self.repo.global_key), call.key.id, proto.first_user(call.body),
+                session=identity, epoch=self.repo.api_key(call.key.id).agent_epoch,
+            )
+            # Upgrade compatibility: versions through 31.10 ignored session ids in the digest but retained the first
+            # supplied id in the conversation row. Adopt that history only when its actual client id matches; a new
+            # session with an identical first message must never inherit it. Explicit Cleaner ids always start a namespace.
+            legacy_safe = not (proto.name == "anthropic" and call.headers.get("x-claude-code-agent-id"))
+            if identity and legacy_safe and not call.headers.get("x-cleaner-conversation-id") and self.repo.conversation(conv_id) is None:
+                legacy_id = ledger.conversation_id(ledger.conversation_secret(self.repo.global_key), call.key.id, proto.first_user(call.body))
+                legacy = self.repo.conversation(legacy_id)
+                client_ids = {call.headers.get(proto.session_header, ""), call.headers.get("thread-id", "")}
+                if legacy is not None and legacy.session and legacy.session in client_ids:
+                    conv_id = legacy_id
+            session = f"session:{conv_id[:12]}" if identity else ""
         layers = self._layers(call)
-        chat_id = self._chat(call.key, conv_id, session)
+        chat_id = self._client_chat(call, conv_id) if client else self._chat(call.key, conv_id, session)
         settings = self.repo.settings()
         prepared = None
+        request_id = uuid.uuid4().hex   # id квитанции; ключу client — и заголовком ответа (X-Cleaner-Request)
         try:
             with self._lock(chat_id):
                 prepared = self._prepare(call, proto, chat_id, conv_id, access, settings, layers)
-            return self._dispatch(call, proto, chat_id, conv_id, access, prepared, started)
+            reply = self._dispatch(call, proto, chat_id, conv_id, access, prepared, started, request_id)
         except AgentRefused as exc:
-            self._receipt(call, proto, chat_id, conv_id, access, prepared, started, exc.status, getattr(exc, "reason", exc.kind))
+            self._receipt(call, proto, chat_id, conv_id, access, prepared, started, exc.status, getattr(exc, "reason", exc.kind),
+                          request_id=request_id)
+            if client:
+                exc.headers["x-cleaner-request"] = request_id
             raise
+        if client:
+            reply.headers["x-cleaner-request"] = request_id
+        return reply
 
     def _dispatch(
         self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access,
-        prepared: _Prepared, started: float,
+        prepared: _Prepared, started: float, request_id: str,
     ) -> AgentReply:
         for direction, digests in prepared.repeated.items():
             if digests:
                 self.repo.touch_ledger(chat_id, conv_id, direction, digests)
         if prepared.withheld:
             self.repo.audit("agent_withheld", call.user.id, chat_id, key=call.key.id, reasons=dict(prepared.withheld))
-        reply = self._send(call, proto, chat_id, conv_id, access, prepared, started)
+        reply = self._send(call, proto, chat_id, conv_id, access, prepared, started, request_id)
         if reply.events is None:
-            self._receipt(call, proto, chat_id, conv_id, access, prepared, started, reply.status)
+            self._receipt(call, proto, chat_id, conv_id, access, prepared, started, reply.status, request_id=request_id)
         return reply
 
     def _receipt(
         self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access,
-        prepared: _Prepared | None, started: float, status: int, reason: str = "",
+        prepared: _Prepared | None, started: float, status: int, reason: str = "", *, request_id: str | None = None,
     ) -> None:
-        """Whole-request boundary, under the chat key; credential values and arbitrary header/query values are absent."""
+        """Whole-request boundary, under the chat key; credential values and arbitrary header/query values are absent.
+        Ключу client — и sent: тело, ушедшее провайдеру (с заменами), для маршрута «что ушло модели»."""
         out = prepared.out if prepared else None
-        self.repo.add_agent_receipt(chat_id, conv_id, {
+        extra = {"sent": out.body.decode("utf-8") if out else ""} if access.id == CLIENT else {}
+        self.repo.add_agent_receipt(chat_id, conv_id, extra | {
             "protocol": proto.name, "access": access.id, "model": str(call.body.get("model", ""))[:100],
             "status": status, "reason": reason, "ms_total": _ms(started),
             "layers": [1, 2, 3] + ([4] if call.key.layers.get("ner") else []) + ([5] if call.key.layers.get("llm") else []),
@@ -520,8 +665,9 @@ class AgentService:
             "channels": ["JSON: новые значения и ключи объектов", "JSON: служебные параметры", "URL: разобранные параметры", "HTTP: разрешённые заголовки"],
             "headers": sorted(name for name, _ in out.headers) if out else [],
             "parameters": ["beta"] if out and out.query else [],
-            "credential_channel": "Authorization подписки" if call.key.upstream in SUBSCRIPTIONS else "ключ подключения",
-        })
+            "credential_channel": "Authorization подписки" if call.key.upstream in SUBSCRIPTIONS
+            else "Authorization клиента" if access.id == CLIENT else "ключ подключения",
+        }, request_id)
 
     def _prepare(
         self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access, settings: Settings,
@@ -591,7 +737,8 @@ class AgentService:
         }
         repeated: dict[walk.Path, object] = {}
         fresh: list[tuple[str, walk.Unit]] = []
-        structural = proto.structural(call.body)
+        # X-Cleaner-Hold-Tools ключа client — служебная строка запроса: входит в проверку утечек (спецификация Studio 6.2 п. 6).
+        structural = [*proto.structural(call.body), *sorted(access.hold)]
         # Заголовок сессии провайдера (OpenCode Go) — из отпечатка разговора; присланный агентом заменяется.
         session = cloud.session_headers(access.connection.base_url, conv_id)
         result = _Prepared(secret=secret, settings=settings, repeated={"in": [], "out": []})
@@ -740,7 +887,7 @@ class AgentService:
 
     def _send(
         self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access, prepared: _Prepared,
-        started: float,
+        started: float, request_id: str,
     ) -> AgentReply:
         connection = access.connection
         audit = {
@@ -750,7 +897,9 @@ class AgentService:
         }
         sent = time.perf_counter()
         try:
-            upstream = self.forward(prepared.out, connection, prepared.state, prepared.settings, passed=proto.passed_back)
+            pinned_to = {"target": access.target} if access.target is not None else {}     # ключ client
+            upstream = self.forward(prepared.out, connection, prepared.state, prepared.settings, passed=proto.passed_back,
+                                    **pinned_to)
         except cloud.LeakDetected as exc:
             self.repo.audit("agent_refused", call.user.id, chat_id, key=call.key.id, reason="leak_egress", count=exc.count)
             refused = AgentRefused(
@@ -826,6 +975,7 @@ class AgentService:
                     reason = "stream_record_failed"
                 attempt("receipt", lambda: self._receipt(
                     call, proto, chat_id, conv_id, access, prepared, started, 502 if reason else 200, reason,
+                    request_id=request_id,
                 ))
                 attempt("restore", lambda: self._restored(call, chat_id, audit["model"], access, prepared, stream))
             finally:

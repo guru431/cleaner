@@ -34,6 +34,15 @@ def _public(address: str) -> bool:
     return ip.is_global
 
 
+def host_name(url: str) -> str:
+    """Имя узла адреса так же, как его разрешит public_target (IDNA, нижний регистр), — для watch.request_scope до
+    проверки; неразборчивый адрес — пустая строка (проверка его отвергнет)."""
+    try:
+        return httpx.URL(url).raw_host.decode("ascii").lower()
+    except (httpx.InvalidURL, UnicodeError, TypeError):
+        return ""
+
+
 def public_target(url: str, resolve: Callable[..., list] | None = None) -> Target:
     """ValueError с причиной (без самого адреса). resolve — getaddrinfo; по умолчанию socket.getaddrinfo в момент
     вызова: в службе это обёртка сторожа, которая запоминает ответ для соединения с выбранным адресом."""

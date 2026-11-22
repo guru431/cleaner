@@ -1,0 +1,308 @@
+"""Ключ client в шлюзе Chat Completions (план 2026-11-22, Task 3; спецификация Studio 6.2 п. 1–4, 6–8): адрес провайдера —
+X-Cleaner-Upstream, ключ провайдера — Authorization (только в памяти запроса), контекст — X-Cleaner-Chat, id запроса —
+X-Cleaner-Request, пересылка /models, самопроверка. Провайдер — MockTransport, DNS — подменённый резолвер; данные
+вымышленные."""
+import json
+import logging
+import re
+import socket
+from functools import partial
+
+import httpx
+import pytest
+
+from cleaner.agent_service import AgentCall, AgentRefused, AgentService
+from cleaner.core.types import EntityType as T
+from cleaner.egress import forward as egress
+from cleaner.egress import watch
+from cleaner.egress.pinned import public_target
+from cleaner.web import auth
+from tests.test_agent_chat import chunk
+
+KEY = "ck_" + "C" * 43
+PROVIDER_KEY = "sk-provider-123"
+UPSTREAM = "https://api.provider.example/v1"
+ADDRESS = "8.8.8.8"
+TASK = "Позвони Ивану Петрову"
+
+
+def resolve(host, port, **kwargs):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ADDRESS, port))]
+
+
+def sse(*events: dict) -> httpx.Response:
+    text = "".join(f"data: {json.dumps(event, ensure_ascii=False)}\n\n" for event in events) + "data: [DONE]\n\n"
+    return httpx.Response(200, text=text, headers={"content-type": "text/event-stream", "x-request-id": "req-1"})
+
+
+def answer(request: httpx.Request) -> httpx.Response:
+    return sse(chunk({"role": "assistant", "content": "Готово"}), chunk({}, "stop"))
+
+
+def echo_401(request: httpx.Request) -> httpx.Response:
+    """Провайдер повторил ключ провайдера и ключ Cleaner в теле ошибки и в заголовке."""
+    error = {"error": {"message": f"bad key {PROVIDER_KEY} (Bearer {PROVIDER_KEY}), cleaner {KEY}", "type": "auth"}}
+    return httpx.Response(401, json=error, headers={"x-request-id": f"key={PROVIDER_KEY}"})
+
+
+class Reply:
+    def __init__(self, reply):
+        self.status, self.headers = reply.status, reply.headers
+        self.body = b"".join(reply.events) if reply.events is not None else reply.body
+
+
+class Client:
+    """Администратор с ключом client, его контекст (чат вида client) и служба шлюза с провайдером-заглушкой."""
+
+    def __init__(self, repo, engines, clock):
+        self.repo, self.engines = repo, engines
+        self.requests: list[httpx.Request] = []
+        self.provider = answer
+        self.user_id = repo.create_user("studio", "hash", "admin")
+        self.key_id = repo.add_api_key(self.user_id, "Studio", auth.token_hash(KEY), KEY[-4:], upstream="client",
+                                       layers={"ner": True})
+        engines.ner_layer.marks = {"Ивану Петрову": T.PERSON}
+        self.chat_id = repo.create_chat(self.user_id, "Studio", kind="client")
+        transport = httpx.MockTransport(self._receive)
+        self.service = AgentService(
+            repo, engines, clock, forward=partial(egress.forward, transport=transport),
+            get=partial(egress.get, transport=transport), client_target=partial(public_target, resolve=resolve),
+        )
+
+    def _receive(self, request: httpx.Request) -> httpx.Response:
+        request.read()
+        self.requests.append(request)
+        return self.provider(request)
+
+    def headers(self, change: dict | None = None) -> dict:
+        headers = {"x-cleaner-key": KEY, "authorization": f"Bearer {PROVIDER_KEY}", "x-cleaner-upstream": UPSTREAM,
+                   "x-cleaner-chat": self.chat_id, "content-type": "application/json"}
+        for name, value in (change or {}).items():
+            if value is None:
+                headers.pop(name, None)
+            else:
+                headers[name] = value
+        return headers
+
+    def call(self, body: dict | None = None, change: dict | None = None, protocol: str = "chat") -> AgentCall:
+        body = body or {"model": "m", "stream": True, "messages": [{"role": "user", "content": TASK}]}
+        path = {"chat": "/chat/completions", "responses": "/responses", "anthropic": "/v1/messages"}[protocol]
+        return AgentCall(self.repo.api_key(self.key_id), self.repo.user(self.user_id), protocol, path, "",
+                         self.headers(change), body)
+
+    def run(self, body: dict | None = None, change: dict | None = None, protocol: str = "chat") -> Reply:
+        return Reply(self.service.handle(self.call(body, change, protocol)))
+
+
+@pytest.fixture
+def gw(repo, engines, clock) -> Client:
+    return Client(repo, engines, clock)
+
+
+def test_client_request_reaches_the_provider_cleaned(gw):
+    reply = gw.run()
+    assert reply.status == 200 and b"\xd0\x93\xd0\xbe\xd1\x82\xd0\xbe\xd0\xb2\xd0" in reply.body      # «Готово»
+    sent = gw.requests[0]
+    assert sent.url.path == "/v1/chat/completions" and sent.url.host == ADDRESS
+    assert sent.headers["host"] == "api.provider.example" and sent.extensions["sni_hostname"] == "api.provider.example"
+    assert sent.headers["authorization"] == f"Bearer {PROVIDER_KEY}"
+    assert "Петров" not in sent.content.decode() and "<PERSON_1>" in sent.content.decode()
+    assert not any(name.startswith("x-cleaner") for name in sent.headers) and KEY not in str(sent.headers)
+    assert re.fullmatch(r"[0-9a-f]{32}", reply.headers["x-cleaner-request"])
+
+
+def test_client_request_without_stream(gw):
+    gw.provider = lambda request: httpx.Response(200, json={
+        "id": "c1", "object": "chat.completion", "created": 0, "model": "m",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Звоню <PERSON_1>"}, "finish_reason": "stop"}],
+    })
+    reply = gw.run({"model": "m", "stream": False, "messages": [{"role": "user", "content": TASK}]})
+    assert reply.status == 200 and "Звоню Ивану Петрову" in json.loads(reply.body)["choices"][0]["message"]["content"]
+    assert re.fullmatch(r"[0-9a-f]{32}", reply.headers["x-cleaner-request"])
+
+
+def test_provider_key_never_stored_or_logged(gw, repo, tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    gw.run()
+    gw.provider = echo_401
+    gw.run()
+    dump = "\n".join(repo.conn.iterdump())
+    assert PROVIDER_KEY not in dump and KEY not in dump and PROVIDER_KEY not in caplog.text and KEY not in caplog.text
+    events = json.dumps([event.details for event in repo.audit_events(limit=1000)], ensure_ascii=False)
+    assert PROVIDER_KEY not in events and "api.provider.example" not in events
+    for path in tmp_path.glob("cleaner.db*"):
+        assert PROVIDER_KEY.encode() not in path.read_bytes(), path.name
+
+
+def test_provider_echo_of_the_key_is_scrubbed(gw):
+    gw.provider = echo_401
+    reply = gw.run()
+    assert reply.status == 401 and b"***" in reply.body
+    assert PROVIDER_KEY.encode() not in reply.body and KEY.encode() not in reply.body
+    assert PROVIDER_KEY not in json.dumps(reply.headers) and reply.headers["x-request-id"] == "key=***"
+    assert re.fullmatch(r"[0-9a-f]{32}", reply.headers["x-cleaner-request"])
+
+
+@pytest.mark.parametrize("change, status, reason", [
+    ({"authorization": "Bearer ck_" + "a" * 43}, 401, "client_login"),
+    ({"authorization": ""}, 401, "client_login"),
+    ({"authorization": None}, 401, "client_login"),
+    ({"x-cleaner-key": None}, 401, "client_login"),         # ключ Cleaner — только в X-Cleaner-Key
+    ({"x-cleaner-upstream": "http://api.provider.example/v1"}, 400, "upstream"),
+    ({"x-cleaner-upstream": "https://10.0.0.5/v1"}, 400, "upstream"),
+    ({"x-cleaner-upstream": None}, 400, "upstream"),
+    ({"x-cleaner-chat": "missing"}, 404, "chat"),
+    ({"x-cleaner-chat": None}, 404, "chat"),
+    ({"x-cleaner-hold-tools": "bad name"}, 400, "hold_tools"),
+    ({"x-cleaner-hold-tools": "a,,b"}, 400, "hold_tools"),
+    ({"x-cleaner-hold-tools": ",".join(f"t{i}" for i in range(129))}, 400, "hold_tools"),
+])
+def test_client_refusals(gw, repo, change, status, reason):
+    with pytest.raises(AgentRefused) as refused:
+        gw.run(change=change)
+    assert refused.value.status == status and refused.value.code == reason
+    assert refused.value.message.startswith("Cleaner:") and PROVIDER_KEY not in refused.value.message
+    assert repo.audit_events("agent_refused")[0].details["reason"] == reason
+    assert gw.requests == []
+
+
+def test_hold_tools_are_accepted(gw):
+    names = ",".join(["web_search", "mcp.3:fetch-1", *(f"t{i}" for i in range(126))])
+    assert gw.run(change={"x-cleaner-hold-tools": names}).status == 200
+
+
+def test_chat_of_another_user_or_kind_is_404(gw, repo):
+    stranger = repo.create_user("stranger", "hash", "admin")
+    for chat_id in (repo.create_chat(gw.user_id, "обычный"), repo.create_chat(gw.user_id, "агент", kind="agent"),
+                    repo.create_chat(stranger, "Studio", kind="client")):
+        with pytest.raises(AgentRefused) as refused:
+            gw.run(change={"x-cleaner-chat": chat_id})
+        assert (refused.value.status, refused.value.code) == (404, "chat")
+    assert gw.requests == []
+
+
+@pytest.mark.parametrize("protocol", ["responses", "anthropic"])
+def test_client_key_on_anthropic_or_responses_route_is_400(gw, protocol):
+    with pytest.raises(AgentRefused) as refused:
+        gw.run({"model": "m", "input": TASK, "messages": [{"role": "user", "content": TASK}]}, protocol=protocol)
+    assert (refused.value.status, refused.value.code) == (400, "protocol") and gw.requests == []
+
+
+def test_one_conversation_per_chat_survives_edited_first_message(gw, repo):
+    first = gw.run()
+    second = gw.run({"model": "m", "stream": True, "messages": [{"role": "user", "content": "Напиши Ивану Петрову"}]})
+    rows = repo.conn.execute("SELECT id, requests FROM agent_conversations WHERE chat_id = ?", (gw.chat_id,)).fetchall()
+    assert len(rows) == 1 and rows[0]["requests"] == 2
+    ids = {first.headers["x-cleaner-request"], second.headers["x-cleaner-request"]}
+    assert {receipt["id"] for receipt in repo.agent_receipts(gw.chat_id)} == ids
+    assert repo.api_key(gw.key_id).chat_id is None              # своего чата шлюза у ключа client нет
+
+
+def test_receipt_keeps_the_sent_body_under_the_request_id(gw, repo):
+    reply = gw.run()
+    receipt = repo.agent_receipt(gw.chat_id, reply.headers["x-cleaner-request"])
+    sent = json.loads(receipt["sent"])
+    assert sent["messages"][-1]["content"] == "Позвони <PERSON_1>" and receipt["access"] == "client"
+    assert receipt["status"] == 200 and PROVIDER_KEY not in json.dumps(receipt, ensure_ascii=False)
+
+
+def test_provider_echo_has_a_receipt_too(gw, repo):
+    gw.provider = echo_401
+    reply = gw.run()
+    receipt = repo.agent_receipt(gw.chat_id, reply.headers["x-cleaner-request"])
+    assert receipt["status"] == 401 and "sent" in receipt
+
+
+def test_watch_scope_covers_resolution_and_connection(gw, repo, monkeypatch):
+    """Сторож пускает имя из X-Cleaner-Upstream и адрес из ответа DNS только на время запроса и только этому потоку:
+    проверка адреса и соединение — в одном scope."""
+    guard = watch.Watch(lambda: [], lambda *event: None, resolve)
+    monkeypatch.setattr(watch, "_installed", guard)
+    gw.service.client_target = partial(public_target, resolve=guard.wrap(resolve))
+    forward = gw.service.forward
+    seen = []
+
+    def spy(*args, **kwargs):
+        seen.append(guard.decide("socket.connect", (None, (ADDRESS, 443))))
+        return forward(*args, **kwargs)
+
+    gw.service.forward = spy
+    assert gw.run().status == 200 and seen == [None]
+    assert guard.decide("socket.connect", (None, (ADDRESS, 443))) == "public"
+
+
+# --- маршруты --------------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def web(app, browser, repo):
+    seen: list[httpx.Request] = []
+    replies = {"/v1/models": lambda: httpx.Response(200, json={"object": "list", "data": [{"id": "m-9", "object": "model"}]})}
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path not in replies:
+            raise httpx.ConnectError("нет связи")
+        return replies[request.url.path]()
+
+    transport = httpx.MockTransport(receive)
+    app.state.agent.forward = partial(egress.forward, transport=transport)
+    app.state.agent.get = partial(egress.get, transport=transport)
+    app.state.agent.client_target = partial(public_target, resolve=resolve)
+    user_id = repo.create_user("studio", "hash", "admin")
+    repo.add_api_key(user_id, "Studio", auth.token_hash(KEY), KEY[-4:], upstream="client", layers={"ner": True})
+    client = browser().client
+    client.seen, client.replies = seen, replies
+    return client
+
+
+def test_models_are_forwarded(web):
+    response = web.get("/agent/openai/v1/models", headers={
+        "x-cleaner-key": KEY, "authorization": f"Bearer {PROVIDER_KEY}", "x-cleaner-upstream": UPSTREAM,
+    })
+    assert response.status_code == 200 and response.json() == {"object": "list", "data": [{"id": "m-9", "object": "model"}]}
+    [sent] = web.seen
+    assert sent.method == "GET" and sent.url.host == ADDRESS and sent.url.path == "/v1/models"
+    assert sent.headers["authorization"] == f"Bearer {PROVIDER_KEY}" and KEY not in str(sent.headers)
+
+
+def test_models_refusals_and_provider_down(web):
+    headers = {"x-cleaner-key": KEY, "authorization": f"Bearer {PROVIDER_KEY}", "x-cleaner-upstream": UPSTREAM}
+    response = web.get("/agent/openai/v1/models", headers={**headers, "authorization": f"Bearer {KEY}"})
+    assert response.status_code == 401 and response.json()["error"]["code"] == "client_login"
+    response = web.get("/agent/openai/v1/models", headers={**headers, "x-cleaner-upstream": "https://127.0.0.1/v1"})
+    assert response.status_code == 400 and response.json()["error"]["code"] == "upstream"
+    assert web.seen == []
+    web.replies.clear()
+    response = web.get("/agent/openai/v1/models", headers=headers)
+    assert response.status_code == 502 and response.json()["error"]["message"].startswith("Cleaner:")
+    assert PROVIDER_KEY not in response.text
+
+
+def test_chat_route_errors_carry_the_contract_code(web):
+    response = web.post("/agent/openai/v1/chat/completions", json={"model": "m", "messages": []}, headers={
+        "x-cleaner-key": KEY, "authorization": f"Bearer {PROVIDER_KEY}", "x-cleaner-upstream": "http://api.provider.example/v1",
+        "x-cleaner-chat": "missing",
+    })
+    error = response.json()["error"]
+    assert response.status_code == 400 and error["code"] == "upstream" and error["message"].startswith("Cleaner:")
+
+
+def test_check_without_upstream_reports_key_and_layers(web):
+    response = web.get("/agent/openai/v1/cleaner/check", headers={"x-cleaner-key": KEY})
+    assert response.status_code == 200, response.text
+    found = {item["name"]: item["ok"] for item in response.json()["checks"]}
+    assert found == {"key": True, "access": True, "protocol": True, "layers": True, "tls": None} and web.seen == []
+    anthropic = web.get("/agent/anthropic/v1/cleaner/check", headers={"x-cleaner-key": KEY}).json()
+    assert {item["name"]: item["ok"] for item in anthropic["checks"]}["protocol"] is False
+
+
+def test_check_with_upstream_probes_the_provider(web):
+    headers = {"x-cleaner-key": KEY, "authorization": f"Bearer {PROVIDER_KEY}", "x-cleaner-upstream": UPSTREAM}
+    found = {item["name"]: item["ok"] for item in web.get("/agent/openai/v1/cleaner/check", headers=headers).json()["checks"]}
+    assert found["upstream"] is True and found["provider"] is True
+    [sent] = web.seen
+    assert sent.url.path == "/v1/models" and sent.headers["authorization"] == f"Bearer {PROVIDER_KEY}"
+    bad = web.get("/agent/openai/v1/cleaner/check", headers={**headers, "x-cleaner-upstream": "https://10.0.0.5/v1"}).json()
+    assert {item["name"]: item["ok"] for item in bad["checks"]}["upstream"] is False and bad["ok"] is False
+    assert PROVIDER_KEY not in json.dumps(bad)

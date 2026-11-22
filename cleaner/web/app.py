@@ -231,9 +231,10 @@ _OPENAI_KINDS = {
 }
 
 
-def _openai_error(code: int, message: str, headers: dict[str, str] | None = None) -> Response:
+def _openai_error(code: int, message: str, headers: dict[str, str] | None = None, reason: str | None = None) -> Response:
+    """reason — code ошибки OpenAI: причина отказа ключу client (контракт Studio), у прочих — None."""
     kind = _OPENAI_KINDS.get(code, "server_error" if code >= 500 else "invalid_request_error")
-    error = {"message": _cleaner_message(message), "type": kind, "code": None}
+    error = {"message": _cleaner_message(message), "type": kind, "code": reason}
     return JSONResponse({"error": error}, status_code=code, headers=headers)
 
 
@@ -457,7 +458,7 @@ def create_app(
     @app.exception_handler(AgentRefused)
     async def agent_refused(request: Request, exc: AgentRefused) -> Response:
         if _for_openai_agent(request):
-            return _openai_error(exc.status, exc.message, exc.headers)
+            return _openai_error(exc.status, exc.message, exc.headers, exc.code)
         return _agent_error(exc.status, exc.message, exc.headers, exc.kind)
 
     @app.exception_handler(StarletteHTTPException)
