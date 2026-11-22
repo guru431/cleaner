@@ -92,7 +92,8 @@ class AgentRefused(Exception):
 
     def __init__(self, status: int, kind: str, message: str, headers: dict[str, str] | None = None):
         super().__init__(message)
-        self.status, self.kind, self.message, self.headers = status, kind, message, headers or {}
+        # Копия: общий словарь (_RETRY) иначе унёс бы X-Cleaner-Request одного запроса в отказы всех следующих.
+        self.status, self.kind, self.message, self.headers = status, kind, message, dict(headers or {})
         self.code: str | None = None    # code ошибки OpenAI — причина отказа ключу client (контракт Studio)
 
 

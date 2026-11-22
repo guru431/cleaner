@@ -213,6 +213,25 @@ def test_provider_echo_has_a_receipt_too(gw, repo):
     assert receipt["status"] == 401 and "sent" in receipt
 
 
+def test_busy_refusals_carry_their_own_request_id(gw, repo, monkeypatch):
+    """Ревью I5: отказ 503 с общим Retry-After (_RETRY) получал X-Cleaner-Request записью в сам модульный словарь — и
+    каждый следующий 503 любого ключа нёс id чужого запроса."""
+    from cleaner import agent_service
+    from cleaner.storage.repo import StaleState
+
+    def stale(*args, **kwargs):
+        raise StaleState()
+
+    monkeypatch.setattr(repo, "commit_chat", stale)
+    ids = []
+    for _ in range(2):
+        with pytest.raises(AgentRefused) as refused:
+            gw.run()
+        assert refused.value.status == 503 and refused.value.headers["retry-after"] == "10"
+        ids.append(refused.value.headers["x-cleaner-request"])
+    assert ids[0] != ids[1] and agent_service._RETRY == {"retry-after": "10"}
+
+
 @pytest.mark.parametrize("upstream", [UPSTREAM, f"https://{ADDRESS}/v1"])
 def test_watch_scope_covers_resolution_and_connection(gw, repo, monkeypatch, upstream):
     """Сторож пускает имя из X-Cleaner-Upstream и проверенный адрес только на время запроса, только этому потоку и только
