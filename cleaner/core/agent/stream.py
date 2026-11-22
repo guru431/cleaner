@@ -25,6 +25,17 @@ _LABEL_TAIL = re.compile(
 RESTORED_BYTES = 32 * 1024 * 1024
 ARGUMENT_BYTES = 2 * 1024 * 1024
 LINK_BYTES = 32 * 1024          # удержание незакрытой ссылки в тексте для браузера (ключ client), дальше — без восстановления
+# Удержание кандидата в искажённую метку (_LABEL_TAIL): пробелов в нём — не больше LABEL_SPACE_BYTES, весь — не длиннее
+# LABEL_CHARS (номер — цифры без конца). Иначе провайдер («<» и мегабайт пробелов) заставил бы разбирать удержанное заново
+# на каждой дельте — квадратичное время; сверх предела хвост отдаётся как есть, метка в нём не восстанавливается.
+LABEL_SPACE_BYTES = 256
+LABEL_CHARS = 512
+
+
+def _holds_label(text: str, start: int, end: int) -> bool:
+    if end - start > LABEL_CHARS:
+        return False
+    return sum(len(ch.encode("utf-8")) for ch in text[start:end] if ch.isspace()) <= LABEL_SPACE_BYTES
 
 
 class RestorationBudget:
@@ -105,10 +116,11 @@ class DeltaRestorer:
             chunk, self._parts, self._closer = "".join(self._parts) + chunk, [], ""
         self.text += chunk
         cut = safe_cut(self.text)
-        # Пробелы внутри допустимой метки не ограничены фиксированным окном: её начало нужно удержать,
-        # даже когда модель разделяет тип и номер сотнями пробелов и разрывами дельт.
+        # Начало искажённой метки удерживается и тогда, когда модель разделяет тип и номер пробелами и разрывами
+        # дельт, — но не больше LABEL_SPACE_BYTES пробелов и LABEL_CHARS знаков (_holds_label): сверх того хвост
+        # отдаётся как есть, метка остаётся меткой (безопасная сторона), а удержанное не растёт без конца.
         tail = _LABEL_TAIL.search(self.text, 0, cut)
-        if tail is not None:
+        if tail is not None and _holds_label(self.text, tail.start(), cut):
             cut = tail.start()
         if self.links:
             cut, opened, closer = _open_link(self.text[:cut])

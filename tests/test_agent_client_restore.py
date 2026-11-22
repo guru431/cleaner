@@ -230,6 +230,27 @@ def test_long_tail_of_replacement_characters_is_not_held_whole(chat, monkeypatch
     assert scanned.total < 600 * (len(body) // 11 + 2)                              # по дельте — не больше ~512 знаков
 
 
+def test_label_candidate_with_endless_spaces_is_not_held_whole(chat, monkeypatch):
+    """Продолжение I4: «<» и затем пробелы без конца держались целиком как начало искажённой метки и разбирались на
+    каждой дельте заново (1 МиБ — минуты). Теперь пробелов в кандидате — не больше stream.LABEL_SPACE_BYTES: дальше хвост
+    отдаётся как есть, удержанное не растёт."""
+    label = fake(chat, EMAIL)
+    spaces = " " * (256 * 1024)
+    body = "Почта <" + spaces + label[1:] + f" и {label}"
+    scanned = Scanned(monkeypatch)
+    out = feed_all(DeltaRestorer(*chat), body, size=1024)
+    assert scanned.total < 2 * len(body)                                          # не квадрат: удержание ограничено
+    assert out.startswith("Почта <" + spaces) and out.endswith(f" и {EMAIL}")
+
+
+@pytest.mark.parametrize("spaces", [1, 200])
+def test_label_with_spaces_inside_is_still_restored(chat, spaces):
+    """Под пределом — как раньше: метка с пробелами внутри, пришедшая по знаку, восстанавливается."""
+    label = fake(chat, EMAIL)
+    body = f"Почта <{' ' * spaces}{label[1:-1]} > конец"
+    assert feed_all(DeltaRestorer(*chat), body, size=1) == f"Почта {EMAIL} конец"
+
+
 def test_agent_keys_keep_old_text_rules(chat):
     """FR-14.7: у ключей агентов ссылки восстанавливаются, вызовы — точно, hold пуст."""
     stream = ChatStream(*chat)
