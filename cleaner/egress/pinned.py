@@ -24,13 +24,29 @@ class Target:
     address: str
 
 
+# IPv6 со вложенным IPv4 в младших 32 битах: NAT64 (RFC 6052) и IPv4-translated (RFC 2765) — вложенный проверяется как IPv4.
+_EMBEDDED = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("::ffff:0:0:0/96"))
+# Отказ целиком: NAT64 локального назначения (RFC 8215, место IPv4 зависит от сети), IPv4-compatible, site-local.
+_NOT_PUBLIC = (ipaddress.ip_network("64:ff9b:1::/48"), ipaddress.ip_network("::/96"), ipaddress.ip_network("fec0::/10"))
+
+
 def _public(address: str) -> bool:
+    """is_global, а у IPv6 со вложенным IPv4 (::ffff:, NAT64, 6to4, Teredo) — и вложенный IPv4: is_global считает
+    64:ff9b::7f00:1 (петля через NAT64), ::a00:5 и fec0::1 публичными."""
     try:
         ip = ipaddress.ip_address(address)
     except ValueError:                  # адрес с зоной (fe80::1%eth0) и прочее нераспознанное
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped.is_global
+        if any(ip in network for network in _NOT_PUBLIC):
+            return False
+        inner = [ip.sixtofour, *(ip.teredo or ())]
+        if any(ip in network for network in _EMBEDDED):
+            inner.append(ipaddress.IPv4Address(int(ip) & 0xFFFF_FFFF))
+        if not all(embedded.is_global for embedded in inner if embedded is not None):
+            return False
     return ip.is_global
 
 

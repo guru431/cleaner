@@ -26,6 +26,8 @@ def test_public_name_is_pinned():
     assert public_target(f"https://{NAME.upper()}:8443/v1", resolver("8.8.8.8")).port == 8443
     literal = public_target("https://8.8.8.8/v1", resolver())
     assert (literal.host, literal.address) == ("8.8.8.8", "8.8.8.8")
+    # NAT64 и IPv4-translated с публичным IPv4 внутри — публичные (сеть только IPv6 с DNS64).
+    assert public_target(f"https://{NAME}/v1", resolver("64:ff9b::808:808", "::ffff:0:808:808")).address == "64:ff9b::808:808"
 
 
 @pytest.mark.parametrize("url, addresses", [
@@ -36,6 +38,16 @@ def test_public_name_is_pinned():
     (f"https://{NAME}/v1", ["127.0.0.1"]),
     (f"https://{NAME}/v1", ["::ffff:10.0.0.5"]),           # частный IPv4 внутри IPv6
     (f"https://{NAME}/v1", ["100.64.0.1"]),                # CGNAT
+    # Ревью I2: IPv4 внутри IPv6 — как IPv4; is_global считает эти адреса публичными.
+    (f"https://{NAME}/v1", ["64:ff9b::7f00:1"]),           # NAT64: 127.0.0.1
+    ("https://[64:ff9b::a00:5]/v1", []),                    # NAT64: 10.0.0.5
+    (f"https://{NAME}/v1", ["64:ff9b:1::808:808"]),        # NAT64 локального назначения — целиком
+    (f"https://{NAME}/v1", ["::a00:5"]),                   # IPv4-compatible
+    (f"https://{NAME}/v1", ["::808:808"]),                 # IPv4-compatible и с публичным — целиком
+    (f"https://{NAME}/v1", ["::ffff:0:a00:5"]),            # IPv4-translated: 10.0.0.5
+    (f"https://{NAME}/v1", ["fec0::1"]),                   # site-local
+    (f"https://{NAME}/v1", ["2002:7f00:1::1"]),            # 6to4: 127.0.0.1
+    (f"https://{NAME}/v1", ["2001:0:4136:e378:8000:63bf:f5ff:fffa"]),       # Teredo: клиент 10.0.0.5
     ("https://10.0.0.5/v1", []), ("https://[::1]/v1", []), ("https://169.254.169.254/v1", []),
     (f"https://{NAME}/v1", []),                             # не разрешилось
     ("https:///v1", []),
