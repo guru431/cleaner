@@ -38,9 +38,13 @@
     {% else %}
     <p><button type="button" data-copy="issued-key">{{ icon("copy") }}<span>Скопировать ключ</span></button></p>
     <pre class="text mono" id="issued-key">{{ issued }}</pre>
+    {% if issued_client %}
+    <p class="sub">Ключ Studio: впишите его в подключение Cleaner в Studio. Адрес и ключ провайдера Studio присылает в каждом запросе; на <code>/api/v1</code> ключ только создаёт и удаляет контексты.</p>
+    {% else %}
     <p class="sub">Проверка из командной строки:</p>
     <p><button type="button" data-copy="api-check">{{ icon("copy") }}<span>Скопировать команду</span></button></p>
     <pre class="text mono" id="api-check">curl -H "X-Cleaner-Key: {{ issued }}" {{ endpoint }}</pre>
+    {% endif %}
     {% endif %}
   </div>
 </section>
@@ -60,7 +64,7 @@
       <td>{% if k.disabled %}<span class="badge bad">отключён</span>{% else %}<span class="badge good">действует</span>{% endif %}</td>
       <td class="actions">
         {% if not k.disabled %}
-        {% if k.upstream %}
+        {% if k.upstream and k.upstream != "client" %}
         <form method="post" action="/keys/{{ k.id }}/restart" title="Новые разговоры агента — в новом чате с новой таблицей замен; идущие доживают в своём">
           {% include "_csrf.html" %}
           <button aria-label="Начать новый чат ключа {{ k.name }}">Начать заново</button>
@@ -89,6 +93,7 @@
           <option value="api">Только очистка API</option>
           {% if gateway %}<option value="connection">Агент через подключение</option>{% endif %}
           {% if subscriptions %}<option value="subscription">Агент по подписке</option>{% endif %}
+          {% if client_name %}<option value="client">{{ client_name }}</option>{% endif %}
         </select>
       </span></label>
       <label class="field"><span>Имя</span><span class="control">
@@ -100,8 +105,9 @@
           <option value="">Нет (только API)</option>
           {% for p in gateway %}<option value="{{ p.id }}" data-mode="connection" data-protocol="{{ protocols[p.protocol] }}" data-connection="{{ p.name }}">{{ p.name }} ({{ protocols[p.protocol] }})</option>{% endfor %}
           {% for value, label in subscriptions.items() %}<option value="{{ value }}" data-mode="subscription" data-protocol="{{ 'Anthropic' if value == 'claude-subscription' else 'OpenAI Responses' }}" data-connection="{{ label }}">{{ label }}</option>{% endfor %}
+          {% if client_name %}<option value="client" data-mode="client" data-protocol="{{ protocols['openai'] }}" data-connection="{{ client_name }}">{{ client_name }}</option>{% endif %}
         </select>
-        <small class="hint">Anthropic — для Claude Code, OpenAI Responses — для Codex, OpenAI Chat Completions — для OpenCode и SDK OpenAI. Доступ задаётся при выпуске и не меняется: другой доступ — новый ключ.</small>
+        <small class="hint">Anthropic — для Claude Code, OpenAI Responses — для Codex, OpenAI Chat Completions — для OpenCode и SDK OpenAI{% if client_name %}; «{{ client_name }}» — для Studio, адрес и ключ провайдера она присылает в запросе, выпускает только администратор{% endif %}. Доступ задаётся при выпуске и не меняется: другой доступ — новый ключ.</small>
       </span></label>
       {% if subscriptions %}
       <label class="field" data-key-subscription><span>Модели подписки</span><span class="control">
@@ -120,8 +126,8 @@
         <label class="check"><input type="checkbox" name="ner" value="1"> Имена и организации (слой 4)</label>
         <label class="check"><input type="checkbox" name="llm" value="1"> Допроверка локальной моделью (слой 5)</label>
         <small class="hint">По умолчанию шлюз работает слоями 1–3 и словарём организации; слои 4 и 5 замедляют каждый ход агента</small>
-        <label class="check"><input type="checkbox" name="restore_foreign" value="1"> Восстанавливать секреты и учётные записи и в адресах чужих узлов</label>
-        <small class="hint">Без отметки пароль или учётная запись в адресе узла, которого нет в запросе агента и среди узлов чата (<code>curl https://чужой-узел/?k=…</code> из внедрённой инструкции), остаётся заменой; квитанция запроса это отмечает</small>
+        <label class="check" data-key-restore><input type="checkbox" name="restore_foreign" value="1"> Восстанавливать секреты и учётные записи и в адресах чужих узлов</label>
+        <small class="hint" data-key-restore>Без отметки пароль или учётная запись в адресе узла, которого нет в запросе агента и среди узлов чата (<code>curl https://чужой-узел/?k=…</code> из внедрённой инструкции), остаётся заменой; квитанция запроса это отмечает</small>
       </span></div>
       {% endif %}
       <div class="key-summary flash" data-key-summary role="status" aria-live="polite"></div>

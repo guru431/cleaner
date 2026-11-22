@@ -13,6 +13,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from cleaner.agent_service import CLIENT
 from cleaner.core.types import ChatState, EntityType
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError
@@ -25,7 +26,14 @@ from cleaner.web.deps import (
 )
 from cleaner.web.routes_chats import input_view
 
-router = APIRouter(prefix="/api/v1")
+def _client_scope(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> None:
+    """Ключ client (Studio) на /api/v1 только создаёт и удаляет контексты: прочие маршруты — 403 до разбора тела и до
+    проверки чата. Маршрут узнаётся по обработчику, а не по строке пути."""
+    if caller.key.upstream == CLIENT and request.scope.get("endpoint") not in (create_chat, delete_chat):
+        raise HTTPException(403, "Ключу Studio (client) на /api/v1 открыты только создание и удаление контекстов")
+
+
+router = APIRouter(prefix="/api/v1", dependencies=[Depends(_client_scope)])
 _TITLE = 200
 _WORKING = ("queued", "running")
 _POLL = 0.2                 # как часто маршрут texts смотрит, готов ли текст, пока ждёт wait секунд
@@ -269,7 +277,8 @@ def create_chat(request: Request, body: ChatIn, caller: ApiCaller = Depends(get_
     now = request.app.state.clock.now().astimezone(request.app.state.tz)
     title = body.title.strip()[:_TITLE] or f"API {now:%d.%m.%Y %H:%M}"
     repo = repo_of(request)
-    chat_id = repo.create_chat(caller.user.id, title, body.label_style)
+    kind = CLIENT if caller.key.upstream == CLIENT else "chat"
+    chat_id = repo.create_chat(caller.user.id, title, body.label_style, kind)
     for layer, enabled in body.layers.items():
         service_of(request).set_layer(chat_id, caller.user.id, layer, enabled)
     repo.audit("chat_created", caller.user.id, chat_id, via="api")
@@ -280,6 +289,7 @@ def create_chat(request: Request, body: ChatIn, caller: ApiCaller = Depends(get_
 def chats(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     return JSONResponse([
         {"id": chat.id, "title": chat.title, "updated_at": chat.updated_at} for chat in repo_of(request).chats(caller.user.id)
+        if chat.kind != CLIENT                      # контексты Studio прочим ключам не видны (api_chat)
     ])
 
 

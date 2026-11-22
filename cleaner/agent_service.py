@@ -43,6 +43,9 @@ SUBSCRIPTIONS = {
     "claude-subscription": ("anthropic", "https://api.anthropic.com"),
     "chatgpt-subscription": ("responses", "https://chatgpt.com/backend-api/codex"),
 }
+# Доступ Studio (план 2026-11-22): адрес провайдера и его ключ присылает клиент в каждом запросе. На /api/v1 ключу открыты
+# только создание и удаление контекстов (чатов вида client); выпускает его только администратор.
+CLIENT = "client"
 
 
 @dataclass(frozen=True)
@@ -186,7 +189,14 @@ def gateway_access(
     repo: Repository, access: str, models: tuple[str, ...], *, admin: bool,
 ) -> tuple[str, tuple[str, ...]]:
     """Доступ ключа шлюза: включённое подключение с протоколом, на котором говорит шлюз, и модели из его списка, или
-    подписка — только у администратора (SEC-20), модели любые (пусто — все). ValueError с причиной."""
+    подписка — только у администратора (SEC-20), модели любые (пусто — все), или client — только у администратора, без
+    моделей: их выбирает клиент у провайдера из запроса. ValueError с причиной."""
+    if access == CLIENT:
+        if not admin:
+            raise ValueError("доступ Studio (client) — только у администратора")
+        if any(models):
+            raise ValueError("у доступа Studio (client) модели не задаются")
+        return CLIENT, ()
     if access in SUBSCRIPTIONS:
         if not admin:
             raise ValueError("доступ по подписке — только у администратора")

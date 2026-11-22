@@ -211,7 +211,7 @@ class ApiKey:
     disabled: bool
     created_at: str
     last_used_at: str          # "" — не использовался
-    upstream: str | None = None                # None — только /api/v1; "provider:<id>" — шлюз к подключению (6.1)
+    upstream: str | None = None                # None — только /api/v1; "provider:<id>" — шлюз к подключению (6.1); "client" — Studio
     models: tuple[str, ...] = ()               # разрешённые модели подключения; пусто — все
     layers: dict[str, bool] = field(default_factory=lambda: dict(KEY_LAYERS), hash=False)     # слои 4 и 5 шлюза
     chat_id: str | None = None                 # текущий чат шлюза
@@ -440,12 +440,12 @@ class Repository:
         return crypto.unseal(self.master, row["dek_wrapped"], f"chat-dek:{chat_id}")
 
     def create_chat(self, user_id: str, title: str, label_style: str | None = None, kind: str = "chat") -> str:
-        """kind="agent" — чат шлюза: состояние в режиме написаний (спецификация 2026-10-28, 6.3, 11).
-        Без label_style — вид метки из настройки администратора (FR-5.10); чат хранит его в состоянии."""
+        """kind="agent" — чат шлюза, kind="client" — контекст ключа Studio: состояние в режиме написаний (спецификация
+        2026-10-28, 6.3, 11). Без label_style — вид метки из настройки администратора (FR-5.10); чат хранит его в состоянии."""
         chat_id = uuid.uuid4().hex
         dek = crypto.new_key()
         state = ChatState(chat_id=chat_id, net_key=os.urandom(32), label_style=label_style or self.label_style(),
-                          written=kind == "agent")
+                          written=kind in ("agent", "client"))
         now = self._now()
         self._run(
             "INSERT INTO chats(id, user_id, title_enc, dek_wrapped, state_enc, version, created_at, updated_at, kind) "

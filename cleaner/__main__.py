@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 from cleaner import config, version
-from cleaner.agent_service import gateway_access
+from cleaner.agent_service import CLIENT, gateway_access
 from cleaner.clock import SystemClock
 from cleaner.config import Config
 from cleaner.core.detect.base import DetectorError
@@ -293,18 +293,18 @@ def cmd_user(args: argparse.Namespace) -> int:
 def cmd_apikey(args: argparse.Namespace) -> int:
     """Ключи доступа программ (FR-13.1) для проектов, которые заводятся сценарием. add печатает только ключ, одной
     строкой и один раз; --provider (и --model) — ключ шлюза агентов к подключению, --subscription claude|chatgpt — по
-    подписке (только администратору), с теми же проверками, что у страницы «Ключи». list — строка на ключ: id, логин,
-    имя, последние четыре знака, active | disabled, доступ (provider:<id>, claude-subscription, chatgpt-subscription
-    или -)."""
+    подписке, --client — ключ Studio с адресом провайдера в запросе (оба — только администратору), с теми же
+    проверками, что у страницы «Ключи». list — строка на ключ: id, логин, имя, последние четыре знака,
+    active | disabled, доступ (provider:<id>, claude-subscription, chatgpt-subscription, client или -)."""
     with _repository(_config(args)) as repo:
         if args.action == "add":
             user = repo.user_by_login(args.target)
             if user is None:
                 raise ValueError(f"нет пользователя {args.target}")
             name = auth.api_key_name(args.name or "")
-            if args.provider and args.subscription:
-                raise ValueError("--provider и --subscription вместе не задаются: у ключа один доступ к модели")
-            access = f"{args.subscription}-subscription" if args.subscription else args.provider
+            if sum(map(bool, (args.provider, args.subscription, args.client))) > 1:
+                raise ValueError("--provider, --subscription и --client вместе не задаются: у ключа один доступ к модели")
+            access = CLIENT if args.client else f"{args.subscription}-subscription" if args.subscription else args.provider
             upstream, models = (
                 gateway_access(repo, access, tuple(args.model), admin=user.role == "admin") if access else (None, ())
             )
@@ -506,6 +506,9 @@ def main(argv: list[str] | None = None) -> int:
     apikey.add_argument("--provider", default="", help="add: id подключения — ключ шлюза агентов к его модели")
     apikey.add_argument(
         "--subscription", choices=("claude", "chatgpt"), help="add: ключ шлюза по подписке агента — только администратору",
+    )
+    apikey.add_argument(
+        "--client", action="store_true", help="add: ключ Studio, адрес провайдера — в запросе; только администратору",
     )
     apikey.add_argument("--model", action="append", default=[], help="add: разрешённая модель подключения или подписки (можно несколько; нет — все)")
 

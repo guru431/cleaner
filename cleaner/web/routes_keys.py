@@ -11,7 +11,7 @@ from datetime import timedelta
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 
-from cleaner.agent_service import GATEWAY_PROTOCOLS, gateway_access
+from cleaner.agent_service import CLIENT, GATEWAY_PROTOCOLS, gateway_access
 from cleaner.storage import crypto
 from cleaner.storage.db import transaction
 from cleaner.storage.repo import ApiKey
@@ -21,6 +21,7 @@ from cleaner.web.deps import Viewer, get_form, get_viewer, page, repo_of
 router = APIRouter()
 SUBSCRIPTION_NAMES = {"claude-subscription": "Подписка Claude", "chatgpt-subscription": "Подписка ChatGPT"}
 SUBSCRIPTION_OPTIONS = {"claude-subscription": "Подписка Claude (Claude Code)", "chatgpt-subscription": "Подписка ChatGPT (Codex)"}
+CLIENT_NAME = "Studio: адрес провайдера в запросе"
 PROTOCOL_LABELS = {"anthropic": "Anthropic", "openai": "OpenAI Chat Completions", "responses": "OpenAI Responses"}
 CERT = "<путь к файлу сертификата Cleaner на этой машине>"
 
@@ -141,7 +142,7 @@ def _page(request: Request, viewer: Viewer, issued: str = "", issued_key: ApiKey
     providers = repo.providers()
     names = {f"provider:{p.id}": p.name for p in providers} | SUBSCRIPTION_NAMES
     access = {
-        key.id: "только API" if not key.upstream
+        key.id: "только API" if not key.upstream else CLIENT_NAME if key.upstream == CLIENT
         else f"{names.get(key.upstream, 'подключение удалено')}: {', '.join(key.models) or 'все модели'}"
         for key in keys
     }
@@ -152,7 +153,8 @@ def _page(request: Request, viewer: Viewer, issued: str = "", issued_key: ApiKey
         provider = provider_by_upstream.get(key.upstream)
         protocol = PROTOCOL_LABELS.get(provider.protocol, "") if provider else (
             "Anthropic" if key.upstream == "claude-subscription" else
-            "OpenAI Responses" if key.upstream == "chatgpt-subscription" else "")
+            "OpenAI Responses" if key.upstream == "chatgpt-subscription" else
+            PROTOCOL_LABELS["openai"] if key.upstream == CLIENT else "")
         enabled = key.layers or {}
         layer_text = "1–3" + (", 4" if enabled.get("ner") else "") + (", 5" if enabled.get("llm") else "")
         guard = "" if key.hold_secrets else " · секреты в адресах чужих узлов восстанавливаются"
@@ -170,6 +172,7 @@ def _page(request: Request, viewer: Viewer, issued: str = "", issued_key: ApiKey
         request, "keys.html", viewer, keys=keys, logins=logins, issued=issued, endpoint=f"{request.base_url}api/v1/chats",
         access=access, gateway=gateway, protocols=PROTOCOL_LABELS, agent_settings=settings, cert=bool(request.app.state.cert_file),
         subscriptions=SUBSCRIPTION_OPTIONS if viewer.is_admin else {}, key_details=details, check_command=check,
+        client_name=CLIENT_NAME if viewer.is_admin else "", issued_client=bool(issued_key and issued_key.upstream == CLIENT),
     )
 
 
@@ -192,10 +195,11 @@ def create_key(request: Request, form: dict[str, str] = Depends(get_form), viewe
     provider_id = form.get("provider", "")
     # Новый UI указывает режим явно; старые клиенты и форма без JS сохраняют прежний контракт provider.
     mode = form.get("key_mode", "")
-    if mode and (mode not in ("api", "connection", "subscription") or
+    if mode and (mode not in ("api", "connection", "subscription", CLIENT) or
                  (mode == "api" and provider_id) or
-                 (mode == "connection" and (not provider_id or provider_id in SUBSCRIPTION_NAMES)) or
-                 (mode == "subscription" and provider_id not in SUBSCRIPTION_NAMES)):
+                 (mode == "connection" and (not provider_id or provider_id in SUBSCRIPTION_NAMES or provider_id == CLIENT)) or
+                 (mode == "subscription" and provider_id not in SUBSCRIPTION_NAMES) or
+                 (mode == CLIENT and provider_id != CLIENT)):
         raise HTTPException(400, "Режим ключа не соответствует выбранному доступу к модели")
     upstream, models, layers = None, (), None
     # Отметка снимает защиту (17, риск 1): без неё — и у формы без поля — секреты в адресах чужих узлов не восстанавливаются.
@@ -212,6 +216,9 @@ def create_key(request: Request, form: dict[str, str] = Depends(get_form), viewe
         except ValueError as exc:
             raise HTTPException(400, f"Доступ к модели: {exc}") from None
         layers = {"ner": form.get("ner") == "1", "llm": form.get("llm") == "1"}
+        # Ответ ключа client показывает браузер Studio: защиту адресов чужих узлов отметка не снимает (спецификация
+        # Studio 2026-11-22, 6.2 п. 6).
+        hold_secrets = hold_secrets or upstream == CLIENT
     key = auth.new_api_key()
     with repo.lock, transaction(repo.conn):
         key_id = repo.add_api_key(viewer.user.id, name, auth.token_hash(key), key[-4:], upstream, models, layers, hold_secrets)

@@ -202,10 +202,13 @@ document.querySelectorAll("[data-key-form]").forEach((form) => {
     display(form.querySelector("[data-key-access]"), agent);
     display(form.querySelector("[data-key-subscription]"), mode.value === "subscription");
     display(form.querySelector("[data-key-layers]"), agent);
+    // Ключ Studio: защиту адресов чужих узлов служба не снимает — отметки нет.
+    form.querySelectorAll("[data-key-restore]").forEach((element) => display(element, agent && mode.value !== "client"));
     form.querySelectorAll("[data-key-models]").forEach((group) => display(group, mode.value === "connection" && group.dataset.keyModels === provider.value));
     const selected = provider.selectedOptions[0];
     const checked = [...form.querySelectorAll("[data-key-models] input:checked")].filter((field) => !field.disabled);
-    const models = mode.value === "subscription" ? form.elements.sub_models?.value.trim() : checked.map((field) => field.parentElement.textContent.trim()).join(", ");
+    const models = mode.value === "client" ? "выбирает Studio у провайдера из запроса"
+      : mode.value === "subscription" ? form.elements.sub_models?.value.trim() : checked.map((field) => field.parentElement.textContent.trim()).join(", ");
     const layers = ["1–3", ...["ner", "llm"].flatMap((name, i) => form.elements[name]?.checked ? [String(i + 4)] : [])];
     summary.textContent = `Владелец: ${form.dataset.owner}. ${agent ? `Протокол: ${selected.dataset.protocol}. Доступ: ${selected.dataset.connection}. Модели: ${models || "все модели выбранного доступа"}. Слои: ${layers.join(", ")}. Автоматическая отправка запросов агента без подтверждения каждого хода.` : "Только очистка API. Слои по настройкам чата. Облачная модель ключом не подключена."}`;
   };

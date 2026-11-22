@@ -15,6 +15,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from cleaner import version
+from cleaner.agent_service import CLIENT
 from cleaner.queueing import Reservation
 from cleaner.service import ChatService
 from cleaner.storage.repo import ApiKey, Chat, Repository, Session, User
@@ -146,9 +147,10 @@ def get_api_caller(request: Request) -> ApiCaller:
 
 
 def api_chat(request: Request, chat_id: str, caller: ApiCaller) -> Chat:
-    """Чат владельца ключа. Чужой и несуществующий неотличимы — 404 (FR-1.5)."""
+    """Чат владельца ключа. Чужой и несуществующий неотличимы — 404 (FR-1.5). Контекст Studio (чат client) — только
+    ключу client, и ключу client — только контексты: прочие ключи владельца его не видят."""
     chat = repo_of(request).chat(chat_id)
-    if chat is None or chat.user_id != caller.user.id:
+    if chat is None or chat.user_id != caller.user.id or (chat.kind == CLIENT) != (caller.key.upstream == CLIENT):
         raise HTTPException(404, "Чат не найден")
     return chat
 
