@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
-from cleaner.core.restore import RestoreLimit, SecretGuard, originals, safe_cut
+from cleaner.core.restore import RestoreLimit, SecretGuard, _unclosed_link, originals, safe_cut
 from cleaner.core.types import ChatState, EntityType, Settings
 
 _TYPES = "|".join(t.value.replace("_", r"\\?_") for t in sorted(EntityType, key=lambda t: -len(t.value)))
@@ -35,9 +35,12 @@ class RestorationBudget:
         self.guard: SecretGuard | None = None       # настройка ключа: секреты в адресах чужих узлов не восстанавливаются
         self._text: Callable[[str], str] | None = None
 
-    def original(self, state: ChatState, settings: Settings, *, exact: bool = False) -> Callable[[str], str]:
+    def original(
+        self, state: ChatState, settings: Settings, *, exact: bool = False, links: bool = False,
+    ) -> Callable[[str], str]:
+        """links — текст для браузера (ключ client): замены внутри ссылок на чужие узлы остаются (FR-7.8)."""
         restore = originals(state, settings, exact=exact, max_bytes=ARGUMENT_BYTES if exact else RESTORED_BYTES,
-                            guard=self.guard if exact else None)
+                            guard=self.guard if exact else None, links=links and not exact)
         if not exact:
             self._text = restore
 
@@ -63,10 +66,16 @@ class RestorationBudget:
 
 class DeltaRestorer:
     """Текст модели по частям: feed отдаёт прирост восстановленного текста до границы, где замена не может оборваться,
-    finish — остаток. Склейка отданного равна восстановлению всего текста одним куском."""
+    finish — остаток. Склейка отданного равна восстановлению всего текста одним куском.
 
-    def __init__(self, state: ChatState, settings: Settings, original: Callable[[str], str] | None = None):
-        self.original = original or originals(state, settings)
+    links — текст для браузера (ключ client): граница ещё и не заходит в незакрытую ссылку (атрибут, цель Markdown, url()
+    могут содержать пробелы), и наша ли ссылка, решается по ней целой, как в StreamRestorer."""
+
+    def __init__(
+        self, state: ChatState, settings: Settings, original: Callable[[str], str] | None = None, *, links: bool = False,
+    ):
+        self.original = original or originals(state, settings, links=links)
+        self.links = links
         self.text = ""
 
     def feed(self, chunk: str) -> str:
@@ -77,6 +86,8 @@ class DeltaRestorer:
         tail = _LABEL_TAIL.search(self.text, 0, cut)
         if tail is not None:
             cut = tail.start()
+        if self.links:
+            cut = _unclosed_link(self.text[:cut])
         if not cut:
             return ""
         piece, self.text = self.text[:cut], self.text[cut:]

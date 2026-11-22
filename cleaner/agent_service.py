@@ -923,6 +923,9 @@ class AgentService:
             self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=upstream.status)
             return AgentReply(upstream.status, dict(upstream.headers), body=raw)
         stream = proto.stream(prepared.state, prepared.settings)
+        if access.id == CLIENT:
+            # Studio (спецификация Studio 6.2 п. 5–6): веб-инструменты получают аргументы с заменами, текст — браузеру.
+            stream.hold, stream.links = access.hold, True
         if call.key.hold_secrets:
             stream.budget.guard = prepared.guard = SecretGuard(prepared.trusted)
         if not call.body.get("stream"):

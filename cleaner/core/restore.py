@@ -1191,7 +1191,7 @@ class SecretGuard:
 
 def originals(
     state: ChatState, settings: Settings, exact: bool = False, *, max_bytes: int | None = None,
-    guard: SecretGuard | None = None,
+    guard: SecretGuard | None = None, links: bool = False,
 ) -> Callable[[str], str]:
     """Значение с выданными заменами внутри — с их оригиналами, как в ответе, но без проверки ссылок: это значение из
     текста пользователя, а не ответ модели. Так конвейер узнаёт, какой адрес написан с заменой внутри (pipeline._outside).
@@ -1200,7 +1200,11 @@ def originals(
 
     exact — аргументы вызова инструмента агента (спецификация 2026-10-28, 10.3): только точные записи замен, без
     искажённых меток («PERSON_1» в коде бывает настоящим именем), а «скрывать без восстановления» восстанавливается —
-    файл и команда остаются на машине агента (решение владельца 2). guard — только с exact: SecretGuard."""
+    файл и команда остаются на машине агента (решение владельца 2). guard — только с exact: SecretGuard.
+
+    links — текст ответа для браузера (ключ client, спецификация Studio 6.2 п. 5): значения — части одного ответа по
+    порядку (DeltaRestorer), внутри ссылки на чужой узел замены остаются (FR-7.8). <base>, увиденный в одной части,
+    действует и на следующие: отданные раньше части уже не вернуть."""
     restorer: _Restorer | None = None
     if exact:
         settings = replace(settings, policies={
@@ -1215,7 +1219,9 @@ def originals(
         if guard is not None and exact:
             built = restorer
             pieces = _split(pieces, _ADDRESS, lambda m: built._guarded(m, guard))
-        pieces = restorer.run(pieces, links=False, tolerant=not exact)
+        if links:
+            restorer.base = restorer.base or _BASE.search(value) is not None
+        pieces = restorer.run(pieces, links=links, tolerant=not exact)
         # Repeated labels can refer to the same huge original. Check the referenced pieces before joining them into
         # an expanded string: checking only after join would allocate the very object the limit must prevent.
         if max_bytes is not None:

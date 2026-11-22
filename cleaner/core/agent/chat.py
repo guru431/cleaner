@@ -223,11 +223,17 @@ class _Choice:
 
 class ChatStream:
     """Части потока для агента. pairs — для каждого текста и вызова пара «как агент пришлёт в истории — как прислала
-    модель» (журнал out, 7.2): аргументы у первого — разобранным объектом, у второго — строкой модели."""
+    модель» (журнал out, 7.2): аргументы у первого — разобранным объектом, у второго — строкой модели.
+
+    Ключ client (спецификация Studio 6.2 п. 5–6): hold — имена инструментов X-Cleaner-Hold-Tools, их аргументы отдаются
+    как прислала модель, с заменами (веб-поиск не получает настоящих данных); links — текст показывает браузер, и замены
+    внутри ссылок на чужие узлы не восстанавливаются (FR-7.8)."""
 
     def __init__(self, state: ChatState, settings: Settings):
         self.state = state
         self.settings = settings
+        self.hold: frozenset[str] = frozenset()
+        self.links = False
         self.choices: dict[int, _Choice] = {}
         self.pairs: list[tuple[dict, dict]] = []
         self.budget = RestorationBudget()
@@ -237,7 +243,7 @@ class ChatStream:
 
     def _restore_text(self, text: str) -> str:
         if self._text is None:
-            self._text = self.budget.original(self.state, self.settings)
+            self._text = self.budget.original(self.state, self.settings, links=self.links)
         return self._text(text)
 
     def _restore_arguments(self, value: object) -> object:
@@ -251,7 +257,7 @@ class ChatStream:
 
     def _slot(self, index: int) -> _Choice:
         if index not in self.choices:
-            self.choices[index] = _Choice(DeltaRestorer(self.state, self.settings, self._restore_text))
+            self.choices[index] = _Choice(DeltaRestorer(self.state, self.settings, self._restore_text, links=self.links))
         return self.choices[index]
 
     def _part(self, index: int, delta: dict) -> dict:
@@ -286,7 +292,8 @@ class ChatStream:
         return heads
 
     def _close(self, slot: _Choice) -> list[dict]:
-        """Конец ответа: аргументы каждого вызова целиком, восстановленные точно; пары — в pairs."""
+        """Конец ответа: аргументы каждого вызова целиком, восстановленные точно (инструмент из hold — как прислала
+        модель); пары — в pairs."""
         out = []
         for index in sorted(slot.calls):
             call = slot.calls[index]
@@ -296,10 +303,14 @@ class ChatStream:
             except ValueError:
                 out.append({"index": index, "function": {"arguments": raw}})       # незаконченный JSON — как пришёл
                 continue
-            restored = self._restore_arguments(arguments)
-            out.append({"index": index, "function": {"arguments": json.dumps(restored, ensure_ascii=False)}})
-            head = {"id": call.head.get("id"), "type": call.head.get("type", "function")}
             name = (call.head.get("function") or {}).get("name")
+            if name in self.hold:
+                restored = arguments
+                out.append({"index": index, "function": {"arguments": raw}})
+            else:
+                restored = self._restore_arguments(arguments)
+                out.append({"index": index, "function": {"arguments": json.dumps(restored, ensure_ascii=False)}})
+            head = {"id": call.head.get("id"), "type": call.head.get("type", "function")}
             self.pairs.append((
                 {**head, "function": {"name": name, "arguments": restored}}, {**head, "function": {"name": name, "arguments": raw}},
             ))
