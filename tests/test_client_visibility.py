@@ -172,6 +172,24 @@ def test_sent_counts_only_this_request(studio):
     assert body["counts"] == {"PERSON": 2}
 
 
+def test_sent_rebuilds_history_from_the_ledger(studio):
+    """Ревью I6: сообщения собираются из квитанции (роли и номера блоков) и журнала отправленного — и результат
+    инструмента, и ответ модели из истории; копии тела в квитанции нет."""
+    request = studio.send([
+        {"role": "user", "content": f"Позвони {NAME}"},
+        {"role": "assistant", "content": "Набираю", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "call", "arguments": json.dumps({"who": NAME})}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": f"{NAME} не ответил"},
+    ])
+    body = studio.sent(request_id=request).json()
+    assert [m["role"] for m in body["messages"]] == ["system", "user", "assistant", "tool"]
+    assert body["messages"][1:] == [{"role": "user", "content": "Позвони <PERSON_1>"},
+                                    {"role": "assistant", "content": "Набираю"},
+                                    {"role": "tool", "content": "<PERSON_1> не ответил"}]
+    receipt = studio.repo.agent_receipt(studio.id, request)
+    assert "ответил" not in json.dumps(receipt, ensure_ascii=False)
+
+
 def test_sent_after_journal_prune_is_journal_gone(studio, clock):
     clock.advance(days=LEDGER_DAYS + 1)
     studio.repo.prune_agent((clock.now() - timedelta(days=LEDGER_DAYS)).isoformat(timespec="seconds"))

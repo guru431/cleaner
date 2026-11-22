@@ -132,6 +132,8 @@ class _Prepared:
     unfamiliar: list[str] = field(default_factory=list)     # формы незнакомых полей и блоков: пути и type, без данных
     model_blocks: int = 0               # блоков модели в истории запроса
     model_fresh: int = 0                # из них не найдено в журнале out
+    sent: dict | None = None            # ключ client: «что ушло» — роли и номера блоков квитанции (_outline)
+    delivered: bool = False             # запрос ушёл провайдеру (forward вернул ответ)
 
 
 # Роли, текст которых дали пользователь и оператор агента (сообщения и системные инструкции): узлы в нём известны
@@ -176,6 +178,33 @@ def _snapshot(state: ChatState) -> ChatState:
         rules=list(state.rules), key_alias=dict(state.key_alias), foreign_labels=set(state.foreign_labels),
         counters=dict(state.counters), net6=dict(state.net6),
     )
+
+
+def _outline(proto: GatewayProtocol, body: dict, units: list[walk.Unit], instruction: str) -> dict:
+    """«Что ушло» ключу client без копии тела в каждой квитанции (спецификация Studio 6.2 п. 11: из квитанции и журнала
+    отправленного; тело несёт всю историю, и копии росли бы как квадрат числа запросов). Сообщения запроса в порядке
+    ухода: роль и номера блоков квитанции с содержимым — сообщение tool целиком, текст или части content; их вид у
+    провайдера — запись журнала по отпечатку. Системное сообщение Cleaner о заменах — текстом: его нет в журнале.
+    units — блоки в порядке квитанции (blocks)."""
+    raw = body.get("messages")
+    messages: list[dict | None] = [
+        {"role": str(message.get("role", "")), "blocks": []} if isinstance(message, dict) else None
+        for message in (raw if isinstance(raw, list) else ())
+    ]
+    for number, unit in enumerate(units):
+        path = unit.path
+        if path[0] != "messages" or messages[path[1]] is None:
+            continue
+        if len(path) == 2 and unit.kind == "tool_result" or len(path) == 3 and path[2] == "content" and unit.kind == "text" \
+                or len(path) == 4 and path[2] == "content":
+            messages[path[1]]["blocks"].append(number)
+    for message in messages:
+        if message is not None:         # части одного сообщения — по месту в content: в квитанции блоки по направлениям
+            message["blocks"].sort(key=lambda number: units[number].path[3:])
+    placed =proto.add_instruction({"messages": messages}, instruction)["messages"]
+    tools = body.get("tools")
+    return {"messages": [message for message in placed if message is not None],
+            "tools": len(tools) if isinstance(tools, list) else 0}
 
 
 def _json(node: object) -> str:
@@ -654,9 +683,9 @@ class AgentService:
         prepared: _Prepared | None, started: float, status: int, reason: str = "", *, request_id: str | None = None,
     ) -> None:
         """Whole-request boundary, under the chat key; credential values and arbitrary header/query values are absent.
-        Ключу client — и sent: тело, ушедшее провайдеру (с заменами), для маршрута «что ушло модели»."""
+        Ключу client — и sent (_outline), только если запрос ушёл провайдеру: для маршрута «что ушло модели»."""
         out = prepared.out if prepared else None
-        extra = {"sent": out.body.decode("utf-8") if out else ""} if access.id == CLIENT else {}
+        extra = {"sent": prepared.sent} if access.id == CLIENT and prepared and prepared.delivered else {}
         self.repo.add_agent_receipt(chat_id, conv_id, extra | {
             "protocol": proto.name, "access": access.id, "model": str(call.body.get("model", ""))[:100],
             "status": status, "reason": reason, "ms_total": _ms(started),
@@ -827,11 +856,14 @@ class AgentService:
         result.model_blocks = len(groups["out"])
         result.model_fresh = sum(1 for direction, _ in fresh if direction == "out")
         held = {entry.digest for entry in entries if entry.withheld}
+        order = [(direction, unit) for direction, group in groups.items() for unit in group]
         result.blocks = [
             {"direction": direction, "digest": digests[unit.path], "kind": unit.kind,
              "status": "повторён" if unit.path in repeated else "удержан" if digests[unit.path] in held else "новый"}
-            for direction, group in groups.items() for unit in group
+            for direction, unit in order
         ]
+        if access.id == CLIENT:
+            result.sent = _outline(proto, call.body, [unit for _, unit in order], instruction)
         return result, entries
 
     def _new(
@@ -922,6 +954,7 @@ class AgentService:
         except (ProviderError, ValueError):
             self.repo.audit("agent_send", call.user.id, chat_id, **audit, ms_upstream=_ms(sent), status=502)
             raise AgentRefused(502, "api_error", "Cleaner: провайдер недоступен") from None
+        prepared.delivered = True
         audit["ms_upstream"] = _ms(sent)
         if upstream.status >= 300 or call.path.endswith("/count_tokens"):
             try:

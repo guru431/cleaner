@@ -244,11 +244,20 @@ def _text(content: object) -> str:
     return ""
 
 
+def _node_text(node: object) -> str:
+    """Текст блока журнала: сообщение tool — его content, часть или текст content — поле text."""
+    if isinstance(node, dict) and "role" in node:
+        return _text(node.get("content"))
+    return node["text"] if isinstance(node, dict) and isinstance(node.get("text"), str) else ""
+
+
 @openai_router.get("/v1/cleaner/chats/{chat_id}/requests/{request_id}")
 def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCaller = Depends(get_api_caller)) -> Response:
-    """«Что ушло модели» (контракт Studio, спецификация Studio 6.2 п. 11): сообщения запроса со стороны провайдера — из
-    квитанции (sent), число описаний инструментов и замены по типам — сумма журнала in этого запроса. Только ключу
-    client и только в его контексте; квитанции нет (журнал удалён за давностью) — 404 journal_gone."""
+    """«Что ушло модели» (контракт Studio, спецификация Studio 6.2 п. 11): сообщения запроса со стороны провайдера —
+    из квитанции (sent: роли и номера блоков, agent_service._outline) и журнала отправленного (вид блока у провайдера),
+    число описаний инструментов, замены по типам — сумма журнала in этого запроса. Запрос, не ушедший провайдеру, —
+    пустой список. Только ключу client и только в его контексте; квитанции или блока в журнале нет (журнал удалён за
+    давностью) — 404 journal_gone."""
     repo = repo_of(request)
     chat = repo.chat(chat_id)
     if caller.key.upstream != CLIENT or chat is None or chat.user_id != caller.user.id or chat.kind != CLIENT:
@@ -256,21 +265,32 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
     receipt = repo.agent_receipt(chat_id, request_id)
     if receipt is None:
         raise _client_refused(404, "journal_gone", "журнал Cleaner удалён за давностью")
-    try:
-        sent = json.loads(receipt.get("sent") or "{}")
-    except ValueError:
-        sent = {}
-    sent = sent if isinstance(sent, dict) else {}
-    messages = [{"role": str(message.get("role", "")), "content": _text(message.get("content"))}
-                for message in sent.get("messages") or [] if isinstance(message, dict)]
-    tools = sent.get("tools")
-    digests = [block["digest"] for block in receipt.get("blocks", []) if block.get("direction") == "in"]
-    entries = repo.ledger_get(chat_id, receipt["conversation"], "in", digests)
+    outline = receipt.get("sent")
+    if not isinstance(outline, dict):
+        return JSONResponse({"messages": [], "tools": 0, "counts": {}}, headers={"cache-control": "no-store"})
+    blocks = receipt.get("blocks", [])
+    wanted = {"in": [block["digest"] for block in blocks if block["direction"] == "in"],
+              "out": [blocks[number]["digest"] for message in outline["messages"] for number in message.get("blocks", ())
+                      if blocks[number]["direction"] == "out"]}
+    entries = {direction: repo.ledger_get(chat_id, receipt["conversation"], direction, digests)
+               for direction, digests in wanted.items()}
+    messages = []
+    for message in outline["messages"]:
+        if "content" in message:                        # системное сообщение Cleaner о заменах
+            messages.append({"role": message["role"], "content": message["content"]})
+            continue
+        parts = []
+        for number in message["blocks"]:
+            entry = entries[blocks[number]["direction"]].get(blocks[number]["digest"])
+            if entry is None:
+                raise _client_refused(404, "journal_gone", "журнал Cleaner удалён за давностью")
+            parts.append(_node_text(json.loads(entry.wire)))
+        messages.append({"role": message["role"], "content": "".join(parts)})
     counts: dict[str, int] = {}
-    for digest in digests:
-        for type_, count in entries[digest].counts.items() if digest in entries else ():
+    for digest in wanted["in"]:
+        for type_, count in entries["in"][digest].counts.items() if digest in entries["in"] else ():
             counts[type_] = counts.get(type_, 0) + count
-    return JSONResponse({"messages": messages, "tools": len(tools) if isinstance(tools, list) else 0, "counts": counts},
+    return JSONResponse({"messages": messages, "tools": outline.get("tools", 0), "counts": counts},
                         headers={"cache-control": "no-store"})
 
 

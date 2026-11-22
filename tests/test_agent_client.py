@@ -198,19 +198,45 @@ def test_one_conversation_per_chat_survives_edited_first_message(gw, repo):
     assert repo.api_key(gw.key_id).chat_id is None              # своего чата шлюза у ключа client нет
 
 
-def test_receipt_keeps_the_sent_body_under_the_request_id(gw, repo):
-    reply = gw.run()
+def test_receipt_keeps_an_outline_not_the_body(gw, repo):
+    """Ревью I6: тело несёт всю историю диалога, и его копия в каждой квитанции росла как квадрат числа запросов.
+    Квитанция держит только роли и номера своих блоков; текст — в журнале отправленного."""
+    history = [{"role": "user", "content": TASK}]
+    for turn in range(3):
+        reply = gw.run({"model": "m", "stream": True, "messages": history})
+        history = [*history, {"role": "assistant", "content": "Готово"}, {"role": "user", "content": f"Ещё {turn}"}]
     receipt = repo.agent_receipt(gw.chat_id, reply.headers["x-cleaner-request"])
-    sent = json.loads(receipt["sent"])
-    assert sent["messages"][-1]["content"] == "Позвони <PERSON_1>" and receipt["access"] == "client"
-    assert receipt["status"] == 200 and PROVIDER_KEY not in json.dumps(receipt, ensure_ascii=False)
+    sent = receipt["sent"]
+    assert [message["role"] for message in sent["messages"]] == ["system", "user", "assistant", "user", "assistant", "user"]
+    assert sent["messages"][1]["blocks"] and "content" not in sent["messages"][1] and sent["tools"] == 0
+    dumped = json.dumps(receipt, ensure_ascii=False)
+    assert "Позвони" not in dumped and "Готово" not in dumped and "Ещё 1" not in dumped
+    assert receipt["access"] == "client" and receipt["status"] == 200 and PROVIDER_KEY not in dumped
 
 
 def test_provider_echo_has_a_receipt_too(gw, repo):
     gw.provider = echo_401
     reply = gw.run()
     receipt = repo.agent_receipt(gw.chat_id, reply.headers["x-cleaner-request"])
-    assert receipt["status"] == 401 and "sent" in receipt
+    assert receipt["status"] == 401 and "sent" in receipt                  # провайдер получил запрос и ответил
+
+
+def test_request_that_did_not_reach_the_provider_has_no_sent(gw, repo, monkeypatch):
+    """Ревью M4: квитанция отказа (провайдер недоступен, утечка на выходе) не показывает «что ушло» — не ушло ничего."""
+    gw.provider = lambda request: (_ for _ in ()).throw(httpx.ConnectError("нет связи", request=request))
+    with pytest.raises(AgentRefused) as down:
+        gw.run()
+    assert down.value.status == 502
+    assert "sent" not in repo.agent_receipt(gw.chat_id, down.value.headers["x-cleaner-request"])
+    from cleaner.egress import cloud
+
+    def leak(*args, **kwargs):
+        raise cloud.LeakDetected(1)
+
+    monkeypatch.setattr(gw.service, "forward", leak)
+    with pytest.raises(AgentRefused) as leaked:
+        gw.run()
+    assert "sent" not in repo.agent_receipt(gw.chat_id, leaked.value.headers["x-cleaner-request"])
 
 
 def test_busy_refusals_carry_their_own_request_id(gw, repo, monkeypatch):
