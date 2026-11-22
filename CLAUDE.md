@@ -9,6 +9,8 @@
 
 Studio API: [docs/studio-api.md](docs/studio-api.md), `cleaner/integration.py`.
 Точечная проверка: `.venv/Scripts/python.exe -m pytest -n 0 tests/test_integration_api.py tests/test_web_api.py`.
+Ключ `client` (Studio присылает адрес провайдера в запросе): `.venv/Scripts/python.exe -m pytest -n 0 tests/test_client_key.py tests/test_agent_client.py tests/test_agent_client_restore.py tests/test_client_visibility.py tests/test_egress_pinned.py`;
+сквозной сервер для Studio — `tests/studio_server.py --client`, проверка — `-m integration tests/test_studio_server.py`.
 
 ```yaml
 tests:
