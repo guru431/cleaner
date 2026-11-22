@@ -213,9 +213,10 @@ def test_provider_echo_has_a_receipt_too(gw, repo):
     assert receipt["status"] == 401 and "sent" in receipt
 
 
-def test_watch_scope_covers_resolution_and_connection(gw, repo, monkeypatch):
-    """Сторож пускает имя из X-Cleaner-Upstream и адрес из ответа DNS только на время запроса и только этому потоку:
-    проверка адреса и соединение — в одном scope."""
+@pytest.mark.parametrize("upstream", [UPSTREAM, f"https://{ADDRESS}/v1"])
+def test_watch_scope_covers_resolution_and_connection(gw, repo, monkeypatch, upstream):
+    """Сторож пускает имя из X-Cleaner-Upstream и проверенный адрес только на время запроса, только этому потоку и только
+    на порт 443 (ревью I1); IP в адресе — тоже (ревью M1): проверка адреса и соединение — в одном scope."""
     guard = watch.Watch(lambda: [], lambda *event: None, resolve)
     monkeypatch.setattr(watch, "_installed", guard)
     gw.service.client_target = partial(public_target, resolve=guard.wrap(resolve))
@@ -224,10 +225,11 @@ def test_watch_scope_covers_resolution_and_connection(gw, repo, monkeypatch):
 
     def spy(*args, **kwargs):
         seen.append(guard.decide("socket.connect", (None, (ADDRESS, 443))))
+        seen.append(guard.decide("socket.connect", (None, (ADDRESS, 8443))))
         return forward(*args, **kwargs)
 
     gw.service.forward = spy
-    assert gw.run().status == 200 and seen == [None]
+    assert gw.run(change={"x-cleaner-upstream": upstream}).status == 200 and seen == [None, "public"]
     assert guard.decide("socket.connect", (None, (ADDRESS, 443))) == "public"
 
 

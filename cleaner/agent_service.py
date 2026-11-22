@@ -387,7 +387,7 @@ class AgentService:
         провайдера уходит, только если клиент его прислал: так видно, принят ли он."""
         with self._client_scope(upstream):
             try:
-                target = self.client_target(upstream)
+                target = self._target(upstream)
             except ValueError:
                 add("upstream", False, _UPSTREAM_REFUSED.removeprefix("Cleaner: "))
                 return
@@ -414,6 +414,13 @@ class AgentService:
         адреса (client_target) и соединение с ним (forward, get) — внутри одного контекста."""
         return watch.request_scope(pinned.host_name(upstream))
 
+    def _target(self, url: str) -> pinned.Target:
+        """client_target внутри _client_scope; проверенный адрес — сторожу (watch.pin): соединение пускается только с
+        ним и только на порт 443, и для IP в адресе, у которого нет DNS-запроса."""
+        target = self.client_target(url)
+        watch.pin(target.host, target.address)
+        return target
+
     def _client(self, call: AgentCall, proto: GatewayProtocol) -> _Access:
         """Ключ client (план 2026-11-22): только Chat Completions; ключ Cleaner — только X-Cleaner-Key, ключ провайдера —
         Authorization (на его месте ключ Cleaner ушёл бы провайдеру); адрес — X-Cleaner-Upstream, проверенный
@@ -439,7 +446,7 @@ class AgentService:
             )
         url = str(call.headers.get("x-cleaner-upstream", "")).strip()
         try:
-            target = self.client_target(url)
+            target = self._target(url)
         except ValueError:
             raise self._refuse(call, 400, "invalid_request_error", _UPSTREAM_REFUSED, "upstream") from None
         connection = cloud.Connection(proto.provider_protocol, url, "passthrough", cleaner_key, 0)

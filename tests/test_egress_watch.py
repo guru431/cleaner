@@ -167,9 +167,10 @@ def test_full_address_list_drops_the_oldest_not_a_neighbours_fresh_answer():
 CLIENT_PROVIDER = "llm.client-provider.example"            # адрес провайдера прислал клиент (ключ client)
 
 
-def test_request_scope_allows_only_that_name_and_thread(guard, monkeypatch):
-    """План 2026-11-22, Task 2: на время запроса с ключом client сторож пускает DNS-запрос только имени этого запроса и
-    соединение — только с адресами из ответов на него, только в этом потоке; на выходе всё снимается."""
+def test_request_scope_allows_only_the_pinned_address_on_443(guard, monkeypatch):
+    """План 2026-11-22, Task 2; ревью I1, M2: на время запроса с ключом client сторож пускает DNS-запрос только имени этого
+    запроса, а соединение — только с адресом, проверенным public_target (pin), только connect и только на порт 443,
+    только в этом потоке; собственный ответ DNS сторожа и ответ вызывающему не пускают; на выходе всё снимается."""
     monkeypatch.setattr(watch, "_installed", guard.watch)
     other = []
 
@@ -180,10 +181,25 @@ def test_request_scope_allows_only_that_name_and_thread(guard, monkeypatch):
             except EgressRefused:
                 other.append("refused")
 
+    def caller(name, port, *args, **kwargs):
+        guard.watch.hook("socket.getaddrinfo", (name, port, 0, 0, 0))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.77", port))]
+
     with request_scope(CLIENT_PROVIDER):
         guard.lookup(CLIENT_PROVIDER.upper() + ".")
-        guard.connect("192.0.2.44")                                       # адрес из ответа resolve
-        guard.connect("2001:db8::44", 8443)
+        guard.watch.wrap(caller)(CLIENT_PROVIDER, 443)
+        for address in ("192.0.2.44", "192.0.2.77"):                         # ответы DNS без проверки — не пропуск
+            with pytest.raises(EgressRefused):
+                guard.connect(address)
+        watch.pin("cdn.example", "192.0.2.45")                              # другое имя — не пропуск
+        watch.pin(CLIENT_PROVIDER, "192.0.2.44")
+        guard.connect("192.0.2.44")
+        with pytest.raises(EgressRefused):
+            guard.connect("192.0.2.44", 8443)                               # только порт 443
+        with pytest.raises(EgressRefused):
+            guard.connect("192.0.2.44", 25)
+        with pytest.raises(EgressRefused):
+            guard.watch.hook("socket.sendto", (None, ("192.0.2.44", 443)))  # только connect
         with pytest.raises(EgressRefused):
             guard.lookup("cdn.example")                                     # прочие имена — как раньше
         with pytest.raises(EgressRefused):
@@ -192,7 +208,7 @@ def test_request_scope_allows_only_that_name_and_thread(guard, monkeypatch):
         thread.start()
         thread.join()
     assert other == ["refused", "refused"]
-    assert guard.lookups == [CLIENT_PROVIDER]
+    assert guard.lookups == []                                              # сторож имя провайдера сам не разрешает
     with pytest.raises(EgressRefused):
         guard.lookup(CLIENT_PROVIDER)
     with pytest.raises(EgressRefused):
@@ -200,27 +216,22 @@ def test_request_scope_allows_only_that_name_and_thread(guard, monkeypatch):
     assert CLIENT_PROVIDER not in guard.watch._resolved                    # общий список имён настроек не растёт
 
 
-def test_request_scope_remembers_the_callers_own_answer(guard, monkeypatch):
-    """Ответ вызывающему (public_target через обёртку getaddrinfo) при балансировке DNS бывает другим, чем ответ
-    сторожу: соединение с выбранным адресом проходит; в общий список он не попадает и после scope не действует."""
+def test_request_scope_pins_a_literal_address(guard, monkeypatch):
+    """Ревью M1: у IP в адресе провайдера DNS-запроса нет — соединение пускает pin проверенного адреса."""
     monkeypatch.setattr(watch, "_installed", guard.watch)
-
-    def caller(name, port, *args, **kwargs):
-        guard.watch.hook("socket.getaddrinfo", (name, port, 0, 0, 0))
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.77", port))]
-
-    with request_scope(CLIENT_PROVIDER):
-        guard.watch.wrap(caller)(CLIENT_PROVIDER, 443)
-        guard.connect("192.0.2.77")
+    with request_scope("8.8.8.8"):
+        with pytest.raises(EgressRefused):
+            guard.connect("8.8.8.8")
+        watch.pin("8.8.8.8", "8.8.8.8")
+        guard.connect("8.8.8.8")
     with pytest.raises(EgressRefused):
-        guard.connect("192.0.2.77")
-    assert CLIENT_PROVIDER not in guard.watch._resolved
+        guard.connect("8.8.8.8")
 
 
 def test_request_scope_without_a_watch_is_empty(monkeypatch):
     monkeypatch.setattr(watch, "_installed", None)
     with request_scope(CLIENT_PROVIDER):
-        pass
+        watch.pin(CLIENT_PROVIDER, "8.8.8.8")
 
 
 _PROCESS = """

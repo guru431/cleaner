@@ -6,7 +6,8 @@
 Разрешены петля, сокеты AF_UNIX и узлы из настроек: локальный шлюз, настроенные подключения (и выключенные: их
 проверку администратор запускает явно), подписки ключей шлюза. Список берётся из настроек при каждой проверке,
 поэтому правка настроек действует сразу. Адрес провайдера, присланный клиентом (ключ client), — только внутри
-request_scope и только в потоке этого запроса (решение владельца 2026-11-22).
+request_scope и только в потоке этого запроса (решение владельца 2026-11-22): DNS-запрос его имени и соединение с адресом,
+проверенным pinned.public_target (pin), — только socket.connect и только на порт 443 (спецификация Studio 6.2 п. 10).
 
 - socket.getaddrinfo: имя, которого нет в списке, — отказ до запроса DNS: само имя тоже уходит наружу, серверу DNS.
   Числовой адрес разрешается без сети (так uvicorn разбирает адрес, который слушает) — его проверит connect.
@@ -110,9 +111,9 @@ class Watch:
     def _hosts(self) -> frozenset[str]:
         return frozenset(name for name in map(_name, self._targets()) if name)
 
-    def _scoped(self, name: str) -> set[str] | None:
-        """Адреса имени из request_scope этого потока; другое имя или вне scope — None."""
-        return self._scope.addresses if getattr(self._scope, "name", None) == name else None
+    def _scoped(self, name: str) -> bool:
+        """Имя из request_scope этого потока: его DNS-запрос пускается, адреса ответа — нет (только pin)."""
+        return bool(name) and getattr(self._scope, "name", None) == name
 
     @contextmanager
     def scope(self, name: str) -> Iterator[None]:
@@ -123,9 +124,15 @@ class Watch:
         finally:
             self._scope.name, self._scope.addresses = previous
 
-    def _learn(self, name: str, port: object, scoped: set[str] | None = None) -> None:
-        """Адреса разрешённого имени. Свой getaddrinfo проходит сторожа (то же имя), но без повторного запроса.
-        scoped — адреса имени из request_scope: запоминаются только для этого потока и запроса."""
+    def pin(self, host: str, address: str) -> None:
+        """Адрес, проверенный pinned.public_target для имени scope этого потока: с ним одним соединение и пускается.
+        Вне scope или для другого имени — ничего (соединение получит отказ)."""
+        ip = _ip(_name(address))
+        if ip is not None and self._scoped(_name(host)):
+            self._scope.addresses.add(str(ip))
+
+    def _learn(self, name: str, port: object) -> None:
+        """Адреса разрешённого имени. Свой getaddrinfo проходит сторожа (то же имя), но без повторного запроса."""
         if getattr(self._inside, "active", False):
             return
         self._inside.active = True
@@ -135,10 +142,7 @@ class Watch:
             return              # имя не разрешилось — не разрешится и у вызывающего, он получит свою ошибку
         finally:
             self._inside.active = False
-        if scoped is not None:
-            scoped.update(found)
-        else:
-            self._remember(name, found)
+        self._remember(name, found)
 
     def _remember(self, name: str, found: set[str]) -> None:
         """Сверх предела вытесняются самые старые адреса, а не все: иначе ответ соседнему потоку стёр бы адрес, к
@@ -155,17 +159,13 @@ class Watch:
         """socket.getaddrinfo, который запоминает и ответ вызывающему. Балансировка DNS отдаёт на каждый запрос свой
         набор адресов пула, и ответ на запрос сторожа (_learn) может не содержать адреса, к которому пойдёт соединение.
         Обхода это не открывает: getaddrinfo сам вызывает событие аудита, и неразрешённое имя получает отказ до
-        запроса — запоминаются только адреса из ответа для имени из настроек, как и у _learn, в любом потоке."""
+        запроса — запоминаются только адреса из ответа для имени из настроек, как и у _learn, в любом потоке. Ответ для
+        имени из request_scope не запоминается: его адрес пускает только pin после проверки."""
         def guarded(host, port, *args, **kwargs):
             infos = getaddrinfo(host, port, *args, **kwargs)
             name = _name(host)
-            if name and name != "localhost" and _ip(name) is None:
-                found = {str(_ip(str(info[4][0]))) for info in infos}
-                scoped = self._scoped(name)
-                if scoped is not None:
-                    scoped.update(found)
-                else:
-                    self._remember(name, found)
+            if name and name != "localhost" and _ip(name) is None and not self._scoped(name):
+                self._remember(name, {str(_ip(str(info[4][0]))) for info in infos})
             return infos
 
         return guarded
@@ -176,10 +176,8 @@ class Watch:
             name = _name(args[0])
             if not name or name == "localhost" or _ip(name) is not None:
                 return None
-            scoped = self._scoped(name)
-            if scoped is not None:
-                self._learn(name, args[1] if len(args) > 1 else None, scoped)
-                return None
+            if self._scoped(name):
+                return None                                     # имя провайдера клиента: только DNS, адреса — pin
             if name not in self._hosts():
                 return "name"
             self._learn(name, args[1] if len(args) > 1 else None)
@@ -196,7 +194,8 @@ class Watch:
         hosts = self._hosts()
         if any(_ip(host) == ip for host in hosts):
             return None
-        if str(ip) in (getattr(self._scope, "addresses", None) or ()):          # адрес из request_scope этого потока
+        if event == "socket.connect" and len(address) > 1 and address[1] == 443 \
+                and str(ip) in (getattr(self._scope, "addresses", None) or ()):     # проверенный адрес request_scope
             return None
         with self._lock:
             if any(str(ip) in self._resolved.get(host, ()) for host in hosts):
@@ -241,7 +240,15 @@ def install(watch: Watch) -> None:
 
 def request_scope(name: str) -> AbstractContextManager[None]:
     """Запрос с адресом провайдера, который прислал клиент (ключ client, pinned.public_target): внутри контекста и только
-    в этом потоке сторож пускает DNS-запрос имени name и соединение с адресами из ответов на него; на выходе всё
-    снимается. Остальным модулям и потокам по-прежнему открыт только список из настроек. Без сторожа — пустой контекст."""
+    в этом потоке сторож пускает DNS-запрос имени name и соединение с адресом, переданным pin, — только на порт 443; на
+    выходе всё снимается. Остальным модулям и потокам по-прежнему открыт только список из настроек. Без сторожа — пустой
+    контекст."""
     watch = _installed
     return nullcontext() if watch is None else watch.scope(name)
+
+
+def pin(host: str, address: str) -> None:
+    """Проверенный адрес (pinned.Target) имени host — соединению внутри request_scope этого потока. Без сторожа — ничего."""
+    watch = _installed
+    if watch is not None:
+        watch.pin(host, address)
