@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
-from cleaner.core.restore import RestoreLimit, SecretGuard, _open_link, originals, safe_cut
+from cleaner.core.restore import RestoreLimit, SecretGuard, link_spans, opener_tail, originals, safe_cut
 from cleaner.core.types import ChatState, EntityType, Settings
 
 _TYPES = "|".join(t.value.replace("_", r"\\?_") for t in sorted(EntityType, key=lambda t: -len(t.value)))
@@ -76,15 +76,30 @@ class RestorationBudget:
         return self._text.counters() if self._text is not None else None    # type: ignore[attr-defined]
 
 
+_WS = " \n\t\r"                 # границы, после которых режет safe_cut
+_WS_CHAR = re.compile(r"[ \n\t\r]")
+LINK_OPENERS = 64               # ссылок в удержанном тексте ключа client; больше — как прислала модель
+PARSE_FACTOR = 128              # повторный разбор удержанного: не больше PARSE_FACTOR знаков на знак удержанного
+
+
+def _run_start(text: str, pos: int) -> int:
+    """Начало слова (череды без пробельных знаков _WS), в котором стоит pos: голый адрес пробелов не содержит."""
+    return max(text.rfind(ch, 0, pos) for ch in _WS) + 1
+
+
 class DeltaRestorer:
     """Текст модели по частям: feed отдаёт прирост восстановленного текста до границы, где замена не может оборваться,
     finish — остаток. Склейка отданного равна восстановлению всего текста одним куском.
 
-    links — текст для браузера (ключ client): граница ещё и не заходит в незакрытую ссылку (атрибут, цель Markdown, url()
-    могут содержать пробелы), и наша ли ссылка, решается по ней целой, как в StreamRestorer. Провайдера ключа client
-    выбирает пользователь, поэтому удержание ссылки ограничено: пока не пришёл её закрывающий знак, дельта только
-    копится (без разбора всего удержанного на каждой — иначе квадратичное время), а сверх LINK_BYTES удержанное
-    отдаётся как прислала модель, без восстановления, и так — до конца ссылки: метки внутри остаются метками (FR-7.8)."""
+    links — текст для браузера (ключ client, FR-7.8): оригинал не должен попасть внутрь адреса чужого узла ни при каком
+    разрезе потока. Поэтому граница стоит только после пробельного знака и не внутри ссылки, которая может продолжиться
+    (атрибут, цель и определение Markdown, url(), @import — где ссылка кончается, решается так же, как по целому тексту,
+    restore.link_spans), и не перед незаконченным началом ссылки; голый адрес пробелов не содержит и не режется вовсе.
+    Провайдера выбирает пользователь, поэтому удержание ограничено: без пробела в дельте удержанное не разбирается
+    заново, разбор с пробелом — не больше PARSE_FACTOR знаков на знак удержанного, удержанного — не больше LINK_BYTES,
+    ссылок в нём — не больше LINK_OPENERS. Сверх предела удержанное отдаётся как прислала модель, без восстановления, и
+    так — до конца каждой открытой ссылки (кавычка, конец строки, у CSS — конец текста) и затем до пробельного знака:
+    метки остаются метками."""
 
     def __init__(
         self, state: ChatState, settings: Settings, original: Callable[[str], str] | None = None, *, links: bool = False,
@@ -92,47 +107,96 @@ class DeltaRestorer:
         self.original = original or originals(state, settings, links=links)
         self.links = links
         self.text = ""
-        self._parts: list[str] = []     # пришедшее после text, пока ссылка в его начале ждёт закрывающего знака
-        self._closer = ""               # этот знак: пока его нет, граница не сдвинется
-        self._held = 0                  # байт удержанной незакрытой ссылки
-        self._raw = ""                  # ссылка длиннее LINK_BYTES: до её закрывающего знака — как пришло
+        self._parts: list[str] = []         # пришедшее после text без пробельного знака (ключ client)
+        self._held = 0                      # байт text и _parts
+        self._spent = 0                     # знаков, разобранных с последней отдачи
+        self._raw: list[str] | None = None  # «сырой» показ: что ещё должно прийти (знаки-варианты; "" — никогда)
 
     def feed(self, chunk: str) -> str:
-        if self._raw:
-            end = chunk.find(self._raw)
-            if end < 0:
-                return chunk
-            self._raw = ""
-            return chunk[:end + 1] + self.feed(chunk[end + 1:])
-        if self._closer:
-            self._held += len(chunk.encode("utf-8"))
-            if self._closer not in chunk:
-                if self._held <= LINK_BYTES:
-                    self._parts.append(chunk)
-                    return ""
-                piece = self.text + "".join(self._parts) + chunk
-                self.text, self._parts, self._raw, self._closer = "", [], self._closer, ""
-                return piece
-            chunk, self._parts, self._closer = "".join(self._parts) + chunk, [], ""
+        if self.links:
+            return self._feed_links(chunk)
         self.text += chunk
         cut = safe_cut(self.text)
         # Начало искажённой метки удерживается и тогда, когда модель разделяет тип и номер пробелами и разрывами
         # дельт, — но не больше LABEL_SPACE_BYTES пробелов и LABEL_CHARS знаков (_holds_label): сверх того хвост
         # отдаётся как есть, метка остаётся меткой (безопасная сторона), а удержанное не растёт без конца.
-        tail = _LABEL_TAIL.search(self.text, 0, cut)
+        tail = _LABEL_TAIL.search(self.text, max(0, cut - LABEL_CHARS - 1), cut)
         if tail is not None and _holds_label(self.text, tail.start(), cut):
             cut = tail.start()
-        if self.links:
-            cut, opened, closer = _open_link(self.text[:cut])
-            if closer and self.text.find(closer, opened) < 0:
-                self._closer, self._held = closer, len(self.text[cut:].encode("utf-8"))
         if not cut:
             return ""
         piece, self.text = self.text[:cut], self.text[cut:]
         return self.original(piece)
 
+    def _feed_links(self, chunk: str) -> str:
+        shown = ""
+        if self._raw is not None:
+            raw, chunk = self._raw_part(chunk)
+            shown += raw
+            if not chunk:
+                return shown
+        self._parts.append(chunk)
+        self._held += len(chunk.encode("utf-8"))
+        if not _WS_CHAR.search(chunk):                  # граница стоит только после пробельного знака
+            return shown + (self._overflow() if self._held > LINK_BYTES else "")
+        self.text += "".join(self._parts)
+        self._parts = []
+        self._spent += len(self.text)
+        if self._held > LINK_BYTES or self._spent > PARSE_FACTOR * len(self.text) + 4096:
+            return shown + self._overflow()
+        text = self.text
+        cut = max(text.rfind(ch) for ch in _WS) + 1
+        tail = _LABEL_TAIL.search(text, max(0, cut - LABEL_CHARS - 1), cut)
+        if tail is not None and _holds_label(text, tail.start(), cut):
+            cut = _run_start(text, tail.start())
+        opener = opener_tail(text, cut)
+        if opener is not None:
+            cut = _run_start(text, opener)
+        spans = link_spans(text, cut)
+        self._spent += len(text) * len(spans)           # конец каждой ссылки ищется до конца удержанного
+        if len(spans) > LINK_OPENERS or self._spent > PARSE_FACTOR * len(text) + 4096:
+            return shown + self._overflow()
+        moved = True
+        while moved:                                    # ни одна ссылка, открытая до границы, не кончается за ней
+            moved = False
+            for start, end, _ in spans:
+                if start < cut and (end is None or end > cut):
+                    cut, moved = _run_start(text, start), True
+                    break
+        if not cut:
+            return shown
+        piece, self.text = text[:cut], text[cut:]
+        self._held -= len(piece.encode("utf-8"))
+        self._spent = 0
+        return shown + self.original(piece)
+
+    def _overflow(self) -> str:
+        """Предел удержания: удержанное — как прислала модель; дальше «сыро» до конца каждой ссылки, открытой в нём, и
+        до пробельного знака."""
+        held = self.text + "".join(self._parts)
+        self.text, self._parts, self._held, self._spent = "", [], 0, 0
+        self._raw = [end_by for _, end, end_by in link_spans(held, len(held)) if end is None]
+        return held
+
+    def _raw_part(self, chunk: str) -> tuple[str, str]:
+        """Часть дельты, которая ещё идёт «сырой», и остаток для обычного разбора."""
+        at = 0
+        while self._raw:
+            found = [i for i in (chunk.find(ch, at) for ch in self._raw[0]) if i >= 0] if self._raw[0] else []
+            if not found:
+                return chunk, ""
+            at = min(found)
+            self._raw.pop(0)
+            at += 0 if chunk[at] in _WS else 1
+        space = _WS_CHAR.search(chunk, at)
+        if space is None:
+            return chunk, ""
+        self._raw = None
+        return chunk[:space.end()], chunk[space.end():]
+
     def finish(self) -> str:
-        piece, self.text, self._parts, self._closer, self._raw = self.text + "".join(self._parts), "", [], "", ""
+        piece, self.text, self._parts, self._held, self._spent = self.text + "".join(self._parts), "", [], 0, 0
+        self._raw = None
         return self.original(piece) if piece else ""
 
 

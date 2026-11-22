@@ -1272,21 +1272,89 @@ def safe_cut(text: str) -> int:
     return end
 
 
-def _open_link(text: str) -> tuple[int, int, str]:
-    """Первая незакрытая ссылка в text: начало, конец открывающей записи и закрывающий знак; нет — (len, len, "").
-    Закрытые проверяются поиском закрывающего знака от своего начала — время пропорционально их длине; на первой
-    незакрытой поиск кончается."""
+def _unclosed_link(text: str) -> int:
+    """Начало первой незакрытой ссылки в text или len(text). Закрытые проверяются поиском закрывающего знака
+    от своего начала — время пропорционально их длине; на первой незакрытой поиск кончается."""
     for m in _LINK_OPENER.finditer(text):
         token = m.group()
         closer = m.group("quote") or (">" if token.endswith("<") else ";" if m.group("imp") else ")")
         if text.find(closer, m.end()) < 0:
-            return m.start(), m.end(), closer
-    return len(text), len(text), ""
+            return m.start()
+    return len(text)
 
 
-def _unclosed_link(text: str) -> int:
-    """Начало первой незакрытой ссылки в text или len(text)."""
-    return _open_link(text)[0]
+# Для потока шлюза (stream.DeltaRestorer, ключ client): где кончается ссылка — так же, как её берёт _LINK по целому
+# тексту, а не по первому закрывающему знаку (цель Markdown со скобками «(b)», «;» внутри «&lt;» в @import). Определение
+# ссылки — любой формы (цель в скобках, без скобок, на следующей строке).
+_REF_DEF = re.compile(r"(?m:^)[ ]{0,3}\[[^\]\r\n]+\]:")
+_REF_BLANK = re.compile(r"[ \t]*\r?\n")
+_MD_TARGET = re.compile(r"\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)")       # как md в _LINK
+_LINE_END = re.compile(r"\n|\r(?!\Z)")
+_WORD_BEFORE = re.compile(r"[\w-]")
+def _css_prefix(name: str) -> str:
+    """Начало имени CSS (_css_name), которое кончается экранированием с пробелом («@\\69 », «u\\72 »): пробел входит в
+    экранирование, и за ним имя ещё продолжится."""
+    variants = []
+    for k, char in enumerate(name):
+        code = "|".join(sorted({f"{ord(c):x}" for c in (char.lower(), char.upper())}))
+        variants.append(rf"{_css_name(name[:k])}\\0{{0,4}}(?:{code})(?:\r\n|[ \t\r\n\f])")
+    return "(?:" + "|".join(variants) + ")"
+
+
+# Незаконченное начало ссылки в конце текста, который кончается пробелом: имя атрибута (с «=» или без), метка
+# определения ссылки без «]» (в ней бывают пробелы) и имя CSS с экранированием и пробелом. Продолжение без него
+# ссылкой бы не нашлось.
+_OPENER_TAIL = re.compile(
+    r"(?:(?<![\w-])(?:href|src|srcset|action|formaction|poster|data|background|cite|ping|style|content|srcdoc)"
+    r"\s*(?:=\s*)?|(?m:^)[ ]{0,3}\[[^\]\r\n]*"
+    rf"|(?:{_css_name('-webkit-')})?{_css_prefix('image-set')}|{_css_prefix('-webkit-image-set')}"
+    rf"|{_css_prefix('url')}|{_css_prefix('src')}|@{_css_prefix('import')})\Z",
+    re.IGNORECASE,
+)
+LINE = "\r\n"           # ссылку кончает перевод строки (цель и определение Markdown)
+
+
+def _line_end(text: str, pos: int) -> int | None:
+    found = _LINE_END.search(text, pos)
+    return found.start() if found else None
+
+
+def _link_end(text: str, m: re.Match[str]) -> tuple[int | None, str]:
+    """Конец ссылки, открытой m, если он уже известен (дальнейший текст его не сдвинет), иначе None; и что её
+    кончает для «сырого» показа: кавычка атрибута, LINE или "" — только конец текста (CSS)."""
+    if m.re is _REF_DEF:
+        blank = _REF_BLANK.match(text, m.end())
+        return _line_end(text, blank.end() if blank else m.end()), LINE
+    if m.group("quote"):
+        found = text.find(m.group("quote"), m.end())
+        return (found + 1 if found >= 0 else None), m.group("quote")
+    token = m.group()
+    if token.endswith("]("):
+        target = _MD_TARGET.match(text, m.start())
+        return (target.end() if target else _line_end(text, m.end())), LINE
+    if token.endswith("<"):
+        return _line_end(text, m.end()), LINE
+    link = _LINK.match(text, m.start())
+    if m.group("imp"):
+        return (link.end() if link and link.end() < len(text) else None), ""
+    if m.start() and _WORD_BEFORE.match(text, m.start() - 1):
+        return m.end(), ""                              # «my_url(»: у _LINK это не ссылка
+    if link is None:                                    # не ссылка у _LINK; пока нет «)», ещё может ею стать
+        found = text.find(")", m.end())
+        return (found + 1 if found >= 0 else None), ""
+    return (link.end() if link.end() < len(text) else None), ""
+
+
+def link_spans(text: str, end: int) -> list[tuple[int, int | None, str]]:
+    """Ссылки, открытые в text[:end], по порядку начала: начало, конец (_link_end — по всему text) и что кончает."""
+    found = [*_LINK_OPENER.finditer(text, 0, end), *_REF_DEF.finditer(text, 0, end)]
+    return [(m.start(), *_link_end(text, m)) for m in sorted(found, key=lambda m: m.start())]
+
+
+def opener_tail(text: str, end: int) -> int | None:
+    """Начало незаконченного начала ссылки в конце text[:end] (_OPENER_TAIL) или None."""
+    found = _OPENER_TAIL.search(text, 0, end)
+    return found.start() if found else None
 
 
 class StreamRestorer:
