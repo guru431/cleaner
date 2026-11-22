@@ -43,7 +43,13 @@ class Studio:
                                        layers={"ner": True})
         engines.ner_layer.marks = {NAME: T.PERSON, "Петров": T.PERSON}
         self.id = repo.create_chat(self.user_id, "Studio", kind=CLIENT)
-        transport = httpx.MockTransport(completion)
+        self.sent_to_provider = []
+
+        def forward(request):
+            self.sent_to_provider.append(json.loads(request.content))
+            return completion(request)
+
+        transport = httpx.MockTransport(forward)
         self.gateway = AgentService(
             repo, engines, clock, forward=partial(egress.forward, transport=transport),
             get=partial(egress.get, transport=transport), client_target=partial(public_target, resolve=resolve),
@@ -178,16 +184,17 @@ def test_sent_rebuilds_history_from_the_ledger(studio):
     request = studio.send([
         {"role": "user", "content": f"Позвони {NAME}"},
         {"role": "assistant", "content": "Набираю", "tool_calls": [
-            {"id": "c1", "type": "function", "function": {"name": "call", "arguments": json.dumps({"who": NAME})}}]},
-        {"role": "tool", "tool_call_id": "c1", "content": f"{NAME} не ответил"},
+            {"id": "c1", "type": "function", "function": {"name": "call", "arguments": json.dumps({"who": NAME})}},
+            {"id": "c2", "type": "function", "function": {"name": "check", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "name": "call", "content": f"{NAME} не ответил"},
     ])
     body = studio.sent(request_id=request).json()
     assert [m["role"] for m in body["messages"]] == ["system", "user", "assistant", "tool"]
-    assert body["messages"][1:] == [{"role": "user", "content": "Позвони <PERSON_1>"},
-                                    {"role": "assistant", "content": "Набираю"},
-                                    {"role": "tool", "content": "<PERSON_1> не ответил"}]
+    assert body["messages"][1:] == studio.sent_to_provider[-1]["messages"][1:]
+    assert [call["id"] for call in body["messages"][2]["tool_calls"]] == ["c1", "c2"]
+    assert NAME not in json.dumps(body, ensure_ascii=False)
     receipt = studio.repo.agent_receipt(studio.id, request)
-    assert "ответил" not in json.dumps(receipt, ensure_ascii=False)
+    assert not any(text in json.dumps(receipt, ensure_ascii=False) for text in ("ответил", "arguments"))
 
 
 def test_sent_after_journal_prune_is_journal_gone(studio, clock):

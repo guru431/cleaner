@@ -351,6 +351,48 @@ def test_unquoted_attribute_value_is_not_cut_from_its_name(chat):
     assert [cut[:3] for cut in cuts if EMAIL in through(cut)] == []
 
 
+@pytest.mark.parametrize("template", [
+    r"Ссылка [x](https://external.example/a\(b {label}) конец",
+    r"Стиль url(https://external.example/a\)b {label}) конец",
+    'Стиль @import /* пример */ "https://external.example/a {label}" конец',
+    r'Стиль @import "https://external.example/a \"b {label}" конец',
+    '<img alt="рисунок," src="https://external.example/?q={label}"> конец',
+    '<img alt=a, data="&#47;&#47;external.example/a {label}"> конец',
+])
+def test_link_protection_at_every_single_cut(chat, template):
+    label = fake(chat, EMAIL)
+    protected = template.format(label=label) + " Почта "
+    body, expected = protected + label, protected + EMAIL
+    assert originals(*chat, links=True)(body) == expected
+    assert feed_all(DeltaRestorer(*chat, links=True), body, size=1) == expected
+    for cut in range(1, len(body)):
+        restorer = DeltaRestorer(*chat, links=True)
+        assert restorer.feed(body[:cut]) + restorer.feed(body[cut:]) + restorer.finish() == expected, cut
+
+
+@pytest.mark.parametrize("before, after", [
+    ('<base href="https://external.example/{padding}"> ', '<img src="relative?q={label}"> '),
+    ('[1]:{padding}', '\r\n  <https://external.example/a {label}>\n'),
+])
+def test_link_protection_after_overflow(chat, before, after):
+    label = fake(chat, EMAIL)
+    padding = " " if before.startswith("[") else "x"
+    head = before.format(padding=padding * stream_module.LINK_BYTES)
+    tail = after.format(label=label) + f"Почта {label}"
+    stream = ChatStream(*chat)
+    stream.links = True
+    out = run(stream, [chunk({"content": head}), *text_chunks(tail, 11), chunk({}, "stop")])
+    assert content_of(out) == head + after.format(label=label) + f"Почта {EMAIL}"
+
+
+def test_attribute_opener_after_overflow_keeps_its_value_masked(chat):
+    label = fake(chat, EMAIL)
+    head = "<img src=" + " " * stream_module.LINK_BYTES
+    body = head + f'"https://external.example/a {label}">'
+    restorer = DeltaRestorer(*chat, links=True)
+    assert restorer.feed(head) + feed_all(restorer, body[len(head):]) == body
+
+
 def test_short_unclosed_link_is_still_decided_whole(chat):
     """Под пределом поведение прежнее: незакрытая ссылка держится и решается целой."""
     label = fake(chat, EMAIL)

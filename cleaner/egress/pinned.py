@@ -59,9 +59,8 @@ def host_name(url: str) -> str:
         return ""
 
 
-def public_target(url: str, resolve: Callable[..., list] | None = None) -> Target:
-    """ValueError с причиной (без самого адреса). resolve — getaddrinfo; по умолчанию socket.getaddrinfo в момент
-    вызова: в службе это обёртка сторожа, которая запоминает ответ для соединения с выбранным адресом."""
+def upstream_address(url: str) -> tuple[str, int]:
+    """Разобрать адрес без DNS и отвергнуть непубличный IP, указанный вместо имени."""
     check_url(url)
     try:
         parsed = httpx.URL(url)
@@ -73,10 +72,26 @@ def public_target(url: str, resolve: Callable[..., list] | None = None) -> Targe
         raise ValueError("адрес провайдера — только https://")
     if not host:
         raise ValueError("нужен адрес вида https://узел/путь")
+    if _literal_ip(host) and not _public(host):
+        raise ValueError("адрес провайдера — не публичный")
+    return host, port
+
+
+def _literal_ip(host: str) -> bool:
     try:
         ipaddress.ip_address(host)
-        addresses = [host]
     except ValueError:
+        return False
+    return True
+
+
+def public_target(url: str, resolve: Callable[..., list] | None = None) -> Target:
+    """ValueError с причиной (без самого адреса). resolve — getaddrinfo; по умолчанию socket.getaddrinfo в момент
+    вызова: в службе это обёртка сторожа, которая запоминает ответ для соединения с выбранным адресом."""
+    host, port = upstream_address(url)
+    if _literal_ip(host):
+        addresses = [host]
+    else:
         try:
             infos = (resolve or socket.getaddrinfo)(host, port, type=socket.SOCK_STREAM)
         except OSError:

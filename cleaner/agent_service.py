@@ -183,8 +183,8 @@ def _snapshot(state: ChatState) -> ChatState:
 def _outline(proto: GatewayProtocol, body: dict, units: list[walk.Unit], instruction: str) -> dict:
     """«Что ушло» ключу client без копии тела в каждой квитанции (спецификация Studio 6.2 п. 11: из квитанции и журнала
     отправленного; тело несёт всю историю, и копии росли бы как квадрат числа запросов). Сообщения запроса в порядке
-    ухода: роль и номера блоков квитанции с содержимым — сообщение tool целиком, текст или части content; их вид у
-    провайдера — запись журнала по отпечатку. Системное сообщение Cleaner о заменах — текстом: его нет в журнале.
+    ухода: роль и номера блоков квитанции с содержимым — сообщение tool целиком, текст или части content, вызовы
+    инструментов ассистента; их вид у провайдера — запись журнала по отпечатку. Инструкция Cleaner — текстом.
     units — блоки в порядке квитанции (blocks)."""
     raw = body.get("messages")
     messages: list[dict | None] = [
@@ -193,14 +193,21 @@ def _outline(proto: GatewayProtocol, body: dict, units: list[walk.Unit], instruc
     ]
     for number, unit in enumerate(units):
         path = unit.path
-        if path[0] != "messages" or messages[path[1]] is None:
+        if path[0] != "messages":
+            continue
+        message = messages[path[1]]
+        if message is None:
             continue
         if len(path) == 2 and unit.kind == "tool_result" or len(path) == 3 and path[2] == "content" and unit.kind == "text" \
                 or len(path) == 4 and path[2] == "content":
-            messages[path[1]]["blocks"].append(number)
+            message["blocks"].append(number)
+        elif unit.role == "assistant" and unit.kind == "tool_use" and path[2] == "tool_calls":
+            message.setdefault("calls", []).append(number)
     for message in messages:
         if message is not None:         # части одного сообщения — по месту в content: в квитанции блоки по направлениям
             message["blocks"].sort(key=lambda number: units[number].path[3:])
+            if "calls" in message:
+                message["calls"].sort(key=lambda number: units[number].path[3])
     placed =proto.add_instruction({"messages": messages}, instruction)["messages"]
     tools = body.get("tools")
     return {"messages": [message for message in placed if message is not None],
@@ -454,10 +461,10 @@ class AgentService:
         watch.pin(target.host, target.address)
         return target
 
-    def _client(self, call: AgentCall, proto: GatewayProtocol) -> _Access:
+    def _client_headers(self, call: AgentCall, proto: GatewayProtocol) -> _Access:
         """Ключ client (план 2026-11-22): только Chat Completions; ключ Cleaner — только X-Cleaner-Key, ключ провайдера —
         Authorization (на его месте ключ Cleaner ушёл бы провайдеру); адрес — X-Cleaner-Upstream, проверенный
-        client_target. Вызывается внутри _client_scope. Ключ провайдера и ключ Cleaner живут только в памяти запроса:
+        client_target после проверки контекста чата. Ключ провайдера и ключ Cleaner живут только в памяти запроса:
         ключ Cleaner — ключом подключения passthrough, он не отправляется, но вычищается из ответа провайдера."""
         if proto.name != "chat":
             raise self._refuse(
@@ -479,17 +486,25 @@ class AgentService:
             )
         url = str(call.headers.get("x-cleaner-upstream", "")).strip()
         try:
-            target = self._target(url)
+            pinned.upstream_address(url)
         except ValueError:
             raise self._refuse(call, 400, "invalid_request_error", _UPSTREAM_REFUSED, "upstream") from None
         connection = cloud.Connection(proto.provider_protocol, url, "passthrough", cleaner_key, 0)
-        return _Access(CLIENT, connection, proto.headers | {"authorization"}, target, frozenset(names))
+        return _Access(CLIENT, connection, proto.headers | {"authorization"}, hold=frozenset(names))
+
+    def _pin_client(self, call: AgentCall, access: _Access) -> _Access:
+        """Разрешить имя провайдера и закрепить адрес внутри _client_scope."""
+        try:
+            return replace(access, target=self._target(access.connection.base_url))
+        except ValueError:
+            raise self._refuse(call, 400, "invalid_request_error", _UPSTREAM_REFUSED, "upstream") from None
 
     def client_models(self, call: AgentCall) -> AgentReply:
         """GET /agent/openai/v1/models ключом client: {X-Cleaner-Upstream}/models с Authorization клиента, ответ
         провайдера как есть (данных пользователя в нём нет); сеть — 502/504 в форме OpenAI."""
-        with self._client_scope(str(call.headers.get("x-cleaner-upstream", ""))):
-            access = self._client(call, PROTOCOLS["chat"])
+        access = self._client_headers(call, PROTOCOLS["chat"])
+        with self._client_scope(access.connection.base_url):
+            access = self._pin_client(call, access)
             try:
                 status, headers, body = self.get(
                     f"{access.connection.base_url.rstrip('/')}/models", {"authorization": call.headers["authorization"]},
@@ -530,8 +545,6 @@ class AgentService:
             )
         if upstream in SUBSCRIPTIONS:
             return self._subscription(call, proto, upstream)
-        if upstream == CLIENT:
-            return self._client(call, proto)
         kind, _, provider_id = upstream.partition(":")
         provider = self.repo.provider(provider_id) if kind == "provider" else None
         if provider is None or not provider.enabled:
@@ -593,35 +606,37 @@ class AgentService:
             self.repo.touch_conversation(conv_id, session)
             return conversation.chat_id
 
-    def _client_chat(self, call: AgentCall, conv_id: str) -> str:
+    def _require_client_chat(self, call: AgentCall, chat_id: str) -> None:
+        chat = self.repo.chat(chat_id) if chat_id else None
+        if chat is None or chat.user_id != call.key.user_id or chat.kind != CLIENT:
+            raise self._refuse(call, 404, "not_found_error", "Cleaner: контекст Studio не найден", "chat")
+
+    def _client_chat(self, call: AgentCall, chat_id: str, conv_id: str) -> None:
         """Контекст ключа client — чат из X-Cleaner-Chat: владельца ключа и вида client, иначе 404 (чужой и несуществующий
         не различаются). В нём один разговор шлюза; смены чата по сроку и размеру нет (спецификация Studio 6.2 п. 4)."""
-        chat_id = str(call.headers.get("x-cleaner-chat", "")).strip()
         with self.repo.lock:
-            chat = self.repo.chat(chat_id) if chat_id else None
-            if chat is None or chat.user_id != call.key.user_id or chat.kind != CLIENT:
-                raise self._refuse(call, 404, "not_found_error", "Cleaner: контекст Studio не найден", "chat")
+            self._require_client_chat(call, chat_id)  # контекст мог быть удалён, пока разрешалось имя провайдера
             if self.repo.conversation(conv_id) is None:
                 self.repo.add_conversation(conv_id, chat_id, call.key.id, "")
             self.repo.touch_conversation(conv_id, "")
-        return chat_id
 
     def handle(self, call: AgentCall) -> AgentReply:
-        if call.key.upstream != CLIENT:
-            return self._handle(call)
-        # Проверка адреса провайдера и соединение с ним — в одном контексте сторожа (watch.request_scope).
-        with self._client_scope(str(call.headers.get("x-cleaner-upstream", ""))):
-            return self._handle(call)
-
-    def _handle(self, call: AgentCall) -> AgentReply:
         started = time.perf_counter()
         self._prune()
         proto = PROTOCOLS[call.protocol]
-        access = self._access(call, proto)
+        if call.key.upstream != CLIENT:
+            return self._handle(call, proto, self._access(call, proto), started)
+        access = self._client_headers(call, proto)
+        chat_id = str(call.headers.get("x-cleaner-chat", "")).strip()
+        self._require_client_chat(call, chat_id)
+        # Проверка адреса провайдера и соединение с ним — в одном контексте сторожа (watch.request_scope).
+        with self._client_scope(access.connection.base_url):
+            return self._handle(call, proto, self._pin_client(call, access), started, chat_id)
+
+    def _handle(self, call: AgentCall, proto: GatewayProtocol, access: _Access, started: float, chat_id: str = "") -> AgentReply:
         client = access.id == CLIENT
         if client:
             # Разговор — по чату, а не по первому сообщению: Studio правит и сжимает историю диалога.
-            chat_id = str(call.headers.get("x-cleaner-chat", "")).strip()
             conv_id = ledger.conversation_id(
                 ledger.conversation_secret(self.repo.global_key), call.key.id, chat_id, session=chat_id,
             )
@@ -649,7 +664,10 @@ class AgentService:
                     conv_id = legacy_id
             session = f"session:{conv_id[:12]}" if identity else ""
         layers = self._layers(call)
-        chat_id = self._client_chat(call, conv_id) if client else self._chat(call.key, conv_id, session)
+        if client:
+            self._client_chat(call, chat_id, conv_id)
+        else:
+            chat_id = self._chat(call.key, conv_id, session)
         settings = self.repo.settings()
         prepared = None
         request_id = uuid.uuid4().hex   # id квитанции; ключу client — и заголовком ответа (X-Cleaner-Request)

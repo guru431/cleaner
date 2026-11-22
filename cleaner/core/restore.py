@@ -83,6 +83,11 @@ def _css_name(name: str) -> str:
 _URL = _css_name("url")
 _IMPORT = "@" + _css_name("import")
 _SET = rf"(?:(?:{_css_name('-webkit-')})?{_css_name('image-set')}|{_css_name('src')})"
+_MD_CHAR = r"(?:\\[^\r\n]|[^\\()\r\n])"
+_MD_DESTINATION = rf"(?:{_MD_CHAR}|\({_MD_CHAR}*+\))*+"
+_ATTR_NAMES = r"href|src|srcset|action|formaction|poster|data|background|cite|ping|style|content|srcdoc"
+_REF_START = r"(?m:^)[ ]{0,3}\[[^\]\r\n]+\]:"
+_REF_BREAK = r"[ \t]*\r?\n"
 
 
 # Атрибут тянется и через строки до той же кавычки: браузер выбрасывает из адреса переводы строк.
@@ -106,10 +111,10 @@ _SET = rf"(?:(?:{_css_name('-webkit-')})?{_css_name('image-set')}|{_css_name('sr
 # считается, только если наши все адреса в ней при любом прочтении ссылок на знаки (_Restorer._is_own,
 # _readings).
 _LINK = re.compile(
-    r"\]\((?P<md>(?:[^()\r\n]|\([^()\r\n]*\))*)\)"
-    r"|(?m:^)[ ]{0,3}\[[^\]\r\n]+\]:[ \t]*(?:\r?\n[ \t]*)?"
+    rf"\]\((?P<md>{_MD_DESTINATION})\)"
+    rf"|{_REF_START}(?:{_REF_BREAK})?[ \t]*"
     r"(?:<(?P<ref>[^\r\n]*)>|(?P<dest>[^\x00-\x20<][^\x00-\x20]*))"
-    r"|(?<![\w-])(?P<name>href|src|srcset|action|formaction|poster|data|background|cite|ping|style|content|srcdoc)"
+    rf"|(?<![\w-])(?P<name>{_ATTR_NAMES})"
     r"\s*=\s*(?:(?P<quote>[\"'])(?P<attr>[\s\S]*?)(?P=quote)|(?P<unquoted>[^\t\n\f\r \"'][^\t\n\f\r ]*))"
     rf"|(?<![\w-]){_URL}\(\s*(?P<cq>[\"'])(?P<css>(?:\\[\s\S]|[^\\])*?)(?:(?P=cq)|\Z)"
     rf"|{_IMPORT}(?P<imp>(?>\s|/\*[\s\S]*?(?:\*/|\Z))*+(?:\"(?:\\[\s\S]|[^\\\"])*+|'(?:\\[\s\S]|[^\\'])*+)?)"
@@ -493,7 +498,7 @@ def _split(pieces: list[Piece], pattern: re.Pattern[str] | surrogates.Finder, ha
 
 
 class _Restorer:
-    def __init__(self, state: ChatState, settings: Settings):
+    def __init__(self, state: ChatState, settings: Settings, *, allow_code_arguments: bool = True):
         self.state = state
         self.settings = settings
         self.exact = surrogates.Finder(state)
@@ -545,6 +550,7 @@ class _Restorer:
         )
         self.tags: tuple[str, list[tuple[int, int]], list[int]] | None = None    # ответ и участки вне тегов
         self.base = False           # в ответе есть <base>: адреса без узла разрешаются против его узла
+        self.allow_code_arguments = allow_code_arguments
         self.hold: frozenset[EntityType] = frozenset()      # типы, которые сейчас остаются заменами (SecretGuard)
         self.held = 0
 
@@ -883,7 +889,7 @@ class _Restorer:
 
     def _foreign(self, m: re.Match[str]) -> bool:
         """Ведёт ли ссылка на чужой узел и есть ли в ней что восстанавливать."""
-        if m.group("attr") is not None and self._argument(m):
+        if self.allow_code_arguments and m.group("attr") is not None and self._argument(m):
             # Значение аргумента — строка кода: ссылки в нём проверяются как в обычном тексте, а найденная
             # чужая оставляет метки во всём значении.
             return any(self._foreign(inner) for inner in _LINK.finditer(m.string, m.start("attr"), m.end("attr")))
@@ -1190,9 +1196,15 @@ class SecretGuard:
         return re.search(rf"(?<![\w.-]){re.escape(host)}(?![\w-])", self._lower) is not None
 
 
+@dataclass
+class LinkContext:
+    # После <base> или пропуска неразобранного текста относительный адрес нельзя считать своим.
+    base: bool = False
+
+
 def originals(
     state: ChatState, settings: Settings, exact: bool = False, *, max_bytes: int | None = None,
-    guard: SecretGuard | None = None, links: bool = False,
+    guard: SecretGuard | None = None, links: bool = False, link_context: LinkContext | None = None,
 ) -> Callable[[str], str]:
     """Значение с выданными заменами внутри — с их оригиналами, как в ответе, но без проверки ссылок: это значение из
     текста пользователя, а не ответ модели. Так конвейер узнаёт, какой адрес написан с заменой внутри (pipeline._outside).
@@ -1207,6 +1219,7 @@ def originals(
     порядку (DeltaRestorer), внутри ссылки на чужой узел замены остаются (FR-7.8). <base>, увиденный в одной части,
     действует и на следующие: отданные раньше части уже не вернуть."""
     restorer: _Restorer | None = None
+    context = (link_context or LinkContext()) if links else None
     if exact:
         settings = replace(settings, policies={
             type_: Policy.MASK if policy is Policy.HIDE else policy for type_, policy in settings.policies.items()
@@ -1215,13 +1228,15 @@ def originals(
     def original(value: str) -> str:
         nonlocal restorer
         if restorer is None:
-            restorer = _Restorer(state, settings)
+            # У части ответа может не быть начала HTML-тега. Атрибут всегда проверяется целиком.
+            restorer = _Restorer(state, settings, allow_code_arguments=not links)
         pieces = [(value, None, value)]
         if guard is not None and exact:
             built = restorer
             pieces = _split(pieces, _ADDRESS, lambda m: built._guarded(m, guard))
-        if links:
-            restorer.base = restorer.base or _BASE.search(value) is not None
+        if context is not None:
+            context.base = context.base or _BASE.search(value) is not None
+            restorer.base = context.base
         pieces = restorer.run(pieces, links=links, tolerant=not exact)
         # Repeated labels can refer to the same huge original. Check the referenced pieces before joining them into
         # an expanded string: checking only after join would allocate the very object the limit must prevent.
@@ -1249,10 +1264,10 @@ _HOLD = 512
 # закрыта, нельзя решить, наша ли она (FR-7.8), — показ останавливается перед ней, а не восстанавливает метку внутри
 # будущей посторонней ссылки.
 _LINK_OPENER = re.compile(
-    r"(?<![\w-])(?:href|src|srcset|action|formaction|poster|data|background|cite|ping|style|content|srcdoc)"
+    rf"(?<![\w-])(?:{_ATTR_NAMES})"
     r"\s*=\s*(?P<quote>[\"'])"
     r"|\]\("
-    r"|(?m:^)[ ]{0,3}\[[^\]\r\n]+\]:[ \t]*(?:\r?\n[ \t]*)?<"
+    rf"|{_REF_START}(?:{_REF_BREAK})?[ \t]*<"
     rf"|(?:{_URL}|{_SET})\("
     rf"|(?P<imp>{_IMPORT})",
     re.IGNORECASE,
@@ -1287,9 +1302,9 @@ def _unclosed_link(text: str) -> int:
 # Для потока шлюза (stream.DeltaRestorer, ключ client): где кончается ссылка — так же, как её берёт _LINK по целому
 # тексту, а не по первому закрывающему знаку (цель Markdown со скобками «(b)», «;» внутри «&lt;» в @import). Определение
 # ссылки — любой формы (цель в скобках, без скобок, на следующей строке).
-_REF_DEF = re.compile(r"(?m:^)[ ]{0,3}\[[^\]\r\n]+\]:")
-_REF_BLANK = re.compile(r"[ \t]*\r?\n")
-_MD_TARGET = re.compile(r"\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)")       # как md в _LINK
+_REF_DEF = re.compile(_REF_START)
+_REF_BLANK = re.compile(_REF_BREAK)
+_MD_TARGET = re.compile(rf"\]\({_MD_DESTINATION}\)")
 _LINE_END = re.compile(r"\n|\r(?!\Z)")
 _WORD_BEFORE = re.compile(r"[\w-]")
 
@@ -1308,13 +1323,14 @@ def _css_prefix(name: str) -> str:
 # определения ссылки без «]» (в ней бывают пробелы) и имя CSS с экранированием и пробелом. Продолжение без него
 # ссылкой бы не нашлось.
 _OPENER_TAIL = re.compile(
-    r"(?:(?<![\w-])(?:href|src|srcset|action|formaction|poster|data|background|cite|ping|style|content|srcdoc)"
+    rf"(?:(?<![\w-])(?:{_ATTR_NAMES})"
     r"\s*(?:=\s*)?|(?m:^)[ ]{0,3}\[[^\]\r\n]*"
     rf"|(?:{_css_name('-webkit-')})?{_css_prefix('image-set')}|{_css_prefix('-webkit-image-set')}"
     rf"|{_css_prefix('url')}|{_css_prefix('src')}|@{_css_prefix('import')})\Z",
     re.IGNORECASE,
 )
 LINE = "\r\n"           # ссылку кончает перевод строки (цель и определение Markdown)
+REF_NEXT_LINE = "reference"     # после двоеточия ещё может прийти цель на следующей строке
 
 
 class _Ahead:
@@ -1358,15 +1374,18 @@ def _link_end(text: str, m: re.Match[str], ahead: _Ahead) -> tuple[int | None, s
     if not m.group("imp") and m.start() and _WORD_BEFORE.match(text, m.start() - 1):
         return m.end(), "", False                       # «my_url(»: у _LINK это не ссылка
     link = _LINK.match(text, m.start())
-    if link is None:                                    # не ссылка у _LINK; пока нет «)», ещё может ею стать
-        found = ahead.find(")", m.end())
-        return (None if found is None else found + 1), "", False
+    if link is None:                                    # «)» внутри экранирования ещё не кончает CSS
+        return None, "", False
+    if m.group("imp") and len(text) - link.end() == 1 and text[-1] in "/\\":
+        return None, "", True                          # начало комментария или незаконченный escape
     return (link.end() if link.end() < len(text) else None), "", True
 
 
-def _end_by(m: re.Match[str]) -> str:
-    """Что кончает ссылку, открытую m, — без поиска конца (_link_end): кавычка, LINE или "" (CSS — конец текста)."""
-    if m.re is _REF_DEF or m.group().endswith(("](", "<")):
+def _end_by(m: re.Match[str], whitespace_start: int) -> str:
+    """До чего отдавать ссылку без восстановления: до кавычки, конца строки, строки с целью или конца ответа."""
+    if m.re is _REF_DEF:
+        return REF_NEXT_LINE if m.end() >= whitespace_start else LINE
+    if m.group().endswith(("](", "<")):
         return LINE
     return m.group("quote") or ""
 
@@ -1404,8 +1423,9 @@ def open_ends(text: str, limit: int) -> list[str]:
     if pending is None:
         return []
     ends: list[str] = []
+    whitespace_start = len(text.rstrip(" \t\r"))
     for m in _openers(text, len(text)):                 # и начала внутри неоконченной: она может не совпасть у _LINK
-        if m.start() >= pending and (by := _end_by(m)) not in ends:
+        if m.start() >= pending and (by := _end_by(m, whitespace_start)) not in ends:
             ends.append(by)
     return [""] if "" in ends else ends
 

@@ -11,7 +11,9 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
-from cleaner.core.restore import RestoreLimit, SecretGuard, link_spans, open_ends, opener_tail, originals, safe_cut
+from cleaner.core.restore import (
+    LINE, REF_NEXT_LINE, LinkContext, RestoreLimit, SecretGuard, link_spans, open_ends, opener_tail, originals, safe_cut,
+)
 from cleaner.core.types import ChatState, EntityType, Settings
 
 _TYPES = "|".join(t.value.replace("_", r"\\?_") for t in sorted(EntityType, key=lambda t: -len(t.value)))
@@ -49,10 +51,11 @@ class RestorationBudget:
 
     def original(
         self, state: ChatState, settings: Settings, *, exact: bool = False, links: bool = False,
+        link_context: LinkContext | None = None,
     ) -> Callable[[str], str]:
         """links — текст для браузера (ключ client): замены внутри ссылок на чужие узлы остаются (FR-7.8)."""
         restore = originals(state, settings, exact=exact, max_bytes=ARGUMENT_BYTES if exact else RESTORED_BYTES,
-                            guard=self.guard if exact else None, links=links and not exact)
+                            guard=self.guard if exact else None, links=links and not exact, link_context=link_context)
         if not exact:
             self._text = restore
 
@@ -103,8 +106,10 @@ class DeltaRestorer:
 
     def __init__(
         self, state: ChatState, settings: Settings, original: Callable[[str], str] | None = None, *, links: bool = False,
+        link_context: LinkContext | None = None,
     ):
-        self.original = original or originals(state, settings, links=links)
+        self._link_context = link_context or LinkContext()
+        self.original = original or originals(state, settings, links=links, link_context=self._link_context)
         self.links = links
         self.text = ""
         self._parts: list[str] = []         # пришедшее после text без пробельного знака (ключ client)
@@ -182,13 +187,22 @@ class DeltaRestorer:
         до пробельного знака."""
         held = self.text + "".join(self._parts)
         self.text, self._parts, self._held, self._spent = "", [], 0, 0
-        self._raw = open_ends(held, LINK_OPENERS)       # один проход по удержанному
+        self._link_context.base = True                  # в пропущенной разметке мог быть <base>
+        # У незаконченного начала ссылки ещё нет разделителя, по которому можно продолжить восстановление.
+        self._raw = [""] if opener_tail(held, len(held)) is not None else open_ends(held, LINK_OPENERS)
         return held
 
     def _raw_part(self, chunk: str) -> tuple[str, str]:
         """Часть дельты, которая ещё идёт «сырой», и остаток для обычного разбора."""
         at = 0
         while self._raw:
+            if self._raw[0] == REF_NEXT_LINE:
+                newline = chunk.find("\n", at)
+                if newline < 0:
+                    return chunk, ""
+                self._raw[0] = LINE
+                at = newline + 1
+                continue
             found = [i for i in (chunk.find(ch, at) for ch in self._raw[0]) if i >= 0] if self._raw[0] else []
             if not found:
                 return chunk, ""

@@ -172,14 +172,17 @@ def test_hold_tools_are_accepted(gw):
     assert gw.run(change={"x-cleaner-hold-tools": names}).status == 200
 
 
-def test_chat_of_another_user_or_kind_is_404(gw, repo):
+def test_chat_of_another_user_or_kind_is_404(gw, repo, monkeypatch):
+    entered = []
+    monkeypatch.setattr(gw.service, "_client_scope", lambda url: entered.append(url) or watch.request_scope(""))
+    monkeypatch.setattr(gw.service, "client_target", lambda url: entered.append(url) or public_target(url, resolve=resolve))
     stranger = repo.create_user("stranger", "hash", "admin")
-    for chat_id in (repo.create_chat(gw.user_id, "обычный"), repo.create_chat(gw.user_id, "агент", kind="agent"),
+    for chat_id in (None, "missing", repo.create_chat(gw.user_id, "обычный"), repo.create_chat(gw.user_id, "агент", kind="agent"),
                     repo.create_chat(stranger, "Studio", kind="client")):
         with pytest.raises(AgentRefused) as refused:
             gw.run(change={"x-cleaner-chat": chat_id})
         assert (refused.value.status, refused.value.code) == (404, "chat")
-    assert gw.requests == []
+    assert entered == [] and gw.requests == []
 
 
 @pytest.mark.parametrize("protocol", ["responses", "anthropic"])

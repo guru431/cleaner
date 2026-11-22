@@ -17,6 +17,7 @@ from cleaner.core.agent.walk import (
     OTHER_KEYS, SCHEMA_KEYS, Unit, bare, extra_fields, known_fields, parameter_strings, parsed_arguments, strings,
     text_block,
 )
+from cleaner.core.restore import LinkContext
 from cleaner.core.types import ChatState, Settings
 
 MEDIA = frozenset({"image_url", "input_audio", "file"})
@@ -239,11 +240,12 @@ class ChatStream:
         self.budget = RestorationBudget()
         self._head: dict = {}
         self._text: Callable[[str], str] | None = None
+        self._link_context = LinkContext()
         self._exact: Callable[[str], str] | None = None
 
     def _restore_text(self, text: str) -> str:
         if self._text is None:
-            self._text = self.budget.original(self.state, self.settings, links=self.links)
+            self._text = self.budget.original(self.state, self.settings, links=self.links, link_context=self._link_context)
         return self._text(text)
 
     def _restore_arguments(self, value: object) -> object:
@@ -257,7 +259,9 @@ class ChatStream:
 
     def _slot(self, index: int) -> _Choice:
         if index not in self.choices:
-            self.choices[index] = _Choice(DeltaRestorer(self.state, self.settings, self._restore_text, links=self.links))
+            self.choices[index] = _Choice(DeltaRestorer(
+                self.state, self.settings, self._restore_text, links=self.links, link_context=self._link_context,
+            ))
         return self.choices[index]
 
     def _part(self, index: int, delta: dict) -> dict:

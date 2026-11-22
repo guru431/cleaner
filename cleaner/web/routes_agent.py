@@ -270,22 +270,31 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
         return JSONResponse({"messages": [], "tools": 0, "counts": {}}, headers={"cache-control": "no-store"})
     blocks = receipt.get("blocks", [])
     wanted = {"in": [block["digest"] for block in blocks if block["direction"] == "in"],
-              "out": [blocks[number]["digest"] for message in outline["messages"] for number in message.get("blocks", ())
+              "out": [blocks[number]["digest"] for message in outline["messages"]
+                      for number in (*message.get("blocks", ()), *message.get("calls", ()))
                       if blocks[number]["direction"] == "out"]}
     entries = {direction: repo.ledger_get(chat_id, receipt["conversation"], direction, digests)
                for direction, digests in wanted.items()}
+
+    def wire(number: int) -> object:
+        block = blocks[number]
+        entry = entries[block["direction"]].get(block["digest"])
+        if entry is None:
+            raise _client_refused(404, "journal_gone", "журнал Cleaner удалён за давностью")
+        return json.loads(entry.wire)
+
     messages = []
     for message in outline["messages"]:
         if "content" in message:                        # системное сообщение Cleaner о заменах
             messages.append({"role": message["role"], "content": message["content"]})
             continue
-        parts = []
-        for number in message["blocks"]:
-            entry = entries[blocks[number]["direction"]].get(blocks[number]["digest"])
-            if entry is None:
-                raise _client_refused(404, "journal_gone", "журнал Cleaner удалён за давностью")
-            parts.append(_node_text(json.loads(entry.wire)))
-        messages.append({"role": message["role"], "content": "".join(parts)})
+        nodes = [wire(number) for number in message["blocks"]]
+        shown: dict[str, object] = {"role": message["role"], "content": "".join(map(_node_text, nodes))}
+        if message.get("calls"):
+            shown["tool_calls"] = [wire(number) for number in message["calls"]]
+        if message["role"] == "tool" and nodes and isinstance(nodes[0], dict):
+            shown.update({key: nodes[0][key] for key in ("tool_call_id", "name") if isinstance(nodes[0].get(key), str)})
+        messages.append(shown)
     counts: dict[str, int] = {}
     for digest in wanted["in"]:
         for type_, count in entries["in"][digest].counts.items() if digest in entries["in"] else ():
