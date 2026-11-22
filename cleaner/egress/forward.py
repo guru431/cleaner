@@ -22,6 +22,7 @@ from cleaner.core.agent import coverage
 from cleaner.core.types import ChatState, Settings
 from cleaner.egress import ProviderError
 from cleaner.egress.cloud import Connection, LeakDetected, _headers, check_url
+from cleaner.egress.pinned import Target
 from cleaner.egress.streaming import EVENT_BYTES, RESPONSE_BYTES, ResponseLimit, bounded_lines
 
 _TIMEOUT = httpx.Timeout(30.0, read=300.0)          # агент с рассуждениями молчит минутами до первого слова
@@ -35,9 +36,13 @@ _clients: dict[str, httpx.Client] = {}
 _clients_lock = threading.Lock()
 
 
-def _client(url: str) -> httpx.Client:
+def _client(url: str, address: str | None = None) -> httpx.Client:
+    """address — проверенный адрес (pinned.Target): пул httpx сверяет соединения по адресу запроса, а он тогда — IP, поэтому
+    клиент — на имя и адрес: соединение с SNI одного имени не достаётся другому, смена адреса не берёт старое."""
     parts = urlsplit(url)
     origin = f"{parts.scheme}://{parts.hostname}:{parts.port or (443 if parts.scheme == 'https' else 80)}"
+    if address is not None:
+        origin = f"{origin}@{address}"
     with _clients_lock:
         client = _clients.get(origin)
         if client is None:
@@ -71,6 +76,38 @@ class ProviderLimit(ProviderError):
         super().__init__("превышен предел размера ответа провайдера")
 
 
+def _wire_secrets(secrets: tuple[str, ...]) -> list[bytes]:
+    """Секреты и их вид внутри строки JSON. Длинные первыми: «Bearer <токен>» убирается целиком, а не оставляет
+    «Bearer ***»."""
+    raw_secrets = {secret for secret in secrets if secret}
+    wire_secrets = raw_secrets | {json.dumps(secret, ensure_ascii=ascii_only)[1:-1]
+                                  for secret in raw_secrets for ascii_only in (False, True)}
+    return sorted((secret.encode("utf-8") for secret in wire_secrets), key=len, reverse=True)
+
+
+def _passed_headers(response: httpx.Response, passed: tuple[str, ...], secrets: list[bytes]) -> dict[str, str]:
+    headers = {}
+    for name in passed:
+        if name in response.headers:
+            value = response.headers[name]
+            for secret in secrets:
+                value = value.replace(secret.decode("utf-8"), "***")
+            headers[name] = value
+    return headers
+
+
+def _pin(url: str, target: Target) -> tuple[httpx.URL, dict[str, str], dict[str, str]]:
+    """Адрес запроса → тот же адрес с проверенным IP, заголовок Host и SNI — имя. Имя или порт не те, что проверены, —
+    ValueError: запрос иначе ушёл бы на адрес, проверенный для другого имени."""
+    parsed = httpx.URL(url)
+    port = parsed.port or 443
+    if parsed.scheme != "https" or parsed.raw_host.decode("ascii").lower() != target.host or port != target.port:
+        raise ValueError("адрес запроса не совпадает с проверенным адресом провайдера")
+    name = f"[{target.host}]" if ":" in target.host else target.host
+    host = name if port == 443 else f"{name}:{port}"
+    return parsed.copy_with(host=target.address), {"Host": host}, {"sni_hostname": target.host}
+
+
 class Upstream:
     """Ответ провайдера: код, разрешённые заголовки и тело — строками потока или байтами. owns_client — клиент свой
     (тесты с transport) и закрывается с ответом; клиент пула общий и не закрывается."""
@@ -84,19 +121,9 @@ class Upstream:
         self._response = response
         self._lock = threading.Lock()
         self._closed = False
-        # Длинные первыми: «Bearer <токен>» убирается целиком, а не оставляет «Bearer ***».
-        raw_secrets = {secret for secret in secrets if secret}
-        wire_secrets = raw_secrets | {json.dumps(secret, ensure_ascii=ascii_only)[1:-1]
-                                      for secret in raw_secrets for ascii_only in (False, True)}
-        self._secrets = sorted((secret.encode("utf-8") for secret in wire_secrets), key=len, reverse=True)
+        self._secrets = _wire_secrets(secrets)
         self.status = response.status_code
-        self.headers = {}
-        for name in passed:
-            if name in response.headers:
-                value = response.headers[name]
-                for secret in self._secrets:
-                    value = value.replace(secret.decode("utf-8"), "***")
-                self.headers[name] = value
+        self.headers = _passed_headers(response, passed, self._secrets)
 
     def lines(self) -> Iterator[str]:
         secrets = tuple(secret.decode("utf-8") for secret in self._secrets)
@@ -192,11 +219,54 @@ def reach(base_url: str, *, transport: httpx.BaseTransport | None = None) -> int
         raise ProviderError("соединение с провайдером не удалось") from None
 
 
+def _pinned_client(url: str, target: Target, transport: httpx.BaseTransport | None) -> tuple[httpx.Client, bool]:
+    if transport is not None:
+        return httpx.Client(transport=transport, trust_env=False, follow_redirects=False, timeout=_TIMEOUT), True
+    return _client(url, target.address), False
+
+
+def get(
+    url: str, headers: dict[str, str], target: Target, *, limit: int, transport: httpx.BaseTransport | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    """GET без потока по проверенному адресу (pinned.Target) — список моделей и самопроверка ключа client. Ответ — код,
+    разрешённые заголовки и тело до limit байт (больше — ProviderLimit); Authorization клиента, если провайдер его
+    повторил, — прочь. Переадресации не выполняются."""
+    pinned, host, extensions = _pin(url, target)
+    client, owns = _pinned_client(url, target, transport)
+    logins = [value for name, value in headers.items() if name.lower() == "authorization"]
+    secrets = _wire_secrets((*logins, *(login.partition(" ")[2] for login in logins)))
+    try:
+        sent = {name: value for name, value in headers.items() if name.lower() != "host"}
+        request = client.build_request("GET", pinned, headers={**sent, **host}, extensions=extensions)
+        response = client.send(request, stream=True)
+        try:
+            if 300 <= response.status_code < 400:
+                raise ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code)
+            raw = b""
+            for chunk in response.iter_bytes():
+                raw += chunk
+                if len(raw) > limit:
+                    raise ProviderLimit()
+        finally:
+            response.close()
+        for secret in secrets:
+            raw = raw.replace(secret, b"***")
+        return response.status_code, _passed_headers(response, _PASSED, secrets), raw
+    except httpx.TimeoutException:
+        raise ProviderTimeout() from None
+    except (httpx.HTTPError, httpx.StreamError):
+        raise ProviderError("соединение с провайдером не удалось") from None
+    finally:
+        if owns:
+            client.close()
+
+
 def forward(
     out: AgentOutgoing, connection: Connection, state: ChatState, settings: Settings, *,
-    passed: tuple[str, ...] = _PASSED, transport: httpx.BaseTransport | None = None,
+    passed: tuple[str, ...] = _PASSED, transport: httpx.BaseTransport | None = None, target: Target | None = None,
 ) -> Upstream:
-    """passed — заголовки ответа провайдера, которые уходят агенту (по протоколу)."""
+    """passed — заголовки ответа провайдера, которые уходят агенту (по протоколу). target — проверенный адрес провайдера,
+    присланного клиентом (pinned.public_target): соединение — с его IP, SNI и Host — имя из адреса подключения."""
     if not isinstance(out, AgentOutgoing):
         raise TypeError("egress.forward принимает только AgentOutgoing, собранный pipeline")
     query, transport_checked = agent_transport(out.query, out.headers, out.path)
@@ -207,14 +277,21 @@ def forward(
         raise LeakDetected(len(leaks))
     check_url(connection.base_url)
     url = f"{connection.base_url.rstrip('/')}{out.path}" + (f"?{query}" if query else "")
-    owns = transport is not None
-    if owns:
-        client = httpx.Client(transport=transport, trust_env=False, follow_redirects=False, timeout=_TIMEOUT,
-                             verify=urlsplit(url).scheme != "http")
+    headers = {**dict(out.headers), **_headers(connection)}
+    extensions: dict[str, str] = {}
+    if target is not None:
+        pinned, host, extensions = _pin(url, target)
+        client, owns = _pinned_client(url, target, transport)
+        headers = {name: value for name, value in headers.items() if name.lower() != "host"} | host
     else:
-        client = _client(url)
+        pinned, owns = url, transport is not None
+        if owns:
+            client = httpx.Client(transport=transport, trust_env=False, follow_redirects=False, timeout=_TIMEOUT,
+                                 verify=urlsplit(url).scheme != "http")
+        else:
+            client = _client(url)
     try:
-        request = client.build_request("POST", url, content=out.body, headers={**dict(out.headers), **_headers(connection)})
+        request = client.build_request("POST", pinned, content=out.body, headers=headers, extensions=extensions)
         response = client.send(request, stream=True)
     except httpx.TimeoutException:
         if owns:

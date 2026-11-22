@@ -4,11 +4,13 @@
 import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
-from cleaner.egress.watch import EgressRefused, Watch
+from cleaner.egress import watch
+from cleaner.egress.watch import EgressRefused, Watch, request_scope
 
 PROVIDER = "api.provider.example"
 
@@ -160,6 +162,65 @@ def test_full_address_list_drops_the_oldest_not_a_neighbours_fresh_answer():
         watch.hook("socket.connect", (None, info[4]))
     with pytest.raises(EgressRefused):                  # вытеснен самый старый ответ
         watch.hook("socket.connect", (None, (pool[0], 443)))
+
+
+CLIENT_PROVIDER = "llm.client-provider.example"            # адрес провайдера прислал клиент (ключ client)
+
+
+def test_request_scope_allows_only_that_name_and_thread(guard, monkeypatch):
+    """План 2026-11-22, Task 2: на время запроса с ключом client сторож пускает DNS-запрос только имени этого запроса и
+    соединение — только с адресами из ответов на него, только в этом потоке; на выходе всё снимается."""
+    monkeypatch.setattr(watch, "_installed", guard.watch)
+    other = []
+
+    def neighbour():
+        for call in (lambda: guard.lookup(CLIENT_PROVIDER), lambda: guard.connect("192.0.2.44")):
+            try:
+                call()
+            except EgressRefused:
+                other.append("refused")
+
+    with request_scope(CLIENT_PROVIDER):
+        guard.lookup(CLIENT_PROVIDER.upper() + ".")
+        guard.connect("192.0.2.44")                                       # адрес из ответа resolve
+        guard.connect("2001:db8::44", 8443)
+        with pytest.raises(EgressRefused):
+            guard.lookup("cdn.example")                                     # прочие имена — как раньше
+        with pytest.raises(EgressRefused):
+            guard.connect("192.0.2.45")
+        thread = threading.Thread(target=neighbour)
+        thread.start()
+        thread.join()
+    assert other == ["refused", "refused"]
+    assert guard.lookups == [CLIENT_PROVIDER]
+    with pytest.raises(EgressRefused):
+        guard.lookup(CLIENT_PROVIDER)
+    with pytest.raises(EgressRefused):
+        guard.connect("192.0.2.44")
+    assert CLIENT_PROVIDER not in guard.watch._resolved                    # общий список имён настроек не растёт
+
+
+def test_request_scope_remembers_the_callers_own_answer(guard, monkeypatch):
+    """Ответ вызывающему (public_target через обёртку getaddrinfo) при балансировке DNS бывает другим, чем ответ
+    сторожу: соединение с выбранным адресом проходит; в общий список он не попадает и после scope не действует."""
+    monkeypatch.setattr(watch, "_installed", guard.watch)
+
+    def caller(name, port, *args, **kwargs):
+        guard.watch.hook("socket.getaddrinfo", (name, port, 0, 0, 0))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.77", port))]
+
+    with request_scope(CLIENT_PROVIDER):
+        guard.watch.wrap(caller)(CLIENT_PROVIDER, 443)
+        guard.connect("192.0.2.77")
+    with pytest.raises(EgressRefused):
+        guard.connect("192.0.2.77")
+    assert CLIENT_PROVIDER not in guard.watch._resolved
+
+
+def test_request_scope_without_a_watch_is_empty(monkeypatch):
+    monkeypatch.setattr(watch, "_installed", None)
+    with request_scope(CLIENT_PROVIDER):
+        pass
 
 
 _PROCESS = """
