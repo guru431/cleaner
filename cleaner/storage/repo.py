@@ -468,12 +468,16 @@ class Repository:
         row = self._one(f"SELECT {self._CHAT_COLUMNS} FROM chats WHERE id = ?", chat_id)
         return None if row is None else self._chat(row)
 
-    def chats(self, user_id: str) -> list[Chat]:
+    def chats(self, user_id: str, skip_kind: str = "") -> list[Chat]:
+        """skip_kind — вид, не нужный списку (контексты Studio): их тысячи, и расшифровывать их не нужно."""
         rows = self._all(
-            f"SELECT {self._CHAT_COLUMNS} FROM chats WHERE user_id = ? ORDER BY updated_at DESC, id",
-            user_id,
+            f"SELECT {self._CHAT_COLUMNS} FROM chats WHERE user_id = ? AND kind != ? ORDER BY updated_at DESC, id",
+            user_id, skip_kind,
         )
         return [self._chat(row) for row in rows]
+
+    def chat_count(self, user_id: str, kind: str) -> int:
+        return self._one("SELECT COUNT(*) AS n FROM chats WHERE user_id = ? AND kind = ?", user_id, kind)["n"]
 
     def item_states(self, user_id: str) -> dict[str, list[tuple[str, str, bool]]]:
         """Для списка чатов: вид, состояние и отметка «проверено» каждого элемента чатов владельца — без расшифровки

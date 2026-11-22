@@ -5,6 +5,7 @@ import bisect
 import hashlib
 import ipaddress
 import json
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urlsplit
@@ -12,6 +13,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
+from cleaner.agent_service import CLIENT
 from cleaner.core import leakcheck
 from cleaner.core.agent import walk
 from cleaner.core.types import ChatState, EntityType, Settings
@@ -97,7 +99,7 @@ def chat_list(request: Request, viewer: Viewer, query: str = "") -> list[ListedC
     keys = {key.id: key.name for key in repo.api_keys(viewer.user.id)}
     states = repo.item_states(viewer.user.id)
     chats = []
-    for chat in repo.chats(viewer.user.id):
+    for chat in repo.chats(viewer.user.id, skip_kind=CLIENT):         # контексты Studio — одной строкой (studio_contexts)
         if selected != "all" and chat.kind != selected:
             continue
         conversations = repo.chat_conversations(chat.id) if chat.kind == "agent" else []
@@ -119,6 +121,14 @@ def queued_jobs(request: Request, viewer: Viewer) -> int:
 
 
 templates.env.globals["queued_jobs"] = queued_jobs          # шапка base.html — на каждой странице вошедшего
+
+
+def studio_contexts(request: Request, viewer: Viewer) -> int:
+    """Строка «Контексты Studio: N» в списке чатов: контекстов тысячи, и по одному список их не показывает."""
+    return repo_of(request).chat_count(viewer.user.id, CLIENT)
+
+
+templates.env.globals["studio_contexts"] = studio_contexts
 
 
 def input_view(view: ChatView, item_id: str) -> InputView:
@@ -392,9 +402,26 @@ REASON_NAMES = {
 }
 
 
+def _client_chat(request: Request, chat: Chat, viewer: Viewer, q: str) -> Response:
+    """Контекст Studio (спецификация Studio 6.2 п. 11): даты, число запросов и замены по типам — только числа, и
+    удаление. Журнал отправленного и квитанции (параметры open и request страницы чата шлюза) — 404."""
+    if "open" in request.query_params or "request" in request.query_params:
+        raise HTTPException(404, "Чат не найден")
+    repo = repo_of(request)
+    state, _ = repo.load_state(chat.id)
+    types = Counter(entity.type for entity in state.entities.values())
+    return page(
+        request, "client_chat.html", viewer, chat=chat, chats=chat_list(request, viewer, q), q=q,
+        requests=sum(c.requests for c in repo.chat_conversations(chat.id)),
+        types=[(_type_name(type_.value), count) for type_, count in sorted(types.items(), key=lambda pair: pair[0].value)],
+    )
+
+
 @router.get("/chats/{chat_id}")
 def chat_page(request: Request, chat_id: str, q: str = "", viewer: Viewer = Depends(get_viewer)) -> Response:
-    chat = own_chat(request, chat_id, viewer)
+    chat = own_chat(request, chat_id, viewer, allow_client=True)
+    if chat.kind == CLIENT:
+        return _client_chat(request, chat, viewer, q)
     if chat.kind == "agent":
         return _agent_chat(request, chat, viewer, q)
     view = service_of(request).view(chat_id)
@@ -425,7 +452,7 @@ def rename(request: Request, chat_id: str, form: dict[str, str] = Depends(get_fo
 
 @router.post("/chats/{chat_id}/delete")
 def delete(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
-    own_chat(request, chat_id, viewer)
+    own_chat(request, chat_id, viewer, allow_client=True)
     if form.get("confirm") != "yes":
         raise HTTPException(400, "Подтвердите удаление")          # FR-1.4
     # Отметка «и примеры эталона» включена по умолчанию; снятой её видно только по полю gold_shown: форма без отметки

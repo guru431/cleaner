@@ -42,4 +42,7 @@
     <li class="empty">{{ "Ничего не требует действия" if need else "Чатов нет" }}</li>
     {% endfor %}
   </ul>
+  {# Контексты Studio (ключ client): их тысячи, содержимое интерфейс не показывает — одна строка с числом. #}
+  {% set contexts = studio_contexts(request, viewer) %}
+  {% if contexts %}<p class="sub" title="Чаты служебного ключа Studio: в интерфейсе — только даты и числа">{{ icon("code") }}Контексты Studio: {{ contexts }}</p>{% endif %}
 </aside>

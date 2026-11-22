@@ -229,6 +229,51 @@ async def responses(request: Request, caller: ApiCaller = Depends(get_api_caller
     return await _handle(request, caller, "/responses", "responses")
 
 
+def _client_refused(status: int, code: str, message: str) -> AgentRefused:
+    refused = AgentRefused(status, "not_found_error", f"Cleaner: {message}")
+    refused.code = code
+    return refused
+
+
+def _text(content: object) -> str:
+    """Содержимое сообщения строкой: части — склейкой их текста; прочее (null у вызова инструмента) — пусто."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str))
+    return ""
+
+
+@openai_router.get("/v1/cleaner/chats/{chat_id}/requests/{request_id}")
+def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCaller = Depends(get_api_caller)) -> Response:
+    """«Что ушло модели» (контракт Studio, спецификация Studio 6.2 п. 11): сообщения запроса со стороны провайдера — из
+    квитанции (sent), число описаний инструментов и замены по типам — сумма журнала in этого запроса. Только ключу
+    client и только в его контексте; квитанции нет (журнал удалён за давностью) — 404 journal_gone."""
+    repo = repo_of(request)
+    chat = repo.chat(chat_id)
+    if caller.key.upstream != CLIENT or chat is None or chat.user_id != caller.user.id or chat.kind != CLIENT:
+        raise _client_refused(404, "chat", "контекст не найден")
+    receipt = repo.agent_receipt(chat_id, request_id)
+    if receipt is None:
+        raise _client_refused(404, "journal_gone", "журнал Cleaner удалён за давностью")
+    try:
+        sent = json.loads(receipt.get("sent") or "{}")
+    except ValueError:
+        sent = {}
+    sent = sent if isinstance(sent, dict) else {}
+    messages = [{"role": str(message.get("role", "")), "content": _text(message.get("content"))}
+                for message in sent.get("messages") or [] if isinstance(message, dict)]
+    tools = sent.get("tools")
+    digests = [block["digest"] for block in receipt.get("blocks", []) if block.get("direction") == "in"]
+    entries = repo.ledger_get(chat_id, receipt["conversation"], "in", digests)
+    counts: dict[str, int] = {}
+    for digest in digests:
+        for type_, count in entries[digest].counts.items() if digest in entries else ():
+            counts[type_] = counts.get(type_, 0) + count
+    return JSONResponse({"messages": messages, "tools": len(tools) if isinstance(tools, list) else 0, "counts": counts},
+                        headers={"cache-control": "no-store"})
+
+
 @openai_router.get("/v1/models")
 def openai_models(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     if caller.key.upstream == CLIENT:      # список провайдера из X-Cleaner-Upstream, как есть

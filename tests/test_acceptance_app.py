@@ -114,7 +114,7 @@ def test_ac_1_11_one_user_cannot_reach_another_users_chat(app, browser, repo, ap
     anna.post(f"/chats/{chat_id}/input", text="почта a@x.example")
     item_id = repo.items(chat_id)[0].id
     [entity] = repo.load_state(chat_id)[0].entities.values()
-    ids = {"chat_id": chat_id, "item_id": item_id, "entity_id": entity.id}
+    ids = {"chat_id": chat_id, "item_id": item_id, "entity_id": entity.id, "request_id": "0" * 32}
     fields = {
         "text": "x", "answer": "x", "title": "x", "item_id": item_id, "value": "a@x.example", "type": "TERM",
         "list": "never", "layer": "ner", "enabled": "no", "keep": entity.id, "drop": entity.id, "confirm": "yes",
@@ -126,7 +126,9 @@ def test_ac_1_11_one_user_cannot_reach_another_users_chat(app, browser, repo, ap
             continue
         path = re.sub(r"\{([^}]+)\}", lambda m: ids[m.group(1)], route.path)      # KeyError — новый вид id: дополните ids
         for method in sorted((route.methods or set()) - {"HEAD"}):
-            if path.startswith("/api/"):
+            if path.startswith("/agent/"):          # «что ушло модели» ключа client (план 2026-11-22, Task 5)
+                response = program.get(path)
+            elif path.startswith("/api/"):
                 if path.endswith("/files"):
                     response = program.post(path, files={"file": ("письмо.txt", "почта b@x.example".encode("utf-8"))})
                 else:

@@ -67,10 +67,12 @@ def service_of(request: Request) -> ChatService:
     return request.app.state.service
 
 
-def own_chat(request: Request, chat_id: str, viewer: Viewer) -> Chat:
-    """Чат вошедшего пользователя. Чужой и несуществующий неотличимы — 404 (FR-1.5)."""
+def own_chat(request: Request, chat_id: str, viewer: Viewer, allow_client: bool = False) -> Chat:
+    """Чат вошедшего пользователя. Чужой и несуществующий неотличимы — 404 (FR-1.5). Контекст Studio (чат client) —
+    тоже 404 для любого входа, и администратора: его текст, таблицу замен и журнал интерфейс не показывает (спецификация
+    Studio 6.2 п. 11). allow_client — только страница сведений (даты и числа) и удаление."""
     chat = repo_of(request).chat(chat_id)
-    if chat is None or chat.user_id != viewer.user.id:
+    if chat is None or chat.user_id != viewer.user.id or (chat.kind == CLIENT and not allow_client):
         raise HTTPException(404, "Чат не найден")
     return chat
 
