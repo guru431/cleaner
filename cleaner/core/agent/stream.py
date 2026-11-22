@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
-from cleaner.core.restore import RestoreLimit, SecretGuard, link_spans, opener_tail, originals, safe_cut
+from cleaner.core.restore import RestoreLimit, SecretGuard, link_spans, open_ends, opener_tail, originals, safe_cut
 from cleaner.core.types import ChatState, EntityType, Settings
 
 _TYPES = "|".join(t.value.replace("_", r"\\?_") for t in sorted(EntityType, key=lambda t: -len(t.value)))
@@ -149,20 +149,27 @@ class DeltaRestorer:
         tail = _LABEL_TAIL.search(text, max(0, cut - LABEL_CHARS - 1), cut)
         if tail is not None and _holds_label(text, tail.start(), cut):
             cut = _run_start(text, tail.start())
-        opener = opener_tail(text, cut)
-        if opener is not None:
-            cut = _run_start(text, opener)
-        spans = link_spans(text, cut)
-        self._spent += len(text) * len(spans)           # конец каждой ссылки ищется до конца удержанного
-        if len(spans) > LINK_OPENERS or self._spent > PARSE_FACTOR * len(text) + 4096:
+        spans = link_spans(text, cut, LINK_OPENERS)     # один проход; начал больше предела — до поиска концов
+        if spans is None:
             return shown + self._overflow()
-        moved = True
-        while moved:                                    # ни одна ссылка, открытая до границы, не кончается за ней
-            moved = False
+        # Неподвижная точка: ни одна ссылка, открытая до границы, не кончается за ней, и перед границей нет
+        # незаконченного начала ссылки — в том числе после того, как граница отступила к началу слова-значения
+        # («src= » перед значением атрибута без кавычек).
+        for _ in range(LINK_OPENERS + 1):
+            before = cut
+            self._spent += len(text)
+            opener = opener_tail(text, cut)
+            if opener is not None:
+                cut = _run_start(text, opener)
             for start, end, _ in spans:
                 if start < cut and (end is None or end > cut):
-                    cut, moved = _run_start(text, start), True
-                    break
+                    cut = _run_start(text, start)
+            if cut == before:
+                break
+        else:
+            return shown + self._overflow()
+        if self._spent > PARSE_FACTOR * len(text) + 4096:
+            return shown + self._overflow()
         if not cut:
             return shown
         piece, self.text = text[:cut], text[cut:]
@@ -175,7 +182,7 @@ class DeltaRestorer:
         до пробельного знака."""
         held = self.text + "".join(self._parts)
         self.text, self._parts, self._held, self._spent = "", [], 0, 0
-        self._raw = [end_by for _, end, end_by in link_spans(held, len(held)) if end is None]
+        self._raw = open_ends(held, LINK_OPENERS)       # один проход по удержанному
         return held
 
     def _raw_part(self, chunk: str) -> tuple[str, str]:

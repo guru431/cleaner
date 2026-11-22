@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import bisect
 import functools
+import heapq
 import html
 import ipaddress
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from html.entities import html5 as _ENTITIES
 
@@ -1291,6 +1292,8 @@ _REF_BLANK = re.compile(r"[ \t]*\r?\n")
 _MD_TARGET = re.compile(r"\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)")       # как md в _LINK
 _LINE_END = re.compile(r"\n|\r(?!\Z)")
 _WORD_BEFORE = re.compile(r"[\w-]")
+
+
 def _css_prefix(name: str) -> str:
     """Начало имени CSS (_css_name), которое кончается экранированием с пробелом («@\\69 », «u\\72 »): пробел входит в
     экранирование, и за ним имя ещё продолжится."""
@@ -1314,41 +1317,97 @@ _OPENER_TAIL = re.compile(
 LINE = "\r\n"           # ссылку кончает перевод строки (цель и определение Markdown)
 
 
-def _line_end(text: str, pos: int) -> int | None:
-    found = _LINE_END.search(text, pos)
-    return found.start() if found else None
+class _Ahead:
+    """Поиск вперёд от растущих позиций (начала ссылок идут по порядку): прежний ответ годится, пока он не позади
+    позиции, — каждый знак текста читается один раз, а не от каждого начала."""
+
+    def __init__(self, text: str):
+        self.text = text
+        self._found: dict[str, tuple[int, int | None]] = {}
+
+    def find(self, what: str, pos: int) -> int | None:
+        """Первое вхождение what (знак или LINE — конец строки) не раньше pos."""
+        known = self._found.get(what)
+        if known is not None and known[0] <= pos and (known[1] is None or known[1] >= pos):
+            return known[1]
+        if what == LINE:
+            hit = _LINE_END.search(self.text, pos)
+            found = hit.start() if hit else None
+        else:
+            index = self.text.find(what, pos)
+            found = index if index >= 0 else None
+        self._found[what] = (pos, found)
+        return found
 
 
-def _link_end(text: str, m: re.Match[str]) -> tuple[int | None, str]:
-    """Конец ссылки, открытой m, если он уже известен (дальнейший текст его не сдвинет), иначе None; и что её
-    кончает для «сырого» показа: кавычка атрибута, LINE или "" — только конец текста (CSS)."""
+def _link_end(text: str, m: re.Match[str], ahead: _Ahead) -> tuple[int | None, str, bool]:
+    """Конец ссылки, открытой m, если он уже известен (дальнейший текст его не сдвинет), иначе None; что её кончает
+    для «сырого» показа (_end_by); и совпала ли она у _LINK: тогда начала внутри неё — не ссылки, как по целому тексту."""
     if m.re is _REF_DEF:
         blank = _REF_BLANK.match(text, m.end())
-        return _line_end(text, blank.end() if blank else m.end()), LINE
+        return ahead.find(LINE, blank.end() if blank else m.end()), LINE, False
     if m.group("quote"):
-        found = text.find(m.group("quote"), m.end())
-        return (found + 1 if found >= 0 else None), m.group("quote")
+        found = ahead.find(m.group("quote"), m.end())
+        return (None if found is None else found + 1), m.group("quote"), found is not None
     token = m.group()
     if token.endswith("]("):
         target = _MD_TARGET.match(text, m.start())
-        return (target.end() if target else _line_end(text, m.end())), LINE
+        return (target.end(), LINE, True) if target else (ahead.find(LINE, m.end()), LINE, False)
     if token.endswith("<"):
-        return _line_end(text, m.end()), LINE
+        return ahead.find(LINE, m.end()), LINE, False
+    if not m.group("imp") and m.start() and _WORD_BEFORE.match(text, m.start() - 1):
+        return m.end(), "", False                       # «my_url(»: у _LINK это не ссылка
     link = _LINK.match(text, m.start())
-    if m.group("imp"):
-        return (link.end() if link and link.end() < len(text) else None), ""
-    if m.start() and _WORD_BEFORE.match(text, m.start() - 1):
-        return m.end(), ""                              # «my_url(»: у _LINK это не ссылка
     if link is None:                                    # не ссылка у _LINK; пока нет «)», ещё может ею стать
-        found = text.find(")", m.end())
-        return (found + 1 if found >= 0 else None), ""
-    return (link.end() if link.end() < len(text) else None), ""
+        found = ahead.find(")", m.end())
+        return (None if found is None else found + 1), "", False
+    return (link.end() if link.end() < len(text) else None), "", True
 
 
-def link_spans(text: str, end: int) -> list[tuple[int, int | None, str]]:
-    """Ссылки, открытые в text[:end], по порядку начала: начало, конец (_link_end — по всему text) и что кончает."""
-    found = [*_LINK_OPENER.finditer(text, 0, end), *_REF_DEF.finditer(text, 0, end)]
-    return [(m.start(), *_link_end(text, m)) for m in sorted(found, key=lambda m: m.start())]
+def _end_by(m: re.Match[str]) -> str:
+    """Что кончает ссылку, открытую m, — без поиска конца (_link_end): кавычка, LINE или "" (CSS — конец текста)."""
+    if m.re is _REF_DEF or m.group().endswith(("](", "<")):
+        return LINE
+    return m.group("quote") or ""
+
+
+def _openers(text: str, end: int) -> Iterator[re.Match[str]]:
+    return heapq.merge(_LINK_OPENER.finditer(text, 0, end), _REF_DEF.finditer(text, 0, end), key=lambda m: m.start())
+
+
+def link_spans(text: str, end: int, limit: int) -> list[tuple[int, int | None, str]] | None:
+    """Ссылки, открытые в text[:end], по порядку начала: начало, конец (_link_end — по всему text) и что кончает. Одним
+    проходом, как разбор целого текста: начала внутри ссылки, совпавшей у _LINK, пропускаются, на первой ссылке с
+    неизвестным концом разбор кончается (граница всё равно встанет перед ней). Начал больше limit — None, до поиска их
+    концов."""
+    ahead, spans, covered = _Ahead(text), [], 0
+    for count, m in enumerate(_openers(text, end), 1):
+        if count > limit:
+            return None
+        if m.start() < covered:
+            continue
+        stop, by, real = _link_end(text, m, ahead)
+        spans.append((m.start(), stop, by))
+        if stop is None:
+            break
+        if real:
+            covered = stop
+    return spans
+
+
+def open_ends(text: str, limit: int) -> list[str]:
+    """Что должно прийти, чтобы кончились все ссылки, открытые в text и, может быть, ещё не кончившиеся (для «сырого»
+    показа сверх предела): каждый вид — один раз, по порядку; "" — только конец ответа. Начал больше limit — концы не
+    ищутся, в счёт идут все начала."""
+    spans = link_spans(text, len(text), limit)
+    pending = 0 if spans is None else next((start for start, stop, _ in spans if stop is None), None)
+    if pending is None:
+        return []
+    ends: list[str] = []
+    for m in _openers(text, len(text)):                 # и начала внутри неоконченной: она может не совпасть у _LINK
+        if m.start() >= pending and (by := _end_by(m)) not in ends:
+            ends.append(by)
+    return [""] if "" in ends else ends
 
 
 def opener_tail(text: str, end: int) -> int | None:
