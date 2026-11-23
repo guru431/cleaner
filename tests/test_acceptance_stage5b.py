@@ -108,6 +108,7 @@ def test_ac_5_1_control_values_never_reach_the_provider_over_three_turns(gateway
     assert len(stub.requests) == 4 and leaked(stub) == []
 
 
+@pytest.mark.integration
 def test_ac_5_5_blocked_value_and_screenshot_go_as_placeholders(gateway, stub, repo):
     repo.set_policy(T.PHONE, Policy.BLOCK)
     stub.script += [
@@ -129,6 +130,7 @@ def test_ac_5_5_blocked_value_and_screenshot_go_as_placeholders(gateway, stub, r
     assert json.dumps(stub.requests[2]["body"]["messages"][3], ensure_ascii=False) == json.dumps(last[3], ensure_ascii=False)
 
 
+@pytest.mark.integration
 def test_ac_5_6_two_subagents_share_replacements(gateway, stub, repo):
     stub.script += [model_turn("Раз"), model_turn("Два")]
     agents = [gateway(f"Субагент {n}: проверь srv-dc01.corp.contoso.ru и i.ivanov@contoso.ru", f"agent-{n}") for n in (1, 2)]
@@ -167,6 +169,7 @@ def test_ac_5_9_planted_original_never_leaves(gateway, stub, monkeypatch):
     assert "srv-dc01" not in response.text and len(stub.requests) == 1
 
 
+@pytest.mark.integration
 def test_ac_5_10_rule_applies_to_the_next_request_not_to_frozen_blocks(gateway, stub, repo, browser):
     stub.script += [model_turn("Раз"), model_turn("Два")]
     agent = gateway("Позвони +7 (916) 123-45-67")

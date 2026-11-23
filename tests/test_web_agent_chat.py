@@ -10,6 +10,7 @@ from cleaner.service import EditRefused
 from cleaner.storage.repo import Provider
 from cleaner.web import auth
 from tests.agent_bodies import body, model_turn
+from tests.conftest import memory_repo as repo  # pytest fixture
 from tests.stub_provider import StubProvider
 
 TASK = "Проверь узел srv-dc01.corp.contoso.ru, проект Заря"
@@ -62,6 +63,7 @@ def test_agent_chat_shows_the_blocks_of_a_selected_request(ivan, gateway, repo):
     assert "srv-db02.corp.contoso.ru" in page and "srv-dc01" not in page
 
 
+@pytest.mark.integration
 def test_agent_chat_warns_about_new_request_shapes(ivan, repo, stub):
     """Риск 7: незнакомые поля и блоки (пути и type, без данных) и блоки модели вне журнала — в квитанции и на странице."""
     provider_id = repo.add_provider(Provider("", "Заглушка", "anthropic", stub.url, "x-api-key", "sk-1", ("m-1",)))
@@ -110,17 +112,7 @@ def test_agent_chat_survives_one_corrupted_ledger_block(ivan, gateway, repo, mon
     assert "Запись журнала повреждена" in page.text and "Проверь узел" in page.text
 
 
-def test_agent_chat_counts_values_left_open_in_frozen_blocks(ivan, gateway, repo):
-    chat = gateway()
-    state, version = repo.load_state(chat)
-    state.rules.append(ChatRule("mask", "Заря", T.TERM))          # «скрывать» после записи блока
-    repo.commit_chat(chat, state, version)
-    gateway("Новый разговор: проект Заря")                        # значение стало известным
-    page = ivan.get(f"/chats/{chat}").text
-    assert "в 1 блоке" in page
-
-
-def test_agent_chat_counts_open_values_in_the_whole_ledger_on_request(ivan, gateway, repo, monkeypatch):
+def test_agent_chat_counts_open_values_on_the_page_and_in_the_whole_ledger(ivan, gateway, repo, monkeypatch):
     """FR-14.8, 7.3: замороженный блок с открытым значением — начало разговора — уходит на дальние страницы; проверка
     всего журнала находит его с любой страницы и показывает только такие блоки."""
     from cleaner.web import routes_chats
@@ -130,6 +122,8 @@ def test_agent_chat_counts_open_values_in_the_whole_ledger_on_request(ivan, gate
     state.rules.append(ChatRule("mask", "Заря", T.TERM))
     repo.commit_chat(chat, state, version)
     gateway("Новый разговор: проект Заря")
+    page = ivan.get(f"/chats/{chat}").text
+    assert "В показанных записях известные значения открыты в 1 блоке" in page
     monkeypatch.setattr(routes_chats, "LEDGER_PAGE", 1)
     first = ivan.get(f"/chats/{chat}").text
     assert "В показанных записях известные значения открыты в 0 блоках" in first and 'href="?open=1"' in first

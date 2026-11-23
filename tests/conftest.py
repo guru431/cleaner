@@ -249,6 +249,21 @@ def repo(tmp_path, clock, migrated):
     conn.close()
 
 
+@pytest.fixture(scope="session")
+def memory_schema():
+    with contextlib.closing(db.connect(":memory:")) as conn:
+        db.migrate(conn)
+        yield conn
+
+
+@pytest.fixture
+def memory_repo(memory_schema, clock):
+    """Свежая SQLite той же схемы для тестов, которые проверяют поведение шлюза без чтения файлов БД."""
+    with contextlib.closing(db.connect(":memory:")) as conn:
+        memory_schema.backup(conn)
+        yield Repository(conn, bytes(range(32)), clock)
+
+
 @pytest.fixture
 def wal_reader(tmp_path, repo):
     """Другое соединение держит снимок базы (копия, eval): контрольная точка с усечением журнала WAL не
@@ -309,23 +324,24 @@ def app(repo, clock, monkeypatch, engines, jobs):
     application.state.agent_pool.shutdown(wait=True, cancel_futures=True)
 
 
+@pytest.fixture(scope="session")
+def browser_portal():
+    # Один цикл событий на рабочий процесс, как у uvicorn. Закрывается вместе с потоками AnyIO.
+    with anyio.from_thread.start_blocking_portal() as portal:
+        yield portal
+
+
 @pytest.fixture
-def browser(app, repo):
-    clients: list[TestClient] = []
-    portals = contextlib.ExitStack()
+def browser(app, repo, browser_portal):
+    with contextlib.ExitStack() as clients:
+        def make() -> Browser:
+            # Состояние приложения и cookie создаются заново для каждого теста и клиента соответственно.
+            client = TestClient(app, follow_redirects=False)
+            clients.callback(client.close)
+            client.portal = browser_portal
+            return Browser(client, repo)
 
-    def make() -> Browser:
-        client = TestClient(app, follow_redirects=False)
-        # Один цикл событий на клиента, как у службы, — без запуска lifespan (with TestClient): без него клиент
-        # заводил поток с новым циклом на каждый запрос, и на Windows это стоило около 50 мс запроса (замер 21.10.2026).
-        client.portal = portals.enter_context(anyio.from_thread.start_blocking_portal(**client.async_backend))
-        clients.append(client)
-        return Browser(client, repo)
-
-    with portals:
         yield make
-        for client in clients:
-            client.close()
 
 
 @pytest.fixture

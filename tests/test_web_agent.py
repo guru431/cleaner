@@ -17,6 +17,7 @@ from cleaner.egress import forward
 from cleaner.storage.repo import Provider, StaleState
 from cleaner.web import auth, routes_agent
 from tests.agent_bodies import agent_blocks, body, events_of, model_turn
+from tests.conftest import memory_repo as repo  # pytest fixture
 from tests.stub_provider import StubProvider
 
 BASE = "/agent/anthropic"

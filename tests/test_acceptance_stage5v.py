@@ -154,11 +154,13 @@ def codex_headers(key: str) -> dict:
             "x-cleaner-key": key}
 
 
+@pytest.mark.integration
 def test_ac_5_3_codex_by_key_patch_and_command_carry_real_values(keys, stub):
     run_codex(Codex(keys["client"], codex_headers(keys["responses"])), stub)
     assert all(request["path"] == "/v1/responses" for request in stub.requests)
 
 
+@pytest.mark.integration
 def test_ac_5_3_codex_by_subscription(keys, stub):
     headers = dict(codex_headers(keys["chatgpt-subscription"]), authorization=f"Bearer {CHATGPT}",
                    **{"chatgpt-account-id": "00000000-0000-4000-8000-000000000002"})
@@ -202,6 +204,7 @@ class OpenCode:
         return reply
 
 
+@pytest.mark.integration
 def test_ac_5_4_opencode_by_chat_completions(keys, stub):
     def call(call_id: str, name: str, arguments: dict) -> list[dict]:
         return [chunk({"role": "assistant", "content": "Делаю"}), *call_chunks(0, call_id, name, json.dumps(arguments, ensure_ascii=False)),
@@ -300,6 +303,7 @@ def withheld_in_responses(keys, stub) -> None:
     codex.turn({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Что дальше?"}]})
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("protocol", [withheld_in_chat, withheld_in_responses], ids=["chat", "responses"])
 def test_ac_5_5_withheld_blocks_in_both_openai_protocols(keys, stub, repo, protocol):
     """Значение типа с политикой «блокировать» в выводе инструмента и снимок экрана уходят пометками; разговор идёт

@@ -12,8 +12,15 @@ ALLOWED_FILES = {PACKAGE / "local_llm.py"}
 ALLOWED_DIR = PACKAGE / "egress"
 
 
-def _imports(path: Path) -> Iterator[str]:
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+@pytest.fixture(scope="module")
+def sources():
+    # Общий разбор также проверяет совместимость синтаксиса с Python 3.12 на сервере.
+    return [(path, ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 12)))
+            for path in PACKAGE.rglob("*.py")]
+
+
+def _imports(tree: ast.Module) -> Iterator[str]:
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             yield from (alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
@@ -21,37 +28,26 @@ def _imports(path: Path) -> Iterator[str]:
             yield from (f"{node.module}.{alias.name}" for alias in node.names)
 
 
-def test_network_libraries_are_imported_only_by_egress_modules():
+def test_network_libraries_are_imported_only_by_egress_modules(sources):
     offenders = []
-    for path in PACKAGE.rglob("*.py"):
+    for path, tree in sources:
         if path in ALLOWED_FILES or ALLOWED_DIR in path.parents:
             continue
-        for name in _imports(path):
+        for name in _imports(tree):
             if any(name == bad or name.startswith(bad + ".") for bad in FORBIDDEN):
                 offenders.append(f"{path.relative_to(PACKAGE)}: {name}")
     assert offenders == []
 
 
-def test_outgoing_context_is_built_only_by_the_pipeline():
-    """SEC-1: наружу уходит только то, что собрало ядро очистки, — OutgoingContext создаётся только в pipeline."""
+@pytest.mark.parametrize("constructor", ["OutgoingContext", "AgentOutgoing"])
+def test_egress_input_is_built_only_by_the_pipeline(sources, constructor):
+    """SEC-1: модуль выхода принимает только результат сборки ядра."""
     builders = []
-    for path in PACKAGE.rglob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+    for path, tree in sources:
+        for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
-                if name == "OutgoingContext":
-                    builders.append(path.relative_to(PACKAGE).as_posix())
-    assert builders and set(builders) == {"core/pipeline.py"}
-
-
-def test_only_pipeline_builds_agent_outgoing():
-    """SEC-1 для шлюза агентов: запрос к провайдеру собирает только ядро, у egress.forward другого входа нет."""
-    builders = []
-    for path in PACKAGE.rglob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Call):
-                name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
-                if name == "AgentOutgoing":
+                if name == constructor:
                     builders.append(path.relative_to(PACKAGE).as_posix())
     assert builders and set(builders) == {"core/pipeline.py"}
 
@@ -67,20 +63,13 @@ def test_fast_suite_refuses_connections_beyond_loopback():
             pass
 
 
-def test_source_parses_as_python_3_12():
-    """Сервер работает на Python 3.12, разработка — на 3.14: новый синтаксис туда не доедет."""
-    for path in PACKAGE.rglob("*.py"):
-        ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 12))
-
-
 HEAVY = ("torch", "transformers", "gliner", "docling", "huggingface_hub", "pymorphy3", "pypdfium2")
 
 
-def test_heavy_libraries_are_imported_lazily():
+def test_heavy_libraries_are_imported_lazily(sources):
     """Модели и разбор документов грузятся по первому обращению: импорт пакета их не тянет (быстрый набор, запуск службы)."""
     offenders = []
-    for path in PACKAGE.rglob("*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+    for path, tree in sources:
         for node in tree.body:
             names = []
             if isinstance(node, ast.Import):

@@ -5,10 +5,9 @@ import json
 import re
 import tomllib
 
-from fastapi.testclient import TestClient
+import pytest
 
 from cleaner.storage.repo import Provider
-from cleaner.web.app import create_app
 from tests.agent_bodies import body, model_turn
 from tests.stub_provider import StubProvider
 
@@ -294,7 +293,7 @@ def test_model_names_are_escaped_in_toml_and_python(boss, repo):
     assert {k.arg: k.value.value for k in calls["OpenAI"].keywords}["api_key"] == key
 
 
-def test_cert_is_served_without_login_and_only_the_cert(browser, ivan, app, repo, clock, tmp_path):
+def test_cert_is_served_without_login_and_only_the_cert(browser, ivan, app, repo, tmp_path):
     """Сертификат службы — без входа (то же, что клиент получает при TLS); ключ TLS этим путём не отдаётся."""
     cert, tls_key = tmp_path / "cert.pem", tmp_path / "key.pem"
     cert.write_bytes(b"-----BEGIN CERTIFICATE-----\nMIIBvymyshlennyi\n-----END CERTIFICATE-----\n")
@@ -303,8 +302,8 @@ def test_cert_is_served_without_login_and_only_the_cert(browser, ivan, app, repo
     assert anonymous.get("/cert.pem").status_code == 404                     # без TLS сертификата нет
     ids = providers(repo)
     assert 'href="/cert.pem"' not in issue_page(ivan, name="без TLS", provider=ids["anthropic"]).text
-    served = create_app(repo, clock, secure_cookies=True, cert_file=str(cert))
-    response = TestClient(served).get("/cert.pem")
+    app.state.cert_file = str(cert)
+    response = anonymous.get("/cert.pem")
     assert response.status_code == 200 and response.content == cert.read_bytes()
     assert b"PRIVATE KEY" not in response.content
     assert response.headers["content-type"] == "application/x-pem-file"
@@ -312,7 +311,8 @@ def test_cert_is_served_without_login_and_only_the_cert(browser, ivan, app, repo
     # Ключ и сертификат одним файлом (tls_cert = tls_key): отдаются только блоки сертификата (финальное ревью 5Г, M5).
     combined = tmp_path / "combined.pem"
     combined.write_bytes(tls_key.read_bytes() + cert.read_bytes() + b'----' b'-BEGIN EC PRIVATE KEY-----\nMHcvymysh\n-----END EC PRIVATE KEY-----\n')  # secret-scan:allow -- synthetic test fixture
-    response = TestClient(create_app(repo, clock, secure_cookies=True, cert_file=str(combined))).get("/cert.pem")
+    app.state.cert_file = str(combined)
+    response = anonymous.get("/cert.pem")
     assert response.status_code == 200 and response.content == cert.read_bytes()
     app.state.cert_file = str(cert)
     page = issue_page(ivan, name="с TLS", provider=ids["anthropic"]).text
@@ -320,6 +320,7 @@ def test_cert_is_served_without_login_and_only_the_cert(browser, ivan, app, repo
     assert 'href="/cert.pem"' not in ivan.get("/keys").text              # ссылка — при готовых настройках
 
 
+@pytest.mark.integration
 def test_restart_starts_a_new_chat_for_new_conversations(ivan, repo):
     with StubProvider([model_turn("Раз"), model_turn("Два"), model_turn("Три")]) as stub:
         ids = providers(repo, stub.url)

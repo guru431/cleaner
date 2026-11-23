@@ -1,6 +1,7 @@
 """Запрос шлюза в ядре и модуль выхода egress.forward (спецификация 2026-10-28, разделы 5, 8.9, 9.1; SEC-1, SEC-2,
 SEC-13): провайдер получает только собранное pipeline, заголовки из списка и ключ подключения."""
 import json
+import select
 import threading
 import time
 from dataclasses import replace
@@ -223,7 +224,6 @@ class _Provider(ThreadingHTTPServer):
         self.connections = 0
         self.logins: list[str] = []
         self.cookies: list[str] = []                # заголовок Cookie каждого запроса
-        self.closed = threading.Event()             # сокет, закрытый после ответа, закрыт
         super().__init__(("127.0.0.1", 0), _ProviderHandler)
         self.url = f"http://127.0.0.1:{self.server_address[1]}"
 
@@ -231,10 +231,6 @@ class _Provider(ThreadingHTTPServer):
         accepted = super().get_request()
         self.connections += 1
         return accepted
-
-    def shutdown_request(self, request) -> None:
-        super().shutdown_request(request)
-        self.closed.set()
 
     def __enter__(self):
         threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()     # остановка без ожидания 0,5 с
@@ -294,9 +290,20 @@ def test_connection_closed_by_the_provider_between_requests_is_not_reused(state,
     """Провайдер закрыл соединение из пула, пока агент выполнял команду: следующий ход — по новому, а не 502."""
     out, _ = outgoing(state, settings)
     with _Provider(drop=True) as provider:
-        assert _ask(out, connection(provider.url), state, settings) == 400
-        assert provider.closed.wait(5)
-        assert _ask(out, connection(provider.url), state, settings) == 400
+        conn = connection(provider.url)
+        upstream = egress.forward(out, conn, state, settings)
+        try:
+            stream = upstream._response.extensions["network_stream"]
+            sock = stream.get_extra_info("socket")
+            assert upstream.status == 400
+            upstream.read(1 << 20)
+            # Ждём TCP EOF со стороны клиента: закрытие сокета на сервере ещё не гарантирует его получение.
+            if sock.fileno() != -1:
+                readable, _, _ = select.select([sock], [], [], 5)
+                assert readable, "клиент не увидел закрытие соединения"
+        finally:
+            upstream.close()
+        assert _ask(out, conn, state, settings) == 400
     assert provider.connections == 2
 
 

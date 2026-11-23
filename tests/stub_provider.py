@@ -23,8 +23,8 @@ class StubProvider:
         self.pieces: list[str] = ["Ответ"]
         self.script: list = list(script or [])
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
-        # Опрос раз в 0,05 с, а не в 0,5: остановка заглушки иначе добавляет полсекунды каждому тесту.
-        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        # shutdown() ждёт конца опроса. Короткий интервал уменьшает стоимость каждой тестовой заглушки.
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.lock = threading.Lock()
 
     @property

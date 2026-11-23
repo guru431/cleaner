@@ -10,7 +10,7 @@
 - `docs/deployment.md` — установка с локальным профилем; `docs/publication.md` — публикация.
 
 ## Тесты
-- Быстрый набор: `.venv/Scripts/python.exe -m pytest` (два процесса, бюджет 60 с).
+- Быстрый набор: `.venv/Scripts/python.exe -m pytest` (четыре рабочих процесса, бюджет 60 с).
 - Точечно: та же команда с путём к файлу; полный: `-n 0 -m "not manual"`.
 - Правка слоёв 1–3 и восстановления: ещё `-n 0 tests/test_long_input.py -m integration`.
 - Правка шлюза агентов: ещё `-n 0 tests/test_gateway_speed.py -m integration -rP`.

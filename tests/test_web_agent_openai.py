@@ -10,6 +10,7 @@ from cleaner.storage.repo import Provider
 from cleaner.web import auth, routes_agent
 from tests.agent_bodies import body as claude_body
 from tests.agent_bodies import model_turn
+from tests.conftest import memory_repo as repo  # pytest fixture
 from tests.stub_provider import StubProvider
 from tests.test_agent_chat import chunk, opencode
 from tests.test_agent_responses import completed, message, text_events
@@ -61,6 +62,7 @@ def responses_request() -> dict:
     return {"model": "m-1", "stream": True, "store": False, "input": TASK}
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("header", ["x-cleaner-key", "authorization", "x-api-key"])
 def test_chat_and_responses_stream_through_the_gateway(agent, stub, header):
     stub.script += [[chunk({"role": "assistant", "content": "Готово"}), chunk({}, "stop")],
@@ -75,6 +77,7 @@ def test_chat_and_responses_stream_through_the_gateway(agent, stub, header):
     assert "srv-dc01" not in stub.bodies() and "ck_" not in json.dumps([r["headers"] for r in stub.requests])
 
 
+@pytest.mark.integration
 def test_chat_stream_ends_with_done(agent, stub):
     stub.script.append([chunk({"role": "assistant", "content": "Готово"}), chunk({}, "stop")])
     response = post(agent, "/v1/chat/completions", chat_request(), agent.keys["openai"])
@@ -89,6 +92,7 @@ def test_wrong_protocol_for_the_key_is_400(agent, stub):
     assert stub.requests == []
 
 
+@pytest.mark.integration
 def test_openai_errors_have_the_openai_shape(agent, stub, monkeypatch):
     key = agent.keys["openai"]
     assert TASK not in openai_error(post(agent, "/v1/chat/completions", chat_request()), 401, "authentication_error")
@@ -108,7 +112,7 @@ def test_openai_errors_have_the_openai_shape(agent, stub, monkeypatch):
     assert limited.status_code == 429 and limited.headers["retry-after"] == "7" and limited.json()["error"]["message"] == "slow down"
 
 
-@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("protocol", ["anthropic", pytest.param("openai", marks=pytest.mark.integration)])
 def test_too_deep_body_is_400_not_500(agent, stub, repo, protocol):
     """Рекурсивные обходы очистки на теле у предела разбора JSON падали RecursionError → 500; теперь — отказ по телу."""
     if protocol == "anthropic":

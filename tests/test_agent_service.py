@@ -18,6 +18,7 @@ from cleaner.core.types import EntityType as T
 from cleaner.egress import cloud
 from cleaner.storage.repo import Provider, StaleState
 from tests.agent_bodies import agent_blocks, assistant, body, events_of, model_turn, tool_result
+from tests.conftest import memory_repo as repo  # pytest fixture
 from tests.stub_provider import StubProvider
 from tests.test_acceptance_core import CONTROL, TEXT
 
