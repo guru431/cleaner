@@ -278,6 +278,7 @@ def test_original_never_lands_in_a_foreign_link(chat, name, size):
     assert EMAIL not in feed_all(DeltaRestorer(*chat, links=True), body, size)
 
 
+@pytest.mark.integration
 def test_original_never_lands_in_a_foreign_link_at_any_cut(chat):
     """Инвариант (как перебор разрезов Task 4): ни при одном разрезе потока и ни при сотне случайных наборов разрезов
     оригинал не появляется — все метки ответа стоят внутри адресов чужих узлов."""

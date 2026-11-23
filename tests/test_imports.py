@@ -14,13 +14,17 @@ ALLOWED_DIR = PACKAGE / "egress"
 
 @pytest.fixture(scope="module")
 def sources():
-    # Общий разбор также проверяет совместимость синтаксиса с Python 3.12 на сервере.
-    return [(path, ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 12)))
-            for path in PACKAGE.rglob("*.py")]
+    # Один раз разбираем синтаксис Python 3.12 и собираем узлы для всех проверок.
+    files = []
+    for path in PACKAGE.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 12))
+        nodes = [node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom, ast.Call))]
+        files.append((path, tree.body, nodes))
+    return files
 
 
-def _imports(tree: ast.Module) -> Iterator[str]:
-    for node in ast.walk(tree):
+def _imports(nodes: list[ast.AST]) -> Iterator[str]:
+    for node in nodes:
         if isinstance(node, ast.Import):
             yield from (alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
@@ -30,10 +34,10 @@ def _imports(tree: ast.Module) -> Iterator[str]:
 
 def test_network_libraries_are_imported_only_by_egress_modules(sources):
     offenders = []
-    for path, tree in sources:
+    for path, _, nodes in sources:
         if path in ALLOWED_FILES or ALLOWED_DIR in path.parents:
             continue
-        for name in _imports(tree):
+        for name in _imports(nodes):
             if any(name == bad or name.startswith(bad + ".") for bad in FORBIDDEN):
                 offenders.append(f"{path.relative_to(PACKAGE)}: {name}")
     assert offenders == []
@@ -43,8 +47,8 @@ def test_network_libraries_are_imported_only_by_egress_modules(sources):
 def test_egress_input_is_built_only_by_the_pipeline(sources, constructor):
     """SEC-1: модуль выхода принимает только результат сборки ядра."""
     builders = []
-    for path, tree in sources:
-        for node in ast.walk(tree):
+    for path, _, nodes in sources:
+        for node in nodes:
             if isinstance(node, ast.Call):
                 name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
                 if name == constructor:
@@ -69,8 +73,8 @@ HEAVY = ("torch", "transformers", "gliner", "docling", "huggingface_hub", "pymor
 def test_heavy_libraries_are_imported_lazily(sources):
     """Модели и разбор документов грузятся по первому обращению: импорт пакета их не тянет (быстрый набор, запуск службы)."""
     offenders = []
-    for path, tree in sources:
-        for node in tree.body:
+    for path, top_level, _ in sources:
+        for node in top_level:
             names = []
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]

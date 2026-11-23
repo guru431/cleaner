@@ -11,6 +11,7 @@ from cleaner.core.types import Policy
 from cleaner.storage.repo import Item, Provider
 from cleaner.web import auth, routes_send
 from cleaner.web.deps import Viewer
+from tests.conftest import memory_repo as repo  # pytest fixture
 
 KEY = "sk-test-0123456789abcd"
 

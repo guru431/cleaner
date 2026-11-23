@@ -27,6 +27,7 @@ class Installer:
         self.reader.feed_eof()
 
 
+@pytest.mark.integration
 def test_installation_waits_for_accepted_work_and_reopens_admission_on_disconnect(app):
     drain = next(m.kwargs["drain"] for m in app.user_middleware if m.cls is UpdateAdmission)
     connection_started = threading.Event()

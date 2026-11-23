@@ -8,6 +8,7 @@ from cleaner.core.types import EntityType as T
 from cleaner.core.types import Policy
 from cleaner.storage.repo import Repository
 from cleaner.web.jobs import Jobs
+from tests.conftest import memory_repo as repo  # pytest fixture
 
 TEXT = "Пишите i.ivanov@contoso.ru, проект Заря-Восток"
 

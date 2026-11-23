@@ -112,6 +112,7 @@ def test_agent_chat_survives_one_corrupted_ledger_block(ivan, gateway, repo, mon
     assert "Запись журнала повреждена" in page.text and "Проверь узел" in page.text
 
 
+@pytest.mark.integration
 def test_agent_chat_counts_open_values_on_the_page_and_in_the_whole_ledger(ivan, gateway, repo, monkeypatch):
     """FR-14.8, 7.3: замороженный блок с открытым значением — начало разговора — уходит на дальние страницы; проверка
     всего журнала находит его с любой страницы и показывает только такие блоки."""
