@@ -34,7 +34,8 @@ def _close_after_read(reading: Future, close: Callable[[], None]) -> None:
 
 
 def _refused(status: int, message: str) -> AgentRefused:
-    return AgentRefused(status, "request_too_large" if status == 413 else "invalid_request_error", f"Cleaner: {message}")
+    kind = "request_too_large" if status == 413 else "invalid_request_error"
+    return AgentRefused(status, kind, f"Cleaner: {message}", reason="body")
 
 
 def _inflate(raw: bytes, encoding: str) -> bytes:
@@ -75,9 +76,7 @@ async def _body(request: Request) -> dict:
     if encoding in ("gzip", "deflate"):
         raw = _inflate(raw, encoding)
     elif encoding not in ("", "identity"):
-        raise AgentRefused(
-            415, "invalid_request_error", "Cleaner: такое сжатие тела не поддерживается — выключите его в агенте или выберите gzip",
-        )
+        raise _refused(415, "такое сжатие тела не поддерживается — выключите его в агенте или выберите gzip")
     try:
         body = json.loads(raw)
         if _too_deep(body):
@@ -140,9 +139,9 @@ async def _handle(request: Request, caller: ApiCaller, path: str, protocol: str 
     """path — путь у провайдера: у Anthropic — /v1/… к адресу без /v1, у OpenAI — к base_url, который кончается на /v1."""
     try:
         body = await _body(request)
-    except AgentRefused:
+    except AgentRefused as exc:
         # Отказ по телу — тоже событие (раздел 12); запись — вне цикла событий: замок базы бывает занят очисткой.
-        audit = functools.partial(repo_of(request).audit, "agent_refused", caller.user.id, key=caller.key.id, reason="body")
+        audit = functools.partial(repo_of(request).audit, "agent_refused", caller.user.id, key=caller.key.id, reason=exc.reason)
         await asyncio.get_running_loop().run_in_executor(None, audit)
         raise
     call = AgentCall(
@@ -230,9 +229,7 @@ async def responses(request: Request, caller: ApiCaller = Depends(get_api_caller
 
 
 def _client_refused(status: int, code: str, message: str) -> AgentRefused:
-    refused = AgentRefused(status, "not_found_error", f"Cleaner: {message}")
-    refused.code = code
-    return refused
+    return AgentRefused(status, "not_found_error", f"Cleaner: {message}", reason=code)
 
 
 def _text(content: object) -> str:
@@ -271,8 +268,8 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
     blocks = receipt.get("blocks", [])
     wanted = {"in": [block["digest"] for block in blocks if block["direction"] == "in"],
               "out": [blocks[number]["digest"] for message in outline["messages"]
-                      for number in (*message.get("blocks", ()), *message.get("calls", ()))
-                      if blocks[number]["direction"] == "out"]}
+                      for number in (*message.get("blocks", ()), *message.get("calls", ()), message.get("reasoning"))
+                      if number is not None and blocks[number]["direction"] == "out"]}
     entries = {direction: repo.ledger_get(chat_id, receipt["conversation"], direction, digests)
                for direction, digests in wanted.items()}
 
@@ -292,6 +289,8 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
         shown: dict[str, object] = {"role": message["role"], "content": "".join(map(_node_text, nodes))}
         if message.get("calls"):
             shown["tool_calls"] = [wire(number) for number in message["calls"]]
+        if "reasoning" in message:
+            shown["reasoning_content"] = wire(message["reasoning"])
         if message["role"] == "tool" and nodes and isinstance(nodes[0], dict):
             shown.update({key: nodes[0][key] for key in ("tool_call_id", "name") if isinstance(nodes[0].get(key), str)})
         messages.append(shown)

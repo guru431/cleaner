@@ -200,7 +200,7 @@ def sse(event: dict) -> bytes:
 
 
 def error_event(message: str) -> dict:
-    return {"error": {"message": message, "type": "server_error", "code": None}}
+    return {"error": {"message": message, "type": "server_error", "code": "server_error"}}
 
 
 def usage(event: dict) -> dict[str, int]:

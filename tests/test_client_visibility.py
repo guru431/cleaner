@@ -183,7 +183,7 @@ def test_sent_rebuilds_history_from_the_ledger(studio):
     инструмента, и ответ модели из истории; копии тела в квитанции нет."""
     request = studio.send([
         {"role": "user", "content": f"Позвони {NAME}"},
-        {"role": "assistant", "content": "Набираю", "tool_calls": [
+        {"role": "assistant", "content": "Набираю", "reasoning_content": f"Найду номер {NAME}", "tool_calls": [
             {"id": "c1", "type": "function", "function": {"name": "call", "arguments": json.dumps({"who": NAME})}},
             {"id": "c2", "type": "function", "function": {"name": "check", "arguments": "{}"}}]},
         {"role": "tool", "tool_call_id": "c1", "name": "call", "content": f"{NAME} не ответил"},
@@ -191,10 +191,11 @@ def test_sent_rebuilds_history_from_the_ledger(studio):
     body = studio.sent(request_id=request).json()
     assert [m["role"] for m in body["messages"]] == ["system", "user", "assistant", "tool"]
     assert body["messages"][1:] == studio.sent_to_provider[-1]["messages"][1:]
+    assert body["messages"][2]["reasoning_content"] == "Найду номер <PERSON_1>"
     assert [call["id"] for call in body["messages"][2]["tool_calls"]] == ["c1", "c2"]
     assert NAME not in json.dumps(body, ensure_ascii=False)
     receipt = studio.repo.agent_receipt(studio.id, request)
-    assert not any(text in json.dumps(receipt, ensure_ascii=False) for text in ("ответил", "arguments"))
+    assert not any(text in json.dumps(receipt, ensure_ascii=False) for text in ("ответил", "arguments", "Найду номер"))
 
 
 def test_sent_after_journal_prune_is_journal_gone(studio, clock):
@@ -205,6 +206,26 @@ def test_sent_after_journal_prune_is_journal_gone(studio, clock):
         assert response.status_code == 404
         assert response.json()["error"]["code"] == "journal_gone"
         assert response.json()["error"]["message"].startswith("Cleaner:")
+
+    second = studio.send([{"role": "user", "content": f"Позвони {NAME}"}])
+    assert studio.sent(request_id=second).json()["messages"][-1] == {"role": "user", "content": "Позвони <PERSON_1>"}
+    assert studio.sent().status_code == 404
+
+
+def test_delete_client_context_cascades_to_journal_and_receipts(studio):
+    [conversation] = studio.repo.chat_conversations(studio.id)
+
+    def counts():
+        return [studio.repo.conn.execute(f"SELECT count(*) FROM {table} WHERE conversation = ?",
+                                         (conversation.id,)).fetchone()[0]
+                for table in ("agent_ledger", "agent_receipts")]
+
+    assert all(counts())
+    response = studio.web.client.delete(f"/api/v1/chats/{studio.id}", headers={"X-Cleaner-Key": studio.key})
+    assert response.status_code == 204
+    assert studio.repo.chat(studio.id) is None and studio.repo.chat_conversations(studio.id) == []
+    assert counts() == [0, 0]
+    assert studio.sent().json()["error"]["code"] == "chat"
 
 
 def test_sent_needs_the_client_key_of_the_owner(studio, repo, api):

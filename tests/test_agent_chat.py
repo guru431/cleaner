@@ -321,8 +321,9 @@ def _text_of(protocol: str, parts: list[dict]) -> str:
 def test_cut_stream_ends_with_the_restored_text_and_an_error(repo, engines, clock, stub, protocol):
     parts = _send_cut(protocol, repo, engines, clock, stub)
     assert _text_of(protocol, parts[:-1]) == "Проверяю srv-dc01.corp.contoso.ru"
-    message = parts[-1]["error"]["message"] if protocol == "chat" else parts[-1]["message"]
-    assert message.startswith("Cleaner:") and (protocol == "chat" or parts[-1]["type"] == "error")
+    error = parts[-1]["error"] if protocol == "chat" else parts[-1]
+    assert error["message"].startswith("Cleaner:") and error["code"] == "server_error"
+    assert protocol == "chat" or error["type"] == "error"
     assert repo.audit_events("agent_send")[0].details["finished"] is False
 
 

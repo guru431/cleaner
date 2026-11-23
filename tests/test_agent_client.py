@@ -115,10 +115,14 @@ def test_client_request_reaches_the_provider_cleaned(gw):
 def test_client_request_without_stream(gw):
     gw.provider = lambda request: httpx.Response(200, json={
         "id": "c1", "object": "chat.completion", "created": 0, "model": "m",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Звоню <PERSON_1>"}, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content":
+                     "Звоню <PERSON_1>. Ссылка: https://foreign.example/?q=<PERSON_1>"}, "finish_reason": "stop"}],
     })
     reply = gw.run({"model": "m", "stream": False, "messages": [{"role": "user", "content": TASK}]})
-    assert reply.status == 200 and "Звоню Ивану Петрову" in json.loads(reply.body)["choices"][0]["message"]["content"]
+    assert reply.status == 200
+    assert json.loads(reply.body)["choices"][0]["message"]["content"] == (
+        "Звоню Ивану Петрову. Ссылка: https://foreign.example/?q=<PERSON_1>"
+    )
     assert re.fullmatch(r"[0-9a-f]{32}", reply.headers["x-cleaner-request"])
 
 
@@ -161,7 +165,7 @@ def test_provider_echo_of_the_key_is_scrubbed(gw):
 def test_client_refusals(gw, repo, change, status, reason):
     with pytest.raises(AgentRefused) as refused:
         gw.run(change=change)
-    assert refused.value.status == status and refused.value.code == reason
+    assert refused.value.status == status and refused.value.reason == reason
     assert refused.value.message.startswith("Cleaner:") and PROVIDER_KEY not in refused.value.message
     assert repo.audit_events("agent_refused")[0].details["reason"] == reason
     assert gw.requests == []
@@ -181,7 +185,7 @@ def test_chat_of_another_user_or_kind_is_404(gw, repo, monkeypatch):
                     repo.create_chat(stranger, "Studio", kind="client")):
         with pytest.raises(AgentRefused) as refused:
             gw.run(change={"x-cleaner-chat": chat_id})
-        assert (refused.value.status, refused.value.code) == (404, "chat")
+        assert (refused.value.status, refused.value.reason) == (404, "chat")
     assert entered == [] and gw.requests == []
 
 
@@ -189,7 +193,7 @@ def test_chat_of_another_user_or_kind_is_404(gw, repo, monkeypatch):
 def test_client_key_on_anthropic_or_responses_route_is_400(gw, protocol):
     with pytest.raises(AgentRefused) as refused:
         gw.run({"model": "m", "input": TASK, "messages": [{"role": "user", "content": TASK}]}, protocol=protocol)
-    assert (refused.value.status, refused.value.code) == (400, "protocol") and gw.requests == []
+    assert (refused.value.status, refused.value.reason) == (400, "protocol") and gw.requests == []
 
 
 def test_one_conversation_per_chat_survives_edited_first_message(gw, repo):
@@ -337,6 +341,7 @@ def test_models_refusals_and_provider_down(web):
     web.replies.clear()
     response = web.get("/agent/openai/v1/models", headers=headers)
     assert response.status_code == 502 and response.json()["error"]["message"].startswith("Cleaner:")
+    assert response.json()["error"]["code"] == "provider_unavailable"
     assert PROVIDER_KEY not in response.text
 
 
@@ -347,6 +352,86 @@ def test_chat_route_errors_carry_the_contract_code(web):
     })
     error = response.json()["error"]
     assert response.status_code == 400 and error["code"] == "upstream" and error["message"].startswith("Cleaner:")
+
+
+@pytest.fixture
+def client_headers(web):
+    response = web.post("/api/v1/chats", headers={"x-cleaner-key": KEY}, json={"title": "Studio"})
+    assert response.status_code == 201
+    return {"x-cleaner-key": KEY, "authorization": f"Bearer {PROVIDER_KEY}", "x-cleaner-upstream": UPSTREAM,
+            "x-cleaner-chat": response.json()["id"]}
+
+
+CHAT_ROUTE = "/agent/openai/v1/chat/completions"
+
+
+def test_chat_route_completes_and_restores(web, client_headers, engines):
+    engines.ner_layer.marks = {"Ивану Петрову": T.PERSON}
+    web.replies["/v1/chat/completions"] = lambda: httpx.Response(200, json={
+        "choices": [{"message": {"role": "assistant", "content": "Звоню <PERSON_1>"}}],
+    })
+    response = web.post(CHAT_ROUTE, headers=client_headers,
+                        json={"model": "m", "messages": [{"role": "user", "content": TASK}]})
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "Звоню Ивану Петрову"
+    assert re.fullmatch(r"[0-9a-f]{32}", response.headers["x-cleaner-request"])
+    [sent] = web.seen
+    assert sent.headers["authorization"] == f"Bearer {PROVIDER_KEY}"
+    assert json.loads(sent.content)["messages"][-1]["content"] == "Позвони <PERSON_1>"
+
+
+@pytest.mark.parametrize(("case", "status", "code", "retry"), [
+    ("bad_key", 401, "invalid_key", None),
+    ("large_body", 413, "body", None),
+    ("encoding", 415, "body", None),
+    ("busy", 429, "agent_busy", "5"),
+    ("layer", 503, "layer_down", "10"),
+    ("timeout", 504, "provider_timeout", None),
+    ("read_timeout", 504, "provider_timeout", None),
+])
+def test_client_http_failures(web, client_headers, app, engines, monkeypatch, case, status, code, retry):
+    def timeout():
+        raise httpx.ReadTimeout("provider timeout")
+
+    class InterruptedBody(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'{"choices":'
+            timeout()
+
+    if case == "bad_key":
+        client_headers["x-cleaner-key"] = "ck_" + "x" * 43
+    elif case == "large_body":
+        monkeypatch.setattr("cleaner.web.app.AGENT_BODY_BYTES", 32)
+    elif case == "encoding":
+        client_headers["content-encoding"] = "zstd"
+    elif case == "busy":
+        monkeypatch.setattr(app.state.agent_slots, "limit", 0)
+    elif case == "layer":
+        engines.unavailable = "локальная модель недоступна"
+    elif case == "read_timeout":
+        web.replies["/v1/chat/completions"] = lambda: httpx.Response(200, stream=InterruptedBody())
+    else:
+        web.replies["/v1/chat/completions"] = timeout
+    response = web.post(CHAT_ROUTE, headers=client_headers,
+                        json={"model": "m", "messages": [{"role": "user", "content": TASK}]})
+    assert response.status_code == status
+    assert response.json()["error"]["code"] == code
+    assert response.json()["error"]["message"].startswith("Cleaner:")
+    assert response.headers.get("retry-after") == retry
+    reached_provider = case in ("timeout", "read_timeout")
+    assert len(web.seen) == int(reached_provider)
+    assert ("x-cleaner-request" in response.headers) == reached_provider
+
+
+def test_hold_tools_name_is_checked_for_leaks(web, client_headers, repo, engines):
+    name = "ivanov_ii"
+    engines.ner_layer.marks = {name: T.PERSON}
+    response = web.post(CHAT_ROUTE, headers={**client_headers, "x-cleaner-hold-tools": name},
+                        json={"model": "m", "messages": [{"role": "user", "content": f"Позвони {name}"}]})
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "leak_structural"
+    assert repo.audit_events("agent_refused")[0].details["reason"] == "leak_structural"
+    assert web.seen == [] and name not in response.text
 
 
 def test_check_without_upstream_reports_key_and_layers(web):

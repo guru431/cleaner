@@ -90,11 +90,11 @@ class AgentReply:
 class AgentRefused(Exception):
     """Отказ шлюза в виде ошибки протокола агента; message начинается с «Cleaner:» и не содержит данных запроса."""
 
-    def __init__(self, status: int, kind: str, message: str, headers: dict[str, str] | None = None):
+    def __init__(self, status: int, kind: str, message: str, headers: dict[str, str] | None = None, *, reason: str = ""):
         super().__init__(message)
         # Копия: общий словарь (_RETRY) иначе унёс бы X-Cleaner-Request одного запроса в отказы всех следующих.
         self.status, self.kind, self.message, self.headers = status, kind, message, dict(headers or {})
-        self.code: str | None = None    # code ошибки OpenAI — причина отказа ключу client (контракт Studio)
+        self.reason = reason            # причина в квитанции и code ошибки OpenAI
 
 
 class _LayerDown(Exception):
@@ -184,7 +184,7 @@ def _outline(proto: GatewayProtocol, body: dict, units: list[walk.Unit], instruc
     """«Что ушло» ключу client без копии тела в каждой квитанции (спецификация Studio 6.2 п. 11: из квитанции и журнала
     отправленного; тело несёт всю историю, и копии росли бы как квадрат числа запросов). Сообщения запроса в порядке
     ухода: роль и номера блоков квитанции с содержимым — сообщение tool целиком, текст или части content, вызовы
-    инструментов ассистента; их вид у провайдера — запись журнала по отпечатку. Инструкция Cleaner — текстом.
+    инструментов ассистента и рассуждения; их вид у провайдера — запись журнала по отпечатку. Инструкция Cleaner — текстом.
     units — блоки в порядке квитанции (blocks)."""
     raw = body.get("messages")
     messages: list[dict | None] = [
@@ -203,12 +203,14 @@ def _outline(proto: GatewayProtocol, body: dict, units: list[walk.Unit], instruc
             message["blocks"].append(number)
         elif unit.role == "assistant" and unit.kind == "tool_use" and path[2] == "tool_calls":
             message.setdefault("calls", []).append(number)
+        elif unit.kind == "reasoning":
+            message["reasoning"] = number
     for message in messages:
         if message is not None:         # части одного сообщения — по месту в content: в квитанции блоки по направлениям
             message["blocks"].sort(key=lambda number: units[number].path[3:])
             if "calls" in message:
                 message["calls"].sort(key=lambda number: units[number].path[3])
-    placed =proto.add_instruction({"messages": messages}, instruction)["messages"]
+    placed = proto.add_instruction({"messages": messages}, instruction)["messages"]
     tools = body.get("tools")
     return {"messages": [message for message in placed if message is not None],
             "tools": len(tools) if isinstance(tools, list) else 0}
@@ -338,11 +340,7 @@ class AgentService:
     ) -> AgentRefused:
         """Отказ шлюза — событие agent_refused с причиной (раздел 12): пользователь, чат, если уже известен, id ключа."""
         self.repo.audit("agent_refused", call.user.id, chat_id, key=call.key.id, reason=reason)
-        refused = AgentRefused(status, kind, message, headers)
-        refused.reason = reason
-        if call.key.upstream == CLIENT:
-            refused.code = reason
-        return refused
+        return AgentRefused(status, kind, message, headers, reason=reason)
 
     # --- самопроверка агента ------------------------------------------------------------
 
@@ -511,11 +509,12 @@ class AgentService:
                     access.target, limit=MODELS_BYTES,
                 )
             except egress.ProviderTimeout:
-                raise AgentRefused(504, "api_error", "Cleaner: провайдер не ответил вовремя") from None
+                raise AgentRefused(504, "api_error", "Cleaner: провайдер не ответил вовремя", reason="provider_timeout") from None
             except egress.ProviderLimit:
-                raise AgentRefused(502, "api_error", "Cleaner: список моделей провайдера больше предела") from None
+                raise AgentRefused(502, "api_error", "Cleaner: список моделей провайдера больше предела",
+                                   reason="models_limit") from None
             except (ProviderError, ValueError):
-                raise AgentRefused(502, "api_error", "Cleaner: провайдер недоступен") from None
+                raise AgentRefused(502, "api_error", "Cleaner: провайдер недоступен", reason="provider_unavailable") from None
         return AgentReply(status, headers, body=body)
 
     # --- запрос ------------------------------------------------------------------------
@@ -676,7 +675,7 @@ class AgentService:
                 prepared = self._prepare(call, proto, chat_id, conv_id, access, settings, layers)
             reply = self._dispatch(call, proto, chat_id, conv_id, access, prepared, started, request_id)
         except AgentRefused as exc:
-            self._receipt(call, proto, chat_id, conv_id, access, prepared, started, exc.status, getattr(exc, "reason", exc.kind),
+            self._receipt(call, proto, chat_id, conv_id, access, prepared, started, exc.status, exc.reason or exc.kind,
                           request_id=request_id)
             if client:
                 exc.headers["x-cleaner-request"] = request_id
@@ -859,17 +858,14 @@ class AgentService:
                 break
         if leaks:
             in_service = bool(pipeline.checked_leaks(structural, state, settings))
-            self.repo.audit(
-                "agent_refused", call.user.id, chat_id, key=call.key.id,
-                reason="leak_structural" if in_service else "leak", count=len(leaks),
-            )
+            reason = "leak_structural" if in_service else "leak"
+            self.repo.audit("agent_refused", call.user.id, chat_id, key=call.key.id, reason=reason, count=len(leaks))
             where = "в служебном поле запроса (имя инструмента, metadata, модель)" if in_service else "в исходящем тексте"
-            refused = AgentRefused(
+            raise AgentRefused(
                 400, "invalid_request_error",
                 f"Cleaner: {where} найдено известное значение ({len(leaks)}), запрос не отправлен",
+                reason=reason,
             )
-            refused.reason = "leak_structural" if in_service else "leak"
-            raise refused
         result.out, result.state = out, _snapshot(state)
         result.unfamiliar = sorted({_shape(unit) for unit in units if unit.kind == "other"} | {
             _shape(replace(unit, path=(*unit.path, *extra))) for unit in units for extra in walk.extra_paths(unit)
@@ -961,27 +957,31 @@ class AgentService:
             pinned_to = {"target": access.target} if access.target is not None else {}     # ключ client
             upstream = self.forward(prepared.out, connection, prepared.state, prepared.settings, passed=proto.passed_back,
                                     **pinned_to)
+            prepared.delivered = True
+            audit["ms_upstream"] = _ms(sent)
+            passthrough = upstream.status >= 300 or call.path.endswith("/count_tokens")
+            raw = None
+            if passthrough or not call.body.get("stream"):
+                try:
+                    raw = upstream.read(_BODY_BYTES)
+                finally:
+                    upstream.close()
         except cloud.LeakDetected as exc:
             self.repo.audit("agent_refused", call.user.id, chat_id, key=call.key.id, reason="leak_egress", count=exc.count)
-            refused = AgentRefused(
+            raise AgentRefused(
                 400, "invalid_request_error",
                 f"Cleaner: в исходящем тексте найдено известное значение ({exc.count}), запрос не отправлен",
-            )
-            refused.reason = "leak_egress"
-            raise refused from None
+                reason="leak_egress",
+            ) from None
         except egress.ProviderTimeout:
-            self.repo.audit("agent_send", call.user.id, chat_id, **audit, ms_upstream=_ms(sent), status=504)
-            raise AgentRefused(504, "api_error", "Cleaner: провайдер не ответил вовремя") from None
+            audit["ms_upstream"] = _ms(sent)
+            self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=504)
+            raise AgentRefused(504, "api_error", "Cleaner: провайдер не ответил вовремя", reason="provider_timeout") from None
         except (ProviderError, ValueError):
-            self.repo.audit("agent_send", call.user.id, chat_id, **audit, ms_upstream=_ms(sent), status=502)
-            raise AgentRefused(502, "api_error", "Cleaner: провайдер недоступен") from None
-        prepared.delivered = True
-        audit["ms_upstream"] = _ms(sent)
-        if upstream.status >= 300 or call.path.endswith("/count_tokens"):
-            try:
-                raw = upstream.read(_BODY_BYTES)
-            finally:
-                upstream.close()
+            audit["ms_upstream"] = _ms(sent)
+            self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=502)
+            raise AgentRefused(502, "api_error", "Cleaner: провайдер недоступен", reason="provider_unavailable") from None
+        if passthrough:
             self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=upstream.status)
             return AgentReply(upstream.status, dict(upstream.headers), body=raw)
         stream = proto.stream(prepared.state, prepared.settings)
@@ -990,11 +990,7 @@ class AgentService:
             stream.hold, stream.links = access.hold, True
         if call.key.hold_secrets or access.id == CLIENT:
             stream.budget.guard = prepared.guard = SecretGuard(prepared.trusted)
-        if not call.body.get("stream"):
-            try:
-                raw = upstream.read(_BODY_BYTES)
-            finally:
-                upstream.close()
+        if raw is not None:
             try:
                 reply = json.loads(raw)
                 message = stream.complete(reply)
@@ -1003,7 +999,8 @@ class AgentService:
                                    "response_limit", chat_id=chat_id) from None
             except (ValueError, AttributeError, TypeError, KeyError):
                 self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=502)
-                raise AgentRefused(502, "api_error", "Cleaner: провайдер прислал не JSON") from None
+                raise AgentRefused(502, "api_error", "Cleaner: провайдер прислал не JSON",
+                                   reason="provider_response") from None
             self._record(proto, chat_id, conv_id, prepared, stream)
             self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=upstream.status, usage=proto.usage(reply))
             self._restored(call, chat_id, audit["model"], access, prepared, stream)

@@ -129,9 +129,8 @@ def _presented_key(request: Request) -> str:
 def _client_refused(request: Request, status: int, code: str, message: str) -> Exception:
     """Отказ ключу client: на маршрутах шлюза — в форме OpenAI с code (контракт Studio), на /api/v1 — как у прочих."""
     if request.url.path.startswith("/agent/"):
-        refused = AgentRefused(status, "authentication_error" if status == 401 else "permission_error", f"Cleaner: {message}")
-        refused.code = code
-        return refused
+        kind = "authentication_error" if status == 401 else "permission_error"
+        return AgentRefused(status, kind, f"Cleaner: {message}", reason=code)
     return HTTPException(status, message[:1].upper() + message[1:])
 
 

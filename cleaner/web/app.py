@@ -98,7 +98,7 @@ def _agent_busy(scope: Scope, limit: int) -> Response:
     message = f"шлюз агентов занят: одновременно идут {limit} запросов, повторите позже"
     headers = {"Retry-After": "5"}
     if scope["path"].startswith("/agent/openai/"):
-        return _openai_error(429, message, headers)
+        return _openai_error(429, message, headers, "agent_busy")
     return _agent_error(429, message, headers)
 
 
@@ -229,12 +229,14 @@ _OPENAI_KINDS = {
     400: "invalid_request_error", 401: "authentication_error", 403: "permission_error", 404: "not_found_error",
     405: "invalid_request_error", 413: "invalid_request_error", 415: "invalid_request_error", 429: "rate_limit_error",
 }
+_OPENAI_CODES = {400: "bad_request", 401: "invalid_key", 408: "body_timeout", 429: "rate_limited", 500: "internal_error"}
 
 
-def _openai_error(code: int, message: str, headers: dict[str, str] | None = None, reason: str | None = None) -> Response:
-    """reason — code ошибки OpenAI: причина отказа ключу client (контракт Studio), у прочих — None."""
+def _openai_error(code: int, message: str, headers: dict[str, str] | None = None, reason: str = "") -> Response:
+    """code в теле — причина отказа шлюза или общий код HTTP для служебных ошибок."""
     kind = _OPENAI_KINDS.get(code, "server_error" if code >= 500 else "invalid_request_error")
-    error = {"message": _cleaner_message(message), "type": kind, "code": reason}
+    error = {"message": _cleaner_message(message), "type": kind,
+             "code": reason or _OPENAI_CODES.get(code) or HTTPStatus(code).name.lower()}
     return JSONResponse({"error": error}, status_code=code, headers=headers)
 
 
@@ -291,7 +293,7 @@ def _error_page(request: Request, status: int, message: str) -> Response:
 def _queue_error(request: Request, exc: QueueFull) -> Response:
     headers = {"Retry-After": str(exc.retry_after)}
     if _for_openai_agent(request):
-        return _openai_error(exc.status, str(exc), headers)
+        return _openai_error(exc.status, str(exc), headers, "queue_full")
     if _for_agent(request):
         return _agent_error(exc.status, str(exc), headers)
     if _for_program(request):
@@ -315,7 +317,7 @@ class UpdateAdmission:
             request = Request(scope)
             message = "Служба готовится к обновлению. Повторите запрос позже."
             if _for_openai_agent(request):
-                response = _openai_error(503, message)
+                response = _openai_error(503, message, reason="service_updating")
             elif _for_agent(request):
                 response = _agent_error(503, message)
             elif _for_program(request):
@@ -458,7 +460,7 @@ def create_app(
     @app.exception_handler(AgentRefused)
     async def agent_refused(request: Request, exc: AgentRefused) -> Response:
         if _for_openai_agent(request):
-            return _openai_error(exc.status, exc.message, exc.headers, exc.code)
+            return _openai_error(exc.status, exc.message, exc.headers, exc.reason)
         return _agent_error(exc.status, exc.message, exc.headers, exc.kind)
 
     @app.exception_handler(StarletteHTTPException)
