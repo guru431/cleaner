@@ -89,6 +89,7 @@ _MACHINE = re.compile(r"(?<![\w.$-])(?P<host>(?=[A-Za-z-]*\d)[A-Za-z0-9][A-Za-z0
 # адреса @contoso.ru»): адрес e-mail целиком — дело слоя 1. Ведущие «.», «*.», «@» во фрагмент не входят.
 _START = r"(?<![\w$-])(?<![\w\\/-]\.)(?<![\w.+-]@)"
 _DOTTED = re.compile(rf"{_START}(?:\w(?:[\w-]{{0,61}}\w)?\.)+[^\W\d_][\w-]{{1,62}}(?![\w-]|\.\w)")
+_PAREN_ADDRESS = re.compile(r"[ \t]+\(([0-9a-fA-F:.]{2,45})\)")
 # Файл на точку — не имя, хотя его части похожи на имя: «.env.local», «.env.dev», «.zshrc.local», «.tmux.conf.local».
 # Первая часть — имя такого файла (_dotfile), а за ней одна часть или настройки «…local».
 _DOTFILE = re.compile(r"\w*env|\w{3,}rc|\w*config|\w*profile|aliases|tmux", re.IGNORECASE)
@@ -356,7 +357,10 @@ def _plausible(value: str, text: str, end: int, ctx: DetectContext) -> bool:
         return False        # System.Net, 1.2.3.dev, README.md, вызов метода
     if text[end:end + 1] == "[" and value.count(".") == 1 and value.lower().endswith(".loc"):
         return False        # «df.loc[…]» pandas — не домен «.loc»; «mail.romashka.loc[10.1.2.3]» Postfix — узел
-    return hostmap.has_known_suffix(value)
+    if hostmap.has_known_suffix(value):
+        return True
+    address = _PAREN_ADDRESS.match(text, end)
+    return address is not None and _is_address(address.group(1))
 
 
 def _dotfile(value: str) -> bool:

@@ -216,6 +216,24 @@ def test_added_internal_suffix_marks_a_name():
     assert values("узел srv01.romashka.lcl") == set()
 
 
+@pytest.mark.parametrize("address", ["10.24.3.8", "fd12:3456::8"])
+def test_a_host_with_an_address_in_parentheses_is_hidden_throughout_the_text(address):
+    text = f"chrony: источники — lab.lcl\nконтроллер lab.lcl ({address}): порты открыты"
+    state, settings = ChatState(chat_id="host-address", net_key=bytes(32)), Settings()
+
+    result = sanitize(state, text, settings)
+
+    assert "lab.lcl" not in result.sanitized
+    host_replacements = [span.surrogate for span in result.spans if text[span.start:span.end] == "lab.lcl"]
+    assert len(host_replacements) == 2 and host_replacements[0] == host_replacements[1]
+    assert restore(state, result.sanitized, settings).text == text
+
+
+def test_parentheses_without_a_valid_address_do_not_turn_names_into_hosts():
+    text = "lab.lcl (999.1.2.3), lab.lcl\n(10.24.3.8), setup.py (10.24.3.8), lab.lcl(10.24.3.8)"
+    assert found(text) == {(T.IP, "10.24.3.8")}
+
+
 def test_zero_padded_address_is_found():
     result = found("узлы 010.001.002.005 и 192.168.001.010")
     assert {(T.IP, "010.001.002.005"), (T.IP, "192.168.001.010")} <= result
