@@ -35,6 +35,7 @@ from cleaner.web.app import create_app
 from cleaner.engines import Engines, GATEWAY_KEY_ENV
 
 KEY = "ck_" + "A" * 43
+MANUAL_KEY = "ck_" + "M" * 43
 CLIENT_KEY = "ck_" + "C" * 43
 CANARY = "ivan@contoso.ru"
 STUB_HOST = "provider.example"
@@ -151,6 +152,7 @@ def main():
     provider_id = repo.add_provider(Provider("", "Fixture", "openai", "https://provider.invalid/v1", "bearer",
                                              "synthetic-provider-key", ("protected-model",)))
     repo.add_api_key(user, "Studio fixture", auth.token_hash(KEY), KEY[-4:], upstream=f"provider:{provider_id}")
+    repo.add_api_key(user, "Manual fixture", auth.token_hash(MANUAL_KEY), MANUAL_KEY[-4:])
     repo.set_layer_defaults({"ner": False, "llm": False})
     if args.client:
         admin = repo.create_user("studio", "unused-synthetic-hash", "admin")      # a client key is issued by an administrator

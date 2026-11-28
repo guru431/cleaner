@@ -119,17 +119,19 @@ def test_ac_1_11_one_user_cannot_reach_another_users_chat(app, browser, repo, ap
     anna.post(f"/chats/{chat_id}/input", text="почта a@x.example")
     item_id = repo.items(chat_id)[0].id
     [entity] = repo.load_state(chat_id)[0].entities.values()
-    ids = {"chat_id": chat_id, "item_id": item_id, "entity_id": entity.id, "request_id": "0" * 32}
+    manual_id = repo.create_chat(repo.user_by_login("anna").id, "Ручная очистка", kind="studio_manual")
+    ids = {"chat_id": chat_id, "item_id": item_id, "entity_id": entity.id, "request_id": "0" * 32, "transfer": "0" * 32}
     fields = {
         "text": "x", "answer": "x", "title": "x", "item_id": item_id, "value": "a@x.example", "type": "TERM",
         "list": "never", "layer": "ner", "enabled": "no", "keep": entity.id, "drop": entity.id, "confirm": "yes",
-        "action": "mask",
+        "action": "mask", "previous": None, "transfer": ids["transfer"], "digest": "0" * 64,
     }
     checked = set()
     for route in iter_route_contexts(app.routes):
         if "{chat_id}" not in (route.path or ""):
             continue
-        path = re.sub(r"\{([^}]+)\}", lambda m: ids[m.group(1)], route.path)      # KeyError — новый вид id: дополните ids
+        route_ids = ids | {"chat_id": manual_id} if route.path.startswith("/api/v1/manual/") else ids
+        path = re.sub(r"\{([^}]+)\}", lambda m: route_ids[m.group(1)], route.path)
         for method in sorted((route.methods or set()) - {"HEAD"}):
             if path.startswith("/agent/"):          # «что ушло модели» ключа client (план 2026-11-22, Task 5)
                 response = program.get(path)

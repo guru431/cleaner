@@ -540,10 +540,11 @@ class Repository:
             raise KeyError(chat_id)
         return crypto.unseal(self.master, row["dek_wrapped"], f"chat-dek:{chat_id}")
 
-    def create_chat(self, user_id: str, title: str, label_style: str | None = None, kind: str = "chat") -> str:
+    def create_chat(self, user_id: str, title: str, label_style: str | None = None, kind: str = "chat",
+                    *, chat_id: str | None = None) -> str:
         """kind="agent" — чат шлюза, kind="client" — контекст ключа Studio: состояние в режиме написаний (спецификация
         2026-10-28, 6.3, 11). Без label_style — вид метки из настройки администратора (FR-5.10); чат хранит его в состоянии."""
-        chat_id = uuid.uuid4().hex
+        chat_id = chat_id or uuid.uuid4().hex
         dek = crypto.new_key()
         state = ChatState(chat_id=chat_id, net_key=os.urandom(32), label_style=label_style or self.label_style(),
                           written=kind in ("agent", "client"))
@@ -725,6 +726,20 @@ class Repository:
             "AND json_extract(meta, '$.receipt_hash') = ?", chat_id, receipt_hash,
         )
         return None if row is None else (row["id"], row["status"])
+
+    def manual_transfer(self, chat_id: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM manual_transfers WHERE chat_id = ?", chat_id)
+
+    def save_manual_transfer(self, chat_id: str, transfer_id: str, digest: str, count: int, state: ChatState) -> None:
+        encrypted = crypto.seal(self._dek(chat_id), state_to_json(state), f"manual-transfer:{chat_id}:{transfer_id}")
+        self._run("INSERT INTO manual_transfers VALUES (?, ?, ?, ?, ?)", chat_id, transfer_id, digest, encrypted, count)
+
+    def manual_transfer_state(self, chat_id: str, transfer: sqlite3.Row) -> ChatState:
+        return state_from_json(crypto.unseal(self._dek(chat_id), transfer["state_enc"],
+                                           f"manual-transfer:{chat_id}:{transfer['id']}"))
+
+    def consume_manual_transfer(self, chat_id: str, transfer_id: str) -> bool:
+        return bool(self._run("DELETE FROM manual_transfers WHERE chat_id = ? AND id = ?", chat_id, transfer_id))
 
     def _insert_item(self, key: bytes, chat_id: str, item: Item, seq: int, now: str) -> None:
         self.conn.execute(

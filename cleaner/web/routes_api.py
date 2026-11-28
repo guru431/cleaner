@@ -17,7 +17,7 @@ from cleaner.agent_service import CLIENT
 from cleaner.core.types import ChatState, EntityType
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError
-from cleaner.service import EditRefused, InputView, SendRefused, TextTooLong
+from cleaner.service import STUDIO_MANUAL, EditRefused, InputView, SendRefused, TextTooLong
 from cleaner.integration import IntegrationService, provider_for
 from cleaner.core.restore import StreamRestorer, restore as restore_text
 from cleaner.web import render
@@ -236,6 +236,13 @@ def send_local_request(request: Request, chat_id: str, body: SendRequestIn,
     return JSONResponse({"item_id": item.id}, status_code=202)
 
 
+def replacements(item, state: ChatState) -> list[dict]:
+    return [
+        {"start": s["start"], "end": s["end"], "type": state.entities[s["entity_id"]].type.value, "replacement": s["surrogate"]}
+        for s in item.spans if s["entity_id"] in state.entities
+    ]
+
+
 def _text_result(view: InputView, state: ChatState) -> dict:
     """Состояние и результат входного текста. Позиции замен — в исходном тексте; очищенный текст — только
     выдаваемый (SEC-2, FR-4.2), как у скачивания на странице."""
@@ -250,10 +257,7 @@ def _text_result(view: InputView, state: ChatState) -> dict:
     if count := item.meta.get("omitted_attachments"):
         result["omitted_attachments"] = count
     return result | {
-        "replacements": [
-            {"start": s["start"], "end": s["end"], "type": state.entities[s["entity_id"]].type.value, "replacement": s["surrogate"]}
-            for s in item.spans if s["entity_id"] in state.entities
-        ],
+        "replacements": replacements(item, state),
         "notices": [{"code": n["code"], "start": n["start"], "end": n["end"]} for n in item.notices],
         "leaks": len(view.leaks), "blocked": len(view.blocked),
     }
@@ -289,14 +293,14 @@ def create_chat(request: Request, body: ChatIn, caller: ApiCaller = Depends(get_
 def chats(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     return JSONResponse([
         {"id": chat.id, "title": chat.title, "updated_at": chat.updated_at} for chat in repo_of(request).chats(caller.user.id)
-        if chat.kind != CLIENT                      # контексты Studio прочим ключам не видны (api_chat)
+        if chat.kind not in (CLIENT, STUDIO_MANUAL)
     ])
 
 
 @router.delete("/chats/{chat_id}")
 def delete_chat(request: Request, chat_id: str, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     """FR-1.4 без подтверждения: вызов и есть подтверждение."""
-    api_chat(request, chat_id, caller)
+    api_chat(request, chat_id, caller, allow_manual=True)
     service_of(request).delete_chat(chat_id, caller.user.id, via="api")
     return Response(status_code=204)
 
@@ -395,6 +399,10 @@ def rules(request: Request, chat_id: str, body: RuleIn, caller: ApiCaller = Depe
     """Правка без предпросмотра: служба повторяет её при смене версии и возвращает сводку записанной правки.
     changed — сколько входных текстов изменилось. Замену назначают только фрагменту текста item_id."""
     api_writable_chat(request, chat_id, caller)
+    return JSONResponse(edit_rule(request, chat_id, caller, body))
+
+
+def edit_rule(request: Request, chat_id: str, caller: ApiCaller, body: RuleIn) -> dict:
     service = service_of(request)
     user_id = caller.user.id
     if body.action == "mask":
@@ -414,4 +422,4 @@ def rules(request: Request, chat_id: str, body: RuleIn, caller: ApiCaller = Depe
         raise HTTPException(422, str(exc)) from None
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
-    return JSONResponse({"changed": len(preview.texts)})
+    return {"changed": len(preview.texts)}

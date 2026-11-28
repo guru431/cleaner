@@ -18,7 +18,7 @@ from cleaner.core import leakcheck
 from cleaner.core.agent import walk
 from cleaner.core.types import ChatState, EntityType, Settings
 from cleaner.engines import local_settings
-from cleaner.service import LOCAL_PENDING, AnswerView, ChatView, EditRefused, InputView, TextTooLong, local_pending
+from cleaner.service import LOCAL_PENDING, STUDIO_MANUAL, AnswerView, ChatView, EditRefused, InputView, TextTooLong, local_pending
 from cleaner.storage.repo import Chat, Item
 from cleaner.web import render
 from cleaner.web.deps import (
@@ -101,7 +101,7 @@ def chat_list(request: Request, viewer: Viewer, query: str = "") -> list[ListedC
     states = repo.item_states(viewer.user.id)
     chats = []
     for chat in repo.chats(viewer.user.id, skip_kind=CLIENT):         # контексты Studio — одной строкой (studio_contexts)
-        if selected != "all" and chat.kind != selected:
+        if chat.kind == STUDIO_MANUAL or (selected != "all" and chat.kind != selected):
             continue
         conversations = repo.chat_conversations(chat.id) if chat.kind == "agent" else []
         names = ", ".join(dict.fromkeys(keys[c.key_id] for c in conversations if c.key_id in keys))

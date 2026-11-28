@@ -27,8 +27,8 @@ from cleaner.queueing import QueueFull
 from cleaner.service import ChatService
 from cleaner.storage.repo import Repository
 from cleaner.web import (
-    auth, routes_agent, routes_api, routes_auth, routes_chats, routes_keys, routes_review, routes_send, routes_settings,
-    routes_studio,
+    auth, routes_agent, routes_api, routes_auth, routes_chats, routes_keys, routes_manual, routes_review, routes_send,
+    routes_settings, routes_studio,
 )
 from cleaner.web.deps import AGENT_BODY_BYTES, MAX_BODY_BYTES, LoginRequired, Viewer, cached_viewer, page
 from cleaner.web.drain import AgentExecutor, UpdateDrain
@@ -435,6 +435,7 @@ def create_app(
     app.include_router(routes_settings.router)
     app.include_router(routes_keys.router)
     app.include_router(routes_api.router)
+    app.include_router(routes_manual.router)
     app.include_router(routes_agent.router)
     app.include_router(routes_agent.openai_router)
 

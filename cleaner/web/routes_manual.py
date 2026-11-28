@@ -1,0 +1,211 @@
+"""Studio's manual-text workspace, with no completion or provider route."""
+from __future__ import annotations
+
+import hashlib
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import Response
+from pydantic import Field
+
+from cleaner.service import STUDIO_MANUAL, EditRefused, SendRefused, TextTooLong
+from cleaner.web import render
+from cleaner.web.deps import ApiCaller, get_api_caller, repo_of, service_of
+from cleaner.web.routes_api import RuleIn, StudioBody, edit_rule, replacements
+
+router = APIRouter(prefix="/api/v1/manual")
+_CHANGE = "Запрос изменился: проверьте его ещё раз"
+_PENDING = "Сначала восстановите ответ или отмените перенос"
+_ID = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+
+
+def _personal(caller: ApiCaller = Depends(get_api_caller)) -> ApiCaller:
+    if caller.key.upstream and not caller.key.upstream.startswith("provider:"):
+        raise HTTPException(403, "Для ручной очистки нужен личный ключ Cleaner")
+    return caller
+
+
+def _owner(request: Request, chat_id: str, caller: ApiCaller = Depends(_personal)) -> ApiCaller:
+    chat = repo_of(request).chat(chat_id)
+    if chat is None or chat.kind != STUDIO_MANUAL or chat.user_id != caller.user.id:
+        raise HTTPException(404, "Чат не найден")
+    return caller
+
+
+@router.get("/access")
+def access(caller: ApiCaller = Depends(_personal)) -> dict:
+    return {"owner": caller.user.id}
+
+
+class NewChat(StudioBody):
+    id: _ID
+
+
+class Prompt(StudioBody):
+    text: str
+    previous: _ID | None
+
+
+class ConfirmCopy(StudioBody):
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class Restore(StudioBody):
+    text: str
+    transfer: _ID
+
+
+@router.put("/chats", status_code=204)
+def create(request: Request, body: NewChat, caller: ApiCaller = Depends(_personal)) -> Response:
+    repo = repo_of(request)
+    with repo.lock:
+        chat = repo.chat(body.id)
+        if chat is None:
+            repo.create_chat(caller.user.id, "Studio", kind=STUDIO_MANUAL, chat_id=body.id)
+            repo.audit("chat_created", caller.user.id, body.id, via="api")
+        elif chat.kind != STUDIO_MANUAL or chat.user_id != caller.user.id:
+            raise HTTPException(404, "Чат не найден")
+    return Response(status_code=204)
+
+
+def _preview(request: Request, chat_id: str, items) -> dict:
+    if not items or items[-1].kind == "answer" or items[-1].status != "done":
+        return {}
+    repo = repo_of(request)
+    service = service_of(request)
+    try:
+        preview = service.manual(chat_id)
+    except (EditRefused, SendRefused) as exc:
+        return {"error": str(exc)}
+    outgoing = preview.outgoing
+    if outgoing is None:
+        return {"error": preview.refused}
+    result = {"stale": preview.stale, "leaks": len(outgoing.leaks), "blocked": outgoing.blocked}
+    if not preview.manual_receipt:
+        return result
+    context = outgoing.context
+    version = repo.chat_version(chat_id)
+    result["digest"] = hashlib.sha256(f"{version}:{context.digest()}".encode()).hexdigest()
+    result["body"] = "\n\n".join(
+        render.dialogue_heading(role) + content
+        for role, content in ((m.role, m.text) for m in context.messages)
+    )
+    result["text"] = render.dialogue_heading("system") + context.system + "\n\n" + result["body"]
+    return result | {"receipt": preview.manual_receipt}
+
+
+@router.get("/chats/{chat_id}")
+def view(request: Request, chat_id: str, caller: ApiCaller = Depends(_owner)) -> dict:
+    repo = repo_of(request)
+    with repo.lock:
+        try:
+            items = repo.items(chat_id)
+            transfer = repo.manual_transfer(chat_id)
+            preview = _preview(request, chat_id, items)
+            preview.pop("receipt", None)
+            if transfer is not None and transfer["digest"] != preview.get("digest"):
+                preview.pop("text", None)
+                preview.pop("body", None)
+                preview.pop("digest", None)
+            state, _ = repo.load_state(chat_id)
+            return {"items": [_item_output(item, state) for item in items],
+                    "preview": preview, "transfer": transfer["id"] if transfer else None}
+        except KeyError:
+            raise HTTPException(404, "Чат не найден") from None
+
+
+def _item_output(item, state=None) -> dict:
+    if item.kind == "answer":
+        return {"id": item.id, "role": "assistant", "text": item.sanitized, "unknown": item.meta["unknown"]}
+    return {"id": item.id, "role": "user", "text": item.original, "status": item.status,
+            "replacements": replacements(item, state), "error": item.meta.get("error", "")}
+
+
+@router.post("/chats/{chat_id}/texts", status_code=202)
+def add_text(request: Request, chat_id: str, body: Prompt, caller: ApiCaller = Depends(_owner)) -> dict:
+    if not body.text.strip():
+        raise HTTPException(422, "Пустой текст")
+    repo = repo_of(request)
+    with repo.lock:
+        try:
+            items = repo.items(chat_id)
+            if repo.manual_transfer(chat_id) is not None:
+                raise HTTPException(409, _PENDING)
+            last = items[-1] if items else None
+            if (last.id if last else None) != body.previous or (last and last.status != "done"):
+                raise HTTPException(409, _CHANGE)
+            service = service_of(request)
+            if sum(len(item.original) for item in items) + len(body.text) > service.max_text_chars:
+                raise HTTPException(413, "Достигнут предел длины диалога: начните новый")
+            item = service.add_input(chat_id, caller.user.id, body.text, "program")
+        except TextTooLong as exc:
+            raise HTTPException(413, str(exc)) from None
+        except KeyError:
+            raise HTTPException(404, "Чат не найден") from None
+    return {"item_id": item.id}
+
+
+@router.post("/chats/{chat_id}/rules")
+def rule(request: Request, chat_id: str, body: RuleIn, caller: ApiCaller = Depends(_owner)) -> dict:
+    return edit_rule(request, chat_id, caller, body)
+
+
+@router.post("/chats/{chat_id}/refresh", status_code=204)
+def refresh(request: Request, chat_id: str, caller: ApiCaller = Depends(_owner)) -> Response:
+    repo = repo_of(request)
+    service = service_of(request)
+    try:
+        items = repo.items(chat_id)
+        if items and items[-1].status == "failed":
+            service.retry(chat_id, caller.user.id, items[-1].id)
+        else:
+            service.refresh(chat_id, caller.user.id)
+    except EditRefused as exc:
+        raise HTTPException(409, str(exc)) from None
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
+    return Response(status_code=204)
+
+
+@router.post("/chats/{chat_id}/copy")
+def copy(request: Request, chat_id: str, body: ConfirmCopy, caller: ApiCaller = Depends(_owner)) -> dict:
+    repo = repo_of(request)
+    with repo.lock:
+        try:
+            preview = _preview(request, chat_id, repo.items(chat_id))
+            if preview.get("digest") != body.digest:
+                raise HTTPException(409, _CHANGE)
+            active = repo.manual_transfer(chat_id)
+            if active is not None:
+                if active["digest"] != body.digest:
+                    raise HTTPException(409, _PENDING)
+                return {"transfer": active["id"], "text": preview["text"]}
+            transfer = uuid.uuid4().hex
+            _, count = service_of(request).manual_snapshot(chat_id, preview["receipt"])
+            state, _ = repo.load_state(chat_id)
+            repo.save_manual_transfer(chat_id, transfer, body.digest, count, state)
+        except KeyError:
+            raise HTTPException(404, "Чат не найден") from None
+    return {"transfer": transfer, "text": preview["text"]}
+
+
+@router.post("/chats/{chat_id}/restore")
+def restore(request: Request, chat_id: str, body: Restore, caller: ApiCaller = Depends(_owner)) -> dict:
+    if not body.text.strip():
+        raise HTTPException(422, "Пустой текст")
+    try:
+        item = service_of(request).restore_transfer(chat_id, caller.user.id, body.transfer, body.text)
+    except TextTooLong as exc:
+        raise HTTPException(413, str(exc)) from None
+    except EditRefused as exc:
+        raise HTTPException(409, str(exc)) from None
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
+    return _item_output(item)
+
+
+@router.delete("/chats/{chat_id}/transfer/{transfer}", status_code=204)
+def cancel(request: Request, chat_id: str, transfer: str, caller: ApiCaller = Depends(_owner)) -> Response:
+    repo_of(request).consume_manual_transfer(chat_id, transfer)
+    return Response(status_code=204)

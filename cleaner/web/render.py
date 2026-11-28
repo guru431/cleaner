@@ -135,12 +135,16 @@ def leak_marks(leaks: list[Leak]) -> list[Mark]:
 ROLE_NAMES = {"system": "Инструкция", "user": "Вопрос", "assistant": "Ответ модели"}
 
 
+def dialogue_heading(role: str) -> str:
+    return f"=== {ROLE_NAMES[role]} ===\n"
+
+
 def dialogue(system: str, messages: list[tuple[str, str]], leaks: list[tuple[int, Leak]]) -> Markup:
     """Очищенный диалог одним текстом для переноса вручную: роли — строками-заголовками, оригиналы, найденные проверкой
     утечек (номер сообщения, -1 — системная часть), выделены. Кнопка копирует textContent — этот же текст без разметки."""
     def part(number: int, role: str, text: str) -> Markup:
         found = [leak for index, leak in leaks if index == number]
-        return escape(f"=== {ROLE_NAMES[role]} ===\n") + highlight(text, leak_marks(found))
+        return escape(dialogue_heading(role)) + highlight(text, leak_marks(found))
 
     parts = [part(-1, "system", system)] + [part(number, role, text) for number, (role, text) in enumerate(messages)]
     return Markup("\n\n").join(parts)

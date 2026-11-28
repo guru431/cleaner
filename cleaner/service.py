@@ -107,6 +107,9 @@ class TextTooLong(ValueError):
     """Текст длиннее допустимого (FR-2.1)."""
 
 
+STUDIO_MANUAL = "studio_manual"
+
+
 class EditRefused(ValueError):
     """Правка отклонена; текст сообщения можно показать пользователю — в нём нет его данных."""
 
@@ -785,6 +788,45 @@ class ChatService:
                          meta={"in_request": in_request})], []
 
         [item] = self._apply(chat_id, work)
+        self.repo.audit("restore", user_id, chat_id, **counters)
+        return item
+
+    @admitted("restore")
+    def restore_transfer(self, chat_id: str, user_id: str, transfer_id: str, text: str) -> Item:
+        """Restore with the replacement table saved when this exact request was copied."""
+        self._check_length(text)
+        stale = "Этот перенос уже завершён или отменён"
+        with self.repo.lock:
+            existing = self.repo.item(chat_id, transfer_id)
+            if existing is not None:
+                if existing.source == STUDIO_MANUAL and existing.original == text:
+                    return existing
+                raise EditRefused(stale)
+            transfer = self.repo.manual_transfer(chat_id)
+            if transfer is None or transfer["id"] != transfer_id:
+                raise EditRefused(stale)
+            snapshot = self.repo.manual_transfer_state(chat_id, transfer)
+        counters = {}
+
+        def work(state: ChatState, items: list[Item], settings: Settings) -> tuple[list[Item], list[Item]]:
+            result = restore(snapshot, text, settings)
+            counters.update(result.counters, in_request=transfer["replacement_count"], label_style=snapshot.label_style)
+            return [Item(transfer_id, 0, "answer", text, result.text, source=STUDIO_MANUAL,
+                         meta={"in_request": transfer["replacement_count"],
+                               "unknown": sum(segment.kind == "unknown" for segment in result.segments)})], []
+
+        def consume() -> None:
+            if not self.repo.consume_manual_transfer(chat_id, transfer_id):
+                raise EditRefused(stale)
+
+        # Consumption and answer insertion share the same transaction, including retries on a changed version.
+        try:
+            [item] = self._apply(chat_id, work, validate=consume)
+        except EditRefused:
+            existing = self.repo.item(chat_id, transfer_id)
+            if existing is not None and existing.source == STUDIO_MANUAL and existing.original == text:
+                return existing
+            raise
         self.repo.audit("restore", user_id, chat_id, **counters)
         return item
 

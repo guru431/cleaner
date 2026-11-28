@@ -18,7 +18,7 @@ from cleaner import version
 from cleaner.agent_service import CLIENT, AgentRefused
 from cleaner.egress import studio_oidc
 from cleaner.queueing import Reservation
-from cleaner.service import ChatService
+from cleaner.service import STUDIO_MANUAL, ChatService
 from cleaner.storage.repo import ApiKey, Chat, Repository, Session, User
 from cleaner.web import auth
 
@@ -82,7 +82,8 @@ def own_chat(request: Request, chat_id: str, viewer: Viewer, allow_client: bool 
     тоже 404 для любого входа, и администратора: его текст, таблицу замен и журнал интерфейс не показывает (спецификация
     Studio 6.2 п. 11). allow_client — только страница сведений (даты и числа) и удаление."""
     chat = repo_of(request).chat(chat_id)
-    if chat is None or chat.user_id != viewer.user.id or (chat.kind == CLIENT and not allow_client):
+    if (chat is None or chat.user_id != viewer.user.id or chat.kind == STUDIO_MANUAL
+            or (chat.kind == CLIENT and not allow_client)):
         raise HTTPException(404, "Чат не найден")
     return display_chat(request, chat)
 
@@ -202,11 +203,12 @@ def get_api_caller(request: Request) -> ApiCaller:
     return ApiCaller(user, key)
 
 
-def api_chat(request: Request, chat_id: str, caller: ApiCaller) -> Chat:
+def api_chat(request: Request, chat_id: str, caller: ApiCaller, *, allow_manual: bool = False) -> Chat:
     """Чат владельца ключа. Чужой и несуществующий неотличимы — 404 (FR-1.5). Контекст Studio (чат client) — только
     ключу client, и ключу client — только контексты: прочие ключи владельца его не видят."""
     chat = repo_of(request).chat(chat_id)
-    if chat is None or chat.user_id != caller.user.id or (chat.kind == CLIENT) != (caller.key.upstream == CLIENT):
+    if (chat is None or chat.user_id != caller.user.id or (chat.kind == CLIENT) != (caller.key.upstream == CLIENT)
+            or (chat.kind == STUDIO_MANUAL and not allow_manual)):
         raise HTTPException(404, "Чат не найден")
     return chat
 
