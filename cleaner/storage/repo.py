@@ -73,6 +73,22 @@ class Session:
 
 
 @dataclass(frozen=True)
+class StudioAccess:
+    subject: str
+    user_id: str | None
+    linked: bool
+    enabled: bool
+
+
+@dataclass(frozen=True)
+class StudioSession:
+    issuer: str
+    subject: str
+    checked_at: str
+    access_token_enc: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
 class Chat:
     id: str
     user_id: str
@@ -424,6 +440,91 @@ class Repository:
         """Истёкшие сессии всех пользователей — без запросов с seen_before или открытые до created_before
         (простой и срок от входа, web/deps.py). Брошенную сессию браузер больше не пришлёт. Число удалённых."""
         return self._run("DELETE FROM sessions WHERE last_seen_at < ? OR created_at < ?", seen_before, created_before)
+
+    def studio_access(self, issuer: str) -> list[StudioAccess]:
+        return [StudioAccess(*row) for row in self._all(
+            "SELECT subject, user_id, linked, enabled FROM studio_access WHERE issuer = ? ORDER BY subject", issuer,
+        )]
+
+    def studio_binding(self, issuer: str, user_id: str) -> StudioAccess | None:
+        row = self._one("SELECT subject, user_id, linked, enabled FROM studio_access WHERE issuer = ? AND user_id = ?",
+                        issuer, user_id)
+        return StudioAccess(*row) if row is not None else None
+
+    def grant_studio_access(self, issuer: str, subject: str, user_id: str | None) -> None:
+        self._run("INSERT INTO studio_access(issuer, subject, user_id) VALUES (?, ?, ?)", issuer, subject, user_id)
+
+    def set_studio_access(self, issuer: str, subject: str, enabled: bool) -> bool:
+        with self.lock, transaction(self.conn):
+            if not enabled and self._run(
+                "DELETE FROM studio_access WHERE issuer = ? AND subject = ? AND linked = 0", issuer, subject,
+            ):
+                return True
+            changed = self._run(
+                "UPDATE studio_access SET enabled = ? WHERE issuer = ? AND subject = ? AND linked = 1",
+                int(enabled), issuer, subject,
+            )
+            if changed and not enabled:
+                self._run("DELETE FROM sessions WHERE token_hash IN (SELECT token_hash FROM studio_sessions "
+                          "WHERE issuer = ? AND subject = ?)", issuer, subject)
+            return bool(changed)
+
+    def consume_studio_flow(self, state_hash: str, expires_at: str) -> bool:
+        """Запоминаем использованный браузером state до конца его срока, в том числе при отказе в доступе."""
+        with self.lock, transaction(self.conn):
+            now = self._now()
+            self._run("DELETE FROM studio_completed_flows WHERE expires_at <= ?", now)
+            return self._run(
+                "INSERT OR IGNORE INTO studio_completed_flows(state_hash, expires_at) SELECT ?, ? WHERE ? > ?",
+                state_hash, expires_at, expires_at, now,
+            ) == 1
+
+    def link_studio_access(self, issuer: str, subject: str, local_session: str, seen_after: str, created_after: str) -> str | None:
+        row = self._one(
+            "UPDATE studio_access SET linked = 1 WHERE issuer = ? AND subject = ? AND enabled = 1 AND linked = 0 "
+            "AND EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id "
+            "WHERE s.token_hash = ? AND u.id = studio_access.user_id AND u.disabled = 0 "
+            "AND s.last_seen_at >= ? AND s.created_at >= ? "
+            "AND NOT EXISTS (SELECT 1 FROM studio_sessions WHERE token_hash = s.token_hash)) RETURNING user_id",
+            issuer, subject, local_session, seen_after, created_after,
+        )
+        return row["user_id"] if row is not None else None
+
+    def create_studio_session(
+        self, issuer: str, subject: str, login: str, token_hash: str, csrf: str, access_token: str,
+    ) -> str | None:
+        """Выдача сессии и создание заранее разрешённого профиля происходят в одной транзакции."""
+        with self.lock, transaction(self.conn):
+            grant = self._one("SELECT user_id, linked FROM studio_access WHERE issuer = ? AND subject = ? AND enabled = 1",
+                              issuer, subject)
+            if grant is None:
+                return None
+            user_id = grant["user_id"]
+            if user_id is None:
+                if not login or self.user_by_login(login):
+                    login = "studio-" + uuid.uuid4().hex
+                user_id = self.create_user(login, "", "user")
+                self._run("UPDATE studio_access SET user_id = ?, linked = 1 WHERE issuer = ? AND subject = ?",
+                          user_id, issuer, subject)
+            elif not grant["linked"] or self.user(user_id).disabled:
+                return None
+            now = self._now()
+            self._run("INSERT INTO sessions(token_hash, user_id, csrf, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+                      token_hash, user_id, csrf, now, now)
+            encrypted = self._enc(self.global_key, access_token, f"studio_sessions.access_token:{token_hash}")
+            self._run("INSERT INTO studio_sessions VALUES (?, ?, ?, ?, ?)", token_hash, issuer, subject, encrypted, now)
+            return user_id
+
+    def studio_session(self, token_hash: str) -> StudioSession | None:
+        row = self._one("SELECT issuer, subject, checked_at, access_token_enc FROM studio_sessions WHERE token_hash = ?",
+                        token_hash)
+        return StudioSession(*row) if row is not None else None
+
+    def studio_session_token(self, token_hash: str, session: StudioSession) -> str:
+        return self._dec(self.global_key, session.access_token_enc, f"studio_sessions.access_token:{token_hash}")
+
+    def checked_studio_session(self, token_hash: str) -> bool:
+        return self._run("UPDATE studio_sessions SET checked_at = ? WHERE token_hash = ?", self._now(), token_hash) == 1
 
     def touch_session(self, token_hash: str) -> None:
         self._run("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?", self._now(), token_hash)

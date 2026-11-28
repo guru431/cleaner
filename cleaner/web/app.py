@@ -22,13 +22,15 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from cleaner.agent_service import PRUNE_EVERY, AgentRefused, AgentService
 from cleaner.clock import Clock
 from cleaner.egress import cloud, forward
+from cleaner.egress.studio_oidc import StudioOIDC
 from cleaner.queueing import QueueFull
 from cleaner.service import ChatService
 from cleaner.storage.repo import Repository
 from cleaner.web import (
     auth, routes_agent, routes_api, routes_auth, routes_chats, routes_keys, routes_review, routes_send, routes_settings,
+    routes_studio,
 )
-from cleaner.web.deps import AGENT_BODY_BYTES, MAX_BODY_BYTES, LoginRequired, Viewer, get_viewer, page
+from cleaner.web.deps import AGENT_BODY_BYTES, MAX_BODY_BYTES, LoginRequired, Viewer, cached_viewer, page
 from cleaner.web.drain import AgentExecutor, UpdateDrain
 from cleaner.web.jobs import FILE_INTERRUPTED, INTERRUPTED, Jobs, shutdown
 
@@ -244,7 +246,7 @@ def _signed_in(request: Request) -> Viewer | None:
     """Вошедший — для шапки страницы ошибки (меню, тема, выход). Нет сессии или её не прочитать (ошибка могла случиться
     в самой базе) — страница без шапки, как вход."""
     try:
-        return get_viewer(request)
+        return cached_viewer(request)
     except Exception:
         return None
 
@@ -348,7 +350,7 @@ def create_app(
     repo: Repository, clock: Clock, *, secure_cookies: bool, max_text_chars: int = 500_000,
     tz: tzinfo = timezone.utc, engines: Any = None, jobs: Jobs | None = None, max_file_mb: int = 50,
     sends: Jobs | None = None, cloud_send: Any = None, files: Jobs | None = None, measures: Jobs | None = None,
-    cert_file: str = "",
+    cert_file: str = "", studio_oidc: StudioOIDC | None = None,
 ) -> FastAPI:
     jobs = jobs or Jobs()
     # Отправки облаку и разбор файлов — свои пулы: скан идёт минуту на страницу, и в общем пуле из двух потоков
@@ -419,12 +421,14 @@ def create_app(
     app.state.throttle = auth.Throttle(clock)
     app.state.key_throttle = auth.Throttle(clock)            # неверные ключи доступа — по адресу клиента
     app.state.secure_cookies = secure_cookies
+    app.state.studio_oidc = studio_oidc
     app.state.tz = tz
     app.state.cert_file = cert_file                  # сертификат TLS службы; пусто — без TLS
     _interrupt(repo)            # служба одна, очередь в памяти: всё «в работе» прервано (остановка без lifespan, сбой)
     routes_settings.apply_suffixes(repo)        # внутренние суффиксы, добавленные на странице встроенных списков
     app.mount("/static", StaticFiles(directory=Path(__file__).with_name("static")), name="static")
     app.include_router(routes_auth.router)
+    app.include_router(routes_studio.router)
     app.include_router(routes_chats.router)
     app.include_router(routes_review.router)
     app.include_router(routes_send.router)

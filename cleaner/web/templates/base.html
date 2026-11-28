@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="/static/app.css">
 <script src="/static/theme.js"></script>
 <script src="/static/app.js" defer></script>
+{% block head %}{% endblock %}
 </head>
 <body>
 {% from "_ui.html" import view_menu, user_menu with context %}{# with context: токен формы выхода #}

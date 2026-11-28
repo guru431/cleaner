@@ -16,6 +16,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 
 from cleaner import version
 from cleaner.agent_service import CLIENT, AgentRefused
+from cleaner.egress import studio_oidc
 from cleaner.queueing import Reservation
 from cleaner.service import ChatService
 from cleaner.storage.repo import ApiKey, Chat, Repository, Session, User
@@ -99,6 +100,15 @@ def writable_chat(request: Request, chat_id: str, viewer: Viewer) -> Chat:
 
 
 def get_viewer(request: Request) -> Viewer:
+    return _viewer(request, check_studio=True)
+
+
+def cached_viewer(request: Request) -> Viewer:
+    """Шапка страницы ошибки использует уже проверенный доступ и не ждёт внешней службы."""
+    return _viewer(request, check_studio=False)
+
+
+def _viewer(request: Request, *, check_studio: bool) -> Viewer:
     repo = repo_of(request)
     token = request.cookies.get(SESSION_COOKIE, "")
     session = repo.session(auth.token_hash(token)) if token else None
@@ -110,6 +120,24 @@ def get_viewer(request: Request) -> Viewer:
     if user is None or user.disabled or idle > IDLE or now - datetime.fromisoformat(session.created_at) > MAX_AGE:
         repo.delete_session(session.token_hash)
         raise LoginRequired()
+    studio = repo.studio_session(session.token_hash)
+    if studio is not None:
+        provider = request.app.state.studio_oidc
+        if provider is None or provider.issuer != studio.issuer:
+            repo.delete_session(session.token_hash)
+            raise LoginRequired()
+        if now - datetime.fromisoformat(studio.checked_at) >= studio_oidc.RECHECK:
+            if not check_studio:
+                raise LoginRequired()
+            try:
+                provider.check(studio.subject, repo.studio_session_token(session.token_hash, studio))
+            except studio_oidc.Refused:
+                repo.delete_session(session.token_hash)
+                raise LoginRequired() from None
+            except studio_oidc.Unavailable:
+                raise HTTPException(503, "Студия пока недоступна для проверки входа. Попробуйте ещё раз.") from None
+            if not repo.checked_studio_session(session.token_hash):
+                raise LoginRequired()
     repo.touch_session(session.token_hash)
     return Viewer(user, session)
 
@@ -200,9 +228,13 @@ def get_admin(viewer: Viewer = Depends(get_viewer)) -> Viewer:
 async def get_form(request: Request, viewer: Viewer = Depends(get_viewer)) -> dict[str, str]:
     """Поля формы POST. Без верного токена формы — отказ: запрос пришёл не с нашей страницы.
     Размер тела ограничивает app.BodyLimit."""
+    return await session_form(request, viewer.session.csrf)
+
+
+async def session_form(request: Request, csrf: str) -> dict[str, str]:
     async with request.form(max_part_size=MAX_BODY_BYTES, max_files=0) as form:
         # Байты, а не строки: compare_digest не сравнивает строки с не-ASCII знаками (TypeError).
-        if not hmac.compare_digest(str(form.get("csrf", "")).encode("utf-8"), viewer.session.csrf.encode("utf-8")):
+        if not hmac.compare_digest(str(form.get("csrf", "")).encode("utf-8"), csrf.encode("utf-8")):
             raise HTTPException(403, "Форма устарела — обновите страницу")
         return {key: value for key, value in form.items() if isinstance(value, str)}
 

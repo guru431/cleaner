@@ -3,7 +3,22 @@
 {% block main %}
 <h1>Мои сессии</h1>
 <p class="lead">Сессия закрывается после {{ idle_hours }} ч без действий и не позже чем через {{ max_age_hours }} ч после входа.
-Адреса и браузеры не записываются. <a href="/account/password">Сменить пароль</a></p>
+Адреса и браузеры не записываются. {% if viewer.user.password_hash %}<a href="/account/password">Сменить пароль</a>{% endif %}</p>
+{% if studio_binding %}
+<section class="panel">
+  <header class="panel-head"><h2 class="title">Вход через Студию</h2></header>
+  <div class="panel-body">
+    {% if not studio_binding.enabled %}<p>Доступ через Студию отключён администратором Cleaner.</p>
+    {% elif studio_binding.linked %}<p>Учётная запись Студии привязана.</p>
+    {% else %}
+    <form method="post" action="/account/sessions/studio">
+      {% include "_csrf.html" %}
+      <button>Привязать учётную запись Студии</button>
+    </form>
+    {% endif %}
+  </div>
+</section>
+{% endif %}
 <section class="panel">
   <table class="grid">
     <thead><tr><th>Вход</th><th>Последнее действие</th><th>Истечёт</th><th></th></tr></thead>

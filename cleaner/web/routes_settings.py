@@ -51,6 +51,7 @@ EVENTS = (
     "key_created", "key_disabled", "agent_send", "agent_refused", "agent_withheld", "agent_chat_created", "agent_pruned",
     "key_restarted", "request_prepared",
     "user_deleted", "master_key_rotated", "logout_all", "audit_export", "egress_refused", "service_started",
+    "studio_access_granted", "studio_access_revoked", "studio_linked",
     "settings_previewed", "api_keys_revoked_all", "user_role_changed", "audit_purged",
 )
 PROTOCOL_NAMES = {"openai": "OpenAI-совместимый", "anthropic": "Anthropic-совместимый", "responses": "OpenAI Responses"}
@@ -743,7 +744,12 @@ def _hash(form: dict[str, str]) -> str:
 
 @router.get("/users")
 def users(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
-    return page(request, "users.html", viewer, rows=repo_of(request).users(), min_password=auth.MIN_PASSWORD)
+    repo = repo_of(request)
+    studio = request.app.state.studio_oidc
+    rows = repo.users()
+    return page(request, "users.html", viewer, rows=rows, min_password=auth.MIN_PASSWORD,
+                studio_access=repo.studio_access(studio.issuer) if studio else None,
+                studio_logins={user.id: user.login for user in rows})
 
 
 @router.post("/users")

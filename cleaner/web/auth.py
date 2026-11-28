@@ -53,7 +53,7 @@ def hash_password(password: str) -> str:
 def verify_password(password_hash: str | None, password: str) -> bool:
     """Для неизвестного логина хэш всё равно считается: по времени ответа логины не различить.
     Выполняется в пуле Argon2 (check_password)."""
-    if password_hash is None:
+    if not password_hash:
         _hasher.hash(password)
         return False
     try:

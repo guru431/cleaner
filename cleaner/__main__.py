@@ -205,10 +205,13 @@ def _egress_targets(repo: Repository) -> list[str]:
     задал он сам; отправку по выключенному подключению закрывает служба (_connection), а не сторож."""
     from cleaner.agent_service import SUBSCRIPTIONS
     from cleaner.engines import local_settings
+    from cleaner.egress.studio_oidc import ISSUER_ENV
 
     urls = [local_settings(repo).url, *(provider.base_url for provider in repo.providers())]
     used = {key.upstream for key in repo.api_keys() if not key.disabled}
     urls += [url for access, (_, url) in SUBSCRIPTIONS.items() if access in used]
+    if issuer := os.environ.get(ISSUER_ENV):
+        urls.append(issuer)
     return [urlsplit(url).hostname or "" for url in urls]
 
 
@@ -227,11 +230,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
     _quiet_libraries()
     import uvicorn
 
+    from cleaner.egress.studio_oidc import StudioOIDC
     from cleaner.engines import Engines
     from cleaner.web.app import create_app
 
     cfg = _config(args)
     config.check_transport(cfg)
+    studio_oidc = StudioOIDC.from_env()
+    if studio_oidc is not None and not cfg.tls_cert:
+        raise ValueError("для входа через Студию включите HTTPS в Cleaner")
     busy = "база занята: работает другая служба или смена главного ключа (key rotate)"
     with _service_lock(cfg, busy), _repository(cfg) as repo:
         # Отпечаток считается до работы: замена файлов под службой его не меняет. Строку журнала службы сверяет с
@@ -244,7 +251,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             repo, SystemClock(), secure_cookies=bool(cfg.tls_cert), max_text_chars=cfg.max_text_chars,
             tz=timezone(timedelta(hours=cfg.utc_offset_hours)),
             engines=Engines(repo, cfg.models_dir, max_text_chars=cfg.max_text_chars),
-            max_file_mb=cfg.max_file_mb, cert_file=cfg.tls_cert,
+            max_file_mb=cfg.max_file_mb, cert_file=cfg.tls_cert, studio_oidc=studio_oidc,
         )
         # Журнал доступа выключен: в строке запроса бывает поиск по названиям чатов (SEC-11). Открытый поток ответа
         # облака (события сервера) не держит остановку: через 5 с соединения рвутся, и lifespan сохраняет идущие

@@ -6,6 +6,8 @@ import re
 import pytest
 from fastapi.routing import iter_route_contexts
 
+from cleaner.egress.studio_oidc import CALLBACK_PATH
+
 CANARIES = ("ivanov.qa@kontora-test.ru", "10.20.30.40", "Заря-Восток", "Zx9!kLm2#Qp")
 TEXT = "Пишет ivanov.qa@kontora-test.ru с 10.20.30.40 по проекту Заря-Восток, Password=Zx9!kLm2#Qp"
 
@@ -72,6 +74,9 @@ def test_ac_1_11_only_the_login_page_is_open_without_a_session(app, browser):
     for route in routes:
         path = route.path or ""
         if path == "/login" or path.startswith("/static"):
+            continue
+        if path in {"/login/studio", CALLBACK_PATH}:
+            assert anonymous.client.get(path).status_code == 404
             continue
         if path == "/cert.pem":
             # Сертификат — то, что клиент получает при TLS (план 5Г); у приложения тестов TLS нет — и файла нет.

@@ -9,16 +9,17 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from cleaner.storage.repo import User
+from cleaner.storage.repo import Session, User
 from cleaner.web import auth
-from cleaner.web.deps import IDLE, MAX_AGE, SESSION_COOKIE, Viewer, get_form, get_viewer, page, repo_of
+from cleaner.web.deps import IDLE, MAX_AGE, SESSION_COOKIE, Viewer, get_form, get_viewer, page, repo_of, session_form
 
 router = APIRouter()
 LOGIN_COOKIE = "cleaner_login"      # токен формы входа: сессии ещё нет, проверяем двойной отправкой
 
 
 def _login_page(request: Request, token: str, status_code: int = 200, error: str = "") -> Response:
-    response = page(request, "login.html", None, status_code=status_code, login_csrf=token, error=error)
+    response = page(request, "login.html", None, status_code=status_code, login_csrf=token, error=error,
+                    studio_login=request.app.state.studio_oidc is not None)
     response.set_cookie(
         LOGIN_COOKIE, token, httponly=True, samesite="strict", secure=request.app.state.secure_cookies, path="/login"
     )
@@ -79,21 +80,33 @@ def _logged_in(request: Request, expected: str, name: str, user: User | None, pa
     _drop_expired(request)
     repo.audit("login", user.id)
     response = RedirectResponse("/", status_code=303)
+    _set_session_cookie(request, response, token)
+    return response
+
+
+def _set_session_cookie(request: Request, response: Response, token: str) -> None:
     response.set_cookie(
         SESSION_COOKIE, token, httponly=True, samesite="strict", secure=request.app.state.secure_cookies, path="/"
     )
     response.delete_cookie(LOGIN_COOKIE, path="/login")
-    return response
+
+
+async def _logout_session(request: Request) -> Session | None:
+    """Завершить свою сессию можно и во время недоступности Студии."""
+    token = request.cookies.get(SESSION_COOKIE, "")
+    session = await run_in_threadpool(repo_of(request).session, auth.token_hash(token)) if token else None
+    if session is not None:
+        await session_form(request, session.csrf)
+    return session
 
 
 @router.post("/logout")
-def logout(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
-    repo = repo_of(request)
-    repo.delete_session(viewer.session.token_hash)
-    repo.audit("logout", viewer.user.id)
-    response = RedirectResponse("/login", status_code=303)
-    response.delete_cookie(SESSION_COOKIE, path="/")
-    return response
+def logout(request: Request, session: Session | None = Depends(_logout_session)) -> Response:
+    if session is not None:
+        repo = repo_of(request)
+        repo.delete_session(session.token_hash)
+        repo.audit("logout", session.user_id)
+    return _signed_out()
 
 
 @router.get("/")
@@ -132,7 +145,9 @@ def sessions(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response
         }
         for session in repo_of(request).sessions(viewer.user.id)
     ]
-    return page(request, "account_sessions.html", viewer, rows=rows, idle_hours=IDLE // timedelta(hours=1),
+    studio = request.app.state.studio_oidc
+    binding = repo_of(request).studio_binding(studio.issuer, viewer.user.id) if studio else None
+    return page(request, "account_sessions.html", viewer, rows=rows, studio_binding=binding, idle_hours=IDLE // timedelta(hours=1),
                 max_age_hours=MAX_AGE // timedelta(hours=1), active_keys=_active_keys(request, viewer))
 
 
