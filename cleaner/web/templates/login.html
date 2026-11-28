@@ -14,7 +14,12 @@
     <label class="stack">Логин <input name="login" autocomplete="username" required autofocus></label>
     <label class="stack">Пароль <input name="password" type="password" autocomplete="current-password" required></label>
     <button class="primary wide">Войти</button>
-    {% if studio_login %}<a class="btn wide" href="/login/studio">Войти через Студию</a>{% endif %}
+    {% if studio_login %}
+    <a class="btn wide studio-login" href="/login/studio">
+      <img src="/static/studio-logo.svg" alt="" width="24" height="24">
+      Войти через Студию
+    </a>
+    {% endif %}
   </form>
   <div class="login-theme">{{ theme_set() }}</div>
 </div>

@@ -4,6 +4,7 @@
   color-scheme: light;
   --bg: #ffffff; --bg-sub: #f6f8fa; --fg: #1f2328; --muted: #656d76;
   --line: #d0d7de; --line-soft: #eaeef2; --accent: #0969da; --action: #0969da; --primary: var(--action);
+  --studio-action: #c45100; --studio-action-text: #ffffff;
   --reviewed: #8250df; --reviewed-bg: #f4edff;
   --good: #1a7f37; --good-bg: #dafbe1; --warn: #9a6700; --warn-bg: #fff8c5; --bad: #cf222e; --bad-bg: #ffebe9;
   --top: #1f2937; --top-fg: #e5e7eb; --top-on: #374151;
@@ -26,6 +27,7 @@
     color-scheme: dark;
     --bg: #0d1117; --bg-sub: #161b22; --fg: #e6edf3; --muted: #8d96a0;
     --line: #30363d; --line-soft: #21262d; --accent: #4493f8; --action: #1f6feb; --primary: var(--action);
+    --studio-action: #ffad70; --studio-action-text: #111111;
     --reviewed: #bc8cff; --reviewed-bg: #291d3e;
     --good: #3fb950; --good-bg: #12321d; --warn: #d29922; --warn-bg: #3a2e0b; --bad: #f85149; --bad-bg: #3c1618;
     --top: #010409; --top-fg: #c9d1d9; --top-on: #21262d;
@@ -40,6 +42,7 @@
   color-scheme: dark;
   --bg: #0d1117; --bg-sub: #161b22; --fg: #e6edf3; --muted: #8d96a0;
   --line: #30363d; --line-soft: #21262d; --accent: #4493f8; --action: #1f6feb; --primary: var(--action);
+  --studio-action: #ffad70; --studio-action-text: #111111;
   --reviewed: #bc8cff; --reviewed-bg: #291d3e;
   --good: #3fb950; --good-bg: #12321d; --warn: #d29922; --warn-bg: #3a2e0b; --bad: #f85149; --bad-bg: #3c1618;
   --top: #010409; --top-fg: #c9d1d9; --top-on: #21262d;
@@ -489,6 +492,13 @@ details.panel:not([open]) > summary { border-bottom: 0; border-radius: var(--rad
 .login-brand p { margin: 2px 0 0; }
 .login-form { margin: 0; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
 .login-form .flash { margin: 0; }
+.btn.studio-login {
+  height: auto; min-height: 44px; padding: 8px 14px; border-color: transparent; border-radius: 9px;
+  background: var(--studio-action); color: var(--studio-action-text); font-weight: 600;
+}
+.btn.studio-login img { flex: none; }
+@media (hover: hover) { .btn.studio-login:hover { filter: brightness(.94); } }
+.btn.studio-login:focus-visible { outline-color: var(--studio-action); }
 .login-theme { display: flex; justify-content: center; margin-top: 12px; }
 .login-theme .segmented { width: 100%; }
 .narrow { max-width: 560px; }
