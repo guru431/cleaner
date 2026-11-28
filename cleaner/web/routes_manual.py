@@ -11,7 +11,7 @@ from fastapi.responses import Response
 from pydantic import Field
 
 from cleaner.egress import studio_oidc
-from cleaner.service import STUDIO_MANUAL, EditRefused, SendRefused, TextTooLong
+from cleaner.service import STUDIO_MANUAL, EditRefused, InputView, SendRefused, TextTooLong
 from cleaner.storage.db import transaction
 from cleaner.web import render
 from cleaner.web.deps import bearer_token, get_api_caller, repo_of, service_of
@@ -133,26 +133,35 @@ def view(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner))
     repo = repo_of(request)
     with repo.lock:
         try:
-            items = repo.items(chat_id)
+            dialogue = service_of(request).view(chat_id)
             transfer = repo.manual_transfer(chat_id)
-            preview = _preview(request, chat_id, items)
+            preview = _preview(request, chat_id, [entry.item for entry in dialogue.items])
             preview.pop("receipt", None)
             if transfer is not None and transfer["digest"] != preview.get("digest"):
                 preview.pop("text", None)
                 preview.pop("body", None)
                 preview.pop("digest", None)
-            state, _ = repo.load_state(chat_id)
-            return {"items": [_item_output(item, state) for item in items],
-                    "preview": preview, "transfer": transfer["id"] if transfer else None}
+            entries = [_input_output(entry, dialogue.state) if isinstance(entry, InputView) else _answer_output(entry.item)
+                       for entry in dialogue.items]
+            return {"items": entries, "preview": preview, "transfer": transfer["id"] if transfer else None}
         except KeyError:
             raise HTTPException(404, "Чат не найден") from None
 
 
-def _item_output(item, state=None) -> dict:
-    if item.kind == "answer":
-        return {"id": item.id, "role": "assistant", "text": item.sanitized, "unknown": item.meta["unknown"]}
-    return {"id": item.id, "role": "user", "text": item.original, "status": item.status,
-            "replacements": replacements(item, state), "error": item.meta.get("error", "")}
+def _input_output(entry: InputView, state) -> dict:
+    item = entry.item
+    result = {"id": item.id, "role": "user", "text": item.original, "status": item.status,
+              "replacements": replacements(item, state), "error": item.meta.get("error", "")}
+    if entry.deliverable:
+        result["sanitized"] = item.sanitized
+    elif item.status == "done":
+        result["blocked"] = True
+    return result
+
+
+def _answer_output(item) -> dict:
+    return {"id": item.id, "role": "assistant", "text": item.sanitized,
+            "raw": item.original, "unknown": item.meta["unknown"]}
 
 
 @router.post("/chats/{chat_id}/texts", status_code=202)
@@ -235,7 +244,7 @@ def restore(request: Request, chat_id: str, body: Restore, caller: ManualCaller 
         raise HTTPException(409, str(exc)) from None
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
-    return _item_output(item)
+    return _answer_output(item)
 
 
 @router.delete("/chats/{chat_id}/transfer/{transfer}", status_code=204)

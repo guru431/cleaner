@@ -30,7 +30,10 @@ def test_manual_transfer_uses_the_copied_snapshot_and_preserves_the_dialogue(api
     assert first.status_code == 202
     assert client.post(url + "/texts", {"text": original, "previous": None}).status_code == 409
     view = client.get(url).json()
-    assert view["items"][0]["replacements"][0]["replacement"] == "<EMAIL_1>"
+    question = view["items"][0]
+    assert question["replacements"][0]["replacement"] == "<EMAIL_1>"
+    assert question["text"] == original
+    assert "Почта <EMAIL_1>" in question["sanitized"] and "test@example.org" not in question["sanitized"]
     assert "test@example.org" not in view["preview"]["text"]
     rule = {"item_id": first.json()["item_id"], "action": "mask", "value": "Северное сияние", "type": "TERM"}
     assert client.post(url + "/rules", rule).status_code == 200
@@ -51,6 +54,7 @@ def test_manual_transfer_uses_the_copied_snapshot_and_preserves_the_dialogue(api
     response = client.post(url + "/restore", answer)
     assert response.status_code == 200, response.text
     assert response.json()["text"] == "Ответ Северное сияние и test@example.org"
+    assert response.json()["raw"] == answer["text"]
     assert client.post(url + "/restore", answer).json() == response.json()
     assert client.post(url + "/restore", answer | {"text": "Другой ответ"}).status_code == 409
     reopened = client.get(url).json()
@@ -69,6 +73,8 @@ def test_policy_blocks_preview_and_stale_copy(api, repo):
     assert client.post(url + "/texts", {"text": "Почта test@example.org", "previous": None}).status_code == 202
     before = client.get(url).json()["preview"]
     repo.set_policy(EntityType.EMAIL, Policy.BLOCK)
-    blocked = client.get(url).json()["preview"]
+    result = client.get(url).json()
+    blocked = result["preview"]
     assert (blocked["blocked"] or blocked["stale"]) and "text" not in blocked
+    assert result["items"][0]["blocked"] and "sanitized" not in result["items"][0]
     assert client.post(url + "/copy", {"digest": before["digest"]}).status_code == 409

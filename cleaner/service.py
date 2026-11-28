@@ -881,6 +881,10 @@ class ChatService:
                     and _blocks(policies, (state.entities[span["entity_id"]].type, *span.get("held", ())))
                 ] + [notice for notice in item.notices if _blocks(policies, notice.get("held", ()))]
                 views.append(InputView(item, leaks, blocked))
+            elif item.source == STUDIO_MANUAL:
+                # The pasted answer was restored against the snapshot of the copied request.
+                counters = {"in_request": item.meta.get("in_request", in_request)}
+                views.append(AnswerView(item, RestoreResult(item.sanitized or "", [], counters)))
             elif item.source == "local":
                 # Локальная модель видела оригиналы: в её ответе нет замен, и «восстанавливать» в нём нечего —
                 # настоящий адрес в выданной подсети иначе приняли бы за выведенный (FR-7.6).
