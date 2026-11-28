@@ -292,7 +292,11 @@ def cmd_user(args: argparse.Namespace) -> int:
                 raise ValueError(f"{args.login} — последний активный администратор: сначала назначьте другого")
             repo.audit("user_disabled", target=user.id, by="cli")
         else:
-            repo.set_password(user.id, auth.hash_password(_secret(args.password_file, f"Новый пароль {args.login}: ")))
+            if user.auth_source == "studio":
+                raise ValueError("Пароль этой учётной записи меняется в Студии")
+            password_hash = auth.hash_password(_secret(args.password_file, f"Новый пароль {args.login}: "))
+            if not repo.set_password(user.id, password_hash):
+                raise ValueError(f"нет пользователя {args.login}")
             repo.audit("password_changed", target=user.id, by="cli")
     return 0
 

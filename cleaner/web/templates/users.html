@@ -10,7 +10,7 @@
     <tbody>
     {% for u in rows %}
     <tr>
-      <td>{{ u.login }}</td>
+      <td>{{ u.login }}{% if u.auth_source == "studio" %} <span class="muted">· Студия</span>{% endif %}</td>
       <td>
         <form method="post" action="/settings/users/{{ u.id }}/role">
           {% include "_csrf.html" %}
@@ -23,6 +23,7 @@
       </td>
       <td>{% if u.disabled %}<span class="badge bad">отключён</span>{% else %}<span class="badge good">активен</span>{% endif %}</td>
       <td>
+        {% if u.auth_source == "studio" %}<span class="muted">Пароль меняется в Студии</span>{% else %}
         <form method="post" action="/settings/users/{{ u.id }}/password">
           {% include "_csrf.html" %}
           {# Чей это пароль — для менеджера паролей браузера: без логина он записал бы его к учётной записи вошедшего. Без name: на сервер не уходит. #}
@@ -31,6 +32,7 @@
           <small class="hint">Не короче {{ min_password }} знаков</small>
           <button>Сменить</button>
         </form>
+        {% endif %}
       </td>
       <td class="actions">
         <form method="post" action="/settings/users/{{ u.id }}/disable">
@@ -59,7 +61,7 @@
   </table>
 </section>
 <section class="panel">
-  <header class="panel-head"><h2 class="title">Новый пользователь</h2></header>
+  <header class="panel-head"><h2 class="title">Новая локальная учётная запись</h2></header>
   <div class="panel-body">
     <form method="post" action="/settings/users" class="form">
       {% include "_csrf.html" %}
@@ -77,15 +79,7 @@
 <section class="panel">
   <header class="panel-head"><h2 class="title">Вход через Студию</h2></header>
   <div class="panel-body">
-    <form method="post" action="/settings/users/studio" class="form">
-      {% include "_csrf.html" %}
-      <label class="field"><span>Идентификатор входа из Студии</span><input name="subject" autocomplete="off" pattern="[0-9a-fA-F]{32}" required></label>
-      <label class="field"><span>Профиль Cleaner</span><select name="user_id">
-        <option value="">Создать при первом входе</option>
-        {% for u in rows if not u.disabled %}<option value="{{ u.id }}">{{ u.login }}</option>{% endfor %}
-      </select></label>
-      <div class="buttons"><button class="primary">Разрешить вход</button></div>
-    </form>
+    <p>У пользователей Студии отдельные учётные записи Cleaner. Они создаются при первом входе через Студию.</p>
     {% if studio_access %}
       <table class="grid">
         <thead><tr><th>Идентификатор Студии</th><th>Профиль Cleaner</th><th>Состояние</th><th></th></tr></thead>
@@ -93,7 +87,7 @@
         <tr>
           <td class="mono">{{ access.subject }}</td>
           <td>{{ studio_logins.get(access.user_id, "При первом входе") }}</td>
-          <td>{{ "Отключён" if not access.enabled else "Привязан" if access.linked else "Ожидает входа" }}</td>
+          <td>{{ "Отключён" if not access.enabled else "Создан" if access.user_id else "Ожидает входа" }}</td>
           <td><form method="post" action="/settings/users/studio/{{ access.subject }}">
             {% include "_csrf.html" %}
             <input type="hidden" name="enabled" value="{{ 'no' if access.enabled else 'yes' }}">

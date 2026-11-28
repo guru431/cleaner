@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -81,6 +82,48 @@ def test_version_1_database_upgrades_in_place(tmp_path):
     assert conn.execute("SELECT layers FROM chats").fetchone()[0] == "{}"
     tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert "gold" in tables
+
+
+def test_studio_account_migration_keeps_history_with_its_original_owner(tmp_path):
+    previous = tmp_path / "migrations"
+    previous.mkdir()
+    for number, file in db.migrations():
+        if number <= 16:
+            (previous / file.name).write_bytes(file.read_bytes())
+
+    with closing(db.connect(tmp_path / "cleaner.db")) as conn:
+        db.migrate(conn, previous)
+        conn.executemany(
+            "INSERT INTO users(id, login, password_hash, role, created_at) VALUES (?, ?, ?, ?, 't')",
+            [("local", "local", "local-hash", "admin"), ("studio", "studio", "", "user")],
+        )
+        conn.executemany(
+            "INSERT INTO chats(id, user_id, title_enc, dek_wrapped, state_enc, version, created_at, updated_at) "
+            "VALUES (?, ?, x'00', x'00', x'00', 0, 't', 't')", [("chat-local", "local"), ("chat-studio", "studio")],
+        )
+        conn.executemany(
+            "INSERT INTO studio_access(issuer, subject, user_id, linked, enabled) VALUES ('issuer', ?, ?, ?, ?)",
+            [("linked-local", "local", 1, 1), ("standalone", "studio", 1, 1), ("revoked", None, 0, 0)],
+        )
+        conn.executemany(
+            "INSERT INTO sessions(token_hash, user_id, csrf, created_at, last_seen_at) VALUES (?, ?, '', 't', 't')",
+            [("local-password", "local"), ("local-via-studio", "local"), ("studio", "studio")],
+        )
+        conn.executemany(
+            "INSERT INTO studio_sessions(token_hash, issuer, subject, access_token_enc, checked_at) VALUES (?, 'issuer', ?, x'00', 't')",
+            [("local-via-studio", "linked-local"), ("studio", "standalone")],
+        )
+
+        db.migrate(conn)
+        assert [tuple(row) for row in conn.execute("SELECT id, auth_source, role, password_hash FROM users ORDER BY id")] == [
+            ("local", "local", "admin", "local-hash"), ("studio", "studio", "user", ""),
+        ]
+        assert dict(conn.execute("SELECT id, user_id FROM chats")) == {"chat-local": "local", "chat-studio": "studio"}
+        assert dict(conn.execute("SELECT token_hash, user_id FROM sessions")) == {"local-password": "local", "studio": "studio"}
+        assert [tuple(row) for row in conn.execute("SELECT subject, user_id, enabled FROM studio_access ORDER BY subject")] == [
+            ("linked-local", None, 1), ("revoked", None, 0), ("standalone", "studio", 1),
+        ]
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
 
 
 def test_failed_migration_leaves_the_previous_version(tmp_path):

@@ -5,7 +5,7 @@ import hmac
 import math
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
@@ -145,9 +145,7 @@ def sessions(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response
         }
         for session in repo_of(request).sessions(viewer.user.id)
     ]
-    studio = request.app.state.studio_oidc
-    binding = repo_of(request).studio_binding(studio.issuer, viewer.user.id) if studio else None
-    return page(request, "account_sessions.html", viewer, rows=rows, studio_binding=binding, idle_hours=IDLE // timedelta(hours=1),
+    return page(request, "account_sessions.html", viewer, rows=rows, idle_hours=IDLE // timedelta(hours=1),
                 max_age_hours=MAX_AGE // timedelta(hours=1), active_keys=_active_keys(request, viewer))
 
 
@@ -172,6 +170,8 @@ def _password_page(request: Request, viewer: Viewer, status_code: int = 200, err
 
 @router.get("/account/password")
 def password_form(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
+    if viewer.user.auth_source == "studio":
+        raise HTTPException(403, "Пароль этой учётной записи меняется в Студии")
     return _password_page(request, viewer)
 
 
@@ -181,6 +181,8 @@ def password_form(request: Request, viewer: Viewer = Depends(get_viewer)) -> Res
 async def change_own_password(
     request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer),
 ) -> Response:
+    if viewer.user.auth_source == "studio":
+        raise HTTPException(403, "Пароль этой учётной записи меняется в Студии")
     login, throttle = viewer.user.login, request.app.state.throttle
     new = str(form.get("password", ""))
     # Страница читает базу (число ключей) — в пуле потоков, как и таблица неудач.
@@ -207,6 +209,7 @@ def _change_own_password(request: Request, viewer: Viewer, password_ok: bool, ne
         repo.audit("login_failed", viewer.user.id, stage="password_change")
         return _password_page(request, viewer, 400, "Текущий пароль неверен")
     throttle.succeeded(viewer.user.login)
-    repo.set_password(viewer.user.id, auth.hash_password(new))           # закрывает все сессии, и эту тоже
+    if not repo.set_password(viewer.user.id, auth.hash_password(new)):
+        return _signed_out()
     repo.audit("password_changed", viewer.user.id, target=viewer.user.id, by="self")
     return _signed_out()

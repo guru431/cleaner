@@ -1,8 +1,6 @@
 import base64
 import hashlib
-import re
 from dataclasses import dataclass, field
-from html import unescape
 from urllib.parse import parse_qs, urlsplit
 
 import jwt
@@ -15,7 +13,6 @@ from cleaner.web import auth
 
 OIDC = studio_oidc.StudioOIDC("https://studio.example", "https://cleaner.example/login/studio/callback", "a" * 43)
 SUBJECT = "1" * 32
-OTHER_SUBJECT = "2" * 32
 ACCESS = "b" * 43
 TOKEN_HASH = base64.urlsafe_b64encode(hashlib.sha256(ACCESS.encode()).digest()[:16]).decode().rstrip("=")
 CALLBACK = studio_oidc.CALLBACK_PATH
@@ -105,47 +102,39 @@ def login(browser, studio, subject=SUBJECT, **claims):
     return browser.get(CALLBACK, state=state, code=studio.code(nonce, subject, **claims))
 
 
-def begin_link(browser):
-    response = browser.post("/account/sessions/studio")
-    assert response.status_code == 200 and "Перейти в Студию" in response.text
-    url = unescape(re.search(r'href="(https://studio\.example/oidc/authorize\?[^"]+)"', response.text)[1])
-    params = parse_qs(urlsplit(url).query)
-    return params["state"][0], params["nonce"][0]
-
-
 def test_only_configured_services_show_studio_login(browser):
     b = browser()
     assert "Войти через Студию" not in b.get("/login").text
     assert b.get("/login/studio").status_code == 404
 
 
-def test_grant_provisions_one_profile_and_can_revoke_access(tls_browser, studio, repo):
+def test_first_login_provisions_one_profile_and_access_can_be_revoked(tls_browser, studio, repo):
     admin, b = tls_browser(), tls_browser()
     admin.user("boss", "admin")
     admin.login("boss")
     assert "Вход через Студию" in admin.get("/settings/users").text
     assert "Войти через Студию" in b.get("/login").text
-    assert login(b, studio).status_code == 403
-    assert repo.user_by_login("studio-user") is None
-    assert admin.post("/settings/users/studio", subject=SUBJECT).status_code == 303
-    assert SUBJECT in admin.get("/settings/users").text
+    assert not repo.studio_access(OIDC.issuer)
     response = login(b, studio)
     assert response.status_code == 200 and 'url=/chats' in response.text
     assert any("SameSite=strict" in value and "Secure" in value for value in response.headers.get_list("set-cookie"))
     user = repo.user_by_login("studio-user")
-    assert user.role == "user" and not user.password_hash
+    assert user.role == "user" and user.auth_source == "studio" and not user.password_hash
+    assert SUBJECT in admin.get("/settings/users").text
     assert b.get("/").headers["location"] == "/chats"
     b.csrf = repo.session(auth.token_hash(b.client.cookies["cleaner_session"])).csrf
     assert b.post(f"/settings/users/studio/{SUBJECT}", enabled="no").status_code == 403
     assert admin.post(f"/settings/users/studio/{SUBJECT}", enabled="no").status_code == 303
-    assert b.get("/").headers["location"] == "/login" and login(b, studio).status_code == 403
+    assert b.get("/").headers["location"] == "/login"
+    denied = login(b, studio)
+    assert denied.status_code == 403 and "Доступ к Cleaner для этой учётной записи Студии отключён" in denied.text
     assert admin.post(f"/settings/users/studio/{SUBJECT}", enabled="yes").status_code == 303
-    assert login(b, studio).status_code == 200
+    assert login(b, studio, preferred_username="renamed").status_code == 200
     assert repo.user_by_login("studio-user").id == user.id
+    assert repo.user_by_login("renamed") is None
 
 
 def test_state_binding_expiry_and_replay(tls_browser, studio, repo, clock):
-    repo.grant_studio_access(OIDC.issuer, SUBJECT, None)
     b, stranger = tls_browser(), tls_browser()
     state, nonce = begin(b)
     code = studio.code(nonce)
@@ -164,29 +153,39 @@ def test_state_binding_expiry_and_replay(tls_browser, studio, repo, clock):
     assert len(repo.sessions(repo.user_by_login("studio-user").id)) == 1
 
 
-def test_existing_owner_links_only_from_the_designated_local_session(tls_browser, studio, repo):
-    local, stranger, b = tls_browser(), tls_browser(), tls_browser()
-    user_id = local.user("existing")
-    local.login("existing")
+def test_matching_studio_login_has_a_separate_account(tls_browser, studio, repo):
+    local, b = tls_browser(), tls_browser()
+    user_id = local.user("studio-user", "admin")
+    local.login("studio-user")
     chat_id = local.chat()
-    stranger.user("stranger")
-    stranger.login("stranger")
-    repo.grant_studio_access(OIDC.issuer, SUBJECT, user_id)
-
-    assert login(b, studio).status_code == 403
-    assert stranger.post("/account/sessions/studio").status_code == 403
-    state, nonce = begin_link(local)
-    assert local.get(CALLBACK, state=state, code=studio.code(nonce, OTHER_SUBJECT)).status_code == 403
-    state, nonce = begin_link(local)
-    assert local.get(CALLBACK, state=state, code=studio.code(nonce)).status_code == 200
-    assert "Учётная запись Студии привязана" in local.get("/account/sessions").text
     assert login(b, studio).status_code == 200
-    assert b.get(f"/chats/{chat_id}").status_code == 200
-    assert repo.user_by_login("studio-user") is None
+    session = repo.session(auth.token_hash(b.client.cookies["cleaner_session"]))
+    user = repo.user(session.user_id)
+    assert user.id != user_id and user.auth_source == "studio" and user.role == "user"
+    assert b.get(f"/chats/{chat_id}").status_code == 404
+    assert local.get(f"/chats/{chat_id}").status_code == 200
+    assert local.post(f"/settings/users/{user.id}/password", password="new-password").status_code == 403
+    assert b.get("/account/password").status_code == 403
+    assert not repo.create_session("fake-session", user.id, "csrf", "")
+
+
+def test_deleted_studio_account_requires_explicit_reenable(tls_browser, studio, repo):
+    admin, b = tls_browser(), tls_browser()
+    admin.user("boss", "admin")
+    admin.login("boss")
+    assert login(b, studio).status_code == 200
+    profile = repo.user_by_login("studio-user")
+    assert admin.post(f"/settings/users/{profile.id}/disable", disabled="yes").status_code == 303
+    assert login(b, studio).status_code == 403
+    assert admin.post(f"/settings/users/{profile.id}/delete", confirm=profile.login).status_code == 303
+    assert login(b, studio).status_code == 403
+    assert repo.user(profile.id) is None and repo.user_by_login("studio-user") is None
+    assert admin.post(f"/settings/users/studio/{SUBJECT}", enabled="yes").status_code == 303
+    assert login(b, studio).status_code == 200
+    assert repo.user_by_login("studio-user").id != profile.id
 
 
 def test_recheck_fails_closed_and_discards_revoked_sessions(tls_browser, studio, repo, clock):
-    repo.grant_studio_access(OIDC.issuer, SUBJECT, None)
     b = tls_browser()
     assert login(b, studio).status_code == 200
     session = auth.token_hash(b.client.cookies["cleaner_session"])
@@ -206,7 +205,6 @@ def test_recheck_fails_closed_and_discards_revoked_sessions(tls_browser, studio,
 
 
 def test_local_logout_works_when_studio_is_unavailable(tls_browser, studio, repo, clock):
-    repo.grant_studio_access(OIDC.issuer, SUBJECT, None)
     b = tls_browser()
     assert login(b, studio).status_code == 200
     session = auth.token_hash(b.client.cookies["cleaner_session"])
@@ -221,6 +219,5 @@ def test_local_logout_works_when_studio_is_unavailable(tls_browser, studio, repo
 @pytest.mark.parametrize("claims", [{"aud": "other"}, {"iss": "https://untrusted.example"}, {"exp": 1},
                                     {"sub": "renamed-login"}, {"azp": "other"}, {"at_hash": "wrong-token"}])
 def test_rejects_invalid_id_token_claims(tls_browser, studio, repo, claims):
-    repo.grant_studio_access(OIDC.issuer, SUBJECT, None)
     assert login(tls_browser(), studio, **claims).status_code == 403
     assert repo.user_by_login("studio-user") is None

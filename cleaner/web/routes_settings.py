@@ -768,9 +768,11 @@ def create_user(request: Request, form: dict[str, str] = Depends(get_form), view
 
 @router.post("/users/{user_id}/password")
 def change_password(request: Request, user_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    _target(request, user_id)
+    if _target(request, user_id).auth_source == "studio":
+        raise HTTPException(403, "Пароль этой учётной записи меняется в Студии")
     repo = repo_of(request)
-    repo.set_password(user_id, _hash(form))          # закрывает сессии этого пользователя
+    if not repo.set_password(user_id, _hash(form)):
+        raise HTTPException(404, "Учётная запись не найдена")
     repo.audit("password_changed", viewer.user.id, target=user_id)
     return _redirect("/settings/users")
 

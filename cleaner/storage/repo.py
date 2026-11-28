@@ -61,6 +61,7 @@ class User:
     password_hash: str
     role: str          # admin | user
     disabled: bool
+    auth_source: str = "local"
 
 
 @dataclass(frozen=True)
@@ -76,7 +77,6 @@ class Session:
 class StudioAccess:
     subject: str
     user_id: str | None
-    linked: bool
     enabled: bool
 
 
@@ -337,13 +337,13 @@ class Repository:
     def _user(row: sqlite3.Row | None) -> User | None:
         if row is None:
             return None
-        return User(row["id"], row["login"], row["password_hash"], row["role"], bool(row["disabled"]))
+        return User(row["id"], row["login"], row["password_hash"], row["role"], bool(row["disabled"]), row["auth_source"])
 
-    def create_user(self, login: str, password_hash: str, role: str) -> str:
+    def create_user(self, login: str, password_hash: str, role: str, *, auth_source: str = "local") -> str:
         user_id = uuid.uuid4().hex
         self._run(
-            "INSERT INTO users(id, login, password_hash, role, disabled, created_at) VALUES (?, ?, ?, ?, 0, ?)",
-            user_id, login, password_hash, role, self._now(),
+            "INSERT INTO users(id, login, password_hash, role, disabled, created_at, auth_source) VALUES (?, ?, ?, ?, 0, ?, ?)",
+            user_id, login, password_hash, role, self._now(), auth_source,
         )
         return user_id
 
@@ -356,12 +356,15 @@ class Repository:
     def users(self) -> list[User]:
         return [self._user(row) for row in self._all("SELECT * FROM users ORDER BY login")]
 
-    def set_password(self, user_id: str, password_hash: str) -> None:
+    def set_password(self, user_id: str, password_hash: str) -> bool:
         """Новый хэш и закрытие сессий — одной транзакцией: и для другого соединения (команда cleaner user)
-        нет мгновения, когда пароль уже новый, а сессии по старому ещё действуют."""
+        нет мгновения, когда пароль уже новый, а сессии по старому ещё действуют. Пароль — у локальных учёток."""
         with self.lock, transaction(self.conn):
-            self.conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, user_id))
-            self.conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            changed = self._run("UPDATE users SET password_hash = ? WHERE id = ? AND auth_source = 'local'",
+                                password_hash, user_id) == 1
+            if changed:
+                self._run("DELETE FROM sessions WHERE user_id = ?", user_id)
+            return changed
 
     def set_role(self, user_id: str, role: str) -> bool:
         """Роль учётной записи; чаты, ключи и сессии остаются (права читаются при каждом запросе). Снять роль с
@@ -413,7 +416,7 @@ class Repository:
         now = self._now()
         return self._run(
             "INSERT INTO sessions(token_hash, user_id, csrf, created_at, last_seen_at) SELECT ?, ?, ?, ?, ? "
-            "WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND password_hash = ? AND disabled = 0)",
+                "WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND password_hash = ? AND disabled = 0 AND auth_source = 'local')",
             token_hash, user_id, csrf, now, now, user_id, password_hash,
         ) == 1
 
@@ -443,25 +446,13 @@ class Repository:
 
     def studio_access(self, issuer: str) -> list[StudioAccess]:
         return [StudioAccess(*row) for row in self._all(
-            "SELECT subject, user_id, linked, enabled FROM studio_access WHERE issuer = ? ORDER BY subject", issuer,
+            "SELECT subject, user_id, enabled FROM studio_access WHERE issuer = ? ORDER BY subject", issuer,
         )]
-
-    def studio_binding(self, issuer: str, user_id: str) -> StudioAccess | None:
-        row = self._one("SELECT subject, user_id, linked, enabled FROM studio_access WHERE issuer = ? AND user_id = ?",
-                        issuer, user_id)
-        return StudioAccess(*row) if row is not None else None
-
-    def grant_studio_access(self, issuer: str, subject: str, user_id: str | None) -> None:
-        self._run("INSERT INTO studio_access(issuer, subject, user_id) VALUES (?, ?, ?)", issuer, subject, user_id)
 
     def set_studio_access(self, issuer: str, subject: str, enabled: bool) -> bool:
         with self.lock, transaction(self.conn):
-            if not enabled and self._run(
-                "DELETE FROM studio_access WHERE issuer = ? AND subject = ? AND linked = 0", issuer, subject,
-            ):
-                return True
             changed = self._run(
-                "UPDATE studio_access SET enabled = ? WHERE issuer = ? AND subject = ? AND linked = 1",
+                "UPDATE studio_access SET enabled = ? WHERE issuer = ? AND subject = ?",
                 int(enabled), issuer, subject,
             )
             if changed and not enabled:
@@ -479,34 +470,23 @@ class Repository:
                 state_hash, expires_at, expires_at, now,
             ) == 1
 
-    def link_studio_access(self, issuer: str, subject: str, local_session: str, seen_after: str, created_after: str) -> str | None:
-        row = self._one(
-            "UPDATE studio_access SET linked = 1 WHERE issuer = ? AND subject = ? AND enabled = 1 AND linked = 0 "
-            "AND EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id "
-            "WHERE s.token_hash = ? AND u.id = studio_access.user_id AND u.disabled = 0 "
-            "AND s.last_seen_at >= ? AND s.created_at >= ? "
-            "AND NOT EXISTS (SELECT 1 FROM studio_sessions WHERE token_hash = s.token_hash)) RETURNING user_id",
-            issuer, subject, local_session, seen_after, created_after,
-        )
-        return row["user_id"] if row is not None else None
-
     def create_studio_session(
         self, issuer: str, subject: str, login: str, token_hash: str, csrf: str, access_token: str,
     ) -> str | None:
-        """Выдача сессии и создание заранее разрешённого профиля происходят в одной транзакции."""
+        """Сессия и создание отдельного профиля по подтверждённому идентификатору Студии — одной транзакцией."""
         with self.lock, transaction(self.conn):
-            grant = self._one("SELECT user_id, linked FROM studio_access WHERE issuer = ? AND subject = ? AND enabled = 1",
-                              issuer, subject)
-            if grant is None:
+            access = self._one("SELECT a.user_id, a.enabled, u.disabled, u.auth_source FROM studio_access a "
+                               "LEFT JOIN users u ON u.id = a.user_id WHERE a.issuer = ? AND a.subject = ?", issuer, subject)
+            if access is not None and not access["enabled"]:
                 return None
-            user_id = grant["user_id"]
+            user_id = access["user_id"] if access is not None else None
             if user_id is None:
                 if not login or self.user_by_login(login):
                     login = "studio-" + uuid.uuid4().hex
-                user_id = self.create_user(login, "", "user")
-                self._run("UPDATE studio_access SET user_id = ?, linked = 1 WHERE issuer = ? AND subject = ?",
-                          user_id, issuer, subject)
-            elif not grant["linked"] or self.user(user_id).disabled:
+                user_id = self.create_user(login, "", "user", auth_source="studio")
+                self._run("INSERT INTO studio_access (issuer, subject, user_id) VALUES (?, ?, ?) "
+                          "ON CONFLICT (issuer, subject) DO UPDATE SET user_id = excluded.user_id", issuer, subject, user_id)
+            elif access["disabled"] or access["auth_source"] != "studio":
                 return None
             now = self._now()
             self._run("INSERT INTO sessions(token_hash, user_id, csrf, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
