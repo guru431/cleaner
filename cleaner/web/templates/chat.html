@@ -160,6 +160,7 @@
   {% set connected = chosen and chosen in choices | map("first") | list %}
   <footer class="composer">
     <div class="send-row">
+      {% if not connected %}<a class="btn primary" href="/chats/{{ chat.id }}/conversation">Ручная переписка</a>{% endif %}
       {% if choices %}
       <form method="post" action="/chats/{{ chat.id }}/provider" class="auto-submit" data-auto-submit>
         {% include "_csrf.html" %}
@@ -175,7 +176,7 @@
       {% else %}<a class="btn" href="/chats/{{ chat.id }}/send" title="Сначала экран подтверждения с тем, что уйдёт">Отправить очищенный чат…</a>{% endif %}
       {% endif %}
       {% else %}
-      <span class="muted">Подключений к облачным моделям нет: очищенный текст копируется вручную, ответ вставляется ниже.</span>
+      <span class="muted">Подключений к облачным моделям нет</span>
       {% endif %}
       {% if not connected and next_step != "/chats/" ~ chat.id ~ "/manual" %}
       {% if no_question %}<button type="button" disabled title="{{ no_question }}">Перенос вручную…</button>

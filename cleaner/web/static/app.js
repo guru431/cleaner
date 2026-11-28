@@ -335,26 +335,108 @@ document.querySelectorAll("[data-stream]").forEach((element) => {
   };
 });
 
-// Опрос фоновой обработки (раздел 14): пока задание в очереди или в работе — раз в секунду, потом перезагрузка.
-document.querySelectorAll("[data-poll]").forEach((element) => {
+// Опрос фоновой обработки (раздел 14): пока задание в очереди или в работе — раз в секунду.
+function watchStatus(element, done) {
   const field = element.dataset.pollField || "status";
   const check = () => {
+    if (!element.isConnected) return;
     fetch(element.dataset.poll, { credentials: "same-origin", cache: "no-store" })
       // Элемента или чата больше нет, сеанс кончился (переход на вход) — ждать нечего: перезагрузка покажет, что стало.
       // Иначе вкладка на удалённом элементе опрашивала бы службу вечно. Сеть и ответ 5xx — временное, опрос идёт дальше.
       .then((response) => (response.redirected || (response.status >= 400 && response.status < 500)
         ? { [field]: "gone" } : response.ok ? response.json() : null))
       .then((state) => {
+        if (!element.isConnected) return;
         if (!state) { setTimeout(check, 5000); return; }
         const progress = element.querySelector("[data-progress]");
         if (progress) progress.textContent = state.progress || "";
         if (state[field] === "queued" || state[field] === "running") setTimeout(check, 1000);
-        else reload(finishedName(element));
+        else done();
       })
       .catch(() => setTimeout(check, 5000));
   };
   setTimeout(check, 1000);
+}
+document.querySelectorAll("[data-poll]").forEach((element) => {
+  if (!element.closest("[data-conversation]")) watchStatus(element, () => reload(finishedName(element)));
 });
+
+const conversation = document.querySelector("[data-conversation]");
+if (conversation) {
+  const feed = conversation.querySelector("[data-conversation-feed]");
+  const error = conversation.querySelector("[data-conversation-error]");
+  const buttons = conversation.querySelectorAll("[data-conversation-form] button");
+  let submitting = false;
+  let refreshing = null;
+  let refreshNeeded = false;
+
+  function showConversationError(message) {
+    error.textContent = message;
+    error.hidden = !message;
+  }
+
+  async function updateConversation(response, follow) {
+    const html = new DOMParser().parseFromString(await response.text(), "text/html");
+    const next = html.querySelector("[data-conversation-feed]");
+    if (!response.ok || !next) {
+      throw new Error(html.querySelector("main.center .panel-body > p")?.textContent.trim() ||
+        "Переписка недоступна. Обновите страницу.");
+    }
+    const atEnd = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 3;
+    const top = feed.getBoundingClientRect().top;
+    const anchor = !follow && !atEnd && [...feed.children].find((row) => row.getBoundingClientRect().bottom > top);
+    const offset = anchor ? anchor.getBoundingClientRect().top - top : 0;
+    feed.replaceChildren(...next.children);
+    const row = anchor && document.getElementById(anchor.id);
+    if (follow || atEnd) feed.scrollTop = feed.scrollHeight;
+    else if (row) feed.scrollTop += row.getBoundingClientRect().top - top - offset;
+    watchConversation();
+  }
+
+  function refreshConversation() {
+    if (submitting) { refreshNeeded = true; return; }
+    if (refreshing) return;
+    refreshing = fetch(location.pathname, { credentials: "same-origin", cache: "no-store" })
+      .then((response) => updateConversation(response, false))
+      .catch(() => showConversationError("Не удалось обновить переписку. Обновите страницу после сохранения черновика."))
+      .finally(() => { refreshing = null; });
+  }
+
+  function watchConversation() {
+    feed.querySelectorAll("[data-poll]").forEach((element) => watchStatus(element, refreshConversation));
+  }
+  watchConversation();
+
+  conversation.querySelectorAll("[data-conversation-form]").forEach((form) => {
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (submitting) return;
+      const field = form.querySelector("textarea");
+      const body = new URLSearchParams(new FormData(form));
+      submitting = true;
+      field.readOnly = true;
+      buttons.forEach((button) => { button.disabled = true; });
+      showConversationError("");
+      try {
+        await refreshing;
+        const response = await fetch(form.action, { method: "POST", body, credentials: "same-origin" });
+        await updateConversation(response, true);
+        field.value = "";
+        refreshNeeded = false;
+        live.textContent = "Сообщение добавлено";
+      } catch (failure) {
+        showConversationError(failure instanceof TypeError
+          ? "Связь с Cleaner прервалась. Проверьте переписку перед повторной отправкой."
+          : failure.message);
+      } finally {
+        field.readOnly = false;
+        buttons.forEach((button) => { button.disabled = false; });
+        submitting = false;
+        if (refreshNeeded) { refreshNeeded = false; refreshConversation(); }
+      }
+    });
+  });
+}
 
 // Тема (раздел 14; 09.11.2026 — три кнопки вместо круга): «Система / Светлая / Тёмная» в меню «Вид» и на входе
 // ([data-theme-set]). «Система» — без data-theme и без записи в localStorage, тогда действует prefers-color-scheme.

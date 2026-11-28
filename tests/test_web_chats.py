@@ -3,7 +3,7 @@ import uuid
 
 from cleaner import service
 from cleaner.core.pipeline import SanitizeResult
-from cleaner.core.types import EntityType as T
+from cleaner.core.types import EntityType as T, Policy
 from cleaner.storage.repo import Item
 from cleaner.web.app import create_app
 from cleaner.web.jobs import INTERRUPTED
@@ -36,6 +36,52 @@ def test_answer_is_restored_with_the_view_as_received(ivan):
     assert 'class="r-restored"' in page and "a@x.example</mark>" in page
     assert 'class="r-unknown"' in page
     assert "Напишите на &lt;EMAIL_1&gt; и &lt;PERSON_7&gt;" in page      # вид «как получено» (FR-7.11)
+
+
+def test_manual_conversation_adds_both_directions_to_the_same_history(ivan, boss, repo):
+    base = f"/chats/{ivan.chat()}"
+    conversation = f"{base}/conversation"
+    assert f'href="{conversation}"' in ivan.get(base).text
+    page = ivan.get(conversation)
+    assert page.headers["cache-control"] == "no-store"
+    assert f'action="{base}/input"' in page.text and f'action="{base}/answer"' in page.text
+    assert boss.get(conversation).status_code == 404
+
+    for number, address in enumerate(("a@x.example", "b@x.example"), 1):
+        added = ivan.post(f"{base}/input", text=f"Почта {address}", back="conversation")
+        question = repo.items(base.rsplit("/", 1)[1])[-1]
+        assert (added.status_code, added.headers["location"]) == (303, f"{conversation}#item-{question.id}")
+        added = ivan.post(f"{base}/answer", answer=f"Ответ <EMAIL_{number}>", back="conversation")
+        assert (added.status_code, added.headers["location"].split("#")[0]) == (303, conversation)
+
+    rows = re.findall(r'<article class="conversation-columns conversation-pair"[^>]*>(.*?)</article>',
+                      ivan.get(conversation).text, re.S)
+    assert len(rows) == 4
+    for index, row in enumerate(rows):
+        left, right = row.split('<div class="panel conversation-cell">')[1:]
+        turn = index // 2 + 1
+        address = ("a@x.example", "b@x.example")[turn - 1]
+        assert address in left and address not in right and f"&lt;EMAIL_{turn}&gt;" in right
+        if index % 2 == 0:
+            assert 'data-copy="clean-' in right
+        else:
+            assert 'class="r-restored"' in left
+
+
+def test_manual_conversation_polls_and_holds_blocked_output(ivan, app, repo):
+    chat_id = ivan.chat()
+    base = f"/chats/{chat_id}"
+    item = repo.add_item(chat_id, Item(uuid.uuid4().hex, 0, "input", "Почта a@x.example", None, status="queued"))
+    poll = f'data-poll="{base}/items/{item.id}/status"'
+    page = ivan.get(f"{base}/conversation").text
+    assert poll in page and f'data-copy="clean-{item.id}"' not in page
+
+    app.state.service.process(chat_id, item.id, repo.chat(chat_id).user_id)
+    repo.set_policy(T.EMAIL, Policy.BLOCK)
+    page = ivan.get(f"{base}/conversation").text
+    assert poll not in page and "Выдача заблокирована" in page
+    assert f'data-copy="clean-{item.id}"' not in page and "&lt;EMAIL_1&gt;" not in page
+    assert f'href="{base}/items/{item.id}"' in page
 
 
 def test_answer_shows_the_replacements_of_the_texts_since_the_previous_answer(ivan):

@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% from "_ui.html" import icon, readiness %}
+{% block title %}Ручная переписка — {{ chat.title }} — Cleaner{% endblock %}
+{% block main_class %}page conversation{% endblock %}
+{% block main %}
+{% set url = "/chats/" ~ chat.id %}
+<div class="bar">
+  <nav class="crumbs"><a href="{{ url }}" title="{{ chat.title }}">{{ chat.title }}</a><span class="sep">/</span><h1>Ручная переписка</h1></nav>
+  <span class="spacer"></span>
+  <a class="btn" href="{{ url }}/manual">Перенести весь диалог…</a>
+</div>
+<section class="conversation-workspace" data-conversation>
+  <div class="conversation-columns conversation-head">
+    <h2>Оригинал</h2>
+    <h2>Очищенный текст</h2>
+  </div>
+  <div class="conversation-feed" data-conversation-feed data-scroll-end tabindex="0" role="region" aria-label="История переписки">
+    {% for e in entries %}
+    {% set input = e.kind == "input" %}
+    {% set pending = e.status in ("queued", "running") %}
+    <article class="conversation-columns conversation-pair" id="item-{{ e.id }}">
+      <div class="panel conversation-cell">
+        {% if input %}
+        <header class="panel-head">
+          <span class="title">{% if e.source == "instruction" %}Инструкция{% elif e.source == "file" %}Файл{% else %}Ваш текст{% endif %}</span>
+        </header>
+        {% if e.original %}<pre class="text">
+{{ e.original }}</pre>{% endif %}
+        {% else %}
+        <header class="panel-head">
+          <span class="title">{{ "Локальный ответ" if e.source == "local" else "Восстановленный ответ" }}</span>
+          {% if not pending and e.status != "failed" %}
+          <button type="button" data-copy="local-{{ e.id }}">{{ icon("copy") }}<span>Скопировать</span></button>
+          {% endif %}
+        </header>
+        {% if not pending and e.status != "failed" %}<pre class="text" id="local-{{ e.id }}">
+{{ e.html }}</pre>{% endif %}
+        {% endif %}
+      </div>
+      <div class="panel conversation-cell">
+        <header class="panel-head">
+          <span class="title">{{ "После очистки" if input else "Ответ модели" }}</span>
+          {% if input and e.status == "done" %}
+          {{ readiness(e.readiness) }}
+          {% endif %}
+          {% if input and not pending %}
+          <a class="btn" href="{{ url }}/items/{{ e.id }}">Проверка</a>
+          {% endif %}
+          {% if input and e.deliverable %}
+          <button type="button" data-copy="clean-{{ e.id }}">{{ icon("copy") }}<span>Скопировать</span></button>
+          {% endif %}
+        </header>
+        {% if pending %}
+        <p class="conversation-state muted" data-poll="{{ url }}/items/{{ e.id }}/status">{% if e.status == "queued" %}В очереди{% elif input %}Очищается{% else %}Модель отвечает{% endif %}… <span data-progress>{{ e.progress or "" }}</span></p>
+        {% elif e.status == "failed" %}
+        <p class="conversation-state">{{ "Не удалось очистить текст" if input else "Ответ не получен" }}{% if e.error %} — {{ e.error }}{% endif %}</p>
+        {% elif input and e.deliverable %}
+        <pre class="text" id="clean-{{ e.id }}">
+{{ e.html }}</pre>
+        {% elif input %}
+        <p class="conversation-state">Выдача заблокирована. Откройте проверку текста.</p>
+        {% elif e.source == "local" %}
+        <p class="conversation-state muted">Локальная модель работала с оригиналами.</p>
+        {% else %}
+        {% if e.status == "partial" %}<p class="conversation-state">Ответ неполный{% if e.error %} — {{ e.error }}{% endif %}</p>{% endif %}
+        <pre class="text">
+{{ e.raw }}</pre>
+        {% endif %}
+      </div>
+    </article>
+    {% else %}
+    <p class="conversation-empty muted">Вставьте исходный текст слева или ответ модели справа.</p>
+    {% endfor %}
+  </div>
+  <p class="conversation-error flash bad" data-conversation-error role="alert" hidden></p>
+  <footer class="conversation-columns conversation-compose">
+    <form method="post" action="{{ url }}/input" data-conversation-form>
+      {% include "_csrf.html" %}
+      <input type="hidden" name="back" value="conversation">
+      <textarea name="text" rows="3" required autocomplete="off" placeholder="Исходный текст" aria-label="Исходный текст для очистки"></textarea>
+      <button class="primary">Очистить →</button>
+    </form>
+    <form method="post" action="{{ url }}/answer" data-conversation-form>
+      {% include "_csrf.html" %}
+      <input type="hidden" name="back" value="conversation">
+      <textarea name="answer" rows="3" required autocomplete="off" placeholder="Ответ с заменами" aria-label="Ответ модели для восстановления"></textarea>
+      <button class="primary">← Восстановить</button>
+    </form>
+  </footer>
+</section>
+{% endblock %}

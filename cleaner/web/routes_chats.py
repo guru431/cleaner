@@ -229,7 +229,7 @@ def _entries(view: ChatView) -> list[dict[str, object]]:
         if isinstance(entry, InputView):
             common = {
                 "kind": "input", "id": item.id, "seq": item.seq, "source": item.source, "status": item.status,
-                "readiness": entry.readiness,
+                "readiness": entry.readiness, "original": item.original,
             }
             if item.status != "done":
                 entries.append(common | {
@@ -440,6 +440,17 @@ def chat_page(request: Request, chat_id: str, q: str = "", viewer: Viewer = Depe
     )
 
 
+@router.get("/chats/{chat_id}/conversation")
+def conversation(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)) -> Response:
+    chat = writable_chat(request, chat_id, viewer)
+    view = service_of(request).view(chat_id)
+    return page(request, "conversation.html", viewer, chat=chat, entries=_entries(view))
+
+
+def _conversation_target(chat_id: str, item_id: str) -> str:
+    return f"/chats/{chat_id}/conversation#item-{item_id}"
+
+
 @router.post("/chats/{chat_id}/rename")
 def rename(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     own_chat(request, chat_id, viewer)
@@ -474,6 +485,8 @@ def add_input(request: Request, chat_id: str, form: dict[str, str] = Depends(get
         raise HTTPException(413, str(exc)) from None
     except EditRefused as exc:
         raise HTTPException(400, str(exc)) from None
+    if form.get("back") == "conversation":
+        return RedirectResponse(_conversation_target(chat_id, item.id), status_code=303)
     return RedirectResponse(f"/chats/{chat_id}/items/{item.id}", status_code=303)
 
 
@@ -549,6 +562,8 @@ def add_answer(request: Request, chat_id: str, form: dict[str, str] = Depends(ge
         raise HTTPException(413, str(exc)) from None
     except EditRefused as exc:
         raise HTTPException(409, str(exc)) from None
+    if form.get("back") == "conversation":
+        return RedirectResponse(_conversation_target(chat_id, item.id), status_code=303)
     return RedirectResponse(f"/chats/{chat_id}#item-{item.id}", status_code=303)
 
 

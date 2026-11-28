@@ -360,6 +360,31 @@ mark.leak, mark.blocked { background: var(--t-secret); outline: 1px solid var(--
 .compose { margin: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 4px 8px; }
 .compose > .hint { grid-column: 1; }
 
+/* Ручная переписка: одна прокрутка для обеих колонок, каждая строка — одна пара сообщений. */
+main.conversation { display: flex; flex-direction: column; }
+.conversation-workspace {
+  flex: 1; min-height: 320px; display: flex; flex-direction: column;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-sub);
+}
+.conversation-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.conversation-head, .conversation-compose { flex: none; padding: 10px 16px; }
+.conversation-head { border-bottom: 1px solid var(--line); }
+.conversation-head h2 { margin: 0; font-size: 14px; }
+.conversation-feed {
+  flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; scrollbar-gutter: stable both-edges;
+  padding: 12px; background: var(--bg);
+}
+.conversation-pair + .conversation-pair { margin-top: 12px; }
+.conversation-cell { min-width: 0; margin: 0; background: var(--bg-sub); }
+.conversation-cell .panel-head { flex-wrap: wrap; }
+.conversation-cell .title { margin-right: auto; }
+.conversation-empty { margin: 16px 0; text-align: center; }
+.conversation-state { margin: 0; padding: 10px 12px; overflow-wrap: anywhere; }
+.conversation-error { margin: 8px 16px 0; }
+.conversation-compose { border-top: 1px solid var(--line); }
+.conversation-compose form { min-width: 0; display: grid; justify-items: start; gap: 6px; }
+.conversation-compose textarea { max-height: 24vh; }
+
 /* --- проверка, таблица замен, отправка ----------------------------------------------- */
 
 .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 12px; }
@@ -546,6 +571,9 @@ html:not(.js) .key-mode, html:not(.js) .key-summary { display: none; }
   .side { width: auto; max-height: 40vh; border-right: 0; border-bottom: 1px solid var(--line); }
   .side-nav { width: auto; }
   main.page, .content { padding: 12px; }
+  .conversation-columns { gap: 6px; }
+  .conversation-head, .conversation-compose, .conversation-feed { padding: 6px; }
+  .conversation-cell .panel-head, .conversation-cell > pre.text, .conversation-state { padding: 6px; }
   .service-table th { width: auto; }
   .field { grid-template-columns: minmax(0, 1fr); }
   .buttons { padding-left: 0; }
