@@ -4,7 +4,6 @@ from __future__ import annotations
 import base64
 import hmac
 import json
-import re
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -18,7 +17,6 @@ from cleaner.web.deps import Viewer, get_admin, get_form, page, repo_of
 router = APIRouter()
 _FLOW_COOKIE = "__Host-cleaner_studio_login"
 _FLOW_TIME = timedelta(minutes=10)
-_LOGIN = re.compile(r"[a-z0-9._-]{2,32}")
 
 
 def _provider(request: Request) -> studio_oidc.StudioOIDC:
@@ -80,7 +78,7 @@ def _finish(request: Request, oidc: studio_oidc.StudioOIDC) -> Response:
     if not repo.consume_studio_flow(auth.token_hash(state), expiry):
         raise studio_oidc.Refused()
     token, csrf = auth.new_token(), auth.new_token()
-    login = identity.login if _LOGIN.fullmatch(identity.login) else ""
+    login = identity.login if studio_oidc.PROFILE_LOGIN.fullmatch(identity.login) else ""
     user_id = repo.create_studio_session(oidc.issuer, identity.subject, login, auth.token_hash(token), csrf,
                                          identity.access_token)
     if user_id is None:

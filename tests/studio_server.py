@@ -28,6 +28,7 @@ import httpx
 from cleaner.clock import SystemClock
 from cleaner.egress import forward as egress
 from cleaner.egress.pinned import Target, public_target
+from cleaner.egress.studio_oidc import StudioOIDC
 from cleaner.storage import crypto, db
 from cleaner.storage.repo import Provider, Repository
 from cleaner.web import auth
@@ -36,6 +37,7 @@ from cleaner.engines import Engines, GATEWAY_KEY_ENV
 
 KEY = "ck_" + "A" * 43
 MANUAL_KEY = "ck_" + "M" * 43
+STUDIO_TEST_SECRET = "s" * 43
 CLIENT_KEY = "ck_" + "C" * 43
 CANARY = "ivan@contoso.ru"
 STUB_HOST = "provider.example"
@@ -140,9 +142,14 @@ def main():
     parser.add_argument("tls", nargs="*", metavar="PEM", help="certificate and private key (both, or none)")
     parser.add_argument("--client", action="store_true", help="also issue the client key and serve the provider stub; "
                         "prints CLIENT_KEY= and CLIENT_UPSTREAM=")
+    parser.add_argument("--studio-issuer", help="loopback Studio fixture for manual access token redemption")
     args = parser.parse_intermixed_args()
     if len(args.tls) not in (0, 2):
         parser.error("TLS needs a certificate and a private key")
+    if args.studio_issuer:
+        issuer = httpx.URL(args.studio_issuer)
+        if issuer.host not in ("localhost", "127.0.0.1") or issuer.scheme not in ("http", "https") or issuer.userinfo:
+            parser.error("Studio fixture must use loopback")
     root, port = args.root, args.port
     connection = db.connect(root / "cleaner.db")
     db.migrate(connection)
@@ -171,7 +178,9 @@ def main():
         return httpx.Response(200, text="data: " + json.dumps(event) + "\n\ndata: [DONE]\n\n")
 
     engines = Engines(repo, root / "models", environ={GATEWAY_KEY_ENV: "synthetic-local-key"}, transport=httpx.MockTransport(local))
-    app = create_app(repo, clock, secure_cookies=False, cloud_send=cloud, engines=engines)
+    studio_oidc = StudioOIDC(args.studio_issuer, f"https://127.0.0.1:{port}/login/studio/callback",
+                            STUDIO_TEST_SECRET) if args.studio_issuer else None
+    app = create_app(repo, clock, secure_cookies=False, cloud_send=cloud, engines=engines, studio_oidc=studio_oidc)
     if args.client:
         stub = httpx.MockTransport(provider)
         agent = app.state.agent

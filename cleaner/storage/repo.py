@@ -475,18 +475,8 @@ class Repository:
     ) -> str | None:
         """Сессия и создание отдельного профиля по подтверждённому идентификатору Студии — одной транзакцией."""
         with self.lock, transaction(self.conn):
-            access = self._one("SELECT a.user_id, a.enabled, u.disabled, u.auth_source FROM studio_access a "
-                               "LEFT JOIN users u ON u.id = a.user_id WHERE a.issuer = ? AND a.subject = ?", issuer, subject)
-            if access is not None and not access["enabled"]:
-                return None
-            user_id = access["user_id"] if access is not None else None
+            user_id = self._studio_user(issuer, subject, login)
             if user_id is None:
-                if not login or self.user_by_login(login):
-                    login = "studio-" + uuid.uuid4().hex
-                user_id = self.create_user(login, "", "user", auth_source="studio")
-                self._run("INSERT INTO studio_access (issuer, subject, user_id) VALUES (?, ?, ?) "
-                          "ON CONFLICT (issuer, subject) DO UPDATE SET user_id = excluded.user_id", issuer, subject, user_id)
-            elif access["disabled"] or access["auth_source"] != "studio":
                 return None
             now = self._now()
             self._run("INSERT INTO sessions(token_hash, user_id, csrf, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
@@ -494,6 +484,26 @@ class Repository:
             encrypted = self._enc(self.global_key, access_token, f"studio_sessions.access_token:{token_hash}")
             self._run("INSERT INTO studio_sessions VALUES (?, ?, ?, ?, ?)", token_hash, issuer, subject, encrypted, now)
             return user_id
+
+    def studio_user(self, issuer: str, subject: str, login: str) -> str | None:
+        """Same profile and revocation rules as the browser login."""
+        with self.lock, transaction(self.conn):
+            return self._studio_user(issuer, subject, login)
+
+    def _studio_user(self, issuer: str, subject: str, login: str) -> str | None:
+        access = self._one("SELECT a.user_id, a.enabled, u.disabled, u.auth_source FROM studio_access a "
+                           "LEFT JOIN users u ON u.id = a.user_id WHERE a.issuer = ? AND a.subject = ?", issuer, subject)
+        if access is not None:
+            if not access["enabled"]:
+                return None
+            if access["user_id"] is not None:
+                return access["user_id"] if not access["disabled"] and access["auth_source"] == "studio" else None
+        if not login or self.user_by_login(login):
+            login = "studio-" + uuid.uuid4().hex
+        user_id = self.create_user(login, "", "user", auth_source="studio")
+        self._run("INSERT INTO studio_access (issuer, subject, user_id) VALUES (?, ?, ?) "
+                  "ON CONFLICT (issuer, subject) DO UPDATE SET user_id = excluded.user_id", issuer, subject, user_id)
+        return user_id
 
     def studio_session(self, token_hash: str) -> StudioSession | None:
         row = self._one("SELECT issuer, subject, checked_at, access_token_enc FROM studio_sessions WHERE token_hash = ?",
@@ -709,6 +719,13 @@ class Repository:
 
     def manual_transfer(self, chat_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM manual_transfers WHERE chat_id = ?", chat_id)
+
+    def studio_manual_cleanup(self, chat_id: str) -> str | None:
+        row = self._one("SELECT digest FROM studio_manual_cleanup WHERE chat_id = ?", chat_id)
+        return row["digest"] if row else None
+
+    def save_studio_manual_cleanup(self, chat_id: str, digest: str) -> None:
+        self._run("INSERT INTO studio_manual_cleanup (chat_id, digest) VALUES (?, ?)", chat_id, digest)
 
     def save_manual_transfer(self, chat_id: str, transfer_id: str, digest: str, count: int, state: ChatState) -> None:
         encrypted = crypto.seal(self._dek(chat_id), state_to_json(state), f"manual-transfer:{chat_id}:{transfer_id}")

@@ -151,6 +151,12 @@ class ApiCaller:
     key: ApiKey
 
 
+def bearer_token(request: Request) -> str:
+    values = request.headers.getlist("authorization")
+    scheme, _, value = values[0].partition(" ") if len(values) == 1 else ("", "", "")
+    return value if scheme.lower() == "bearer" else ""
+
+
 def _presented_key(request: Request) -> str:
     """X-Cleaner-Key, иначе Authorization: Bearer, иначе x-api-key (так ключ передаёт Claude Code и SDK Anthropic, 6.1).
     Из нескольких — первый вида ck_…: у агента с подпиской в Authorization — его собственный токен."""

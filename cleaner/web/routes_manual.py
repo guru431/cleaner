@@ -3,15 +3,18 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import Field
 
+from cleaner.egress import studio_oidc
 from cleaner.service import STUDIO_MANUAL, EditRefused, SendRefused, TextTooLong
+from cleaner.storage.db import transaction
 from cleaner.web import render
-from cleaner.web.deps import ApiCaller, get_api_caller, repo_of, service_of
+from cleaner.web.deps import bearer_token, get_api_caller, repo_of, service_of
 from cleaner.web.routes_api import RuleIn, StudioBody, edit_rule, replacements
 
 router = APIRouter(prefix="/api/v1/manual")
@@ -20,26 +23,50 @@ _PENDING = "Сначала восстановите ответ или отмен
 _ID = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 
 
-def _personal(caller: ApiCaller = Depends(get_api_caller)) -> ApiCaller:
+@dataclass(frozen=True)
+class ManualCaller:
+    user_id: str
+    studio: bool = False
+
+
+def _personal(request: Request) -> ManualCaller:
+    token = bearer_token(request)
+    if token.startswith(studio_oidc.MANUAL_PREFIX):
+        provider = request.app.state.studio_oidc
+        if provider is None:
+            raise HTTPException(403, "Вход через Studio в Cleaner не настроен")
+        try:
+            subject, login = provider.manual_identity(token)
+        except studio_oidc.Refused:
+            raise HTTPException(401, "Studio не подтвердила доступ к ручной очистке") from None
+        except studio_oidc.Unavailable:
+            raise HTTPException(503, "Studio пока недоступна для проверки доступа") from None
+        user_id = repo_of(request).studio_user(provider.issuer, subject,
+                                               login if studio_oidc.PROFILE_LOGIN.fullmatch(login) else "")
+        if user_id is None:
+            raise HTTPException(403, "Доступ к Cleaner для этой учётной записи Studio отключён")
+        return ManualCaller(user_id, studio=True)
+    caller = get_api_caller(request)
     if caller.key.upstream and not caller.key.upstream.startswith("provider:"):
         raise HTTPException(403, "Для ручной очистки нужен личный ключ Cleaner")
-    return caller
+    return ManualCaller(caller.user.id)
 
 
-def _owner(request: Request, chat_id: str, caller: ApiCaller = Depends(_personal)) -> ApiCaller:
+def _owner(request: Request, chat_id: str, caller: ManualCaller = Depends(_personal)) -> ManualCaller:
     chat = repo_of(request).chat(chat_id)
-    if chat is None or chat.kind != STUDIO_MANUAL or chat.user_id != caller.user.id:
+    if chat is None or chat.kind != STUDIO_MANUAL or chat.user_id != caller.user_id:
         raise HTTPException(404, "Чат не найден")
     return caller
 
 
 @router.get("/access")
-def access(caller: ApiCaller = Depends(_personal)) -> dict:
-    return {"owner": caller.user.id}
+def access(caller: ManualCaller = Depends(_personal)) -> dict:
+    return {"owner": caller.user_id}
 
 
 class NewChat(StudioBody):
     id: _ID
+    cleanup_digest: str | None = Field(None, pattern=r"^[0-9a-f]{64}$")
 
 
 class Prompt(StudioBody):
@@ -57,15 +84,21 @@ class Restore(StudioBody):
 
 
 @router.put("/chats", status_code=204)
-def create(request: Request, body: NewChat, caller: ApiCaller = Depends(_personal)) -> Response:
+def create(request: Request, body: NewChat, caller: ManualCaller = Depends(_personal)) -> Response:
+    if caller.studio != (body.cleanup_digest is not None):
+        raise HTTPException(422, "Неверные параметры удаления ручного диалога")
     repo = repo_of(request)
-    with repo.lock:
+    with repo.lock, transaction(repo.conn):
         chat = repo.chat(body.id)
         if chat is None:
-            repo.create_chat(caller.user.id, "Studio", kind=STUDIO_MANUAL, chat_id=body.id)
-            repo.audit("chat_created", caller.user.id, body.id, via="api")
-        elif chat.kind != STUDIO_MANUAL or chat.user_id != caller.user.id:
+            repo.create_chat(caller.user_id, "Studio", kind=STUDIO_MANUAL, chat_id=body.id)
+            if body.cleanup_digest is not None:
+                repo.save_studio_manual_cleanup(body.id, body.cleanup_digest)
+        elif (chat.kind != STUDIO_MANUAL or chat.user_id != caller.user_id
+              or (caller.studio and repo.studio_manual_cleanup(body.id) != body.cleanup_digest)):
             raise HTTPException(404, "Чат не найден")
+    if chat is None:
+        repo.audit("chat_created", caller.user_id, body.id, via="api")
     return Response(status_code=204)
 
 
@@ -96,7 +129,7 @@ def _preview(request: Request, chat_id: str, items) -> dict:
 
 
 @router.get("/chats/{chat_id}")
-def view(request: Request, chat_id: str, caller: ApiCaller = Depends(_owner)) -> dict:
+def view(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner)) -> dict:
     repo = repo_of(request)
     with repo.lock:
         try:
@@ -123,7 +156,7 @@ def _item_output(item, state=None) -> dict:
 
 
 @router.post("/chats/{chat_id}/texts", status_code=202)
-def add_text(request: Request, chat_id: str, body: Prompt, caller: ApiCaller = Depends(_owner)) -> dict:
+def add_text(request: Request, chat_id: str, body: Prompt, caller: ManualCaller = Depends(_owner)) -> dict:
     if not body.text.strip():
         raise HTTPException(422, "Пустой текст")
     repo = repo_of(request)
@@ -138,7 +171,7 @@ def add_text(request: Request, chat_id: str, body: Prompt, caller: ApiCaller = D
             service = service_of(request)
             if sum(len(item.original) for item in items) + len(body.text) > service.max_text_chars:
                 raise HTTPException(413, "Достигнут предел длины диалога: начните новый")
-            item = service.add_input(chat_id, caller.user.id, body.text, "program")
+            item = service.add_input(chat_id, caller.user_id, body.text, "program")
         except TextTooLong as exc:
             raise HTTPException(413, str(exc)) from None
         except KeyError:
@@ -147,20 +180,20 @@ def add_text(request: Request, chat_id: str, body: Prompt, caller: ApiCaller = D
 
 
 @router.post("/chats/{chat_id}/rules")
-def rule(request: Request, chat_id: str, body: RuleIn, caller: ApiCaller = Depends(_owner)) -> dict:
-    return edit_rule(request, chat_id, caller, body)
+def rule(request: Request, chat_id: str, body: RuleIn, caller: ManualCaller = Depends(_owner)) -> dict:
+    return edit_rule(request, chat_id, caller.user_id, body)
 
 
 @router.post("/chats/{chat_id}/refresh", status_code=204)
-def refresh(request: Request, chat_id: str, caller: ApiCaller = Depends(_owner)) -> Response:
+def refresh(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner)) -> Response:
     repo = repo_of(request)
     service = service_of(request)
     try:
         items = repo.items(chat_id)
         if items and items[-1].status == "failed":
-            service.retry(chat_id, caller.user.id, items[-1].id)
+            service.retry(chat_id, caller.user_id, items[-1].id)
         else:
-            service.refresh(chat_id, caller.user.id)
+            service.refresh(chat_id, caller.user_id)
     except EditRefused as exc:
         raise HTTPException(409, str(exc)) from None
     except KeyError:
@@ -169,7 +202,7 @@ def refresh(request: Request, chat_id: str, caller: ApiCaller = Depends(_owner))
 
 
 @router.post("/chats/{chat_id}/copy")
-def copy(request: Request, chat_id: str, body: ConfirmCopy, caller: ApiCaller = Depends(_owner)) -> dict:
+def copy(request: Request, chat_id: str, body: ConfirmCopy, caller: ManualCaller = Depends(_owner)) -> dict:
     repo = repo_of(request)
     with repo.lock:
         try:
@@ -191,11 +224,11 @@ def copy(request: Request, chat_id: str, body: ConfirmCopy, caller: ApiCaller = 
 
 
 @router.post("/chats/{chat_id}/restore")
-def restore(request: Request, chat_id: str, body: Restore, caller: ApiCaller = Depends(_owner)) -> dict:
+def restore(request: Request, chat_id: str, body: Restore, caller: ManualCaller = Depends(_owner)) -> dict:
     if not body.text.strip():
         raise HTTPException(422, "Пустой текст")
     try:
-        item = service_of(request).restore_transfer(chat_id, caller.user.id, body.transfer, body.text)
+        item = service_of(request).restore_transfer(chat_id, caller.user_id, body.transfer, body.text)
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
     except EditRefused as exc:
@@ -206,6 +239,6 @@ def restore(request: Request, chat_id: str, body: Restore, caller: ApiCaller = D
 
 
 @router.delete("/chats/{chat_id}/transfer/{transfer}", status_code=204)
-def cancel(request: Request, chat_id: str, transfer: str, caller: ApiCaller = Depends(_owner)) -> Response:
+def cancel(request: Request, chat_id: str, transfer: str, caller: ManualCaller = Depends(_owner)) -> Response:
     repo_of(request).consume_manual_transfer(chat_id, transfer)
     return Response(status_code=204)

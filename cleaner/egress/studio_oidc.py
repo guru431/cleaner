@@ -24,7 +24,10 @@ CA_ENV = "CLEANER_STUDIO_OIDC_CA"
 CLIENT_ID = "cleaner"
 CALLBACK_PATH = "/login/studio/callback"
 SUBJECT = re.compile(r"[0-9a-f]{32}")
+PROFILE_LOGIN = re.compile(r"[a-z0-9._-]{2,32}")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43,128}")
+MANUAL_PREFIX = "sm1_"
+_MANUAL = re.compile(r"(sm1_[A-Za-z0-9_-]{43})\.([a-f0-9]{64})")
 RECHECK = timedelta(minutes=5)
 _REMOTE_SLOTS = BoundedSemaphore(4)
 
@@ -152,3 +155,19 @@ class StudioOIDC:
     def check(self, subject: str, token: str) -> None:
         if self._request("GET", "/oidc/userinfo", headers={"Authorization": f"Bearer {token}"}).get("sub") != subject:
             raise Refused()
+
+    def manual_identity(self, bearer: str) -> tuple[str, str]:
+        """Redeem a one-time token on the registered issuer, after checking its server proof."""
+        match = _MANUAL.fullmatch(bearer)
+        if match is None:
+            raise Refused()
+        token, proof = match.groups()
+        expected = hmac.new(self.client_secret.encode("ascii"), token.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(proof, expected):
+            raise Refused()
+        identity = self._request("POST", "/oidc/manual-userinfo", auth=(CLIENT_ID, self.client_secret),
+                                 json={"token": token})
+        subject, login = identity.get("sub"), identity.get("preferred_username")
+        if not isinstance(subject, str) or not SUBJECT.fullmatch(subject):
+            raise Refused()
+        return subject, login if isinstance(login, str) else ""

@@ -435,6 +435,7 @@ def create_app(
     app.include_router(routes_settings.router)
     app.include_router(routes_keys.router)
     app.include_router(routes_api.router)
+    app.include_router(routes_api.deletion_router)
     app.include_router(routes_manual.router)
     app.include_router(routes_agent.router)
     app.include_router(routes_agent.openai_router)

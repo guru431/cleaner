@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import re
 import time
 from collections import Counter
 from typing import Literal
@@ -20,20 +22,22 @@ from cleaner.core.detect.llm import CompletionError
 from cleaner.service import STUDIO_MANUAL, EditRefused, InputView, SendRefused, TextTooLong
 from cleaner.integration import IntegrationService, provider_for
 from cleaner.core.restore import StreamRestorer, restore as restore_text
-from cleaner.web import render
+from cleaner.web import auth, render
 from cleaner.web.deps import (
-    ApiCaller, Upload, api_chat, api_writable_chat, get_api_caller, get_api_upload, repo_of, service_of,
+    ApiCaller, Upload, api_chat, api_writable_chat, bearer_token, get_api_caller, get_api_upload, repo_of, service_of,
 )
 from cleaner.web.routes_chats import input_view
 
 def _client_scope(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> None:
     """Ключ client (Studio) на /api/v1 только создаёт и удаляет контексты: прочие маршруты — 403 до разбора тела и до
     проверки чата. Маршрут узнаётся по обработчику, а не по строке пути."""
-    if caller.key.upstream == CLIENT and request.scope.get("endpoint") not in (create_chat, delete_chat):
+    if caller.key.upstream == CLIENT and request.scope.get("endpoint") is not create_chat:
         raise HTTPException(403, "Ключу Studio (client) на /api/v1 открыты только создание и удаление контекстов")
 
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(_client_scope)])
+deletion_router = APIRouter(prefix="/api/v1")
+_STUDIO_DELETE = re.compile(r"sd1_[A-Za-z0-9_-]{43}")
 _TITLE = 200
 _WORKING = ("queued", "running")
 _POLL = 0.2                 # как часто маршрут texts смотрит, готов ли текст, пока ждёт wait секунд
@@ -297,11 +301,23 @@ def chats(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Resp
     ])
 
 
-@router.delete("/chats/{chat_id}")
-def delete_chat(request: Request, chat_id: str, caller: ApiCaller = Depends(get_api_caller)) -> Response:
+@deletion_router.delete("/chats/{chat_id}")
+def delete_chat(request: Request, chat_id: str) -> Response:
     """FR-1.4 без подтверждения: вызов и есть подтверждение."""
-    api_chat(request, chat_id, caller, allow_manual=True)
-    service_of(request).delete_chat(chat_id, caller.user.id, via="api")
+    token = bearer_token(request)
+    if not _STUDIO_DELETE.fullmatch(token):
+        chat = api_chat(request, chat_id, get_api_caller(request), allow_manual=True)
+        service_of(request).delete_chat(chat_id, chat.user_id, via="api")
+        return Response(status_code=204)
+    repo = repo_of(request)
+    with repo.lock:
+        chat = repo.chat(chat_id)
+        if chat is None:
+            raise HTTPException(404, "Чат не найден")
+        digest = repo.studio_manual_cleanup(chat_id) if chat.kind == STUDIO_MANUAL else None
+        if digest is None or not hmac.compare_digest(auth.token_hash(token), digest):
+            raise HTTPException(401, "Нужен действующий ключ удаления")
+        service_of(request).delete_chat(chat_id, chat.user_id, via="api")
     return Response(status_code=204)
 
 
@@ -399,12 +415,11 @@ def rules(request: Request, chat_id: str, body: RuleIn, caller: ApiCaller = Depe
     """Правка без предпросмотра: служба повторяет её при смене версии и возвращает сводку записанной правки.
     changed — сколько входных текстов изменилось. Замену назначают только фрагменту текста item_id."""
     api_writable_chat(request, chat_id, caller)
-    return JSONResponse(edit_rule(request, chat_id, caller, body))
+    return JSONResponse(edit_rule(request, chat_id, caller.user.id, body))
 
 
-def edit_rule(request: Request, chat_id: str, caller: ApiCaller, body: RuleIn) -> dict:
+def edit_rule(request: Request, chat_id: str, user_id: str, body: RuleIn) -> dict:
     service = service_of(request)
-    user_id = caller.user.id
     if body.action == "mask":
         try:
             type_ = EntityType(body.type)

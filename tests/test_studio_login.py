@@ -1,5 +1,7 @@
 import base64
 import hashlib
+import hmac
+import uuid
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlsplit
 
@@ -24,6 +26,7 @@ class Studio:
     clock: object
     key: object
     codes: dict = field(default_factory=dict)
+    manual_tokens: dict = field(default_factory=dict)
     requests: list = field(default_factory=list)
     status: Exception | None = None
 
@@ -50,10 +53,22 @@ class Studio:
             assert method == "GET"
             jwk = jwt.algorithms.RSAAlgorithm.to_jwk(self.key.public_key(), as_dict=True)
             return {"keys": [dict(jwk, kid="test", use="sig")]}
+        if path == "/oidc/manual-userinfo":
+            assert method == "POST" and options["auth"] == ("cleaner", OIDC.client_secret)
+            identity = self.manual_tokens.pop(options["json"]["token"], None)
+            if identity is None:
+                raise studio_oidc.Refused()
+            return identity
         assert (method, path, options["headers"]) == ("GET", "/oidc/userinfo", {"Authorization": f"Bearer {ACCESS}"})
         if self.status:
             raise self.status
         return {"sub": SUBJECT}
+
+    def manual_token(self, subject=SUBJECT):
+        token = "sm1_" + auth.new_token()
+        self.manual_tokens[token] = {"sub": subject, "preferred_username": "studio-user"}
+        proof = hmac.new(OIDC.client_secret.encode(), token.encode(), hashlib.sha256).hexdigest()
+        return f"{token}.{proof}"
 
 
 @pytest.fixture(scope="module")
@@ -132,6 +147,42 @@ def test_first_login_provisions_one_profile_and_access_can_be_revoked(tls_browse
     assert login(b, studio, preferred_username="renamed").status_code == 200
     assert repo.user_by_login("studio-user").id == user.id
     assert repo.user_by_login("renamed") is None
+
+
+def test_manual_sso_reuses_the_browser_profile_and_limits_the_cleanup_token(tls_browser, studio, repo):
+    browser = tls_browser()
+    assert login(browser, studio).status_code == 200
+    profile = repo.user_by_login("studio-user")
+    client = tls_browser().client
+    base = "/api/v1/manual"
+
+    def headers(token=None):
+        return {"Authorization": "Bearer " + (token or studio.manual_token())}
+
+    token = studio.manual_token()
+    assert client.get("/api/v1/chats", headers=headers(token)).status_code == 401
+    assert client.get(base + "/access", headers=headers(token)).json() == {"owner": profile.id}
+    assert client.get(base + "/access", headers=headers(token)).status_code == 401
+    calls = len(studio.requests)
+    altered = token[:-1] + ("0" if token[-1] != "0" else "1")
+    assert client.get(base + "/access", headers=headers(altered)).status_code == 401
+    assert len(studio.requests) == calls
+
+    chat = uuid.uuid4().hex
+    cleanup = "sd1_" + auth.new_token()
+    url = f"{base}/chats/{chat}"
+    request = {"id": chat, "cleanup_digest": auth.token_hash(cleanup)}
+    for _ in range(2):
+        assert client.put(base + "/chats", headers=headers(), json=request).status_code == 204
+    assert repo.chat(chat).user_id == profile.id
+    assert repo.studio_manual_cleanup(chat) == request["cleanup_digest"]
+    assert client.get(url, headers=headers(studio.manual_token("2" * 32))).status_code == 404
+    assert client.get(url, headers=headers(cleanup)).status_code == 401
+    assert client.delete(f"/api/v1/chats/{chat}", headers=headers("sd1_" + auth.new_token())).status_code == 401
+    assert repo.set_studio_access(OIDC.issuer, SUBJECT, False)
+    assert client.get(url, headers=headers()).status_code == 403
+    assert client.delete(f"/api/v1/chats/{chat}", headers=headers(cleanup)).status_code == 204
+    assert repo.chat(chat) is None and repo.studio_manual_cleanup(chat) is None
 
 
 def test_state_binding_expiry_and_replay(tls_browser, studio, repo, clock):
