@@ -305,7 +305,7 @@ class Browser:
     def upload(self, path: str, filename: str, data: bytes):
         return self.client.post(path, data={"csrf": self.csrf}, files={"file": (filename, data, "application/octet-stream")})
 
-    def chat(self, title: str = "Консультация") -> str:
+    def chat(self, title: str = "Тестовый чат") -> str:
         """Новый чат, его id. Маршрут появляется в задаче 7."""
         response = self.post("/chats", title=title)
         assert response.status_code == 303, response.text

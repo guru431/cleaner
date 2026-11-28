@@ -146,7 +146,7 @@ def test_ac_1_11_one_user_cannot_reach_another_users_chat(app, browser, repo, ap
     item_routes = {f"/chats/{{chat_id}}/items/{{item_id}}/{name}" for name in ("status", "retry", "risk", "gold")}
     assert item_routes | {"/chats/{chat_id}/layers", "/chats/{chat_id}/upload", "/chats/{chat_id}/delete"} <= checked
     assert "/api/v1/chats/{chat_id}" in checked
-    assert "Консультация" not in boris.get("/chats").text
+    assert "Тестовый чат" not in boris.get("/chats").text
     [item] = repo.items(chat_id)
     assert (item.sanitized, item.status, item.risk_status) == ("почта <EMAIL_1>", "done", "")
-    assert (repo.chat(chat_id).title, repo.chat_layers(chat_id), repo.gold(), repo.dictionary()) == ("Консультация", {}, [], [])
+    assert (repo.chat(chat_id).title, repo.chat_layers(chat_id), repo.gold(), repo.dictionary()) == ("Тестовый чат", {}, [], [])

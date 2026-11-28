@@ -513,7 +513,7 @@ def test_batch_has_independent_results_consistent_labels_and_rejects_whole_overs
         ("file", ("broken.bin", b"\x00\xff\x01")),
         ("file", ("two.txt", b"email a@example.test")),
     ])
-    assert result.status_code == 303 and result.headers["location"] == f"/chats/{chat}"
+    assert result.status_code == 303 and result.headers["location"] == f"/chats/{chat}/advanced"
     one, broken, two = repo.items(chat)
     assert one.status == two.status == "done" and broken.status == "failed"
     assert one.sanitized == two.sanitized == "email <EMAIL_1>"

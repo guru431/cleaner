@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% from "_ui.html" import icon, readiness %}
-{% block title %}{{ chat.title }} — Cleaner{% endblock %}
+{% block title %}{{ chat.title }} — Расширенный режим — Cleaner{% endblock %}
 {% block main_class %}split{% endblock %}
 {% block main %}
 {% include "_sidebar.html" %}
@@ -13,6 +13,7 @@
         <strong class="menu-group">Изменение названия чата</strong>
         <form method="post" action="/chats/{{ chat.id }}/rename">
           {% include "_csrf.html" %}
+          <input type="hidden" name="back" value="advanced">
           <input name="title" value="{{ chat.title }}" maxlength="200" required aria-label="Название чата">
           <button class="primary">Переименовать</button>
         </form>
@@ -29,6 +30,7 @@
       {% endfor %}
     </div>
     <span class="spacer"></span>
+    <a class="btn" href="/chats/{{ chat.id }}">К переписке</a>
     <a href="/chats/{{ chat.id }}/entities">Таблица замен</a>
     <details class="menu">
       <summary class="btn" title="Ещё" aria-label="Ещё">{{ icon("more") }}</summary>
@@ -160,7 +162,6 @@
   {% set connected = chosen and chosen in choices | map("first") | list %}
   <footer class="composer">
     <div class="send-row">
-      {% if not connected %}<a class="btn primary" href="/chats/{{ chat.id }}/conversation">Ручная переписка</a>{% endif %}
       {% if choices %}
       <form method="post" action="/chats/{{ chat.id }}/provider" class="auto-submit" data-auto-submit>
         {% include "_csrf.html" %}
@@ -241,6 +242,7 @@
       <div class="tab-panel" role="tabpanel" data-tab-panel="answer">
         <form method="post" action="/chats/{{ chat.id }}/answer" class="compose">
           {% include "_csrf.html" %}
+          <input type="hidden" name="back" value="advanced">
           <textarea name="answer" rows="4" required placeholder="Ответ модели, полученный вручную" aria-label="Ответ модели, полученный вручную"></textarea>
           <button class="primary">Восстановить</button>
         </form>

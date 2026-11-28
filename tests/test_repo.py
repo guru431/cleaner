@@ -33,7 +33,7 @@ def test_content_is_not_stored_in_clear(tmp_path, repo):
 
 
 def test_chat_round_trip(repo):
-    user, chat = new_chat(repo, "Консультация")
+    user, chat = new_chat(repo, "Тестовый чат")
     state, version = repo.load_state(chat)
     assert (state.chat_id, len(state.net_key), version) == (chat, 32, 0)
     first = input_item("текст", "очищено")

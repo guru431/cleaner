@@ -169,7 +169,7 @@ def test_dictionary_entry_is_edited_through_the_impact_preview_and_can_be_undone
 
 def test_label_style_setting_applies_to_new_chats_only(boss, ivan, api, repo):
     """FINDINGS «FR-5.10: вид метки [[ТИП_N]] в интерфейсе не выбрать»: настройка администратора действует на новые
-    консультации, чаты шлюза агентов и чаты API без своего поля; созданные чаты и явное поле API не меняются."""
+    обычные чаты, чаты шлюза агентов и чаты API без своего поля; созданные чаты и явное поле API не меняются."""
     style = lambda chat_id: repo.load_state(chat_id)[0].label_style
     before = boss.chat()
     assert 'value="angle" checked' in boss.get("/settings/labels").text

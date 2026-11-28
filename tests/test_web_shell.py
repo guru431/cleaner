@@ -24,14 +24,13 @@ def sections(page: str) -> list[tuple[str, str]]:
 
 
 def test_top_bar_has_three_sections_and_the_mode_switch_only_in_the_sidebar(ivan, boss):
-    """Режим разговоров выбирался дважды и назывался по-разному («Чаты» / «Агенты» в шапке и «Все / Консультации /
-    Агенты» в боковой панели); «Мои задания» — раздел верхнего уровня, почти всегда пустой."""
+    """Виды чатов выбираются в боковой панели. В шапке — разделы и текущие задания."""
     page = ivan.get("/chats").text
-    assert sections(page) == [("/chats", "Разговоры"), ("/keys", "Ключи")]
-    assert sections(boss.get("/chats").text) == [("/chats", "Разговоры"), ("/keys", "Ключи"), ("/settings", "Настройки")]
+    assert sections(page) == [("/chats", "Чаты"), ("/keys", "Ключи")]
+    assert sections(boss.get("/chats").text) == [("/chats", "Чаты"), ("/keys", "Ключи"), ("/settings", "Настройки")]
     assert "kind=" not in top(page) and "Мои задания" not in top(page) and 'href="/jobs"' not in top(page)
-    assert re.findall(r'<nav class="chat-kinds"[^>]*>.*?</nav>', page, re.S)
-    assert re.findall(r'>(Все|Консультации|Агенты)</a>', page) == ["Все", "Консультации", "Агенты"]
+    kinds = re.search(r'<nav class="chat-kinds"[^>]*>(.*?)</nav>', page, re.S).group(1)
+    assert re.findall(r'>(Все|Чаты|Агенты)</a>', kinds) == ["Все", "Чаты", "Агенты"]
 
 
 def test_jobs_counter_shows_only_while_my_jobs_wait(ivan, app, repo, clock):
@@ -69,7 +68,7 @@ def test_error_page_keeps_the_top_bar_and_leads_back(ivan, browser):
     chat = ivan.chat()
     missing = ivan.get(f"/chats/{chat}/items/нет-такого")
     assert missing.status_code == 404 and "Ошибка 404" in missing.text
-    assert sections(missing.text)[0] == ("/chats", "Разговоры") and "user-menu" in missing.text
+    assert sections(missing.text)[0] == ("/chats", "Чаты") and "user-menu" in missing.text
     assert f'<a href="/chats/{chat}">Вернуться в чат</a> · <a href="/chats">К списку чатов</a>' in missing.text
     unknown = ivan.get("/chats/нет-такого-чата")                   # чужой и несуществующий чат — назад некуда
     assert unknown.status_code == 404 and "Вернуться" not in unknown.text and "user-menu" in unknown.text
@@ -81,8 +80,7 @@ def test_error_page_keeps_the_top_bar_and_leads_back(ivan, browser):
     assert anonymous.status_code == 404 and '<header class="top">' not in anonymous.text
 
 
-def test_agents_mode_offers_a_key_instead_of_a_new_consultation(ivan):
-    """Аудит 09.11.2026: в разделе «Агенты» пустое состояние звало «создать новый», а «Новый» создавал консультацию."""
+def test_agents_mode_offers_a_key_instead_of_a_new_chat(ivan):
     agents = ivan.get("/chats", kind="agent").text
     assert 'action="/chats"' not in agents.replace('action="/chats" class="search"', "")
     assert 'data-view-fold="side-folded"' in agents                # свёртка списка остаётся
@@ -90,7 +88,7 @@ def test_agents_mode_offers_a_key_instead_of_a_new_consultation(ivan):
     assert "Агент через подключение" in agents
     chats = ivan.get("/chats", kind="chat").text
     assert re.search(r'<form method="post" action="/chats" class="side-new">', chats)
-    assert "Новая консультация" in chats and "Выпустить ключ" not in chats
+    assert "Новый чат" in chats and "Выпустить ключ" not in chats
 
 
 def chat_items(page: str) -> list[str]:
@@ -168,7 +166,7 @@ def test_service_block_shows_queues_with_deadlines_and_is_polled_by_the_admin_on
         assert "Шлюз агентов запросов — 0 из 8 отказов 429 с запуска службы — 0" in text
         assert "Распознавание сканов служба ocr-ru доступность — не проверялось" in text
         assert ivan.get("/settings/service").status_code == 403
-        assert "ivan" not in block.text and "Консультация" not in block.text      # ни владельцев, ни чатов
+        assert "ivan" not in block.text and "Тестовый чат" not in block.text      # ни владельцев, ни чатов
     finally:
         [job] = pool.owned(user)
         pool.cancel(job["id"], user)

@@ -20,7 +20,7 @@
 <header class="top">
   <a class="brand" href="/chats">Cleaner</a>
   <nav class="sections" aria-label="Разделы">
-    <a href="/chats"{% if section == "chats" %} class="on" aria-current="true"{% endif %}>Разговоры</a>
+    <a href="/chats"{% if section == "chats" %} class="on" aria-current="true"{% endif %}>Чаты</a>
     <a href="/keys"{% if section == "keys" %} class="on" aria-current="true"{% endif %}>Ключи</a>
     {% if viewer.is_admin %}<a href="/settings"{% if section == "settings" %} class="on" aria-current="true"{% endif %}>Настройки</a>{% endif %}
   </nav>

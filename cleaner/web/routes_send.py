@@ -59,7 +59,7 @@ def choose(request: Request, chat_id: str, form: dict[str, str] = Depends(get_fo
         service_of(request).set_provider(chat_id, provider_id or None, model)
     except EditRefused as exc:
         raise HTTPException(400, str(exc)) from None
-    return RedirectResponse(f"/chats/{chat_id}", status_code=303)
+    return RedirectResponse(f"/chats/{chat_id}/advanced", status_code=303)
 
 
 def _numbers(values: Iterable[str]) -> set[int]:
@@ -184,7 +184,7 @@ def toggle(request: Request, chat_id: str, item_id: str, form: dict[str, str] = 
     writable_chat(request, chat_id, viewer)
     if not repo_of(request).set_item_excluded(chat_id, item_id, form.get("excluded") == "yes"):
         raise HTTPException(404, "Элемент не найден")
-    return RedirectResponse(f"/chats/{chat_id}#item-{item_id}", status_code=303)
+    return RedirectResponse(f"/chats/{chat_id}/advanced#item-{item_id}", status_code=303)
 
 
 @router.post("/chats/{chat_id}/send")
@@ -197,7 +197,7 @@ def send(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form
         item = service_of(request).send(chat_id, viewer.user.id, form.get("digest", ""), exclude)
     except EditRefused as exc:
         raise HTTPException(400, str(exc)) from None
-    return RedirectResponse(f"/chats/{chat_id}#item-{item.id}", status_code=303)
+    return RedirectResponse(f"/chats/{chat_id}/advanced#item-{item.id}", status_code=303)
 
 
 @router.get("/chats/{chat_id}/items/{item_id}/stream")
@@ -245,7 +245,7 @@ def stop(request: Request, chat_id: str, item_id: str, form: dict[str, str] = De
         service_of(request).stop(chat_id, item_id)
     except KeyError:
         raise HTTPException(404, "Ответ уже получен или не найден") from None
-    return RedirectResponse(f"/chats/{chat_id}#item-{item_id}", status_code=303)
+    return RedirectResponse(f"/chats/{chat_id}/advanced#item-{item_id}", status_code=303)
 
 
 @router.post("/chats/{chat_id}/ask-local")
@@ -257,4 +257,4 @@ def ask_local(request: Request, chat_id: str, form: dict[str, str] = Depends(get
         item = service_of(request).ask_local(chat_id, viewer.user.id)
     except EditRefused as exc:
         raise HTTPException(400, str(exc)) from None
-    return RedirectResponse(f"/chats/{chat_id}#item-{item.id}", status_code=303)
+    return RedirectResponse(f"/chats/{chat_id}/advanced#item-{item.id}", status_code=303)

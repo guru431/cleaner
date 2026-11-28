@@ -33,7 +33,7 @@ def test_scan_is_recognised_and_marked_on_the_review(ivan, repo):
     [item] = repo.items(chat_id)
     assert (item.sanitized, item.meta["ocr_pages"]) == ("Скан: почта <EMAIL_1>", [1])
     assert "получен распознаванием изображения" in ivan.get(f"/chats/{chat_id}/items/{item.id}").text
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert '<span class="title">Файл 1</span>' in page and f'href="/chats/{chat_id}/items/{item.id}"' in page
 
 
@@ -43,7 +43,7 @@ def test_user_can_ask_to_recognise_every_pdf_page(ivan, repo):
 
     chat_id = ivan.chat()
     pdf = make_pdf(["Contact petrov.test@kontora-test.ru for access", "Second page of the letter"])
-    assert 'name="ocr" value="all"' in ivan.get(f"/chats/{chat_id}").text
+    assert 'name="ocr" value="all"' in ivan.get(f"/chats/{chat_id}/advanced").text
     ivan.client.post(f"/chats/{chat_id}/upload", data={"csrf": ivan.csrf}, files={"file": ("a.pdf", pdf)})
     ivan.client.post(f"/chats/{chat_id}/upload", data={"csrf": ivan.csrf, "ocr": "all"}, files={"file": ("b.pdf", pdf)})
     plain, recognised = repo.items(chat_id)
@@ -62,7 +62,7 @@ def test_password_protected_file_fails_with_a_reason_and_no_retry(ivan, repo):
     ivan.upload(f"/chats/{chat_id}/upload", "secret.docx", OLE)
     [item] = repo.items(chat_id)
     assert (item.status, item.meta["error"]) == ("failed", "Файл защищён паролем: снимите защиту и загрузите его снова")
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert "Файл защищён паролем" in page and f"/items/{item.id}/retry" not in page
 
 

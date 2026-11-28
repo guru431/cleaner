@@ -27,7 +27,7 @@ def test_ac_2_1_one_label_for_three_cases_and_the_lone_surname(ivan, repo, engin
 def test_ac_2_4_password_protected_file_is_refused_with_a_clear_message(ivan, repo):
     chat_id = ivan.chat()
     ivan.upload(f"/chats/{chat_id}/upload", "Отчёт.xlsx", OLE)
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert "Не обработан: Файл защищён паролем: снимите защиту и загрузите его снова" in page
 
 

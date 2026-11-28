@@ -97,7 +97,7 @@ def test_every_view_mark_has_its_switch_its_style_and_survives_a_reload(boss):
 
 def test_chat_list_and_composer_fold_in_place(ivan):
     """Свёрнутые список чатов и редактор разворачиваются на месте, не только из меню «Вид»."""
-    page = ivan.get(f"/chats/{ivan.chat()}").text
+    page = ivan.get(f"/chats/{ivan.chat()}/advanced").text
     folds = re.findall(r'data-view-fold="([a-z-]+)" aria-expanded="true"', page)
     assert folds == ["side-folded", "composer-folded"] and set(folds) <= set(view_marks())
     # Кнопка свёртки редактора — не в tablist: там только вкладки.
@@ -136,7 +136,7 @@ def test_chat_pages_open_with_chats_current(ivan, repo):
     chat_id = ivan.chat()
     ivan.post(f"/chats/{chat_id}/input", text="почта a@x.example")
     item_id = repo.items(chat_id)[0].id
-    paths = ("/chats", f"/chats/{chat_id}", f"/chats/{chat_id}/items/{item_id}", f"/chats/{chat_id}/entities", f"/chats/{chat_id}/manual")
+    paths = ("/chats", f"/chats/{chat_id}", f"/chats/{chat_id}/advanced", f"/chats/{chat_id}/items/{item_id}", f"/chats/{chat_id}/entities", f"/chats/{chat_id}/manual")
     for path in paths:
         response = ivan.get(path)
         assert response.status_code == 200, path
@@ -154,7 +154,7 @@ def test_a_cut_chat_title_is_whole_in_its_tooltip(ivan, repo):
     item_id = repo.items(chat_id)[0].id
     provider = repo.add_provider(Provider("", "Облако", "openai", "https://llm.example/v1", "bearer", "sk-test-0123", ("m-1",), 512))
     ivan.post(f"/chats/{chat_id}/provider", choice=f"{provider}|m-1")
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert f'<h1 title="{LONG_TITLE}">{LONG_TITLE}</h1>' in page
     assert f'<span class="name" title="{LONG_TITLE}">{LONG_TITLE}</span>' in page
     for path in (f"/chats/{chat_id}/items/{item_id}", f"/chats/{chat_id}/entities", f"/chats/{chat_id}/send", f"/chats/{chat_id}/manual"):
@@ -163,7 +163,7 @@ def test_a_cut_chat_title_is_whole_in_its_tooltip(ivan, repo):
 
 def test_chat_composer_tab_is_remembered(ivan):
     """Аудит 21.10.2026: перезагрузка по концу задания возвращала редактор на «Текст», даже если писали ответ вручную."""
-    page = ivan.get(f"/chats/{ivan.chat()}").text
+    page = ivan.get(f"/chats/{ivan.chat()}/advanced").text
     assert re.search(r'<div class="tabs" data-tabs data-tabs-remember>\s*<div class="tab-list" role="tablist">\s*'
                      r'<button type="button" role="tab" data-tab="text"', page)
 
@@ -178,12 +178,12 @@ def test_chat_composer_is_one_action_per_step(ivan, repo):
     item_id = repo.items(chat_id)[0].id
     review = ivan.get(f"/chats/{chat_id}/items/{item_id}").text
     ivan.post(f"/chats/{chat_id}/items/{item_id}/reviewed", digest=re.search(r'name="digest" value="([0-9a-f]{64})"', review).group(1))
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert re.search(r'<form method="post" action="/chats/[0-9a-f]+/provider" class="auto-submit" data-auto-submit>', page)
     assert "<summary>Форматы и ограничения</summary>" in page and "Ctrl+V" in page
     assert page.count(f'href="/chats/{chat_id}/manual"') == 1                    # «Копировать очищенное…» в маршруте
     ivan.post(f"/chats/{chat_id}/provider", choice=f"{provider}|m-1")
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert page.count(f'href="/chats/{chat_id}/send"') == 1 and "Подтвердить отправку…" in page
     css = (WEB / "static" / "app.css").read_text(encoding="utf-8")
     script = (WEB / "static" / "app.js").read_text(encoding="utf-8")
@@ -195,12 +195,12 @@ def test_chat_composer_is_one_action_per_step(ivan, repo):
 def test_layer_switch_states_its_layer_and_state(ivan):
     """На кнопке — что слой даёт, номер слоя и состояние — в подсказке (идея аудита 21.10.2026)."""
     chat_id = ivan.chat()
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert 'aria-pressed="true" title="Слой 4 — модели распознавания имён: включён"' in page
     labels = re.findall(r'<button class="toggle"[^>]*><span class="switch"></span>([^<]+)</button>', page)
     assert labels == ["Имена и организации", "Допроверка локальной моделью"]
     ivan.post(f"/chats/{chat_id}/layers", layer="ner", enabled="no")
-    assert 'aria-pressed="false" title="Слой 4 — модели распознавания имён: выключен"' in ivan.get(f"/chats/{chat_id}").text
+    assert 'aria-pressed="false" title="Слой 4 — модели распознавания имён: выключен"' in ivan.get(f"/chats/{chat_id}/advanced").text
 
 
 def review_page(browser_, repo) -> str:

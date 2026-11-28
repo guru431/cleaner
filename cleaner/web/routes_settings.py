@@ -981,7 +981,7 @@ def labels(
 
 @router.post("/label-style")
 def save_label_style(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    """Вид метки в новых чатах (FR-5.10): консультации, чаты шлюза агентов и чаты API без явного label_style.
+    """Вид метки в новых чатах (FR-5.10): обычные чаты, чаты шлюза агентов и чаты API без явного label_style.
     Созданные чаты сохраняют свой вид."""
     style = form.get("style", "")
     if style not in LABEL_STYLES:

@@ -5,7 +5,6 @@
 <div class="bar">
   <nav class="crumbs"><a href="/chats/{{ chat.id }}" title="{{ chat.title }}">{{ chat.title }}</a><span class="sep">/</span><h1>Проверка текста {{ item.seq }}</h1></nav>
   <span class="spacer"></span>
-  {% if transfer == "manual" %}<a class="btn" href="/chats/{{ chat.id }}/conversation">Ручная переписка</a>{% endif %}
   <a class="btn" href="/chats/{{ chat.id }}/entities">Таблица замен</a>
   {% if undo %}
   <form method="post" action="/chats/{{ chat.id }}/undo/preview">

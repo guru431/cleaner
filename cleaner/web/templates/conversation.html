@@ -1,13 +1,16 @@
 {% extends "base.html" %}
 {% from "_ui.html" import icon, readiness %}
-{% block title %}Ручная переписка — {{ chat.title }} — Cleaner{% endblock %}
-{% block main_class %}page conversation{% endblock %}
+{% block title %}{{ chat.title }} — Cleaner{% endblock %}
+{% block main_class %}split{% endblock %}
 {% block main %}
+{% include "_sidebar.html" %}
 {% set url = "/chats/" ~ chat.id %}
+<section class="work conversation">
 <div class="bar">
-  <nav class="crumbs"><a href="{{ url }}" title="{{ chat.title }}">{{ chat.title }}</a><span class="sep">/</span><h1>Ручная переписка</h1></nav>
+  <h1>{{ chat.title }}</h1>
   <span class="spacer"></span>
   <a class="btn" href="{{ url }}/manual">Перенести весь диалог…</a>
+  <a class="btn" href="{{ url }}/advanced">Расширенный режим</a>
 </div>
 <section class="conversation-workspace" data-conversation>
   <div class="conversation-columns conversation-head">
@@ -22,7 +25,7 @@
       <div class="panel conversation-cell">
         {% if input %}
         <header class="panel-head">
-          <span class="title">{% if e.source == "instruction" %}Инструкция{% elif e.source == "file" %}Файл{% else %}Ваш текст{% endif %}</span>
+          <span class="title">{% if e.source == "instruction" %}Инструкция{% elif e.source == "file" %}Файл{% elif e.source == "program" %}Текст из программы{% else %}Ваш текст{% endif %}</span>
         </header>
         {% if e.original %}<pre class="text">
 {{ e.original }}</pre>{% endif %}
@@ -50,6 +53,9 @@
           <button type="button" data-copy="clean-{{ e.id }}">{{ icon("copy") }}<span>Скопировать</span></button>
           {% endif %}
         </header>
+        {% if input and e.partial %}
+        <p class="conversation-state flash warn">{{ icon("warning") }}извлечено частично: {{ e.partial }}</p>
+        {% endif %}
         {% if pending %}
         <p class="conversation-state muted" data-poll="{{ url }}/items/{{ e.id }}/status">{% if e.status == "queued" %}В очереди{% elif input %}Очищается{% else %}Модель отвечает{% endif %}… <span data-progress>{{ e.progress or "" }}</span></p>
         {% elif e.status == "failed" %}
@@ -82,10 +88,10 @@
     </form>
     <form method="post" action="{{ url }}/answer" data-conversation-form>
       {% include "_csrf.html" %}
-      <input type="hidden" name="back" value="conversation">
       <textarea name="answer" rows="3" required autocomplete="off" placeholder="Ответ с заменами" aria-label="Ответ модели для восстановления"></textarea>
       <button class="primary">← Восстановить</button>
     </form>
   </footer>
+</section>
 </section>
 {% endblock %}

@@ -4,7 +4,7 @@ from __future__ import annotations
 import hmac
 import io
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 
@@ -67,6 +67,15 @@ def service_of(request: Request) -> ChatService:
     return request.app.state.service
 
 
+def display_chat(request: Request, chat: Chat) -> Chat:
+    """Прежнее стандартное название показываем в новом виде без записи в базу."""
+    if chat.kind == "chat" and chat.created_at and chat.title.startswith("Консультация от "):
+        created = _local(chat.created_at, request.app.state.tz)
+        if chat.title == f"Консультация от {created}":
+            return replace(chat, title=f"Чат от {created}")
+    return chat
+
+
 def own_chat(request: Request, chat_id: str, viewer: Viewer, allow_client: bool = False) -> Chat:
     """Чат вошедшего пользователя. Чужой и несуществующий неотличимы — 404 (FR-1.5). Контекст Studio (чат client) —
     тоже 404 для любого входа, и администратора: его текст, таблицу замен и журнал интерфейс не показывает (спецификация
@@ -74,7 +83,7 @@ def own_chat(request: Request, chat_id: str, viewer: Viewer, allow_client: bool 
     chat = repo_of(request).chat(chat_id)
     if chat is None or chat.user_id != viewer.user.id or (chat.kind == CLIENT and not allow_client):
         raise HTTPException(404, "Чат не найден")
-    return chat
+    return display_chat(request, chat)
 
 
 AGENT_READ_ONLY = "Чат агента только для просмотра: в него пишет шлюз, правки распознавания — в таблице соответствий"

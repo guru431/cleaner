@@ -22,7 +22,8 @@ from cleaner.service import LOCAL_PENDING, AnswerView, ChatView, EditRefused, In
 from cleaner.storage.repo import Chat, Item
 from cleaner.web import render
 from cleaner.web.deps import (
-    Upload, Viewer, get_form, get_upload, get_viewer, own_chat, page, repo_of, service_of, templates, writable_chat,
+    Upload, Viewer, display_chat, get_form, get_upload, get_viewer, own_chat, page, repo_of, service_of, templates,
+    writable_chat,
 )
 
 router = APIRouter()
@@ -68,7 +69,7 @@ NEEDS_ACTION = ("review", "failed")
 
 
 def list_state(items: list[tuple[str, str, bool]]) -> str:
-    """Значок консультации в списке чатов (идея аудита 09.11.2026) — по состоянию элементов, без расшифровки и без
+    """Значок чата в списке (идея аудита 09.11.2026) — по состоянию элементов, без расшифровки и без
     проверки утечек: в том же порядке, что маршрут чата (route). Неотмеченный текст — «требуется проверка», и
     заблокированный тоже: блокировку и «проверено» решают проверка утечек и нынешние политики, их знает только страница
     чата, поэтому в списке ни «проверено», ни «блокировка» не утверждаются."""
@@ -92,7 +93,7 @@ def _day_group(request: Request, iso: str) -> str:
 
 
 def chat_list(request: Request, viewer: Viewer, query: str = "") -> list[ListedChat]:
-    """Поиск по расшифрованным названиям и именам ключей — только среди чатов владельца. need=1 — только консультации,
+    """Поиск по названиям и именам ключей — только среди чатов владельца. need=1 — только обычные чаты,
     которые требуют действия (NEEDS_ACTION)."""
     repo = repo_of(request)
     selected = chat_filter(request)
@@ -106,7 +107,7 @@ def chat_list(request: Request, viewer: Viewer, query: str = "") -> list[ListedC
         names = ", ".join(dict.fromkeys(keys[c.key_id] for c in conversations if c.key_id in keys))
         last = max((c.last_seen for c in conversations), default="")
         state = list_state(states.get(chat.id, [])) if chat.kind != "agent" else ""
-        chats.append(ListedChat(**vars(chat), agent_key=names, last_request=last, state=state,
+        chats.append(ListedChat(**vars(display_chat(request, chat)), agent_key=names, last_request=last, state=state,
                                 group=_day_group(request, chat.updated_at)))
     if request.query_params.get("need") == "1":
         chats = [chat for chat in chats if chat.state in NEEDS_ACTION]
@@ -298,7 +299,7 @@ def chats(request: Request, q: str = "", viewer: Viewer = Depends(get_viewer)) -
 @router.post("/chats")
 def create_chat(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     now = request.app.state.clock.now().astimezone(request.app.state.tz)
-    title = form.get("title", "").strip()[:_TITLE] or f"Консультация от {now:%d.%m.%Y %H:%M}"       # FR-1.1
+    title = form.get("title", "").strip()[:_TITLE] or f"Чат от {now:%d.%m.%Y %H:%M}"       # FR-1.1
     chat_id = repo_of(request).create_chat(viewer.user.id, title)
     repo_of(request).audit("chat_created", viewer.user.id, chat_id)
     return RedirectResponse(f"/chats/{chat_id}", status_code=303)
@@ -425,6 +426,14 @@ def chat_page(request: Request, chat_id: str, q: str = "", viewer: Viewer = Depe
     if chat.kind == "agent":
         return _agent_chat(request, chat, viewer, q)
     view = service_of(request).view(chat_id)
+    return page(request, "conversation.html", viewer, chat=chat, chats=chat_list(request, viewer, q), q=q,
+                entries=_entries(view))
+
+
+@router.get("/chats/{chat_id}/advanced")
+def advanced_chat(request: Request, chat_id: str, q: str = "", viewer: Viewer = Depends(get_viewer)) -> Response:
+    chat = writable_chat(request, chat_id, viewer)
+    view = service_of(request).view(chat_id)
     provider_id, model = repo_of(request).chat_provider(chat_id)
     off = _unavailable(request, provider_id, model)
     return page(
@@ -442,13 +451,8 @@ def chat_page(request: Request, chat_id: str, q: str = "", viewer: Viewer = Depe
 
 @router.get("/chats/{chat_id}/conversation")
 def conversation(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)) -> Response:
-    chat = writable_chat(request, chat_id, viewer)
-    view = service_of(request).view(chat_id)
-    return page(request, "conversation.html", viewer, chat=chat, entries=_entries(view))
-
-
-def _conversation_target(chat_id: str, item_id: str) -> str:
-    return f"/chats/{chat_id}/conversation#item-{item_id}"
+    writable_chat(request, chat_id, viewer)
+    return RedirectResponse(f"/chats/{chat_id}", status_code=303)
 
 
 @router.post("/chats/{chat_id}/rename")
@@ -458,7 +462,8 @@ def rename(request: Request, chat_id: str, form: dict[str, str] = Depends(get_fo
     if not title:
         raise HTTPException(400, "Название не может быть пустым")
     repo_of(request).rename_chat(chat_id, title)
-    return RedirectResponse(f"/chats/{chat_id}", status_code=303)
+    target = f"/chats/{chat_id}/advanced" if form.get("back") == "advanced" else f"/chats/{chat_id}"
+    return RedirectResponse(target, status_code=303)
 
 
 @router.post("/chats/{chat_id}/delete")
@@ -486,7 +491,7 @@ def add_input(request: Request, chat_id: str, form: dict[str, str] = Depends(get
     except EditRefused as exc:
         raise HTTPException(400, str(exc)) from None
     if form.get("back") == "conversation":
-        return RedirectResponse(_conversation_target(chat_id, item.id), status_code=303)
+        return RedirectResponse(f"/chats/{chat_id}#item-{item.id}", status_code=303)
     return RedirectResponse(f"/chats/{chat_id}/items/{item.id}", status_code=303)
 
 
@@ -499,7 +504,7 @@ def upload(request: Request, chat_id: str, upload: list[Upload] = Depends(get_up
         items.append(service_of(request).add_file(chat_id, viewer.user.id, file.filename, file.data, file.ocr_all,
                                                 reservation=file.reservation))
         upload.pop(0)                    # зависимости больше не держат копию исходных bytes уже принятого задания
-    target = f"/chats/{chat_id}/items/{items[0].id}" if len(items) == 1 else f"/chats/{chat_id}"
+    target = f"/chats/{chat_id}/items/{items[0].id}" if len(items) == 1 else f"/chats/{chat_id}/advanced"
     return RedirectResponse(target, status_code=303)
 
 
@@ -516,7 +521,7 @@ def _my_jobs(request: Request, viewer: Viewer) -> list[dict]:
             if chat is None or chat.user_id != viewer.user.id:
                 continue
             item = repo.item(chat.id, job["item_id"])
-            rows.append(job | {"chat_title": chat.title, "name": JOB_NAMES.get(job["kind"], "Обработка"),
+            rows.append(job | {"chat_title": display_chat(request, chat).title, "name": JOB_NAMES.get(job["kind"], "Обработка"),
                                "progress": item.meta.get("progress", "") if item else ""})
     rows.sort(key=lambda row: row["created_at"])
     for position, row in enumerate([row for row in rows if row["status"] == "queued"], 1):
@@ -562,9 +567,8 @@ def add_answer(request: Request, chat_id: str, form: dict[str, str] = Depends(ge
         raise HTTPException(413, str(exc)) from None
     except EditRefused as exc:
         raise HTTPException(409, str(exc)) from None
-    if form.get("back") == "conversation":
-        return RedirectResponse(_conversation_target(chat_id, item.id), status_code=303)
-    return RedirectResponse(f"/chats/{chat_id}#item-{item.id}", status_code=303)
+    mode = "/advanced" if form.get("back") == "advanced" else ""
+    return RedirectResponse(f"/chats/{chat_id}{mode}#item-{item.id}", status_code=303)
 
 
 @router.get("/chats/{chat_id}/items/{item_id}/status")
@@ -611,7 +615,7 @@ def set_layer(request: Request, chat_id: str, form: dict[str, str] = Depends(get
         service_of(request).set_layer(chat_id, viewer.user.id, form.get("layer", ""), form.get("enabled") == "yes")
     except EditRefused as exc:
         raise HTTPException(400, str(exc)) from None
-    return RedirectResponse(f"/chats/{chat_id}", status_code=303)
+    return RedirectResponse(f"/chats/{chat_id}/advanced", status_code=303)
 
 
 @router.get("/chats/{chat_id}/items/{item_id}/download")

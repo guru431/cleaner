@@ -47,10 +47,12 @@ def digest(page: str) -> str:
 
 def test_chat_offers_enabled_connections_and_remembers_the_choice(ivan, repo, provider):
     chat_id = ivan.chat()
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert f'value="{provider}|m-1"' in page and "Отправить очищенный чат" not in page
-    ivan.post(f"/chats/{chat_id}/provider", choice=f"{provider}|m-1")
-    assert "Отправить очищенный чат" in ivan.get(f"/chats/{chat_id}").text
+    selected = ivan.post(f"/chats/{chat_id}/provider", choice=f"{provider}|m-1")
+    assert selected.headers["location"] == f"/chats/{chat_id}/advanced"
+    assert "data-conversation-feed" in ivan.get(f"/chats/{chat_id}").text
+    assert "Отправить очищенный чат" in ivan.get(f"/chats/{chat_id}/advanced").text
     assert ivan.post(f"/chats/{chat_id}/provider", choice=f"{provider}|чужая").status_code == 400
     assert ivan.post(f"/chats/{chat_id}/provider", choice="").status_code == 303
     assert repo.chat_provider(chat_id) == (None, "")
@@ -67,9 +69,10 @@ def test_send_streams_into_the_chat_and_restores_the_answer(ivan, provider, clou
     chat_id = chat_with_question(ivan, provider)
     response = ivan.post(f"/chats/{chat_id}/send", digest=digest(ivan.get(f"/chats/{chat_id}/send").text))
     assert response.status_code == 303
+    assert response.headers["location"].startswith(f"/chats/{chat_id}/advanced#item-")
     [ctx] = cloud
     assert "a@x.example" not in " ".join(ctx.texts())
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert "Ответ Облако — m-1" in page and "a@x.example</mark>" in page
 
 
@@ -150,7 +153,7 @@ def test_stop_reaches_a_running_answer(ivan, app, repo, provider):
     item_id = "c" * 32
     repo.add_item(chat_id, Item(item_id, 0, "answer", "", None, source="api", status="running"))
     live = app.state.service.live.start(item_id)
-    assert "Остановить" in ivan.get(f"/chats/{chat_id}").text
+    assert "Остановить" in ivan.get(f"/chats/{chat_id}/advanced").text
     assert ivan.post(f"/chats/{chat_id}/items/{item_id}/stop").status_code == 303
     assert live.cancel.is_set()
     app.state.service.live.finish(item_id)
@@ -160,7 +163,7 @@ def test_stop_reaches_a_running_answer(ivan, app, repo, provider):
 def test_instruction_is_shown_in_the_feed_and_goes_to_the_system_part(ivan, provider):
     chat_id = chat_with_question(ivan, provider)
     assert ivan.post(f"/chats/{chat_id}/input", text="Отвечай кратко", source="instruction").status_code == 303
-    assert "Инструкция для модели 2" in ivan.get(f"/chats/{chat_id}").text
+    assert "Инструкция для модели 2" in ivan.get(f"/chats/{chat_id}/advanced").text
     page = ivan.get(f"/chats/{chat_id}/send").text
     assert page.index("Отвечай кратко") < page.index("Вопрос: почта")
     assert ivan.post(f"/chats/{chat_id}/input", text="x", source="system").status_code == 400
@@ -172,7 +175,7 @@ def test_ask_local_answers_with_originals(ivan, engines):
     engines.completer.answers = ["Локально: пишите на a@x.example"]
     assert ivan.post(f"/chats/{chat_id}/ask-local").status_code == 303
     assert engines.completer.requests[-1]["messages"][-1]["content"] == "Вопрос: почта a@x.example"
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert "Ответ локальной модели" in page and "Локально: пишите на a@x.example" in page
     hint = "Без очистки: оригиналы остаются на этом сервере (локальная модель по адресу 127.0.0.1:30000)"
     assert f'<button title="{hint}">Спросить локальную модель</button>' in page
@@ -182,7 +185,7 @@ def test_ask_local_hint_names_the_remote_gateway(ivan, repo):
     """Аудит 21.10.2026: частный или доверенный адрес — уже другой сервер, и «текст не покидает сервер» было неправдой.
     Подсказка называет узел и порт, без учётных данных из адреса."""
     repo.set_setting("local_llm.url", "http://user:secret@10.0.0.5:4000/v1")
-    page = ivan.get(f"/chats/{ivan.chat()}").text
+    page = ivan.get(f"/chats/{ivan.chat()}/advanced").text
     assert 'title="Без очистки: оригиналы уходят локальной модели на узел 10.0.0.5:4000"' in page
     assert "secret" not in page
 
@@ -192,7 +195,7 @@ def test_ask_local_is_off_while_a_local_answer_is_pending(ivan, repo):
     chat_id = ivan.chat()
     ivan.post(f"/chats/{chat_id}/input", text="Вопрос: почта a@x.example")
     repo.add_item(chat_id, Item("l" * 32, 0, "answer", "", None, source="local", status="queued"))
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert re.search(r'<button disabled title="[^"]*ещё идёт[^"]*">Спросить локальную модель</button>', page)
     response = ivan.post(f"/chats/{chat_id}/ask-local")
     assert response.status_code == 400 and "ещё идёт" in response.text
@@ -256,10 +259,10 @@ def test_excluded_item_stays_out_of_the_next_turn_until_returned(ivan, repo, pro
 def test_feed_toggle_takes_an_item_out_of_requests_and_back(ivan, repo, provider):
     chat_id = three_items(ivan, provider)
     answer = next(i for i in repo.items(chat_id) if i.seq == 2)
-    feed = ivan.get(f"/chats/{chat_id}").text
+    feed = ivan.get(f"/chats/{chat_id}/advanced").text
     assert "не входит в запросы" not in feed and f'action="/chats/{chat_id}/items/{answer.id}/request"' in feed
     assert ivan.post(f"/chats/{chat_id}/items/{answer.id}/request", excluded="yes").status_code == 303
-    feed = ivan.get(f"/chats/{chat_id}").text
+    feed = ivan.get(f"/chats/{chat_id}/advanced").text
     assert "не входит в запросы" in feed and "Вернуть в запросы" in feed
     assert "Исключено: Ответ модели 2" in ivan.get(f"/chats/{chat_id}/send").text
     assert ivan.post(f"/chats/{chat_id}/items/{answer.id}/request", excluded="no").status_code == 303
@@ -298,10 +301,10 @@ def test_manual_transfer_shows_the_whole_cleaned_dialogue_with_roles(ivan, provi
     assert "=== Вопрос ===\nВопрос: почта &lt;EMAIL_1&gt;" in text and "=== Ответ модели ===\nОтвет про &lt;EMAIL_1&gt;" in text
     assert "a@x.example" not in page and 'data-copy="manual-text"' in page
     # Ручной перенос и вкладка «Ответ вручную» — в ручном режиме; при выбранной модели их нет (идея аудита 09.11.2026).
-    chat = ivan.get(f"/chats/{chat_id}").text
+    chat = ivan.get(f"/chats/{chat_id}/advanced").text
     assert f'href="/chats/{chat_id}/manual"' not in chat and 'data-tab="answer"' not in chat
     ivan.post(f"/chats/{chat_id}/provider", choice="")
-    chat = ivan.get(f"/chats/{chat_id}").text
+    chat = ivan.get(f"/chats/{chat_id}/advanced").text
     assert f'href="/chats/{chat_id}/manual"' in chat and 'data-tab="answer"' in chat
 
 
@@ -321,7 +324,7 @@ def test_manual_answer_keeps_the_replacement_count_of_the_transferred_dialogue(i
     ivan.post(f"{base}/request", shown="1,2", **{"in-1": "yes", "in-2": "yes"})
     pasted = ivan.post(f"{base}/answer", answer="Ответ <EMAIL_1>")
     assert pasted.status_code == 303
-    assert "Замен в запросе: 1" in ivan.get(base).text
+    assert "Замен в запросе: 1" in ivan.get(f"{base}/advanced").text
     assert repo.items(chat_id)[-1].meta["in_request"] == repo.audit_events("restore")[0].details["in_request"] == 1
     assert ivan.post(f"{base}/answer", answer="Повтор", manual_receipt=receipt).status_code == 409
     other = ivan.chat()
@@ -357,7 +360,7 @@ def test_route_leads_from_review_to_transfer_and_the_mark_is_cleared_by_an_edit(
     chat_id = ivan.chat()
     ivan.post(f"/chats/{chat_id}/input", text="Проект Заря, почта a@x.example")
     item_id = repo.items(chat_id)[0].id
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert 'aria-current="step">Проверка</li>' in page and "требуется проверка" in page
     assert f'<a class="btn primary" href="/chats/{chat_id}/items/{item_id}">Проверить</a>' in page
     review = ivan.get(f"/chats/{chat_id}/items/{item_id}").text
@@ -365,11 +368,11 @@ def test_route_leads_from_review_to_transfer_and_the_mark_is_cleared_by_an_edit(
     assert ivan.post(f"/chats/{chat_id}/items/{item_id}/reviewed", digest="0" * 64).status_code == 400
     assert ivan.post(f"/chats/{chat_id}/items/{item_id}/reviewed", digest=shown).status_code == 303
     assert "Отметить проверенным" not in ivan.get(f"/chats/{chat_id}/items/{item_id}").text
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert "проверено пользователем" in page and f'href="/chats/{chat_id}/manual">Копировать очищенное…</a>' in page
     assert "анонимн" not in page.lower() and "безопасн" not in page.lower()
     ivan.post(f"/chats/{chat_id}/mask", item_id=item_id, value="Заря", type="TERM")
-    assert "требуется проверка" in ivan.get(f"/chats/{chat_id}").text
+    assert "требуется проверка" in ivan.get(f"/chats/{chat_id}/advanced").text
 
 
 def test_route_of_a_chat_with_a_disabled_connection_says_so_instead_of_offering_to_send(ivan, repo, provider):
@@ -379,9 +382,9 @@ def test_route_of_a_chat_with_a_disabled_connection_says_so_instead_of_offering_
     item_id = repo.items(chat_id)[0].id
     review = ivan.get(f"/chats/{chat_id}/items/{item_id}").text
     ivan.post(f"/chats/{chat_id}/items/{item_id}/reviewed", digest=digest(review))
-    assert "Подтвердить отправку…" in ivan.get(f"/chats/{chat_id}").text
+    assert "Подтвердить отправку…" in ivan.get(f"/chats/{chat_id}/advanced").text
     repo.update_provider(replace(repo.provider(provider), enabled=False), None)
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert "Подтвердить отправку…" not in page and f'href="/chats/{chat_id}/send"' not in page
     assert "Подключение «Облако» выключено администратором" in page and "выберите другую модель" in page
     assert f'<a class="btn primary" href="/chats/{chat_id}/manual">Копировать очищенное…</a>' in page
@@ -398,7 +401,7 @@ def test_route_does_not_tick_a_review_that_was_skipped(ivan, repo):
     chat_id = ivan.chat()
     ivan.post(f"/chats/{chat_id}/input", text="Проект Заря, почта a@x.example")
     ivan.post(f"/chats/{chat_id}/answer", answer="Ответ про <EMAIL_1>")
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert stages(page) == [("done", "Исходник"), ("skipped", "Проверка"), ("done", "Передача"),
                             ("on", "Восстановленный ответ")]
     assert 'title="Пропущена: не все тексты отмечены проверенными"' in page
@@ -406,7 +409,7 @@ def test_route_does_not_tick_a_review_that_was_skipped(ivan, repo):
     review = ivan.get(f"/chats/{chat_id}/items/{item_id}").text
     shown = re.search(r'/reviewed"[^>]*>.*?name="digest" value="([0-9a-f]{64})"', review, re.S).group(1)
     ivan.post(f"/chats/{chat_id}/items/{item_id}/reviewed", digest=shown)
-    assert [cls for cls, _ in stages(ivan.get(f"/chats/{chat_id}").text)] == ["done", "done", "done", "on"]
+    assert [cls for cls, _ in stages(ivan.get(f"/chats/{chat_id}/advanced").text)] == ["done", "done", "done", "on"]
 
 
 def test_manual_transfer_after_an_answer_says_what_to_do_instead_of_an_error(ivan, repo):
@@ -414,10 +417,10 @@ def test_manual_transfer_after_an_answer_says_what_to_do_instead_of_an_error(iva
     страница — с шапкой и сообщением, как при составе без вопроса."""
     chat_id = ivan.chat()
     ivan.post(f"/chats/{chat_id}/input", text="почта a@x.example")
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert f'href="/chats/{chat_id}/manual"' in page
     ivan.post(f"/chats/{chat_id}/answer", answer="ответ")
-    page = ivan.get(f"/chats/{chat_id}").text
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert f'href="/chats/{chat_id}/manual"' not in page
     assert '<button type="button" disabled title="Последним в чате стоит ответ: сначала добавьте текст или вопрос">Перенос вручную…</button>' in page
     response = ivan.get(f"/chats/{chat_id}/manual")

@@ -84,7 +84,7 @@ def test_ac_3_4_planted_original_blocks_the_send_and_says_why(ivan, repo, stub, 
     assert stub.requests == []
     [answer] = answers(repo, chat_id)
     assert answer.status == "failed"
-    assert "Ответ не получен: В исходящем тексте найден оригинал" in ivan.get(f"/chats/{chat_id}").text
+    assert "Ответ не получен: В исходящем тексте найден оригинал" in ivan.get(f"/chats/{chat_id}/advanced").text
     assert repo.audit_events("leak")[0].details["stage"] == "send"
 
 
