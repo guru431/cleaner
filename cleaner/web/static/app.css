@@ -590,6 +590,13 @@ html:not(.js) .key-mode, html:not(.js) .key-summary { display: none; }
   .service-table th { width: auto; }
   .field { grid-template-columns: minmax(0, 1fr); }
   .buttons { padding-left: 0; }
+  .review-page .compare { grid-template-columns: minmax(0, 1fr); }
+  :root.view-reading .review-page .compare { grid-auto-rows: minmax(0, 1fr); }
+  .review-page .compare .panel-head, .review-page .compare .actions,
+  .review-page .tab-list { flex-wrap: wrap; }
+  .review-page .mask-row { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .review-page select { max-width: 100%; }
+  .review-page [data-tab-panel="fragments"] { overflow-x: auto; }
 }
 
 /* Страница политик: пояснение политик над группами типов. */

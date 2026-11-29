@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% from "_ui.html" import icon, readiness as readiness_badge with context %}
 {% block title %}{{ _("Проверка — {title} — Cleaner", title=chat.title) }}{% endblock %}
+{% block main_class %}page review-page{% endblock %}
 {% block main %}
 <div class="bar">
   <nav class="crumbs"><a href="/chats/{{ chat.id }}" title="{{ chat.title }}">{{ chat.title }}</a><span class="sep">/</span><h1>{{ _("Проверка текста {seq}", seq=item.seq) }}</h1></nav>
