@@ -1,0 +1,72 @@
+[
+  {
+    "file": "review.png",
+    "viewport": {
+      "width": 1440,
+      "height": 1000
+    },
+    "language": "en",
+    "theme": "dark",
+    "mobile": false
+  },
+  {
+    "file": "conversation.png",
+    "viewport": {
+      "width": 1440,
+      "height": 1000
+    },
+    "language": "en",
+    "theme": "dark",
+    "mobile": false
+  },
+  {
+    "file": "advanced.png",
+    "viewport": {
+      "width": 1440,
+      "height": 1000
+    },
+    "language": "en",
+    "theme": "dark",
+    "mobile": false
+  },
+  {
+    "file": "agent-ledger.png",
+    "viewport": {
+      "width": 1440,
+      "height": 1000
+    },
+    "language": "en",
+    "theme": "dark",
+    "mobile": false
+  },
+  {
+    "file": "policies.png",
+    "viewport": {
+      "width": 1440,
+      "height": 1000
+    },
+    "language": "en",
+    "theme": "dark",
+    "mobile": false
+  },
+  {
+    "file": "replacements.png",
+    "viewport": {
+      "width": 1440,
+      "height": 430
+    },
+    "language": "en",
+    "theme": "dark",
+    "mobile": false
+  },
+  {
+    "file": "review-tablet.png",
+    "viewport": {
+      "width": 768,
+      "height": 1024
+    },
+    "language": "en",
+    "theme": "dark",
+    "mobile": true
+  }
+]

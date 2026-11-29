@@ -1,78 +1,138 @@
-# Cleaner
+<p align="center">
+  <img src="cleaner/web/static/favicon.svg" alt="" width="80" height="80">
+</p>
 
-Локальная псевдонимизация перед облачной LLM: убирает из текста и документов персональные и
-учётные данные и сведения об инфраструктуре, хранит зашифрованную таблицу соответствий и
-восстанавливает оригиналы в ответе модели.
+<h1 align="center">Cleaner</h1>
 
-Очистка идёт пятью слоями: правила, секреты, инфраструктура и словари, локальные модели
-распознавания имён (CPU, без сети), локальная LLM. Перед отправкой можно проверить и поправить замены.
-Есть веб-интерфейс, API для приложений и шлюз агентов с протоколами Anthropic, Chat Completions и Responses.
+<p align="center">
+  <strong>Keep sensitive details local when working with cloud AI.</strong><br>
+  Self-hosted pseudonymization for text, documents and AI agent traffic, with encrypted mappings and response restoration.
+</p>
 
-## Из чего состоит
+<p align="center">
+  <strong>English</strong> · <a href="README.ru.md">Русский</a><br>
+  <a href="#features">Features</a> · <a href="#screenshots">Screenshots</a> ·
+  <a href="#getting-started">Getting started</a> · <a href="#documentation">Documentation</a>
+</p>
 
-- `cleaner/` — конвейер очистки и восстановления, обработка документов, шифрованное хранилище,
-  отправка в облако, веб-интерфейс и замеры качества.
-- `deploy/` — установщик Linux, юниты systemd, ограничения сети, проверка сервера и замки зависимостей.
-- `scripts/` — проверки компонентов и загрузка открытых наборов для замеров.
-- `tests/` — тесты и вымышленные примеры запросов агентов.
+[![Review screen with an original support ticket, highlighted replacements and an explanation of the selected match](docs/screenshots/review.png)](docs/screenshots/README.md)
 
-## Запуск для разработки
+Cleaner replaces sensitive details with labels such as `<EMAIL_1>` and `<PERSON_1>`, or with stand-in values that preserve the structure of hostnames and network addresses. The model can work with these references, and Cleaner uses the encrypted mapping to restore them in its reply. The same replacements persist within a conversation.
 
-Нужен Python 3.12 или новее. Замки зависимостей разделены для Windows и Linux.
-Создайте окружение: `python -m venv .venv`. На Windows:
+Use Cleaner from its web app, through the [Studio integration](docs/studio-api.md), or as a gateway for coding agents. The web interface supports English and Russian. Select **English** or **Русский** on the sign-in page or in the header. The browser remembers the choice.
+
+## Features
+
+### Review text and documents
+
+- Paste text or upload files in Advanced mode. Cleaner extracts text from formats such as PDF, DOCX, XLSX, PPTX, HTML and email. Scanned PDFs and PNG/JPEG images can use OCR through a configured local gateway. The review screen reports partial extraction when it occurs.
+- Inspect original and cleaned text side by side. Search both panels, filter highlights by entity type, and select a replacement to see why it was made. Mask missed values, adjust a match, or reprocess the text after a rule change.
+- Customize detection with entity policies, patterns and dictionaries. Use **Always mask** and **Never mask** entries for recurring names and terms, and set policies to hold text containing specified entity types.
+
+### Send a request and restore the reply
+
+- **Manual transfer.** Copy the cleaned text or the assembled dialogue into your model's own interface. Paste the model's reply back into the same chat to restore the mapped values. This workflow needs no configured cloud connection.
+- **Connected provider.** Select a configured cloud connection and model, then preview the outgoing context. You can exclude items from the request. Cleaner checks the outgoing text for known originals and blocked types. The reply streams back with local restoration, and the chat keeps the model's original reply available for comparison.
+- **Local model.** An explicit local-model request can work with the original text through your configured local gateway. The optional detection and risk-check features also use that gateway.
+
+### Integrate applications and agents
+
+- **Studio text API.** A personal Cleaner key gives Studio access to allowed connections and models. Studio can preview cleaned messages, apply context-specific edits, and send a confirmed request using a short-lived, single-use encrypted receipt. Cleaner streams the restored reply to Studio. Provider credentials for this mode stay in Cleaner.
+- **Studio workspace.** With Studio sign-in configured, users can open Cleaner's manual transfer workspace from Studio using their Studio account. Cleaner keeps each user's chats and mappings separate.
+- **Agent gateway.** Claude Code, Codex and OpenCode can use the supported Anthropic Messages, OpenAI Chat Completions or OpenAI Responses routes. Cleaner masks supported text fields in requests and restores mapped values in replies. The request ledger shows the agent-side text and the provider-side text together. Agent mode and provider compatibility are described in the [gateway specification](docs/superpowers/specs/2026-10-28-cleaner-api-agents-design.md).
+
+## Screenshots
+
+All captures show the English interface in dark mode with fictional data. Open an image at full size or visit the [complete gallery](docs/screenshots/README.md) for the replacement table, the tablet view and capture details.
+
+| Conversation and restored reply | Advanced mode and file upload |
+| --- | --- |
+| [![Original and sanitized request with the model reply before and after restoration](docs/screenshots/conversation.png)](docs/screenshots/conversation.png) | [![Advanced mode with detection controls, cloud model and file upload options](docs/screenshots/advanced.png)](docs/screenshots/advanced.png) |
+| **Agent request ledger** | **Entity policies** |
+| [![Agent and provider views of a request and reply](docs/screenshots/agent-ledger.png)](docs/screenshots/agent-ledger.png) | [![Per-type policies for masking, restoring, blocking and skipping](docs/screenshots/policies.png)](docs/screenshots/policies.png) |
+
+## Getting started
+
+Install Python 3.12 or newer. The dependency lock files include hashes and are separate for Windows and Linux. The local named-entity and document models take about 2 GB of disk space.
+
+<details open>
+<summary>Windows · PowerShell</summary>
 
 ```powershell
+python -m venv .venv
 .venv/Scripts/python.exe -m pip install --require-hashes -r requirements.txt -r requirements-dev.txt
 .venv/Scripts/python.exe -m cleaner init --admin dev --env-file data/cleaner.env
 .venv/Scripts/python.exe -m cleaner models download
 ```
 
-Замок `requirements-dev.txt` только добавляет тестовые пакеты к замку приложения.
-На Linux используйте `.venv/bin/python` и `-r requirements-linux.txt -r requirements-dev-linux.txt`.
-Модели слоя 4 и Docling занимают около 2 ГБ. Для запуска передайте переменные из
-`data/cleaner.env` окружению процесса и выполните `python -m cleaner serve` интерпретатором окружения.
-В Git Bash или Linux после активации окружения:
-
-```bash
-set -a; . data/cleaner.env; set +a
-python -m cleaner serve
-```
-
-По умолчанию интерфейс доступен на `http://127.0.0.1:5464`, данные лежат в `data/`.
-Главный ключ, база и модели не попадают в Git. Для слоя 5 и OCR настройте локальный шлюз
-и передайте `CLEANER_GATEWAY_KEY` окружением. Облачные подключения добавляются в интерфейсе.
-Для доступа с других компьютеров настройте TLS и явный список клиентских сетей.
-Язык интерфейса переключается ссылкой **English** или **Русский** на странице входа и в шапке. Выбор сохраняется в браузере.
-
-## Тесты
+Initialization prompts for the administrator password and writes the master key into a restricted environment file. Load that generated variable into the current PowerShell process before starting Cleaner.
 
 ```powershell
-.venv/Scripts/python.exe -m pytest                       # быстрый набор, бюджет 60 с
-.venv/Scripts/python.exe -m pytest tests/<файл>.py       # точечно
-.venv/Scripts/python.exe -m pytest -n 0 -m "not manual"  # полный набор
+$name, $value = (Get-Content -LiteralPath data/cleaner.env -TotalCount 1) -split '=', 2
+[Environment]::SetEnvironmentVariable($name, $value, 'Process')
+.venv/Scripts/python.exe -m cleaner serve
 ```
 
-Дополнительные проверки после изменения слоёв очистки или шлюза — в разделе Tests [CLAUDE.md](CLAUDE.md).
-Сетевые проверки, модели и тяжёлые замеры включаются явно маркером `integration`.
+</details>
 
-## Установка и интеграции
+<details>
+<summary>Linux · Bash</summary>
 
-Установка Linux описана в [docs/deployment.md](docs/deployment.md). Публичный профиль
-`deploy/hosts/example.conf` слушает только петлевой адрес; рабочий профиль с адресами и сетями
-создаётся локально и передаётся на сервер отдельно от Git.
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install --require-hashes -r requirements-linux.txt -r requirements-dev-linux.txt
+.venv/bin/python -m cleaner init --admin dev --env-file data/cleaner.env
+.venv/bin/python -m cleaner models download
+set -a
+. data/cleaner.env
+set +a
+.venv/bin/python -m cleaner serve
+```
 
-[API для Studio](docs/studio-api.md) даёт предпросмотр, контекстные правки, одноразовую
-зашифрованную квитанцию отправки и потоковое восстановление ответа. Облачный ключ остаётся в Cleaner;
-приложение использует личный ключ с доступом к подключению и моделям.
+</details>
 
-## Документы
+Open `http://127.0.0.1:5464` and sign in. Create a chat, paste a short example and open **Review** to inspect the replacements. You can try the manual workflow immediately. To send through Cleaner, add an enabled provider and model under **Settings → Cloud connections**. For the local LLM pass or OCR, configure the local gateway and provide `CLEANER_GATEWAY_KEY` through the service environment.
 
-- [TZ.md](TZ.md) — требования.
-- [Спецификация](docs/superpowers/specs/2026-10-13-cleaner-design.md) — устройство.
-- [Шлюз агентов](docs/superpowers/specs/2026-10-28-cleaner-api-agents-design.md) — протоколы и ограничения.
-- [Контроль качества](docs/quality-control.md) — эталонный набор, замеры и базовые замеры (`eval`).
-- [CLAUDE.md](CLAUDE.md) и [AGENTS.md](AGENTS.md) — правила разработки.
-- [Публикация](docs/publication.md) — граница между приватной и публичной историей.
+The development server binds to loopback by default, with local files under `data/` and models under `models/`. For a shared Linux installation with systemd, TLS, an explicit client-network list and egress rules, follow the [deployment guide](docs/deployment.md).
 
-Имена узлов и адреса в исторических спецификациях вымышлены. Реальные тексты, ключи,
-профили серверов, рабочие планы и эксплуатационные журналы в публичный репозиторий не включены.
+## How it works
+
+| Layer | What it detects |
+| --- | --- |
+| 1. Structured rules | Email addresses, phone numbers and other values with recognizable formats |
+| 2. Secrets | Credentials, tokens and keys recognized by format or context |
+| 3. Infrastructure and dictionaries | Network identifiers, hostnames and configured words or phrases |
+| 4. Local named-entity recognition | Names and other entities detected by CPU models running offline |
+| 5. Local LLM | Additional sensitive spans identified through a configured local gateway |
+
+Cleaner merges detections and applies the active policies, assigns replacements in the chat, and keeps the original-to-replacement mapping encrypted in local SQLite. It checks outgoing content for known originals and policy blocks. During restoration, recognizable replacements in a reply are matched using the same chat context.
+
+Pseudonymization depends on what the detectors and policies recognize. Review the actual outgoing text before sending, especially for domain-specific names, indirect identifiers and partially extracted documents.
+
+## Development
+
+```powershell
+.venv/Scripts/python.exe -m pytest
+.venv/Scripts/python.exe -m pytest -n 0 -m "not manual"
+```
+
+The first command runs the fast suite, with a 60-second budget. The second includes integration tests. Use `.venv/bin/python` on Linux. [CLAUDE.md](CLAUDE.md) lists targeted verification commands for the pipeline, Studio API and agent gateway.
+
+| Directory | Contents |
+| --- | --- |
+| [`cleaner/`](cleaner/) | Detection, restoration, document ingestion, encrypted storage, web app and API |
+| [`deploy/`](deploy/) | Linux installer, systemd units, network controls and server checks |
+| [`scripts/`](scripts/) | Component checks and public evaluation dataset tooling |
+| [`tests/`](tests/) | Automated checks and synthetic fixtures |
+
+## Documentation
+
+| Guide | Contents |
+| --- | --- |
+| [Requirements](TZ.md) | Functional requirements, security boundaries and acceptance criteria |
+| [Design specification](docs/superpowers/specs/2026-10-13-cleaner-design.md) | Pipeline, mappings, restoration, storage and service architecture |
+| [Agent gateway](docs/superpowers/specs/2026-10-28-cleaner-api-agents-design.md) | Protocol support, key modes, request boundaries and limitations |
+| [Studio API](docs/studio-api.md) | Preview and send, encrypted receipts, streaming and manual transfer |
+| [Deployment](docs/deployment.md) | Linux installation, TLS, network rules, Studio sign-in and key rotation |
+| [Quality control](docs/quality-control.md) | Reference data, evaluation runs and baselines |
+| [Publication](docs/publication.md) | Public repository contents and release checks |
