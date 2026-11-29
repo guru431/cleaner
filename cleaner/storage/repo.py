@@ -560,11 +560,12 @@ class Repository:
         row = self._one(f"SELECT {self._CHAT_COLUMNS} FROM chats WHERE id = ?", chat_id)
         return None if row is None else self._chat(row)
 
-    def chats(self, user_id: str, skip_kind: str = "") -> list[Chat]:
-        """skip_kind — вид, не нужный списку (контексты Studio): их тысячи, и расшифровывать их не нужно."""
+    def chats(self, user_id: str, skip_kind: str = "", *, only_kind: str | None = None) -> list[Chat]:
+        """Ограничения по виду применяются до расшифровки заголовков."""
+        match_kind = "kind = ?" if only_kind is not None else "kind != ?"
         rows = self._all(
-            f"SELECT {self._CHAT_COLUMNS} FROM chats WHERE user_id = ? AND kind != ? ORDER BY updated_at DESC, id",
-            user_id, skip_kind,
+            f"SELECT {self._CHAT_COLUMNS} FROM chats WHERE user_id = ? AND {match_kind} ORDER BY updated_at DESC, id",
+            user_id, only_kind if only_kind is not None else skip_kind,
         )
         return [self._chat(row) for row in rows]
 

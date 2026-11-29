@@ -68,6 +68,7 @@ pytestmark = pytest.mark.integration
         "PuTTY-User-Key-File-2: x\n" + ("AAAAB3NzaC1yc2EA" * 8 + "\n") * 2000, "gldt-" * 20000,
         # Строки заголовка, продолженные обратной косой чертой (RFC 4716): строки первого заголовка идут до конца текста.
         "BEGIN PRIVATE KEY\nA: \\\n" * 3000,
+        "---- BEGIN SSH2 PUBLIC KEY ----\nComment: \\\n" * 2000,
         # Имя, часть которого — метка (5.7, шаг 4).
         "<ORG_1>." * 20000, "a.<ORG_1>." * 10000, "<ORG_1>a." * 15000, "<ORG_1" * 20000, "<ORG_1>." + "a.b." * 25000,
         # Цепочка частей через точку, которая кончается не однобуквенной частью: её суффиксы сверяются со списками.
@@ -119,6 +120,7 @@ pytestmark = pytest.mark.integration
         "pem_bare_blocks",
         "pem_header_lines", "pem_nested_headers", "pem_long_header_line", "pem_spaced_runs", "pem_spaced_hyphens",
         "putty_headers", "putty_fields", "putty_names", "putty_body", "gitlab_prefixes", "pem_continued_headers",
+        "ssh2_continued_headers",
         "labels", "labels_parts", "labels_glued", "labels_open", "labels_tail", "dotted_words", "email_labels",
         "email_labels_open", "email_labels_after",
         "escaped_mixed", "escaped_after_expressions", "escaped_word_bounds", "escaped_open_word_bound", "escaped_labels",

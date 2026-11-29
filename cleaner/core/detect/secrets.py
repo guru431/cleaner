@@ -50,6 +50,18 @@ _PUTTY = re.compile(
     r"(?:\r?\n[ \t]*+Private-MAC:[^\r\n]*+)?"
 )
 _KEY_LINE = re.compile(r"\n[ \t]*+[A-Za-z0-9+/]{16}")
+# В OpenSSH имя формата дано и перед ключом, и в начале его base64-данных. В файле SSH2 оно записано только внутри.
+_SSH_PUBLIC_TYPE = re.compile(
+    r"(?:(?:ssh-(?:ed25519|rsa|dss|mldsa44-ed25519)|ecdsa-sha2-nistp(?:256|384|521))(?:-cert-v01@openssh\.com)?"
+    r"|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)(?:-cert-v01)?@openssh\.com)"
+)
+_SSH_BLOB = r"AAAA[A-Za-z0-9+/]++={0,2}+"
+_OPENSSH_PUBLIC = re.compile(rf"(?P<kind>{_SSH_PUBLIC_TYPE.pattern})[ \t]++(?P<blob>{_SSH_BLOB})(?![A-Za-z0-9+/=])")
+_SSH_COMMENT = re.compile(r"[ \t]++[^\r\n]*+")
+_SSH2_BEGIN = re.compile(r"^---- BEGIN SSH2 PUBLIC KEY ----", re.MULTILINE)
+_SSH2_BODY = re.compile(
+    rf"(?P<body>\r?\n{_SSH_BLOB}(?:\r?\n[A-Za-z0-9+/]++={{0,2}}+)*+)\r?\n---- END SSH2 PUBLIC KEY ----",
+)
 # Подпись может быть пустой («alg: none»): такой токен раньше находило правило JWT из detect-secrets.
 _JWT = re.compile(r"e(?<![\w-]e)yJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]*")
 # Токены GitLab всех видов — от 20 знаков после префикса (Devise.friendly_token): у правила detect-secrets значение — группа
@@ -593,6 +605,50 @@ def _private_keys(text: str) -> list[Span]:
     return spans
 
 
+def _ssh_public_type(encoded: str) -> str:
+    """Читает имя формата SSH из поля после четырёхбайтовой длины."""
+    try:
+        blob = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
+        end = 4 + int.from_bytes(blob[:4], "big")
+        if 4 < end < len(blob):
+            return blob[4:end].decode("ascii")
+    except ValueError:
+        pass
+    return ""
+
+
+def _public_ssh_keys(text: str) -> list[Span]:
+    spans: list[Span] = []
+    previous_end = 0
+    for match in _OPENSSH_PUBLIC.finditer(text):
+        start, end = match.span()
+        if start < previous_end or (start and (text[start - 1].isalnum() or text[start - 1] in "_.@-")):
+            continue
+        if _ssh_public_type(match["blob"]) != match["kind"]:
+            continue
+        # Комментарий — часть значения в кавычках или отдельной строки ключа. Поиск начала строки ограничен
+        # предыдущей находкой, чтобы ряд ключей на одной строке обходился за один проход.
+        line_start = max(text.rfind("\n", previous_end, start), text.rfind("\r", previous_end, start)) + 1
+        quoted = _VALUE_AT.match(text, start - 1) if start and text[start - 1] in "\"'" else None
+        if quoted and quoted.end() > end:
+            end = quoted.end() - 1
+        elif line_start >= previous_end and not text[line_start:start].strip(" \t"):
+            comment = _SSH_COMMENT.match(text, end)
+            if comment:
+                end += len(comment[0].rstrip(" \t"))
+        spans.append(Span(start, end, EntityType.SECRET, name, validated=True))
+        previous_end = end
+    position = 0
+    while (begin := _SSH2_BEGIN.search(text, position)) is not None:
+        # Продолженный комментарий может содержать следующий заголовок. Его строки читаются один раз.
+        position = _PEM_ARMOUR.match(text, begin.end()).end()
+        if (body := _SSH2_BODY.match(text, position)) is not None:
+            position = body.end()
+            if _SSH_PUBLIC_TYPE.fullmatch(_ssh_public_type("".join(body["body"].splitlines()))):
+                spans.append(Span(begin.start(), position, EntityType.SECRET, name, validated=True))
+    return spans
+
+
 def _looks_like_password(value: str) -> bool:
     kinds = (
         any(c.islower() for c in value),
@@ -722,7 +778,7 @@ def _status_code(text: str, m: re.Match[str]) -> bool:
 
 
 def detect(text: str, ctx: DetectContext) -> list[Span]:
-    spans = _private_keys(text) + [
+    spans = _private_keys(text) + _public_ssh_keys(text) + [
         Span(m.start(), m.end(), EntityType.SECRET, name, validated=True)
         for pattern in (_JWT, _TOKEN, _BITLOCKER)
         for m in pattern.finditer(text) if pattern is not _BITLOCKER or _bitlocker(m.group())

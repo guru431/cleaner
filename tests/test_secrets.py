@@ -1,3 +1,4 @@
+import base64
 import random
 import string
 
@@ -7,7 +8,7 @@ from cleaner.core.detect import secrets
 from cleaner.core.detect.base import DetectContext
 from cleaner.core.detect.merge import merge
 from cleaner.core.pipeline import sanitize
-from cleaner.core.types import EntityType, Settings, Span
+from cleaner.core.types import ChatState, EntityType, Settings, Span
 
 CTX = DetectContext(Settings())
 
@@ -83,6 +84,38 @@ def test_credentials_in_url_command_line_and_powershell():
 def test_private_key_block_is_one_fragment():
     block = '----' '-BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----'  # secret-scan:allow -- synthetic test fixture
     assert found(f"ключ:\n{block}\nдальше") == {block}
+
+
+def ssh_public_blob(algorithm: str, fill: int = 1) -> str:
+    kind = algorithm.encode("ascii")
+    data = len(kind).to_bytes(4, "big") + kind + (32).to_bytes(4, "big") + bytes([fill]) * 32
+    return base64.b64encode(data).decode("ascii")
+
+
+def test_openssh_public_keys_in_config_are_hidden():
+    first = ssh_public_blob("ssh-ed25519")
+    second = ssh_public_blob("ssh-ed25519", 2)
+    text = (f'g_ssh_key_user="ssh-ed25519 {first} test_proxy"\n'
+            f"g_ssh_key_root='ssh-ed25519 {second} test_owner'\nport=443")
+    cleaned = sanitize(ChatState("ssh-test", bytes(32)), text, Settings()).sanitized
+    assert cleaned == 'g_ssh_key_user="<SECRET_1>"\ng_ssh_key_root=\'<SECRET_2>\'\nport=443'
+
+
+def test_openssh_public_key_lines_and_embedded_host_key():
+    bare = f"ssh-ed25519\t{ssh_public_blob('ssh-ed25519')} test workstation"
+    rsa = f"ssh-rsa {ssh_public_blob('ssh-rsa')}"
+    assert found(f"  {bare}\r\nexample.test {rsa}\r\n") == {bare, rsa}
+
+
+def test_ssh2_public_key_file_is_one_fragment():
+    blob = ssh_public_blob("ssh-ed25519")
+    block = ('---- BEGIN SSH2 PUBLIC KEY ----\r\nComment: "test owner"\r\n'
+             f"{blob[:48]}\r\n{blob[48:]}\r\n---- END SSH2 PUBLIC KEY ----")
+    assert found(f"ключ:\r\n{block}\r\nдальше") == {block}
+
+
+def test_ssh_algorithm_names_without_a_matching_key_are_left_alone():
+    assert not found(f"Поддерживается ssh-ed25519\nssh-ed25519 {ssh_public_blob('ssh-rsa')}")
 
 
 def test_tokens_by_shape():
@@ -1028,7 +1061,7 @@ def test_putty_and_ssh2_headers_without_a_key_body_are_not_secrets():
         "PuTTY-User-Key-File-2: ssh-rsa\nEncryption: none\nComment: тело ключа не вставлено",
         "Формат ---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ---- открывает PuTTYgen",
         "---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----\nа дальше идёт тело ключа",
-        f'---- BEGIN SSH2 PUBLIC KEY ----\nComment: "rsa-key"\n{KEY_LINE}\n---- END SSH2 PUBLIC KEY ----',
+        '---- BEGIN SSH2 PUBLIC KEY ----\nComment: "rsa-key"\n---- END SSH2 PUBLIC KEY ----',
     ):
         assert found(text) == set(), text
 

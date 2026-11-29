@@ -64,6 +64,35 @@ def access(caller: ManualCaller = Depends(_personal)) -> dict:
     return {"owner": caller.user_id}
 
 
+@router.get("/history")
+def history(request: Request, caller: ManualCaller = Depends(_personal)) -> dict:
+    chats = repo_of(request).chats(caller.user_id, only_kind="chat")
+    return {"items": [{"id": chat.id, "title": chat.title} for chat in chats]}
+
+
+@router.get("/history/{chat_id}")
+def history_view(request: Request, chat_id: str, caller: ManualCaller = Depends(_personal)) -> dict:
+    repo = repo_of(request)
+    with repo.lock:
+        chat = repo.chat(chat_id)
+        if chat is None or chat.kind != "chat" or chat.user_id != caller.user_id:
+            raise HTTPException(404, "Чат не найден")
+        dialogue = service_of(request).view(chat_id)
+        entries = []
+        for entry in dialogue.items:
+            if isinstance(entry, InputView):
+                entries.append(_input_output(entry, dialogue.state))
+                continue
+            item = entry.item
+            answer = {"id": item.id, "role": "assistant", "text": entry.result.text, "status": item.status,
+                      "unknown": sum(segment.kind == "unknown" for segment in entry.result.segments),
+                      "error": item.meta.get("error", "")}
+            if item.source != "local":
+                answer["raw"] = item.original
+            entries.append(answer)
+    return {"title": chat.title, "items": entries}
+
+
 class NewChat(StudioBody):
     id: _ID
     cleanup_digest: str | None = Field(None, pattern=r"^[0-9a-f]{64}$")

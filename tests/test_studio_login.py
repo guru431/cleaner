@@ -185,6 +185,34 @@ def test_manual_sso_reuses_the_browser_profile_and_limits_the_cleanup_token(tls_
     assert repo.chat(chat) is None and repo.studio_manual_cleanup(chat) is None
 
 
+def test_manual_history_reads_own_cleaner_chats(tls_browser, studio, repo):
+    browser = tls_browser()
+    assert login(browser, studio).status_code == 200
+    profile = repo.user_by_login("studio-user")
+    browser.csrf = repo.session(auth.token_hash(browser.client.cookies["cleaner_session"])).csrf
+    chat = browser.chat("Чат из Cleaner")
+    assert browser.post(f"/chats/{chat}/input", text="Почта test@example.org").status_code == 303
+    assert browser.post(f"/chats/{chat}/answer", answer="Ответ для <EMAIL_1>").status_code == 303
+
+    for kind in ("studio_manual", "client", "agent"):
+        repo.create_chat(profile.id, kind, kind=kind)
+    foreign = repo.create_chat(browser.user("separate-cleaner-user"), "Чужой чат")
+    base = "/api/v1/manual/history"
+
+    def get(path="", subject=SUBJECT):
+        return browser.client.get(base + path, headers={"Authorization": f"Bearer {studio.manual_token(subject)}"})
+
+    assert get().json() == {"items": [{"id": chat, "title": "Чат из Cleaner"}]}
+    assert get(subject="2" * 32).json() == {"items": []}
+    assert get(f"/{chat}", subject="2" * 32).status_code == 404
+    assert get(f"/{foreign}").status_code == 404
+    original, answer = get(f"/{chat}").json()["items"]
+    assert original["text"] == "Почта test@example.org"
+    assert original["sanitized"] == "Почта <EMAIL_1>"
+    assert answer["text"] == "Ответ для test@example.org"
+    assert answer["raw"] == "Ответ для <EMAIL_1>"
+
+
 def test_state_binding_expiry_and_replay(tls_browser, studio, repo, clock):
     b, stranger = tls_browser(), tls_browser()
     state, nonce = begin(b)
