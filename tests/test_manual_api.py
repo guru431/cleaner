@@ -20,7 +20,8 @@ def test_manual_transfer_uses_the_copied_snapshot_and_preserves_the_dialogue(api
     assert client.get("/api/v1/models").status_code == 403
     assert other.get(url).status_code == other.post(url + "/restore", {}).status_code == 404
     assert client.get("/api/v1/chats").json() == []
-    assert ivan.get(f"/chats/{chat}").status_code == 404
+    assert ivan.get(f"/chats/{chat}").status_code == 200
+    assert f'href="/chats/{chat}"' in ivan.get("/chats", kind="chat").text
     assert client.post(f"/api/v1/chats/{chat}/requests", {}).status_code == 404
     assert client.post(f"/api/v1/chats/{chat}/local-requests", {}).status_code == 404
     app.state.service.cloud_send = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("provider called"))
@@ -51,6 +52,8 @@ def test_manual_transfer_uses_the_copied_snapshot_and_preserves_the_dialogue(api
     assert client.post(url + "/rules", rule | {"action": "unmask"}).status_code == 200
     assert client.get(url).json()["preview"].get("text") is None
     answer = {"text": "Ответ <TERM_1> и <EMAIL_1>", "transfer": token}
+    assert ivan.post(f"/chats/{chat}/input", text="Ещё вопрос").status_code == 409
+    assert ivan.post(f"/chats/{chat}/answer", answer=answer["text"], transfer=token).status_code == 303
     response = client.post(url + "/restore", answer)
     assert response.status_code == 200, response.text
     assert response.json()["text"] == "Ответ Северное сияние и test@example.org"

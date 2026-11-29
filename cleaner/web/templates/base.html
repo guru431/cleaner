@@ -8,9 +8,10 @@
 <link rel="stylesheet" href="/static/app.css">
 <script src="/static/theme.js"></script>
 <script src="/static/app.js" defer></script>
+{% if workspace_origin %}<script src="/static/workspace.js" defer></script>{% endif %}
 {% block head %}{% endblock %}
 </head>
-<body>
+<body{% if workspace_origin %} data-workspace-origin="{{ workspace_origin }}" data-workspace-chat="{{ chat.id if chat else '' }}"{% endif %}>
 {% from "_ui.html" import view_menu, user_menu with context %}{# with context: токен формы выхода #}
 {% if viewer %}
 {% set path = request.url.path %}

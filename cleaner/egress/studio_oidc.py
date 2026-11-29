@@ -156,6 +156,17 @@ class StudioOIDC:
         if self._request("GET", "/oidc/userinfo", headers={"Authorization": f"Bearer {token}"}).get("sub") != subject:
             raise Refused()
 
+    def workspace_identity(self, grant: str) -> Identity:
+        if not re.fullmatch(r"sw1_[A-Za-z0-9_-]{43}", grant):
+            raise Refused()
+        identity = self._request("POST", "/oidc/workspace-token", auth=(CLIENT_ID, self.client_secret),
+                                 json={"token": grant})
+        subject, login, access = (identity.get(key) for key in ("sub", "preferred_username", "access_token"))
+        if (not isinstance(subject, str) or not SUBJECT.fullmatch(subject)
+                or not isinstance(access, str) or not TOKEN.fullmatch(access)):
+            raise Refused()
+        return Identity(subject, login if isinstance(login, str) else "", access)
+
     def manual_identity(self, bearer: str) -> tuple[str, str]:
         """Redeem a one-time token on the registered issuer, after checking its server proof."""
         match = _MANUAL.fullmatch(bearer)

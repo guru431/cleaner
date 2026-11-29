@@ -7,12 +7,14 @@ import json
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from cleaner.egress import studio_oidc
+from cleaner.service import STUDIO_MANUAL
 from cleaner.storage import crypto
 from cleaner.web import auth, routes_auth
-from cleaner.web.deps import Viewer, get_admin, get_form, page, repo_of
+from cleaner.web.deps import WORKSPACE_COOKIE, Viewer, get_admin, get_form, is_workspace, page, repo_of, session_hash
+from cleaner.web.routes_api import StudioBody
 
 router = APIRouter()
 _FLOW_COOKIE = "__Host-cleaner_studio_login"
@@ -24,6 +26,60 @@ def _provider(request: Request) -> studio_oidc.StudioOIDC:
     if oidc is None:
         raise HTTPException(404)
     return oidc
+
+
+class WorkspaceGrant(StudioBody):
+    grant: str
+    chat: str = ""
+
+
+@router.get("/studio/workspace")
+def workspace(request: Request) -> Response:
+    if request.headers.get("sec-fetch-dest") != "iframe":
+        raise HTTPException(404)
+    return page(request, "studio_workspace.html", None, studio_origin=_provider(request).issuer)
+
+
+@router.post("/studio/workspace")
+def workspace_session(request: Request, body: WorkspaceGrant) -> Response:
+    oidc = _provider(request)
+    if not is_workspace(request) or request.headers.get("sec-fetch-dest") != "empty":
+        raise HTTPException(403)
+    try:
+        identity = oidc.workspace_identity(body.grant)
+    except studio_oidc.Refused:
+        raise HTTPException(403, "Studio не подтвердила вход в Cleaner") from None
+    except studio_oidc.Unavailable:
+        raise HTTPException(503, "Studio пока недоступна для входа") from None
+    repo = repo_of(request)
+    login = identity.login if studio_oidc.PROFILE_LOGIN.fullmatch(identity.login) else ""
+    routes_auth._drop_expired(request)
+    token = request.cookies.get(WORKSPACE_COOKIE, "")
+    token_hash = session_hash(token, workspace=True) if token else ""
+    existing = repo.session(token_hash) if token else None
+    studio = repo.studio_session(token_hash) if existing else None
+    user_id = repo.studio_user(oidc.issuer, identity.subject, login)
+    if user_id is None:
+        raise HTTPException(403, "Доступ к Cleaner для этой учётной записи Studio отключён")
+    reused = (existing and existing.user_id == user_id and studio and studio.issuer == oidc.issuer
+              and studio.subject == identity.subject
+              and hmac.compare_digest(repo.studio_session_token(token_hash, studio), identity.access_token)
+              and repo.checked_studio_session(token_hash))
+    if not reused:
+        token, csrf = auth.new_token(), auth.new_token()
+        if not repo.create_studio_session(oidc.issuer, identity.subject, login, session_hash(token, workspace=True), csrf,
+                                          identity.access_token):
+            raise HTTPException(403, "Доступ к Cleaner для этой учётной записи Studio отключён")
+        repo.audit("login", user_id, via="studio")
+    target = "/chats"
+    if len(body.chat) == 32 and all(c in "0123456789abcdef" for c in body.chat):
+        chat = repo.chat(body.chat)
+        if chat and chat.user_id == user_id and chat.kind in ("chat", "agent", STUDIO_MANUAL):
+            target += f"/{chat.id}"
+    response = JSONResponse({"target": target})
+    response.set_cookie(WORKSPACE_COOKIE, token, path="/", httponly=True, samesite="none", secure=True)
+    response.headers["Set-Cookie"] += "; Partitioned"
+    return response
 
 
 def _aad(oidc: studio_oidc.StudioOIDC) -> str:

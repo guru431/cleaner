@@ -1,6 +1,16 @@
 // Копирование, парная подсветка замен (FR-6.1) и выделение фрагмента оригинала (FR-6.3).
 "use strict";
 
+function requestPage(url, options) {
+  if (!document.body.dataset.workspaceOrigin) return fetch(url, options);
+  const headers = new Headers(options?.headers);
+  headers.set("X-Cleaner-Workspace", "1");
+  return fetch(url, { ...options, headers }).then((response) => {
+    if (response.status === 401) location.reload();
+    return response;
+  });
+}
+
 // Объявления для экранных читалок: подпись кнопки меняется молча, а область role=status читается. Область — с загрузки:
 // созданную в момент объявления читалка пропускает.
 const live = document.createElement("span");
@@ -24,7 +34,7 @@ async function rememberManualRequest(button) {
   const { manualCopied, manualCsrf, manualReceipt } = button.dataset;
   if (!manualReceipt) return;
   const body = new URLSearchParams({ csrf: manualCsrf, receipt: manualReceipt });
-  const response = await fetch(manualCopied, { method: "POST", body, credentials: "same-origin", keepalive: true });
+  const response = await requestPage(manualCopied, { method: "POST", body, credentials: "same-origin", keepalive: true });
   if (!response.ok) throw new Error("Не удалось сохранить состав запроса");
 }
 
@@ -316,7 +326,13 @@ function finishedName(element) {
 // Ответ облачной модели по мере получения (раздел 14): события сервера несут весь восстановленный к этому
 // моменту текст; по «done» страница перезагружается и показывает полное восстановление с выделением.
 document.querySelectorAll("[data-stream]").forEach((element) => {
-  const source = new EventSource(element.dataset.stream);
+  let url = element.dataset.stream;
+  if (document.body.dataset.workspaceOrigin) {
+    const streamUrl = new URL(url, location.href);
+    streamUrl.searchParams.set("workspace_stream", "1");
+    url = streamUrl.href;
+  }
+  const source = new EventSource(url);
   let failures = 0;
   source.onopen = () => { failures = 0; };
   source.onmessage = (event) => {
@@ -340,7 +356,7 @@ function watchStatus(element, done) {
   const field = element.dataset.pollField || "status";
   const check = () => {
     if (!element.isConnected) return;
-    fetch(element.dataset.poll, { credentials: "same-origin", cache: "no-store" })
+    requestPage(element.dataset.poll, { credentials: "same-origin", cache: "no-store" })
       // Элемента или чата больше нет, сеанс кончился (переход на вход) — ждать нечего: перезагрузка покажет, что стало.
       // Иначе вкладка на удалённом элементе опрашивала бы службу вечно. Сеть и ответ 5xx — временное, опрос идёт дальше.
       .then((response) => (response.redirected || (response.status >= 400 && response.status < 500)
@@ -396,7 +412,7 @@ if (conversation) {
   function refreshConversation() {
     if (submitting) { refreshNeeded = true; return; }
     if (refreshing) return;
-    refreshing = fetch(location.pathname, { credentials: "same-origin", cache: "no-store" })
+    refreshing = requestPage(location.pathname, { credentials: "same-origin", cache: "no-store" })
       .then((response) => updateConversation(response, false))
       .catch(() => showConversationError("Не удалось обновить переписку. Обновите страницу после сохранения черновика."))
       .finally(() => { refreshing = null; });
@@ -419,7 +435,7 @@ if (conversation) {
       showConversationError("");
       try {
         await refreshing;
-        const response = await fetch(form.action, { method: "POST", body, credentials: "same-origin" });
+        const response = await requestPage(form.action, { method: "POST", body, credentials: "same-origin" });
         await updateConversation(response, true);
         field.value = "";
         refreshNeeded = false;
@@ -468,7 +484,7 @@ syncTheme();
 document.querySelectorAll("[data-refresh]").forEach((element) => {
   const timer = setInterval(() => {
     if (document.hidden) return;
-    fetch(element.dataset.refresh, { credentials: "same-origin", cache: "no-store" })
+    requestPage(element.dataset.refresh, { credentials: "same-origin", cache: "no-store" })
       .then((response) => {
         if (response.redirected || (response.status >= 400 && response.status < 500)) { clearInterval(timer); return null; }
         return response.ok ? response.text() : null;

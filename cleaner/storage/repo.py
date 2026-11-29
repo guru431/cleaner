@@ -560,12 +560,13 @@ class Repository:
         row = self._one(f"SELECT {self._CHAT_COLUMNS} FROM chats WHERE id = ?", chat_id)
         return None if row is None else self._chat(row)
 
-    def chats(self, user_id: str, skip_kind: str = "", *, only_kind: str | None = None) -> list[Chat]:
+    def chats(self, user_id: str, skip_kind: str = "", *, only_kind: str | tuple[str, ...] | None = None) -> list[Chat]:
         """Ограничения по виду применяются до расшифровки заголовков."""
-        match_kind = "kind = ?" if only_kind is not None else "kind != ?"
+        kinds = only_kind if isinstance(only_kind, tuple) else (skip_kind if only_kind is None else only_kind,)
+        match_kind = f"kind IN ({', '.join('?' for _ in kinds)})" if only_kind is not None else "kind != ?"
         rows = self._all(
             f"SELECT {self._CHAT_COLUMNS} FROM chats WHERE user_id = ? AND {match_kind} ORDER BY updated_at DESC, id",
-            user_id, only_kind if only_kind is not None else skip_kind,
+            user_id, *kinds,
         )
         return [self._chat(row) for row in rows]
 

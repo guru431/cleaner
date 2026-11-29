@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block head %}
+<script src="/static/workspace.js" defer></script>
+{% endblock %}
+{% block main %}
+<p role="status" data-workspace-start="{{ studio_origin }}"{% if expired %} data-expired{% endif %}>
+  {{ "Сессия «Очистки» завершилась. Повторите вход из Студии." if expired else "Подключение к Cleaner…" }}
+</p>
+{% endblock %}

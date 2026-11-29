@@ -23,6 +23,7 @@ from cleaner.storage.repo import ApiKey, Chat, Repository, Session, User
 from cleaner.web import auth
 
 SESSION_COOKIE = "cleaner_session"
+WORKSPACE_COOKIE = "__Host-cleaner_workspace"
 IDLE = timedelta(hours=8)
 # Абсолютный срок сессии от входа. Опрос открытой страницы (задания, ответ облака) обновляет простой, и без предела
 # сессия, как и украденная cookie, жила бы вечно. 12 часов — рабочий день с запасом: днём сессию это не обрывает,
@@ -50,6 +51,21 @@ class LoginRequired(Exception):
     """Нет действующей сессии — на страницу входа."""
 
 
+def is_workspace(request: Request) -> bool:
+    """Keep framed authentication separate from the ordinary Cleaner login and API."""
+    if request.app.state.studio_oidc is None:
+        return False
+    dest = request.headers.get("sec-fetch-dest")
+    return dest == "iframe" or (
+        dest == "empty" and request.headers.get("sec-fetch-site") == "same-origin"
+        and (request.headers.get("x-cleaner-workspace") == "1" or request.query_params.get("workspace_stream") == "1")
+    )
+
+
+def session_hash(token: str, *, workspace: bool) -> str:
+    return auth.token_hash(f"workspace:{token}" if workspace else token)
+
+
 @dataclass(frozen=True)
 class Viewer:
     user: User
@@ -70,6 +86,9 @@ def service_of(request: Request) -> ChatService:
 
 def display_chat(request: Request, chat: Chat) -> Chat:
     """Прежнее стандартное название показываем в новом виде без записи в базу."""
+    if chat.kind == STUDIO_MANUAL:
+        title = f"Чат от {_local(chat.created_at, request.app.state.tz)}" if chat.title == "Studio" else chat.title
+        return replace(chat, kind="chat", title=title)
     if chat.kind == "chat" and chat.created_at and chat.title.startswith("Консультация от "):
         created = _local(chat.created_at, request.app.state.tz)
         if chat.title == f"Консультация от {created}":
@@ -82,8 +101,7 @@ def own_chat(request: Request, chat_id: str, viewer: Viewer, allow_client: bool 
     тоже 404 для любого входа, и администратора: его текст, таблицу замен и журнал интерфейс не показывает (спецификация
     Studio 6.2 п. 11). allow_client — только страница сведений (даты и числа) и удаление."""
     chat = repo_of(request).chat(chat_id)
-    if (chat is None or chat.user_id != viewer.user.id or chat.kind == STUDIO_MANUAL
-            or (chat.kind == CLIENT and not allow_client)):
+    if chat is None or chat.user_id != viewer.user.id or (chat.kind == CLIENT and not allow_client):
         raise HTTPException(404, "Чат не найден")
     return display_chat(request, chat)
 
@@ -111,8 +129,9 @@ def cached_viewer(request: Request) -> Viewer:
 
 def _viewer(request: Request, *, check_studio: bool) -> Viewer:
     repo = repo_of(request)
-    token = request.cookies.get(SESSION_COOKIE, "")
-    session = repo.session(auth.token_hash(token)) if token else None
+    framed = is_workspace(request)
+    token = request.cookies.get(WORKSPACE_COOKIE if framed else SESSION_COOKIE, "")
+    session = repo.session(session_hash(token, workspace=framed)) if token else None
     if session is None:
         raise LoginRequired()
     user = repo.user(session.user_id)
@@ -122,12 +141,15 @@ def _viewer(request: Request, *, check_studio: bool) -> Viewer:
         repo.delete_session(session.token_hash)
         raise LoginRequired()
     studio = repo.studio_session(session.token_hash)
+    if framed and studio is None:
+        raise LoginRequired()
     if studio is not None:
         provider = request.app.state.studio_oidc
         if provider is None or provider.issuer != studio.issuer:
             repo.delete_session(session.token_hash)
             raise LoginRequired()
-        if now - datetime.fromisoformat(studio.checked_at) >= studio_oidc.RECHECK:
+        recheck = timedelta(seconds=15) if framed else studio_oidc.RECHECK
+        if now - datetime.fromisoformat(studio.checked_at) >= recheck:
             if not check_studio:
                 raise LoginRequired()
             try:
@@ -364,6 +386,7 @@ async def get_api_upload(request: Request, caller: ApiCaller = Depends(get_api_c
 def page(request: Request, name: str, viewer: Viewer | None, status_code: int = 200, **context: object) -> HTMLResponse:
     return templates.TemplateResponse(
         request, name,
-        {"viewer": viewer, "csrf": viewer.session.csrf if viewer else "", "tz": request.app.state.tz, **context},
+        {"viewer": viewer, "csrf": viewer.session.csrf if viewer else "", "tz": request.app.state.tz,
+         "workspace_origin": request.app.state.studio_oidc.issuer if viewer and is_workspace(request) else "", **context},
         status_code=status_code,
     )

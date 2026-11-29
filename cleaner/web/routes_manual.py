@@ -14,8 +14,9 @@ from cleaner.egress import studio_oidc
 from cleaner.service import STUDIO_MANUAL, EditRefused, InputView, SendRefused, TextTooLong
 from cleaner.storage.db import transaction
 from cleaner.web import render
-from cleaner.web.deps import bearer_token, get_api_caller, repo_of, service_of
+from cleaner.web.deps import bearer_token, display_chat, get_api_caller, repo_of, service_of
 from cleaner.web.routes_api import RuleIn, StudioBody, edit_rule, replacements
+from cleaner.web.routes_chats import list_state, shown_digest
 
 router = APIRouter(prefix="/api/v1/manual")
 _CHANGE = "Запрос изменился: проверьте его ещё раз"
@@ -54,7 +55,7 @@ def _personal(request: Request) -> ManualCaller:
 
 def _owner(request: Request, chat_id: str, caller: ManualCaller = Depends(_personal)) -> ManualCaller:
     chat = repo_of(request).chat(chat_id)
-    if chat is None or chat.kind != STUDIO_MANUAL or chat.user_id != caller.user_id:
+    if chat is None or chat.kind not in (STUDIO_MANUAL, "chat") or chat.user_id != caller.user_id:
         raise HTTPException(404, "Чат не найден")
     return caller
 
@@ -96,6 +97,7 @@ def history_view(request: Request, chat_id: str, caller: ManualCaller = Depends(
 class NewChat(StudioBody):
     id: _ID
     cleanup_digest: str | None = Field(None, pattern=r"^[0-9a-f]{64}$")
+    title: str | None = Field(None, max_length=200)
 
 
 class Prompt(StudioBody):
@@ -114,20 +116,39 @@ class Restore(StudioBody):
 
 @router.put("/chats", status_code=204)
 def create(request: Request, body: NewChat, caller: ManualCaller = Depends(_personal)) -> Response:
-    if caller.studio != (body.cleanup_digest is not None):
+    legacy = body.title is None
+    if (legacy and caller.studio != (body.cleanup_digest is not None)) or (not legacy and body.cleanup_digest is not None):
         raise HTTPException(422, "Неверные параметры удаления ручного диалога")
     repo = repo_of(request)
+    kind = STUDIO_MANUAL if legacy else "chat"
+    now = request.app.state.clock.now().astimezone(request.app.state.tz)
+    title = "Studio" if legacy else body.title.strip() or f"Чат от {now:%d.%m.%Y %H:%M}"
     with repo.lock, transaction(repo.conn):
         chat = repo.chat(body.id)
         if chat is None:
-            repo.create_chat(caller.user_id, "Studio", kind=STUDIO_MANUAL, chat_id=body.id)
+            repo.create_chat(caller.user_id, title, kind=kind, chat_id=body.id)
             if body.cleanup_digest is not None:
                 repo.save_studio_manual_cleanup(body.id, body.cleanup_digest)
-        elif (chat.kind != STUDIO_MANUAL or chat.user_id != caller.user_id
-              or (caller.studio and repo.studio_manual_cleanup(body.id) != body.cleanup_digest)):
+        elif (chat.kind != kind or chat.user_id != caller.user_id
+              or (legacy and caller.studio and repo.studio_manual_cleanup(body.id) != body.cleanup_digest)):
             raise HTTPException(404, "Чат не найден")
     if chat is None:
         repo.audit("chat_created", caller.user_id, body.id, via="api")
+    return Response(status_code=204)
+
+
+@router.get("/chats")
+def chats(request: Request, caller: ManualCaller = Depends(_personal)) -> dict:
+    repo = repo_of(request)
+    states = repo.item_states(caller.user_id)
+    chats = repo.chats(caller.user_id, only_kind=("chat", STUDIO_MANUAL))
+    return {"items": [{"id": chat.id, "title": display_chat(request, chat).title, "updated_at": chat.updated_at,
+                       "state": list_state(states.get(chat.id, []))} for chat in chats]}
+
+
+@router.delete("/chats/{chat_id}", status_code=204)
+def delete_chat(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner)) -> Response:
+    service_of(request).delete_chat(chat_id, caller.user_id, via="api")
     return Response(status_code=204)
 
 
@@ -170,9 +191,11 @@ def view(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner))
                 preview.pop("text", None)
                 preview.pop("body", None)
                 preview.pop("digest", None)
-            entries = [_input_output(entry, dialogue.state) if isinstance(entry, InputView) else _answer_output(entry.item)
+            entries = [_input_output(entry, dialogue.state) if isinstance(entry, InputView) else _answer_output(entry.item, entry)
                        for entry in dialogue.items]
-            return {"items": entries, "preview": preview, "transfer": transfer["id"] if transfer else None}
+            chat = display_chat(request, repo.chat(chat_id))
+            return {"title": chat.title, "items": entries, "preview": preview,
+                    "transfer": transfer["id"] if transfer else None}
         except KeyError:
             raise HTTPException(404, "Чат не найден") from None
 
@@ -180,17 +203,36 @@ def view(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner))
 def _input_output(entry: InputView, state) -> dict:
     item = entry.item
     result = {"id": item.id, "role": "user", "text": item.original, "status": item.status,
-              "replacements": replacements(item, state), "error": item.meta.get("error", "")}
+              "replacements": replacements(item, state), "error": item.meta.get("error", ""),
+              "readiness": entry.readiness}
     if entry.deliverable:
         result["sanitized"] = item.sanitized
+        result["review_digest"] = shown_digest(item)
+        result["marks"] = [{"start": start, "end": end, "title": props["title"]}
+                           for start, end, props in render.sanitized_marks(item, state, [])]
     elif item.status == "done":
         result["blocked"] = True
     return result
 
 
-def _answer_output(item) -> dict:
-    return {"id": item.id, "role": "assistant", "text": item.sanitized,
-            "raw": item.original, "unknown": item.meta["unknown"]}
+def _answer_output(item, entry=None) -> dict:
+    result = {"id": item.id, "role": "assistant", "text": entry.result.text if entry else item.sanitized,
+              "status": item.status, "unknown": item.meta.get("unknown", 0), "error": item.meta.get("error", "")}
+    if item.source != "local":
+        result["raw"] = item.original
+    return result
+
+
+@router.post("/chats/{chat_id}/items/{item_id}/reviewed", status_code=204)
+def reviewed(request: Request, chat_id: str, item_id: str, body: ConfirmCopy,
+             caller: ManualCaller = Depends(_owner)) -> Response:
+    try:
+        service_of(request).mark_reviewed(chat_id, caller.user_id, item_id, body.digest)
+    except EditRefused as exc:
+        raise HTTPException(409, str(exc)) from None
+    except KeyError:
+        raise HTTPException(404, "Текст не найден") from None
+    return Response(status_code=204)
 
 
 @router.post("/chats/{chat_id}/texts", status_code=202)

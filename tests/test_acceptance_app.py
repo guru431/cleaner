@@ -78,6 +78,10 @@ def test_ac_1_11_only_the_login_page_is_open_without_a_session(app, browser):
         if path in {"/login/studio", CALLBACK_PATH}:
             assert anonymous.client.get(path).status_code == 404
             continue
+        if path == "/studio/workspace":
+            assert anonymous.client.get(path).status_code == 404
+            assert anonymous.client.post(path, json={"grant": ""}).status_code == 404
+            continue
         if path == "/cert.pem":
             # Сертификат — то, что клиент получает при TLS (план 5Г); у приложения тестов TLS нет — и файла нет.
             assert anonymous.client.get(path).status_code == 404

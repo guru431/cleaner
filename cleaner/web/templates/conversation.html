@@ -9,7 +9,7 @@
 <div class="bar">
   <h1>{{ chat.title }}</h1>
   <span class="spacer"></span>
-  <a class="btn" href="{{ url }}/manual">Перенести весь диалог…</a>
+  {% if not transfer %}<a class="btn" href="{{ url }}/manual">Перенести весь диалог…</a>{% endif %}
   <a class="btn" href="{{ url }}/advanced">Расширенный режим</a>
 </div>
 <section class="conversation-workspace" data-conversation>
@@ -79,15 +79,24 @@
     {% endfor %}
   </div>
   <p class="conversation-error flash bad" data-conversation-error role="alert" hidden></p>
+  {% if transfer %}
+  <form method="post" action="{{ url }}/manual/cancel" class="bar">
+    {% include "_csrf.html" %}
+    <input type="hidden" name="transfer" value="{{ transfer.id }}">
+    <span>Вставьте ответ на скопированный запрос или отмените перенос.</span>
+    <button>Отменить перенос</button>
+  </form>
+  {% endif %}
   <footer class="conversation-columns conversation-compose">
     <form method="post" action="{{ url }}/input" data-conversation-form>
       {% include "_csrf.html" %}
       <input type="hidden" name="back" value="conversation">
-      <textarea name="text" rows="3" required autocomplete="off" placeholder="Исходный текст" aria-label="Исходный текст для очистки"></textarea>
-      <button class="primary">Очистить →</button>
+      <textarea name="text" rows="3" required autocomplete="off" placeholder="Исходный текст" aria-label="Исходный текст для очистки"{% if transfer %} disabled{% endif %}></textarea>
+      <button class="primary"{% if transfer %} disabled{% endif %}>Очистить →</button>
     </form>
-    <form method="post" action="{{ url }}/answer" data-conversation-form>
+    <form method="post" action="{{ url }}/answer"{% if not transfer %} data-conversation-form{% endif %}>
       {% include "_csrf.html" %}
+      {% if transfer %}<input type="hidden" name="transfer" value="{{ transfer.id }}">{% endif %}
       <textarea name="answer" rows="3" required autocomplete="off" placeholder="Ответ с заменами" aria-label="Ответ модели для восстановления"></textarea>
       <button class="primary">← Восстановить</button>
     </form>

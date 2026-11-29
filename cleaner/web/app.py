@@ -30,7 +30,7 @@ from cleaner.web import (
     auth, routes_agent, routes_api, routes_auth, routes_chats, routes_keys, routes_manual, routes_review, routes_send,
     routes_settings, routes_studio,
 )
-from cleaner.web.deps import AGENT_BODY_BYTES, MAX_BODY_BYTES, LoginRequired, Viewer, cached_viewer, page
+from cleaner.web.deps import AGENT_BODY_BYTES, MAX_BODY_BYTES, LoginRequired, Viewer, cached_viewer, is_workspace, page
 from cleaner.web.drain import AgentExecutor, UpdateDrain
 from cleaner.web.jobs import FILE_INTERRUPTED, INTERRUPTED, Jobs, shutdown
 
@@ -131,6 +131,8 @@ class BodyLimit:
             return AGENT_BODY_BYTES
         if scope["path"] == "/login":
             return LOGIN_BODY_BYTES
+        if scope["path"] == "/studio/workspace":
+            return 512
         if _UPLOAD_PATH.fullmatch(scope["path"]):
             return scope["app"].state.max_file_bytes + _UPLOAD_HEADROOM
         return self.limit
@@ -457,6 +459,11 @@ def create_app(
 
     @app.exception_handler(LoginRequired)
     async def to_login(request: Request, exc: LoginRequired) -> Response:
+        if is_workspace(request):
+            if request.headers.get("sec-fetch-dest") == "iframe":
+                return page(request, "studio_workspace.html", None, status_code=401,
+                            studio_origin=request.app.state.studio_oidc.issuer, expired=True)
+            return Response(status_code=401)
         return RedirectResponse("/login", status_code=303)
 
     @app.exception_handler(QueueFull)
@@ -518,6 +525,10 @@ def create_app(
             else:
                 response = _error_page(request, 500, _INTERNAL)
         response.headers.update(SECURITY_HEADERS)
+        if is_workspace(request):
+            response.headers["Content-Security-Policy"] = SECURITY_HEADERS["Content-Security-Policy"].replace(
+                "frame-ancestors 'none'", f"frame-ancestors {request.app.state.studio_oidc.issuer}",
+            )
         if secure_cookies:
             response.headers["Strict-Transport-Security"] = HSTS
         return response

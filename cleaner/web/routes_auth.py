@@ -11,7 +11,10 @@ from starlette.concurrency import run_in_threadpool
 
 from cleaner.storage.repo import Session, User
 from cleaner.web import auth
-from cleaner.web.deps import IDLE, MAX_AGE, SESSION_COOKIE, Viewer, get_form, get_viewer, page, repo_of, session_form
+from cleaner.web.deps import (
+    IDLE, MAX_AGE, SESSION_COOKIE, WORKSPACE_COOKIE, Viewer, get_form, get_viewer, is_workspace, page, repo_of, session_form,
+    session_hash,
+)
 
 router = APIRouter()
 LOGIN_COOKIE = "cleaner_login"      # токен формы входа: сессии ещё нет, проверяем двойной отправкой
@@ -93,8 +96,10 @@ def _set_session_cookie(request: Request, response: Response, token: str) -> Non
 
 async def _logout_session(request: Request) -> Session | None:
     """Завершить свою сессию можно и во время недоступности Студии."""
-    token = request.cookies.get(SESSION_COOKIE, "")
-    session = await run_in_threadpool(repo_of(request).session, auth.token_hash(token)) if token else None
+    framed = is_workspace(request)
+    key = WORKSPACE_COOKIE if framed else SESSION_COOKIE
+    token = request.cookies.get(key, "")
+    session = await run_in_threadpool(repo_of(request).session, session_hash(token, workspace=framed)) if token else None
     if session is not None:
         await session_form(request, session.csrf)
     return session
@@ -106,7 +111,7 @@ def logout(request: Request, session: Session | None = Depends(_logout_session))
         repo = repo_of(request)
         repo.delete_session(session.token_hash)
         repo.audit("logout", session.user_id)
-    return _signed_out()
+    return _signed_out(request)
 
 
 @router.get("/")
@@ -114,8 +119,13 @@ def home(viewer: Viewer = Depends(get_viewer)) -> Response:
     return RedirectResponse("/chats", status_code=303)
 
 
-def _signed_out(path: str = "/login") -> Response:
-    response = RedirectResponse(path, status_code=303)
+def _signed_out(request: Request) -> Response:
+    if is_workspace(request):
+        response = RedirectResponse("/chats", status_code=303)
+        response.delete_cookie(WORKSPACE_COOKIE, path="/", secure=True, httponly=True, samesite="none")
+        response.headers["Set-Cookie"] += "; Partitioned"
+        return response
+    response = RedirectResponse("/login", status_code=303)
     response.delete_cookie(SESSION_COOKIE, path="/")
     return response
 
@@ -160,7 +170,7 @@ def logout_all(request: Request, form: dict[str, str] = Depends(get_form), viewe
     _drop_expired(request)
     repo = repo_of(request)
     repo.audit("logout_all", viewer.user.id, sessions=repo.delete_sessions(viewer.user.id))
-    return _signed_out()
+    return _signed_out(request)
 
 
 def _password_page(request: Request, viewer: Viewer, status_code: int = 200, error: str = "") -> Response:
@@ -210,6 +220,6 @@ def _change_own_password(request: Request, viewer: Viewer, password_ok: bool, ne
         return _password_page(request, viewer, 400, "Текущий пароль неверен")
     throttle.succeeded(viewer.user.login)
     if not repo.set_password(viewer.user.id, auth.hash_password(new)):
-        return _signed_out()
+        return _signed_out(request)
     repo.audit("password_changed", viewer.user.id, target=viewer.user.id, by="self")
-    return _signed_out()
+    return _signed_out(request)

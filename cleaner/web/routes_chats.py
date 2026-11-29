@@ -18,7 +18,7 @@ from cleaner.core import leakcheck
 from cleaner.core.agent import walk
 from cleaner.core.types import ChatState, EntityType, Settings
 from cleaner.engines import local_settings
-from cleaner.service import LOCAL_PENDING, STUDIO_MANUAL, AnswerView, ChatView, EditRefused, InputView, TextTooLong, local_pending
+from cleaner.service import LOCAL_PENDING, AnswerView, ChatView, EditRefused, InputView, TextTooLong, local_pending
 from cleaner.storage.repo import Chat, Item
 from cleaner.web import render
 from cleaner.web.deps import (
@@ -100,14 +100,15 @@ def chat_list(request: Request, viewer: Viewer, query: str = "") -> list[ListedC
     keys = {key.id: key.name for key in repo.api_keys(viewer.user.id)}
     states = repo.item_states(viewer.user.id)
     chats = []
-    for chat in repo.chats(viewer.user.id, skip_kind=CLIENT):         # контексты Studio — одной строкой (studio_contexts)
-        if chat.kind == STUDIO_MANUAL or (selected != "all" and chat.kind != selected):
+    for stored in repo.chats(viewer.user.id, skip_kind=CLIENT):         # контексты Studio — одной строкой (studio_contexts)
+        chat = display_chat(request, stored)
+        if selected != "all" and chat.kind != selected:
             continue
         conversations = repo.chat_conversations(chat.id) if chat.kind == "agent" else []
         names = ", ".join(dict.fromkeys(keys[c.key_id] for c in conversations if c.key_id in keys))
         last = max((c.last_seen for c in conversations), default="")
         state = list_state(states.get(chat.id, [])) if chat.kind != "agent" else ""
-        chats.append(ListedChat(**vars(display_chat(request, chat)), agent_key=names, last_request=last, state=state,
+        chats.append(ListedChat(**vars(chat), agent_key=names, last_request=last, state=state,
                                 group=_day_group(request, chat.updated_at)))
     if request.query_params.get("need") == "1":
         chats = [chat for chat in chats if chat.state in NEEDS_ACTION]
@@ -427,7 +428,7 @@ def chat_page(request: Request, chat_id: str, q: str = "", viewer: Viewer = Depe
         return _agent_chat(request, chat, viewer, q)
     view = service_of(request).view(chat_id)
     return page(request, "conversation.html", viewer, chat=chat, chats=chat_list(request, viewer, q), q=q,
-                entries=_entries(view))
+                entries=_entries(view), transfer=repo_of(request).manual_transfer(chat_id))
 
 
 @router.get("/chats/{chat_id}/advanced")
@@ -485,7 +486,11 @@ def add_input(request: Request, chat_id: str, form: dict[str, str] = Depends(get
     if not text.strip():
         raise HTTPException(400, "Вставьте текст")
     try:
-        item = service_of(request).add_input(chat_id, viewer.user.id, text, form.get("source", "paste"))
+        repo = repo_of(request)
+        with repo.lock:
+            if repo.manual_transfer(chat_id) is not None:
+                raise HTTPException(409, "Сначала восстановите ответ или отмените перенос")
+            item = service_of(request).add_input(chat_id, viewer.user.id, text, form.get("source", "paste"))
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
     except EditRefused as exc:
@@ -559,16 +564,29 @@ def add_answer(request: Request, chat_id: str, form: dict[str, str] = Depends(ge
     if not answer.strip():
         raise HTTPException(400, "Вставьте ответ модели")
     try:
-        item = service_of(request).add_answer(
-            chat_id, viewer.user.id, answer, form.get("manual_receipt", ""),
-            remembered_receipt=request.app.state.manual_copies.receipt(viewer.session.token_hash, chat_id),
-        )
+        service = service_of(request)
+        transfer = form.get("transfer") or (repo_of(request).manual_transfer(chat_id) or {}).get("id")
+        if transfer:
+            item = service.restore_transfer(chat_id, viewer.user.id, transfer, answer)
+        else:
+            item = service.add_answer(
+                chat_id, viewer.user.id, answer, form.get("manual_receipt", ""),
+                remembered_receipt=request.app.state.manual_copies.receipt(viewer.session.token_hash, chat_id),
+            )
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
     except EditRefused as exc:
         raise HTTPException(409, str(exc)) from None
     mode = "/advanced" if form.get("back") == "advanced" else ""
     return RedirectResponse(f"/chats/{chat_id}{mode}#item-{item.id}", status_code=303)
+
+
+@router.post("/chats/{chat_id}/manual/cancel")
+def cancel_transfer(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form),
+                    viewer: Viewer = Depends(get_viewer)) -> Response:
+    writable_chat(request, chat_id, viewer)
+    repo_of(request).consume_manual_transfer(chat_id, form.get("transfer", ""))
+    return RedirectResponse(f"/chats/{chat_id}", status_code=303)
 
 
 @router.get("/chats/{chat_id}/items/{item_id}/status")
