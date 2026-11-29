@@ -1,93 +1,93 @@
 {% extends "base.html" %}
-{% from "_ui.html" import icon %}
-{% block title %}Таблица замен — {{ chat.title }} — Cleaner{% endblock %}
+{% from "_ui.html" import icon with context %}
+{% block title %}{{ _("Таблица замен — {title} — Cleaner", title=chat.title) }}{% endblock %}
 {% macro back_field() %}{% if back %}<input type="hidden" name="back" value="{{ back }}">{% endif %}{% endmacro %}
 {% block main %}
 <div class="bar">
-  <nav class="crumbs"><a href="/chats/{{ chat.id }}" title="{{ chat.title }}">{{ chat.title }}</a><span class="sep">/</span><h1>Таблица замен</h1></nav>
+  <nav class="crumbs"><a href="/chats/{{ chat.id }}" title="{{ chat.title }}">{{ chat.title }}</a><span class="sep">/</span><h1>{{ _("Таблица замен") }}</h1></nav>
   <span class="spacer"></span>
   {% if undo %}
   <form method="post" action="/chats/{{ chat.id }}/undo/preview">
     {% include "_csrf.html" %}{{ back_field() }}
-    <button title="Последняя правка — {{ undo_names[undo[0]] }}. Сначала покажет, что вернётся; уже скопированное или отправленное отмена не вернёт">Отменить последнюю правку…</button>
+    <button title="{{ _("Последняя правка — {undo_names}. Сначала покажет, что вернётся; уже скопированное или отправленное отмена не вернёт", undo_names=_(undo_names[undo[0]])) }}">{{ _("Отменить последнюю правку…") }}</button>
   </form>
   {% endif %}
   <form method="post" action="/chats/{{ chat.id }}/refresh">
     {% include "_csrf.html" %}
-    <button>Очистить тексты чата заново с текущими настройками</button>
+    <button>{{ _("Очистить тексты чата заново с текущими настройками") }}</button>
   </form>
 </div>
 {# Фильтр — код типа в адресе (GET), не значение; страницы — на сервере: DOM таблицы ограничен ENTITIES_PAGE строками. #}
 <form method="get" action="/chats/{{ chat.id }}/entities" class="inline-form table-bar">
-  <select name="type" aria-label="Тип">
-    <option value="">Все типы ({{ total }})</option>
-    {% for code, name, count in present %}<option value="{{ code.value }}"{% if code == shown_type %} selected{% endif %}>{{ name }} ({{ count }})</option>{% endfor %}
+  <select name="type" aria-label="{{ _("Тип") }}">
+    <option value="">{{ _("Все типы ({total})", total=total) }}</option>
+    {% for code, name, count in present %}<option value="{{ code.value }}"{% if code == shown_type %} selected{% endif %}>{{ _(name) }} ({{ count }})</option>{% endfor %}
   </select>
-  <button>Показать</button>
-  <span class="muted" data-shown>{% if chosen %}Показаны {{ first }}–{{ first + rows | length - 1 }} из {{ chosen }}{% else %}Показаны 0 из 0{% endif %}</span>
+  <button>{{ _("Показать") }}</button>
+  <span class="muted" data-shown>{% if chosen %}{{ _("Показаны {first}–{first2} из {chosen}", first=first, first2=first + rows | length - 1, chosen=chosen) }}{% else %}{{ _("Показаны 0 из 0") }}{% endif %}</span>
   {% if pages > 1 %}
-  <nav class="pager" aria-label="Страницы таблицы">
-    {% if number > 1 %}<a class="btn" href="/chats/{{ chat.id }}/entities{{ query(number - 1) }}" rel="prev">← Предыдущая</a>{% endif %}
-    <span class="muted">страница {{ number }} из {{ pages }}</span>
-    {% if number < pages %}<a class="btn" href="/chats/{{ chat.id }}/entities{{ query(number + 1) }}" rel="next">Следующая →</a>{% endif %}
+  <nav class="pager" aria-label="{{ _("Страницы таблицы") }}">
+    {% if number > 1 %}<a class="btn" href="/chats/{{ chat.id }}/entities{{ query(number - 1) }}" rel="prev">{{ _("← Предыдущая") }}</a>{% endif %}
+    <span class="muted">{{ _("страница {number} из {pages}", number=number, pages=pages) }}</span>
+    {% if number < pages %}<a class="btn" href="/chats/{{ chat.id }}/entities{{ query(number + 1) }}" rel="next">{{ _("Следующая →") }}</a>{% endif %}
   </nav>
   {% endif %}
 </form>
 {# Поиск по замене и оригиналу — на странице (app.js), как поиск на проверке: значение не уходит в адрес. Ищет среди
    строк этой страницы; поле — без имени и вне форм, поэтому не отправляется. #}
 <div class="table-bar inline-form entities-find">
-  <span class="search">{{ icon("search") }}<input type="search" id="entities-find" autocomplete="off" placeholder="Найти замену или оригинал" aria-label="Найти замену или оригинал в таблице на этой странице"></span>
+  <span class="search">{{ icon("search") }}<input type="search" id="entities-find" autocomplete="off" placeholder="{{ _("Найти замену или оригинал") }}" aria-label="{{ _("Найти замену или оригинал в таблице на этой странице") }}"></span>
   <span class="muted" data-entities-found aria-live="polite"{% if pages > 1 %} data-pages="{{ pages }}"{% endif %}></span>
 </div>
 {% if chat.kind == "agent" %}
-<p class="sub">Чат шлюза агентов: правки действуют на следующие запросы агента, уже отправленные блоки идущих разговоров не меняются. Разные написания одного значения — разные замены: присоединить замену и задать значение при восстановлении здесь нельзя.</p>
+<p class="sub">{{ _("Чат шлюза агентов: правки действуют на следующие запросы агента, уже отправленные блоки идущих разговоров не меняются. Разные написания одного значения — разные замены: присоединить замену и задать значение при восстановлении здесь нельзя.") }}</p>
 {% endif %}
 <section class="panel">
   <table class="grid" id="entities-table">
-    <thead><tr><th>Замена</th><th>Тип</th><th>Оригинал</th><th class="num">Вхождений</th><th>Действия</th></tr></thead>
+    <thead><tr><th>{{ _("Замена") }}</th><th>{{ _("Тип") }}</th><th>{{ _("Оригинал") }}</th><th class="num">{{ _("Вхождений") }}</th><th>{{ _("Действия") }}</th></tr></thead>
     <tbody>
     {% for r in rows %}
     <tr>
       <td class="mono words">{{ r.surrogates | join(", ") }}</td>
-      <td class="nowrap">{{ r.type_name }}</td>
+      <td class="nowrap">{{ _(r.type_name) }}</td>
       <td>{{ r.restore_value }}{% if r.forms | length > 1 %}<div class="sub">{{ r.forms | join(", ") }}</div>{% endif %}</td>
       <td class="num">{{ r.count }}</td>
       <td class="actions">
         {# Снять замену, сменить тип, присоединить — через предпросмотр последствий (/preview). «Изменить…» — первым,
            опасное «Снять замену…» — последним, за чертой (app.css, td.actions). #}
         <details class="inline" name="edit">
-          <summary class="btn" aria-label="Изменить замену {{ r.surrogates | join(', ') }}">Изменить…</summary>
+          <summary class="btn" aria-label="{{ _("Изменить замену {surrogates}", surrogates=r.surrogates | join(', ')) }}">{{ _("Изменить…") }}</summary>
           <div class="pop">
-            <strong class="menu-group">Изменение замены {{ r.surrogates | join(", ") }}</strong>
+            <strong class="menu-group">{{ _("Изменение замены {surrogates}", surrogates=r.surrogates | join(", ")) }}</strong>
             <form method="post" action="/chats/{{ chat.id }}/entities/{{ r.id }}/retype/preview">
               {% include "_csrf.html" %}{{ back_field() }}
-              <select name="type" aria-label="Тип">{% for code, name in types.items() %}<option value="{{ code.value }}"{% if code == r.type %} selected{% endif %}>{{ name }}</option>{% endfor %}</select>
-              <button>Сменить тип…</button>
+              <select name="type" aria-label="{{ _("Тип") }}">{% for code, name in types.items() %}<option value="{{ code.value }}"{% if code == r.type %} selected{% endif %}>{{ _(name) }}</option>{% endfor %}</select>
+              <button>{{ _("Сменить тип…") }}</button>
             </form>
             {% if chat.kind != "agent" %}
             <form method="post" action="/chats/{{ chat.id }}/entities/{{ r.id }}/restore-value">
               {% include "_csrf.html" %}{{ back_field() }}
-              <input name="value" value="{{ r.restore_value }}" required aria-label="Значение при восстановлении">
-              <button>Подставлять при восстановлении</button>
+              <input name="value" value="{{ r.restore_value }}" required aria-label="{{ _("Значение при восстановлении") }}">
+              <button>{{ _("Подставлять при восстановлении") }}</button>
             </form>
             {% endif %}
             {% if r.peers and chat.kind != "agent" %}
             <form method="post" action="/chats/{{ chat.id }}/entities/merge/preview">
               {% include "_csrf.html" %}{{ back_field() }}
               <input type="hidden" name="keep" value="{{ r.id }}">
-              <input name="surrogate" list="peers-{{ r.type.value }}" required autocomplete="off" placeholder="Замена того же типа" aria-label="Замена того же типа, которую присоединить">
-              <button>Присоединить…</button>
+              <input name="surrogate" list="peers-{{ r.type.value }}" required autocomplete="off" placeholder="{{ _("Замена того же типа") }}" aria-label="{{ _("Замена того же типа, которую присоединить") }}">
+              <button>{{ _("Присоединить…") }}</button>
             </form>
             {% endif %}
           </div>
         </details>
         <form method="post" action="/chats/{{ chat.id }}/entities/{{ r.id }}/unmask/preview">
-          {% include "_csrf.html" %}{{ back_field() }}<button class="danger" title="Открыть предпросмотр снятия {{ r.surrogates | join(', ') }} во всём чате">Снять замену…</button>
+          {% include "_csrf.html" %}{{ back_field() }}<button class="danger" title="{{ _("Открыть предпросмотр снятия {surrogates} во всём чате", surrogates=r.surrogates | join(', ')) }}">{{ _("Снять замену…") }}</button>
         </form>
       </td>
     </tr>
     {% else %}
-    <tr><td colspan="5" class="empty">Замен пока нет</td></tr>
+    <tr><td colspan="5" class="empty">{{ _("Замен пока нет") }}</td></tr>
     {% endfor %}
     </tbody>
   </table>

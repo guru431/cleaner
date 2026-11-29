@@ -1,33 +1,33 @@
 {% extends "base.html" %}
-{% from "_ui.html" import icon %}
-{% block title %}Перенос вручную — {{ chat.title }} — Cleaner{% endblock %}
+{% from "_ui.html" import icon with context %}
+{% block title %}{{ _("Перенос вручную — {title} — Cleaner", title=chat.title) }}{% endblock %}
 {% block main %}
 <div class="bar">
-  <nav class="crumbs"><a href="/chats/{{ chat.id }}" title="{{ chat.title }}">{{ chat.title }}</a><span class="sep">/</span><h1>Перенос вручную</h1></nav>
+  <nav class="crumbs"><a href="/chats/{{ chat.id }}" title="{{ chat.title }}">{{ chat.title }}</a><span class="sep">/</span><h1>{{ _("Перенос вручную") }}</h1></nav>
 </div>
-<p class="lead">Очищенный диалог одним текстом — как запрос облачной модели по API: служебная инструкция о метках, инструкции, вопросы и ответы модели с подписями ролей. Вставьте его в интерфейс облачной модели, а её ответ — в правое поле ввода в чате. Проверьте замены перед копированием.</p>
+<p class="lead">{{ _("Очищенный диалог одним текстом — как запрос облачной модели по API: служебная инструкция о метках, инструкции, вопросы и ответы модели с подписями ролей. Вставьте его в интерфейс облачной модели, а её ответ — в правое поле ввода в чате. Проверьте замены перед копированием.") }}</p>
 {% include "_request_pick.html" %}
 {% if skipped %}
-<p class="flash warn">Не войдут в текст: {% for seq, reason in skipped %}элемент {{ seq }} — {{ reason }}{% if not loop.last %}; {% endif %}{% endfor %}.</p>
+<p class="flash warn">{{ _("Не войдут в текст:") }} {% for seq, reason in skipped %}{{ _("элемент {seq} — {reason}", seq=seq, reason=reason) }}{% if not loop.last %}; {% endif %}{% endfor %}.</p>
 {% endif %}
 {% if stale %}
 <div class="flash warn">
-  <p>В чате появились значения, которые нужно скрыть заново (изменились словарь или правила): нажмите «Очистить тексты чата заново», затем копируйте.</p>
+  <p>{{ _("В чате появились значения, которые нужно скрыть заново (изменились словарь или правила): нажмите «Очистить тексты чата заново», затем копируйте.") }}</p>
   <form method="post" action="/chats/{{ chat.id }}/refresh">
     {% include "_csrf.html" %}<input type="hidden" name="back" value="manual">
-    <button>Очистить тексты чата заново</button>
+    <button>{{ _("Очистить тексты чата заново") }}</button>
   </form>
 </div>
 {% elif outgoing and not sendable %}
-<p class="flash bad">Копирование заблокировано:{% if leaks %} найдено оригиналов — {{ leaks }} (выделены);{% endif %}{% if blocked %} фрагментов запрещённого типа — {{ blocked }};{% endif %} уберите их на экранах проверки текстов.</p>
+<p class="flash bad">{{ _("Копирование заблокировано:") }}{% if leaks %} {{ _("найдено оригиналов — {leaks} (выделены);", leaks=leaks) }}{% endif %}{% if blocked %} {{ _("фрагментов запрещённого типа — {blocked};", blocked=blocked) }}{% endif %} {{ _("уберите их на экранах проверки текстов.") }}</p>
 {% endif %}
 {% if text %}
 <section class="panel">
   <header class="panel-head">
-    <h2 class="title">Очищенный диалог</h2>
+    <h2 class="title">{{ _("Очищенный диалог") }}</h2>
     {% if sendable %}
     <span class="actions"><button type="button" data-copy="manual-text" data-manual-receipt="{{ manual_receipt }}"
-      data-manual-copied="/chats/{{ chat.id }}/manual/copied" data-manual-csrf="{{ csrf }}">{{ icon("copy") }}<span>Скопировать диалог</span></button></span>
+      data-manual-copied="/chats/{{ chat.id }}/manual/copied" data-manual-csrf="{{ csrf }}">{{ icon("copy") }}<span>{{ _("Скопировать диалог") }}</span></button></span>
     {% endif %}
   </header>
   <pre class="text" id="manual-text">
@@ -35,12 +35,12 @@
 </section>
 {% if manual_receipt %}
 <details class="panel">
-  <summary>Вставить ответ на этот запрос</summary>
+  <summary>{{ _("Вставить ответ на этот запрос") }}</summary>
   <form method="post" action="/chats/{{ chat.id }}/answer" class="compose">
     {% include "_csrf.html" %}
     <input type="hidden" name="manual_receipt" value="{{ manual_receipt }}">
-    <textarea name="answer" rows="4" required aria-label="Ответ модели, полученный вручную"></textarea>
-    <button class="primary">Восстановить</button>
+    <textarea name="answer" rows="4" required aria-label="{{ _("Ответ модели, полученный вручную") }}"></textarea>
+    <button class="primary">{{ _("Восстановить") }}</button>
   </form>
 </details>
 {% endif %}

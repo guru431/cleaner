@@ -1,12 +1,14 @@
 {% extends "base.html" %}
-{% block title %}Ошибка — Cleaner{% endblock %}
+{% from "_ui.html" import language_switch with context %}
+{% block title %}{{ _("Ошибка — Cleaner") }}{% endblock %}
 {% block main_class %}center{% endblock %}
 {% block main %}
 <section class="panel narrow">
-  <header class="panel-head"><h1 class="title">Ошибка {{ code }}</h1></header>
+  <header class="panel-head"><h1 class="title">{{ _("Ошибка {code}", code=code) }}</h1></header>
   <div class="panel-body">
-    <p>{{ message }}</p>
-    <p>{% if back %}<a href="{{ back[0] }}">{{ back[1] }}</a> · {% endif %}<a href="/chats">К списку чатов</a></p>
+    <p>{{ _(message) }}</p>
+    <p>{% if back %}<a href="{{ back[0] }}">{{ _(back[1]) }}</a> · {% endif %}<a href="/chats">{{ _("К списку чатов") }}</a></p>
+    {% if not viewer %}{{ language_switch() }}{% endif %}
   </div>
 </section>
 {% endblock %}

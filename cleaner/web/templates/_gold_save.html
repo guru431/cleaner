@@ -1,24 +1,24 @@
-<p class="muted">Проверьте все упоминания каждой сущности, в том числе формы слов. Выберите сценарий, которому не хватает примеров на странице «Эталонный набор».</p>
+<p class="muted">{{ _("Проверьте все упоминания каждой сущности, в том числе формы слов. Выберите сценарий, которому не хватает примеров на странице «Эталонный набор».") }}</p>
 <form method="post" action="/chats/{{ chat.id }}/items/{{ item.id }}/gold">
   {% include "_csrf.html" %}
-  <label>Назначение <select name="purpose"><option value="tuning">Для настройки</option><option value="control">Независимый контрольный</option></select></label>
-  <label>Источник документа <input name="source" maxlength="256" placeholder="Один источник для всех частей документа; по умолчанию — этот чат"></label>
-  <p class="sub">Части одного документа и его повторные копии сохраняйте с одним источником и назначением. Контрольные примеры не используйте для настройки правил.</p>
-  <p class="sub">Повторное сохранение этого текста с тем же назначением обновит пример.</p>
+  <label>{{ _("Назначение") }} <select name="purpose"><option value="tuning">{{ _("Для настройки") }}</option><option value="control">{{ _("Независимый контрольный") }}</option></select></label>
+  <label>{{ _("Источник документа") }} <input name="source" maxlength="256" placeholder="{{ _("Один источник для всех частей документа; по умолчанию — этот чат") }}"></label>
+  <p class="sub">{{ _("Части одного документа и его повторные копии сохраняйте с одним источником и назначением. Контрольные примеры не используйте для настройки правил.") }}</p>
+  <p class="sub">{{ _("Повторное сохранение этого текста с тем же назначением обновит пример.") }}</p>
   {% for id, label in gold_secrets | default([]) %}
-  <label>{{ label }} — вид секрета <select name="secret-{{ id }}"><option value="">Не классифицирован</option><option value="format_key">Известный формат или значение при парольном ключе</option><option value="free">Свободный контекст без ключевого слова</option></select></label>
+  <label>{{ _("{label} — вид секрета", label=label) }} <select name="secret-{{ id }}"><option value="">{{ _("Не классифицирован") }}</option><option value="format_key">{{ _("Известный формат или значение при парольном ключе") }}</option><option value="free">{{ _("Свободный контекст без ключевого слова") }}</option></select></label>
   {% endfor %}
-  <label>Сценарий
+  <label>{{ _("Сценарий") }}
     <select name="scenario">
-      <option value="">Не указан</option>
-      <option value="log">Журнал</option><option value="config">Конфигурация</option>
-      <option value="correspondence">Переписка</option><option value="document">Документ</option>
-      <option value="agent">Диалог агента</option>
+      <option value="">{{ _("Не указан") }}</option>
+      <option value="log">{{ _("Журнал") }}</option><option value="config">{{ _("Конфигурация") }}</option>
+      <option value="correspondence">{{ _("Переписка") }}</option><option value="document">{{ _("Документ") }}</option>
+      <option value="agent">{{ _("Диалог агента") }}</option>
     </select>
   </label>
-  <label><input type="checkbox" name="word_forms" value="yes"> Формы слов проверены</label>
-  <label><input type="checkbox" name="repeated" value="yes"> Все повторные упоминания проверены</label>
-  <label><input type="checkbox" name="false_positives" value="yes"> Ложные срабатывания проверены</label>
-  <label><input type="checkbox" name="extraction" value="yes"> Полнота извлечения проверена</label>
-  <button>Сохранить как эталон</button>
+  <label><input type="checkbox" name="word_forms" value="yes"> {{ _("Формы слов проверены") }}</label>
+  <label><input type="checkbox" name="repeated" value="yes"> {{ _("Все повторные упоминания проверены") }}</label>
+  <label><input type="checkbox" name="false_positives" value="yes"> {{ _("Ложные срабатывания проверены") }}</label>
+  <label><input type="checkbox" name="extraction" value="yes"> {{ _("Полнота извлечения проверена") }}</label>
+  <button>{{ _("Сохранить как эталон") }}</button>
 </form>

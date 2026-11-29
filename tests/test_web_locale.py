@@ -1,0 +1,86 @@
+"""English UI preferences follow each browser through sign-in and full and partial page renders."""
+import re
+from html import unescape
+from urllib.parse import urljoin
+
+
+def switch(response, target):
+    link = re.search(r'<a class="language-switch" href="([^"]+)" lang="' + target + '"', response.text)
+    assert link
+    return urljoin(str(response.request.url), unescape(link.group(1)))
+
+
+def assert_language(response, language):
+    assert response.status_code == 200
+    assert response.headers["content-language"] == language
+    assert f'<html lang="{language}">' in response.text
+
+
+def test_language_choice_survives_login_logout_and_preserves_filters(browser):
+    user = browser()
+    user.user("ivan")
+    login = user.get("/login")
+    assert_language(login, "ru")
+    assert "Войти" in login.text
+
+    english = user.get(switch(login, "en"))
+    assert_language(english, "en")
+    assert "Sign in" in english.text and "data-messages=" in english.text
+    assert user.login("ivan").status_code == 303
+    chats = user.get("/chats", kind="agent", q="пример & test")
+    assert_language(chats, "en")
+    assert ">Chats</a>" in chats.text and ">My sessions</a>" in chats.text
+
+    error = user.get("/settings")
+    assert error.status_code == 403
+    assert "This section is available to administrators only" in error.text
+    assert_language(browser().get("/login"), "ru")
+    assert_language(user.get("/chats", lang="de"), "en")
+
+    russian_url = switch(chats, "ru")
+    assert "kind=agent" in russian_url and "q=%D0%BF" in russian_url
+    russian = user.get(russian_url)
+    assert_language(russian, "ru")
+    assert_language(user.get(switch(russian, "en")), "en")
+    assert user.post("/logout").status_code == 303
+    assert_language(user.get("/login"), "en")
+
+
+def test_english_review_displays_original_text_and_keeps_api_language(ivan, repo):
+    assert_language(ivan.get("/chats", lang="en"), "en")
+    chat = ivan.chat("Мой заголовок")
+    assert ivan.post(f"/chats/{chat}/input", text="Контакт a@x.example").status_code == 303
+    [item] = repo.items(chat)
+    review = ivan.get(f"/chats/{chat}/items/{item.id}")
+    assert_language(review, "en")
+    assert "Мой заголовок" in review.text and "Контакт" in review.text and "a@x.example" in review.text
+    assert "Original" in review.text and "Скопировать" not in review.text
+
+    api_error = ivan.get("/api/v1/chats", lang="en")
+    assert api_error.status_code == 401
+    assert api_error.json()["error"]["message"] == "Нужен действующий ключ доступа"
+    assert "content-language" not in api_error.headers
+
+
+def test_english_admin_page_and_polled_fragment(boss):
+    assert_language(boss.get("/settings", lang="en"), "en")
+    page = boss.get("/settings/providers")
+    assert_language(page, "en")
+    assert "Cloud connections" in page.text
+    fragment = boss.get("/settings/service")
+    assert fragment.status_code == 200 and fragment.headers["content-language"] == "en"
+    assert "<html" not in fragment.text
+    assert "Agent gateway" in fragment.text
+
+
+def test_generated_titles_follow_the_web_language(ivan, repo, clock):
+    assert_language(ivan.get("/chats", lang="en"), "en")
+    chat = ivan.chat("")
+    assert "Chat from " in ivan.get(f"/chats/{chat}").text
+    assert repo.chat(chat).title.startswith("Чат от ")
+
+    user = repo.user_by_login("ivan")
+    title = f"Агент: my-key, {clock.now():%d.%m.%Y}"
+    agent = repo.create_chat(user.id, title, kind="agent")
+    assert "Agent: my-key," in ivan.get(f"/chats/{agent}").text
+    assert repo.chat(agent).title == title

@@ -1,20 +1,19 @@
 {% extends "base.html" %}
-{% block title %}Мои сессии — Cleaner{% endblock %}
+{% block title %}{{ _("Мои сессии — Cleaner") }}{% endblock %}
 {% block main %}
-<h1>Мои сессии</h1>
-<p class="lead">Сессия закрывается после {{ idle_hours }} ч без действий и не позже чем через {{ max_age_hours }} ч после входа.
-Адреса и браузеры не записываются.
-{% if viewer.user.auth_source == "studio" %}Вход через Студию.{% else %}<a href="/account/password">Сменить пароль</a>{% endif %}</p>
+<h1>{{ _("Мои сессии") }}</h1>
+<p class="lead">{{ _("Сессия закрывается после {idle} ч без действий и не позже чем через {maximum} ч после входа.\nАдреса и браузеры не записываются.", idle=idle_hours, maximum=max_age_hours) }}
+{% if viewer.user.auth_source == "studio" %}{{ _("Вход через Студию.") }}{% else %}<a href="/account/password">{{ _("Сменить пароль") }}</a>{% endif %}</p>
 <section class="panel">
   <table class="grid">
-    <thead><tr><th>Вход</th><th>Последнее действие</th><th>Истечёт</th><th></th></tr></thead>
+    <thead><tr><th>{{ _("Вход") }}</th><th>{{ _("Последнее действие") }}</th><th>{{ _("Истечёт") }}</th><th></th></tr></thead>
     <tbody>
     {% for row in rows %}
     <tr class="session{% if row.current %} current{% endif %}">
       <td class="mono nowrap">{{ row.created_at | local(tz) }}</td>
       <td class="mono nowrap">{{ row.last_seen_at | local(tz) }}</td>
       <td class="mono nowrap">{{ row.expires_at | local(tz) }}</td>
-      <td>{% if row.current %}<span class="badge good">эта</span>{% endif %}</td>
+      <td>{% if row.current %}<span class="badge good">{{ _("эта") }}</span>{% endif %}</td>
     </tr>
     {% endfor %}
     </tbody>
@@ -22,8 +21,8 @@
 </section>
 <form method="post" action="/account/sessions/logout-all">
   {% include "_csrf.html" %}
-  <button class="danger">Выйти на всех устройствах</button>
-  <small class="hint">Закрывает все ваши сессии, включая эту.</small>
+  <button class="danger">{{ _("Выйти на всех устройствах") }}</button>
+  <small class="hint">{{ _("Закрывает все ваши сессии, включая эту.") }}</small>
 </form>
 {% include "_account_keys.html" %}
 {% endblock %}

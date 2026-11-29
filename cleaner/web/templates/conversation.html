@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_ui.html" import icon, readiness %}
+{% from "_ui.html" import icon, readiness with context %}
 {% block title %}{{ chat.title }} — Cleaner{% endblock %}
 {% block main_class %}split{% endblock %}
 {% block main %}
@@ -9,15 +9,15 @@
 <div class="bar">
   <h1>{{ chat.title }}</h1>
   <span class="spacer"></span>
-  {% if not transfer %}<a class="btn" href="{{ url }}/manual">Перенести весь диалог…</a>{% endif %}
-  <a class="btn" href="{{ url }}/advanced">Расширенный режим</a>
+  {% if not transfer %}<a class="btn" href="{{ url }}/manual">{{ _("Перенести весь диалог…") }}</a>{% endif %}
+  <a class="btn" href="{{ url }}/advanced">{{ _("Расширенный режим") }}</a>
 </div>
 <section class="conversation-workspace" data-conversation>
   <div class="conversation-columns conversation-head">
-    <h2>Оригинал</h2>
-    <h2>Очищенный текст</h2>
+    <h2>{{ _("Оригинал") }}</h2>
+    <h2>{{ _("Очищенный текст") }}</h2>
   </div>
-  <div class="conversation-feed" data-conversation-feed data-scroll-end tabindex="0" role="region" aria-label="История переписки">
+  <div class="conversation-feed" data-conversation-feed data-scroll-end tabindex="0" role="region" aria-label="{{ _("История переписки") }}">
     {% for e in entries %}
     {% set input = e.kind == "input" %}
     {% set pending = e.status in ("queued", "running") %}
@@ -25,15 +25,15 @@
       <div class="panel conversation-cell">
         {% if input %}
         <header class="panel-head">
-          <span class="title">{% if e.source == "instruction" %}Инструкция{% elif e.source == "file" %}Файл{% elif e.source == "program" %}Текст из программы{% else %}Ваш текст{% endif %}</span>
+          <span class="title">{% if e.source == "instruction" %}{{ _("Инструкция") }}{% elif e.source == "file" %}{{ _("Файл") }}{% elif e.source == "program" %}{{ _("Текст из программы") }}{% else %}{{ _("Ваш текст") }}{% endif %}</span>
         </header>
         {% if e.original %}<pre class="text">
 {{ e.original }}</pre>{% endif %}
         {% else %}
         <header class="panel-head">
-          <span class="title">{{ "Локальный ответ" if e.source == "local" else "Восстановленный ответ" }}</span>
+          <span class="title">{{ _("Локальный ответ") if e.source == "local" else _("Восстановленный ответ") }}</span>
           {% if not pending and e.status != "failed" %}
-          <button type="button" data-copy="local-{{ e.id }}">{{ icon("copy") }}<span>Скопировать</span></button>
+          <button type="button" data-copy="local-{{ e.id }}">{{ icon("copy") }}<span>{{ _("Скопировать") }}</span></button>
           {% endif %}
         </header>
         {% if not pending and e.status != "failed" %}<pre class="text" id="local-{{ e.id }}">
@@ -42,40 +42,40 @@
       </div>
       <div class="panel conversation-cell">
         <header class="panel-head">
-          <span class="title">{{ "После очистки" if input else "Ответ модели" }}</span>
+          <span class="title">{{ _("После очистки") if input else _("Ответ модели") }}</span>
           {% if input and e.status == "done" %}
           {{ readiness(e.readiness) }}
           {% endif %}
           {% if input and not pending %}
-          <a class="btn" href="{{ url }}/items/{{ e.id }}">Проверка</a>
+          <a class="btn" href="{{ url }}/items/{{ e.id }}">{{ _("Проверка") }}</a>
           {% endif %}
           {% if input and e.deliverable %}
-          <button type="button" data-copy="clean-{{ e.id }}">{{ icon("copy") }}<span>Скопировать</span></button>
+          <button type="button" data-copy="clean-{{ e.id }}">{{ icon("copy") }}<span>{{ _("Скопировать") }}</span></button>
           {% endif %}
         </header>
         {% if input and e.partial %}
-        <p class="conversation-state flash warn">{{ icon("warning") }}извлечено частично: {{ e.partial }}</p>
+        <p class="conversation-state flash warn">{{ icon("warning") }}{{ _("извлечено частично: {partial}", partial=e.partial) }}</p>
         {% endif %}
         {% if pending %}
-        <p class="conversation-state muted" data-poll="{{ url }}/items/{{ e.id }}/status">{% if e.status == "queued" %}В очереди{% elif input %}Очищается{% else %}Модель отвечает{% endif %}… <span data-progress>{{ e.progress or "" }}</span></p>
+        <p class="conversation-state muted" data-poll="{{ url }}/items/{{ e.id }}/status">{% if e.status == "queued" %}{{ _("В очереди") }}{% elif input %}{{ _("Очищается") }}{% else %}{{ _("Модель отвечает") }}{% endif %}… <span data-progress>{{ e.progress or "" }}</span></p>
         {% elif e.status == "failed" %}
-        <p class="conversation-state">{{ "Не удалось очистить текст" if input else "Ответ не получен" }}{% if e.error %} — {{ e.error }}{% endif %}</p>
+        <p class="conversation-state">{{ _("Не удалось очистить текст") if input else _("Ответ не получен") }}{% if e.error %} — {{ e.error }}{% endif %}</p>
         {% elif input and e.deliverable %}
         <pre class="text" id="clean-{{ e.id }}">
 {{ e.html }}</pre>
         {% elif input %}
-        <p class="conversation-state">Выдача заблокирована. Откройте проверку текста.</p>
+        <p class="conversation-state">{{ _("Выдача заблокирована. Откройте проверку текста.") }}</p>
         {% elif e.source == "local" %}
-        <p class="conversation-state muted">Локальная модель работала с оригиналами.</p>
+        <p class="conversation-state muted">{{ _("Локальная модель работала с оригиналами.") }}</p>
         {% else %}
-        {% if e.status == "partial" %}<p class="conversation-state">Ответ неполный{% if e.error %} — {{ e.error }}{% endif %}</p>{% endif %}
+        {% if e.status == "partial" %}<p class="conversation-state">{{ _("Ответ неполный") }}{% if e.error %} — {{ e.error }}{% endif %}</p>{% endif %}
         <pre class="text">
 {{ e.raw }}</pre>
         {% endif %}
       </div>
     </article>
     {% else %}
-    <p class="conversation-empty muted">Вставьте исходный текст слева или ответ модели справа.</p>
+    <p class="conversation-empty muted">{{ _("Вставьте исходный текст слева или ответ модели справа.") }}</p>
     {% endfor %}
   </div>
   <p class="conversation-error flash bad" data-conversation-error role="alert" hidden></p>
@@ -83,22 +83,22 @@
   <form method="post" action="{{ url }}/manual/cancel" class="bar">
     {% include "_csrf.html" %}
     <input type="hidden" name="transfer" value="{{ transfer.id }}">
-    <span>Вставьте ответ на скопированный запрос или отмените перенос.</span>
-    <button>Отменить перенос</button>
+    <span>{{ _("Вставьте ответ на скопированный запрос или отмените перенос.") }}</span>
+    <button>{{ _("Отменить перенос") }}</button>
   </form>
   {% endif %}
   <footer class="conversation-columns conversation-compose">
     <form method="post" action="{{ url }}/input" data-conversation-form>
       {% include "_csrf.html" %}
       <input type="hidden" name="back" value="conversation">
-      <textarea name="text" rows="3" required autocomplete="off" placeholder="Исходный текст" aria-label="Исходный текст для очистки"{% if transfer %} disabled{% endif %}></textarea>
-      <button class="primary"{% if transfer %} disabled{% endif %}>Очистить →</button>
+      <textarea name="text" rows="3" required autocomplete="off" placeholder="{{ _("Исходный текст") }}" aria-label="{{ _("Исходный текст для очистки") }}"{% if transfer %} disabled{% endif %}></textarea>
+      <button class="primary"{% if transfer %} disabled{% endif %}>{{ _("Очистить →") }}</button>
     </form>
     <form method="post" action="{{ url }}/answer"{% if not transfer %} data-conversation-form{% endif %}>
       {% include "_csrf.html" %}
       {% if transfer %}<input type="hidden" name="transfer" value="{{ transfer.id }}">{% endif %}
-      <textarea name="answer" rows="3" required autocomplete="off" placeholder="Ответ с заменами" aria-label="Ответ модели для восстановления"></textarea>
-      <button class="primary">← Восстановить</button>
+      <textarea name="answer" rows="3" required autocomplete="off" placeholder="{{ _("Ответ с заменами") }}" aria-label="{{ _("Ответ модели для восстановления") }}"></textarea>
+      <button class="primary">{{ _("← Восстановить") }}</button>
     </form>
   </footer>
 </section>

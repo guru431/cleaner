@@ -1,45 +1,45 @@
 {% extends "_settings.html" %}
-{% block title %}Эталонный набор — Cleaner{% endblock %}
+{% block title %}{{ _("Эталонный набор — Cleaner") }}{% endblock %}
 {% macro passport(p) %}
 <div class="panel-body">
   <p class="badges">
-    <span class="sub">Замер {{ p.measured_at | local(tz) }}, примеров {{ p.examples }}, отпечаток набора <span class="mono">{{ p.fingerprint }}</span></span>
-    {% if p.changed %}<span class="badge warn">набор изменился после замера</span>{% endif %}
-    {% if p.drops %}<span class="badge bad">полнота упала против базового замера</span>
-    {% elif p.unchecked %}<span class="badge warn">несопоставимо с базовым замером — QA-6 не проверена</span>
-    {% else %}<span class="badge good">ни один класс не упал против базового замера</span>{% endif %}
+    <span class="sub">{{ _("Замер") }} {{ p.measured_at | local(tz) }}{{ _(", примеров {p_examples}, отпечаток набора", p_examples=p.examples) }} <span class="mono">{{ p.fingerprint }}</span></span>
+    {% if p.changed %}<span class="badge warn">{{ _("набор изменился после замера") }}</span>{% endif %}
+    {% if p.drops %}<span class="badge bad">{{ _("полнота упала против базового замера") }}</span>
+    {% elif p.unchecked %}<span class="badge warn">{{ _("несопоставимо с базовым замером — QA-6 не проверена") }}</span>
+    {% else %}<span class="badge good">{{ _("ни один класс не упал против базового замера") }}</span>{% endif %}
   </p>
-  <p class="sub">Единица подсчёта: {{ p.unit }}. Точность — по пересечению: найденное засчитывается, если задело любой эталонный фрагмент, без учёта типа и лишнего захвата.</p>
-  <p class="sub">Интервал 95% — описательный интервал Wilson по сущностям. Зависимость сущностей одного документа может сужать его: это не гарантия полноты на будущих данных. Источников: {{ p.sources }}; малое число источников и пробелы сценариев ограничивают выводы.</p>
-  {% for line in p.drops %}<p class="flash bad">Полнота упала: {{ line }}</p>{% endfor %}
-  {% for line in p.unchecked %}<p class="flash warn">Не проверено: {{ line }}</p>{% endfor %}
-  {% for line in p.warnings %}<p class="flash warn">Полезность: {{ line }}</p>{% endfor %}
-  <p class="sub">Лишнее скрытие и ложные срабатывания сравниваются с базовым замером как предупреждения. QA-6 по-прежнему запрещает падение полноты. Задержка и расход контекста измеряются отдельно.</p>
-  <p class="sub">{% for name, value in p.versions %}{{ name }}: <span class="mono">{{ value }}</span>{% if not loop.last %} · {% endif %}{% endfor %}</p>
-  {% if p.source_digest %}<p class="sub">SHA-256 прочитанного файла <code>{{ p.source_digest[:32] }}<wbr>{{ p.source_digest[32:] }}</code>{% if p.manifest_checked %}. Совпадает с манифестом.{% endif %}</p>{% endif %}
-  {% for warning in p.source_warnings %}<p class="flash warn">{{ warning }}</p>{% endfor %}
+  <p class="sub">{{ _("Единица подсчёта: {p_unit}. Точность — по пересечению: найденное засчитывается, если задело любой эталонный фрагмент, без учёта типа и лишнего захвата.", p_unit=_(p.unit)) }}</p>
+  <p class="sub">{{ _("Интервал 95% — описательный интервал Wilson по сущностям. Зависимость сущностей одного документа может сужать его: это не гарантия полноты на будущих данных. Источников: {p_sources}; малое число источников и пробелы сценариев ограничивают выводы.", p_sources=p.sources) }}</p>
+  {% for line in p.drops %}<p class="flash bad">{{ _("Полнота упала: {line}", line=line) }}</p>{% endfor %}
+  {% for line in p.unchecked %}<p class="flash warn">{{ _("Не проверено: {line}", line=line) }}</p>{% endfor %}
+  {% for line in p.warnings %}<p class="flash warn">{{ _("Полезность: {line}", line=line) }}</p>{% endfor %}
+  <p class="sub">{{ _("Лишнее скрытие и ложные срабатывания сравниваются с базовым замером как предупреждения. QA-6 по-прежнему запрещает падение полноты. Задержка и расход контекста измеряются отдельно.") }}</p>
+  <p class="sub">{% for name, value in p.versions %}{{ _(name) }}: <span class="mono">{{ value }}</span>{% if not loop.last %} · {% endif %}{% endfor %}</p>
+  {% if p.source_digest %}<p class="sub">{{ _("SHA-256 прочитанного файла") }} <code>{{ p.source_digest[:32] }}<wbr>{{ p.source_digest[32:] }}</code>{% if p.manifest_checked %}{{ _(". Совпадает с манифестом.") }}{% endif %}</p>{% endif %}
+  {% for warning in p.source_warnings %}<p class="flash warn">{{ _(warning) }}</p>{% endfor %}
 </div>
 <table class="grid">
-  <thead><tr><th>{{ "Класс QA-3" if p.own else "Класс" }}</th><th class="num">Сущностей</th>{% for name in p.layers %}<th class="num">Слои {{ name }}</th>{% endfor %}{% if p.own %}<th class="num">Цель</th>{% endif %}</tr></thead>
+  <thead><tr><th>{{ _("Класс QA-3") if p.own else _("Класс") }}</th><th class="num">{{ _("Сущностей") }}</th>{% for name in p.layers %}<th class="num">{{ _("Слои {name}", name=name) }}</th>{% endfor %}{% if p.own %}<th class="num">{{ _("Цель") }}</th>{% endif %}</tr></thead>
   <tbody>
   {% for row in p.classes %}
-  <tr><td>{{ row.title }}</td><td class="num">{{ row.total }}</td>{% for value in row.recalls %}<td class="num mono">{{ value }}</td>{% endfor %}{% if p.own %}<td class="num">{{ row.target }}</td>{% endif %}</tr>
+  <tr><td>{{ _(row.title) }}</td><td class="num">{{ row.total }}</td>{% for value in row.recalls %}<td class="num mono">{{ value }}</td>{% endfor %}{% if p.own %}<td class="num">{{ _(row.target) }}</td>{% endif %}</tr>
   {% else %}
-  <tr><td colspan="{{ p.layers | length + 2 + p.own }}" class="empty">В разметке нет сущностей измеряемых классов</td></tr>
+  <tr><td colspan="{{ p.layers | length + 2 + p.own }}" class="empty">{{ _("В разметке нет сущностей измеряемых классов") }}</td></tr>
   {% endfor %}
   {% for label, values in p.quality %}
-  <tr><td colspan="2">{{ label }}</td>{% for value in values %}<td class="num mono">{{ value }}</td>{% endfor %}{% if p.own %}<td></td>{% endif %}</tr>
+  <tr><td colspan="2">{{ _(label) }}</td>{% for value in values %}<td class="num mono">{{ value }}</td>{% endfor %}{% if p.own %}<td></td>{% endif %}</tr>
   {% endfor %}
   </tbody>
 </table>
 {% if p.scenarios %}
-<div class="table-scroll"><table class="grid"><thead><tr><th>Сценарий</th><th>Класс</th>{% for name in p.layers %}<th>Слои {{ name }}: скрыто / всего, интервал 95%</th>{% endfor %}</tr></thead>
-<tbody>{% for scenario, title, values in p.scenarios %}<tr><td>{{ scenario }}</td><td>{{ title }}</td>{% for value in values %}<td>{{ value }}</td>{% endfor %}</tr>{% endfor %}</tbody></table></div>
+<div class="table-scroll"><table class="grid"><thead><tr><th>{{ _("Сценарий") }}</th><th>{{ _("Класс") }}</th>{% for name in p.layers %}<th>{{ _("Слои {name}: скрыто / всего, интервал 95%", name=name) }}</th>{% endfor %}</tr></thead>
+<tbody>{% for scenario, title, values in p.scenarios %}<tr><td>{{ _(scenario) }}</td><td>{{ _(title) }}</td>{% for value in values %}<td>{{ value }}</td>{% endfor %}</tr>{% endfor %}</tbody></table></div>
 {% endif %}
 <details class="panel">
-  <summary class="panel-head"><h3 class="title">По типам: полнота по сущностям, по упоминаниям, точность по пересечению</h3></summary>
+  <summary class="panel-head"><h3 class="title">{{ _("По типам: полнота по сущностям, по упоминаниям, точность по пересечению") }}</h3></summary>
   <table class="grid">
-    <thead><tr><th>Тип</th>{% for name in p.layers %}<th>Слои {{ name }}</th>{% endfor %}</tr></thead>
+    <thead><tr><th>{{ _("Тип") }}</th>{% for name in p.layers %}<th>{{ _("Слои {name}", name=name) }}</th>{% endfor %}</tr></thead>
     <tbody>
     {% for type_, cells in p.types %}
     <tr><td class="mono">{{ type_ }}</td>{% for cell in cells %}<td class="mono">{{ cell }}</td>{% endfor %}</tr>
@@ -49,59 +49,59 @@
 </details>
 {% endmacro %}
 {% block content %}
-<h1>Эталонный набор</h1>
-<p class="lead">Примеров: {{ rows | length }} из {{ target }} по QA-1. Примеры сохраняются кнопкой «Сохранить как эталон» на экране проверки и после отметки текста проверенным; тексты здесь не показываются. Пример удаляется вместе с чатом, из которого сохранён, если владелец не оставил его в наборе. Базовый замер для QA-6 сохраняет команда <code>python -m cleaner eval --save-baseline</code>.</p>
+<h1>{{ _("Эталонный набор") }}</h1>
+<p class="lead">{{ _("Примеров: {rows_length} из {target} по QA-1. Примеры сохраняются кнопкой «Сохранить как эталон» на экране проверки и после отметки текста проверенным; тексты здесь не показываются. Пример удаляется вместе с чатом, из которого сохранён, если владелец не оставил его в наборе. Базовый замер для QA-6 сохраняет команда", rows_length=rows | length, target=target) }} <code>python -m cleaner eval --save-baseline</code>.</p>
 <section class="panel">
-  <header class="panel-head"><h2 class="title">Пробелы покрытия собственного набора</h2></header>
-  <div class="panel-body"><p class="sub">Число примеров по классам QA-3 и сценариям. Ноль означает пробел; один пример может покрывать несколько классов. Сценарий и проверки выбираются явно при сохранении эталона. Автоматического копирования текстов нет.</p></div>
+  <header class="panel-head"><h2 class="title">{{ _("Пробелы покрытия собственного набора") }}</h2></header>
+  <div class="panel-body"><p class="sub">{{ _("Число примеров по классам QA-3 и сценариям. Ноль означает пробел; один пример может покрывать несколько классов. Сценарий и проверки выбираются явно при сохранении эталона. Автоматического копирования текстов нет.") }}</p></div>
   <div class="table-scroll"><table class="grid">
-    <thead><tr><th>Класс QA-3</th>{% for _, label in coverage.scenarios %}<th class="num">{{ label }}</th>{% endfor %}</tr></thead>
-    <tbody>{% for row in coverage.rows %}<tr><td>{{ row.title }}</td>{% for count in row.cells %}<td class="num{% if not count %} muted{% endif %}">{{ count }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+    <thead><tr><th>{{ _("Класс QA-3") }}</th>{% for code, label in coverage.scenarios %}<th class="num">{{ _(label) }}</th>{% endfor %}</tr></thead>
+    <tbody>{% for row in coverage.rows %}<tr><td>{{ _(row.title) }}</td>{% for count in row.cells %}<td class="num{% if not count %} muted{% endif %}">{{ count }}</td>{% endfor %}</tr>{% endfor %}</tbody>
   </table></div>
   <div class="panel-body">
-    <p>Сущностей с повторными упоминаниями: {{ coverage.repeated }}.</p>
-    {% for label, count in coverage.checks %}<p class="sub">{{ label }}: {{ count }} из {{ rows | length }} примеров</p>{% endfor %}
-    <p class="sub">Эти отметки фиксируют проверку человеком; отсутствие отметки не означает полного извлечения или отсутствия ложных срабатываний.</p>
+    <p>{{ _("Сущностей с повторными упоминаниями: {coverage_repeated}.", coverage_repeated=coverage.repeated) }}</p>
+    {% for label, count in coverage.checks %}<p class="sub">{{ _("{label}: {count} из {rows_length} примеров", label=_(label), count=count, rows_length=rows | length) }}</p>{% endfor %}
+    <p class="sub">{{ _("Эти отметки фиксируют проверку человеком; отсутствие отметки не означает полного извлечения или отсутствия ложных срабатываний.") }}</p>
   </div>
 </section>
 <section class="panel">
   <header class="panel-head">
-    <h2 class="title">Паспорт качества: собственный набор (QA-1)</h2>
-    <span class="state">слои {{ measure_layers | join(", ") }}</span>
+    <h2 class="title">{{ _("Паспорт качества: собственный набор (QA-1)") }}</h2>
+    <span class="state">{{ _("слои {measure_layers_join}", measure_layers_join=measure_layers | join(", ")) }}</span>
     {% if rows and engines %}
-    <div class="actions"><form method="post" action="/settings/gold/measure">{% include "_csrf.html" %}<button class="primary"{% if measure.status in ("queued", "running") %} disabled{% endif %}>Измерить собственный набор</button></form></div>
+    <div class="actions"><form method="post" action="/settings/gold/measure">{% include "_csrf.html" %}<button class="primary"{% if measure.status in ("queued", "running") %} disabled{% endif %}>{{ _("Измерить собственный набор") }}</button></form></div>
     {% endif %}
   </header>
   {% if measure.status in ("queued", "running") %}
-  <div class="panel-body"><p class="muted" data-poll="/settings/gold/measure/status">{% if measure.status == "queued" %}Замер в очереди{% else %}Идёт замер{% endif %} (слои {{ measure.layers | join(", ") }})…</p></div>
+  <div class="panel-body"><p class="muted" data-poll="/settings/gold/measure/status">{% if measure.status == "queued" %}{{ _("Замер в очереди") }}{% else %}{{ _("Идёт замер") }}{% endif %} {{ _("(слои {measure_layers_join})…", measure_layers_join=measure.layers | join(", ")) }}</p></div>
   {% elif measure.status == "failed" %}
-  <div class="panel-body"><p class="flash bad">{{ measure.error }}</p></div>
+  <div class="panel-body"><p class="flash bad">{{ _(measure.error, detail=_(measure.error_detail)) if measure.error_detail else _(measure.error) }}</p></div>
   {% endif %}
   {% if not rows %}
-  <div class="panel-body"><p class="flash warn">Собственный набор пуст: полнота по QA-1 не измерена.</p></div>
+  <div class="panel-body"><p class="flash warn">{{ _("Собственный набор пуст: полнота по QA-1 не измерена.") }}</p></div>
   {% endif %}
-  {% if own %}{{ passport(own) }}{% elif rows %}<div class="panel-body"><p class="muted">Замеров собственного набора ещё не было.</p></div>{% endif %}
+  {% if own %}{{ passport(own) }}{% elif rows %}<div class="panel-body"><p class="muted">{{ _("Замеров собственного набора ещё не было.") }}</p></div>{% endif %}
 </section>
-<p class="sub">Контрольная часть хранится отдельно от настройки, со своим базовым замером. Примеры без назначения входят только в общий QA-6. Число примеров само по себе не доказывает выполнение QA-3; для контрольной части нужны разные источники и сценарии.</p>
-{% for p in partitions %}<section class="panel"><header class="panel-head"><h2 class="title">{{ p.title }}</h2></header>{{ passport(p) }}</section>{% endfor %}
+<p class="sub">{{ _("Контрольная часть хранится отдельно от настройки, со своим базовым замером. Примеры без назначения входят только в общий QA-6. Число примеров само по себе не доказывает выполнение QA-3; для контрольной части нужны разные источники и сценарии.") }}</p>
+{% for p in partitions %}<section class="panel"><header class="panel-head"><h2 class="title">{{ _(p.title) }}</h2></header>{{ passport(p) }}</section>{% endfor %}
 {% for p in opened %}
 <section class="panel">
-  <header class="panel-head"><h2 class="title">{{ p.title }}</h2><span class="state">для сравнения (QA-4), не выполнение QA-1</span></header>
+  <header class="panel-head"><h2 class="title">{{ _(p.title) }}</h2><span class="state">{{ _("для сравнения (QA-4), не выполнение QA-1") }}</span></header>
   {{ passport(p) }}
 </section>
 {% endfor %}
 <section class="panel">
-  <header class="panel-head"><h2 class="title">Примеры</h2></header>
+  <header class="panel-head"><h2 class="title">{{ _("Примеры") }}</h2></header>
   <table class="grid">
-    <thead><tr><th>Сохранён</th><th>Кем</th><th>Сценарий</th><th>Назначение</th><th class="num">Знаков</th><th>Разметка</th><th></th></tr></thead>
+    <thead><tr><th>{{ _("Сохранён") }}</th><th>{{ _("Кем") }}</th><th>{{ _("Сценарий") }}</th><th>{{ _("Назначение") }}</th><th class="num">{{ _("Знаков") }}</th><th>{{ _("Разметка") }}</th><th></th></tr></thead>
     <tbody>
     {% for row in rows %}
     <tr>
-      <td class="mono nowrap">{{ row.created_at | local(tz) }}</td><td>{{ row.login }}</td><td>{{ row.scenario }}</td><td>{{ row.purpose }}</td><td class="num">{{ row.length }}</td><td>{{ row.types }}</td>
-      <td class="actions"><form method="post" action="/settings/gold/{{ row.id }}/delete">{% include "_csrf.html" %}<button class="danger">Удалить</button></form></td>
+      <td class="mono nowrap">{{ row.created_at | local(tz) }}</td><td>{{ row.login }}</td><td>{{ _(row.scenario) }}</td><td>{{ _(row.purpose) }}</td><td class="num">{{ row.length }}</td><td>{{ row.types }}</td>
+      <td class="actions"><form method="post" action="/settings/gold/{{ row.id }}/delete">{% include "_csrf.html" %}<button class="danger">{{ _("Удалить") }}</button></form></td>
     </tr>
     {% else %}
-    <tr><td colspan="7" class="empty">Примеров пока нет</td></tr>
+    <tr><td colspan="7" class="empty">{{ _("Примеров пока нет") }}</td></tr>
     {% endfor %}
     </tbody>
   </table>

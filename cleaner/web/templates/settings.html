@@ -1,10 +1,10 @@
 {% extends "_settings.html" %}
-{% from "_settings_nav.html" import sections %}
-{% from "_ui.html" import icon %}
-{% block title %}Настройки — Cleaner{% endblock %}
+{% from "_settings_nav.html" import sections with context %}
+{% from "_ui.html" import icon with context %}
+{% block title %}{{ _("Настройки — Cleaner") }}{% endblock %}
 {% block content %}
-<h1>Настройки</h1>
-<p class="lead">Состояние разделов и службы. Что делает раздел — в подсказке карточки и в меню слева.</p>
+<h1>{{ _("Настройки") }}</h1>
+<p class="lead">{{ _("Состояние разделов и службы. Что делает раздел — в подсказке карточки и в меню слева.") }}</p>
 {# Панель (идея аудита 09.11.2026): у карточки — состояние словом и одним числом, подробность — строкой под ним;
    описание раздела — в title, а не повтором меню. #}
 {% for group, links in sections %}
@@ -16,7 +16,7 @@
   {% endfor %}
 </div>
 {% endfor %}
-<h2>Служба</h2>
+<h2>{{ _("Служба") }}</h2>
 <section class="panel service" data-refresh="/settings/service">
   {% include "_settings_service.html" %}
 </section>

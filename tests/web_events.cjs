@@ -20,7 +20,7 @@ class Element {
   closest(selector) { return selector === "form" ? this.form : null; }
 }
 
-function load({ manualCopy, manualSource, selection, fetch } = {}) {
+function load({ manualCopy, manualSource, selection, fetch, messages } = {}) {
   const fields = [new Element(), new Element()];
   for (const field of fields) {
     field.form = new Element();
@@ -38,6 +38,7 @@ function load({ manualCopy, manualSource, selection, fetch } = {}) {
   ];
   const doc = new Element();
   doc.body = new Element();
+  if (messages) doc.body.dataset.messages = JSON.stringify(messages);
   doc.documentElement = new Element();
   doc.createElement = () => new Element();
   doc.getElementById = (id) => id === "manual-text" ? manualSource : null;
@@ -100,6 +101,11 @@ page.find.value = "needle";
 page.find.dispatchEvent({ type: "input" });
 assert.equal(page.rows[1].hidden, false);
 assert.match(page.found.textContent, /1 из 1/);
+
+const english = load({ messages: require("../cleaner/web/locales/client.json") });
+english.find.value = "needle";
+english.find.dispatchEvent({ type: "input" });
+assert.equal(english.found.textContent, "Matches on this page: 1 of 1");
 
 const manualCopy = new Element();
 manualCopy.dataset = { copy: "manual-text", manualCopied: "/chats/chat/manual/copied", manualCsrf: "csrf", manualReceipt: "sealed" };

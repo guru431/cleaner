@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru">
+<html lang="{{ language }}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -11,8 +11,8 @@
 {% if workspace_origin %}<script src="/static/workspace.js" defer></script>{% endif %}
 {% block head %}{% endblock %}
 </head>
-<body{% if workspace_origin %} data-workspace-origin="{{ workspace_origin }}" data-workspace-chat="{{ chat.id if chat else '' }}"{% endif %}>
-{% from "_ui.html" import view_menu, user_menu with context %}{# with context: токен формы выхода #}
+<body{% if client_messages %} data-messages="{{ client_messages|tojson|forceescape }}"{% endif %}{% if workspace_origin %} data-workspace-origin="{{ workspace_origin }}" data-workspace-chat="{{ chat.id if chat else '' }}"{% endif %}>
+{% from "_ui.html" import view_menu, user_menu, language_switch with context %}{# with context: токен формы выхода #}
 {% if viewer %}
 {% set path = request.url.path %}
 {% set section = "settings" if path.startswith("/settings") else "keys" if path.startswith("/keys") else "chats" if path.startswith("/chats") else "" %}
@@ -21,22 +21,23 @@
    задания — счётчиком, пока они есть; тема — в меню «Вид»; учётная запись — меню с логином. #}
 <header class="top">
   <a class="brand" href="/chats">Cleaner</a>
-  <nav class="sections" aria-label="Разделы">
-    <a href="/chats"{% if section == "chats" %} class="on" aria-current="true"{% endif %}>Чаты</a>
-    <a href="/keys"{% if section == "keys" %} class="on" aria-current="true"{% endif %}>Ключи</a>
-    {% if viewer.is_admin %}<a href="/settings"{% if section == "settings" %} class="on" aria-current="true"{% endif %}>Настройки</a>{% endif %}
+  <nav class="sections" aria-label="{{ _("Разделы") }}">
+    <a href="/chats"{% if section == "chats" %} class="on" aria-current="true"{% endif %}>{{ _("Чаты") }}</a>
+    <a href="/keys"{% if section == "keys" %} class="on" aria-current="true"{% endif %}>{{ _("Ключи") }}</a>
+    {% if viewer.is_admin %}<a href="/settings"{% if section == "settings" %} class="on" aria-current="true"{% endif %}>{{ _("Настройки") }}</a>{% endif %}
   </nav>
   <span class="spacer"></span>
-  {% if waiting %}<a class="jobs-count" href="/jobs" title="Мои задания в очереди и в работе">Задания <span class="count">{{ waiting }}</span></a>{% endif %}
+  {% if waiting %}<a class="jobs-count" href="/jobs" title="{{ _("Мои задания в очереди и в работе") }}">{{ _("Задания") }} <span class="count">{{ waiting }}</span></a>{% endif %}
   {{ view_menu() }}
   {{ user_menu(viewer) }}
+  {{ language_switch() }}
 </header>
 {% endif %}
 <main class="{% block main_class %}page{% endblock %}">{% block main %}{% endblock %}</main>
 {% if viewer %}
 {% set installed = build() %}
 <footer class="page muted"><small>
-  <span title="sha256 исходников {{ installed.digest }}">Код {{ installed.short }} от {{ installed.date }}</span>
+  <span title="{{ _("sha256 исходников {digest}", digest=installed.digest) }}">{{ _("Код {build} от {date}", build=installed.short, date=installed.date) }}</span>
 </small></footer>
 {% endif %}
 </body>

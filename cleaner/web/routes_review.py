@@ -18,6 +18,7 @@ from cleaner.service import UNDOABLE, ChatService, EditPreview, EditRefused
 from cleaner.storage.repo import Item
 from cleaner.web import render
 from cleaner.web.deps import Viewer, get_admin, get_form, get_viewer, own_chat, page, repo_of, service_of
+from cleaner.web.i18n import error_text, for_request, identity, progress_text
 from cleaner.web.routes_chats import LAYER_LABELS, LAYER_NAMES, OCR_ALL, can_retry, input_view, layers_ran, shown_digest
 from cleaner.web.routes_settings import DUPLICATE, POLICY_NAMES
 
@@ -72,27 +73,28 @@ def _back(chat_id: str, form: dict[str, str]) -> str:
     return f"/chats/{chat_id}/entities{query}"
 
 
-def _advice(type_name: str, policy: Policy, sources: list[str]) -> str:
+def _advice(type_name: str, policy: Policy, sources: list[str], *, tr=identity) -> str:
     """Что делать с заменой: снять, сменить тип — или это решение администратора."""
     if policy is Policy.BLOCK:
-        return (
-            f"Тип «{type_name}» администратор велел блокировать: текст не выдаётся, пока фрагмент в нём. Ошибка "
-            "распознавания — снимите замену; неверный тип — смените его в таблице замен; политику меняет администратор."
+        return tr(
+            "Тип «{type_name}» администратор велел блокировать: текст не выдаётся, пока фрагмент в нём. Ошибка "
+            "распознавания — снимите замену; неверный тип — смените его в таблице замен; политику меняет администратор.",
+            type_name=type_name,
         )
     if "manual" in sources:
-        return "Скрыто решением пользователя в этом чате. Отменить — «Снять замену во всём чате»."
+        return tr("Скрыто решением пользователя в этом чате. Отменить — «Снять замену во всём чате».")
     if sources == ["dict"]:
-        return (
+        return tr(
             "Значение есть в словаре организации или шаблонах либо уже скрыто в этом чате. Не нужно скрывать — снимите "
             "замену; во всех чатах — администратор добавит его в «никогда не скрывать»."
         )
-    return (
+    return tr(
         "Ложное срабатывание — «Снять замену во всём чате»; неверный тип — «Сменить тип» в таблице замен; два написания "
         "одного значения — «Присоединить» там же."
     )
 
 
-def _why(item: Item, state: ChatState, policies: Mapping[EntityType, Policy]) -> dict[str, dict]:
+def _why(item: Item, state: ChatState, policies: Mapping[EntityType, Policy], *, tr=identity) -> dict[str, dict]:
     """Карточка «Почему скрыто» по каждой сущности текста (FR-6.1): тип, кто нашёл, подтверждён ли формат, политика.
     Только коды и слова интерфейса — значений и оригиналов в ней нет (сущность — по замене)."""
     found: dict[str, dict] = {}
@@ -109,24 +111,25 @@ def _why(item: Item, state: ChatState, policies: Mapping[EntityType, Policy]) ->
     why = {}
     for entity_id, entry in found.items():
         codes = [code for code in render.SOURCE_NAMES if code in entry["codes"]]
-        policy, name = policies.get(entry["type"], Policy.MASK), render.TYPE_NAMES[entry["type"]]
-        advice = _advice(name, policy, codes)
+        policy = policies.get(entry["type"], Policy.MASK)
+        name = tr(render.TYPE_NAMES[entry["type"]])
+        advice = _advice(name, policy, codes, tr=tr)
         # Находка «блокировать», скрытая во фрагменте под этой меткой (pipeline._held), держит выдачу и при другой
         # политике метки — карточка говорит, чья политика.
-        held = sorted(render.TYPE_NAMES[t] for t in entry["held"] if policies.get(t) is Policy.BLOCK)
+        held = sorted(tr(render.TYPE_NAMES[t]) for t in entry["held"] if policies.get(t) is Policy.BLOCK)
         if held and policy is not Policy.BLOCK:
-            advice = (
-                f"Внутри фрагмента найдено значение типа «{'», «'.join(held)}», который администратор велел блокировать: "
-                "текст не выдаётся, пока фрагмент в нём; политику меняет администратор."
+            advice = tr(
+                "Внутри фрагмента найдено значение типа «{types}», который администратор велел блокировать: "
+                "текст не выдаётся, пока фрагмент в нём; политику меняет администратор.", types="», «".join(held),
             )
         short: dict[str, list[str]] = {}            # слой 3 — два источника под одной меткой: подсказка называет оба
         for code in codes:
-            short.setdefault(SOURCE_SHORT.get(code, render.SOURCE_NAMES[code]), []).append(render.SOURCE_NAMES[code])
+            short.setdefault(tr(SOURCE_SHORT.get(code, render.SOURCE_NAMES[code])), []).append(tr(render.SOURCE_NAMES[code]))
         why[entity_id] = {
             "surrogate": entry["surrogate"], "type": name, "code": entry["type"].value, "sources": codes,
-            "names": [render.SOURCE_NAMES[code] for code in codes], "validated": entry["validated"],
+            "names": [tr(render.SOURCE_NAMES[code]) for code in codes], "validated": entry["validated"],
             "short": [(label, "; ".join(names)) for label, names in short.items()],
-            "policy": POLICY_NAMES[policy], "advice": advice, "seniority": _SENIORITY if len(codes) > 1 else "",
+            "policy": tr(POLICY_NAMES[policy]), "advice": advice, "seniority": tr(_SENIORITY) if len(codes) > 1 else "",
         }
     return why
 
@@ -142,7 +145,7 @@ def _pages(numbers: list[int]) -> str:
     return ", ".join(f"{run[0]}–{run[-1]}" if len(run) > 2 else ", ".join(map(str, run)) for run in runs)
 
 
-def _extraction(item: Item) -> str:
+def _extraction(item: Item, *, tr=identity) -> str:
     """Как получен текст PDF по страницам. Файл не хранится (FR-2.7): перераспознать страницу можно, только
     загрузив файл ещё раз — с отметкой распознавания всех страниц."""
     meta = item.meta
@@ -150,67 +153,73 @@ def _extraction(item: Item) -> str:
         return ""
     ocr, failed = set(meta.get("ocr_pages", [])), sorted(meta.get("failed_pages", []))
     layer = [number for number in range(1, meta["pages"] + 1) if number not in ocr and number not in failed]
-    parts = [f"распознаванием — {_pages(sorted(ocr))}"] if ocr else []
+    parts = [tr("распознаванием — {pages}", pages=_pages(sorted(ocr)))] if ocr else []
     if layer:
-        parts.append(f"из слоя текста файла — {_pages(layer)}")
+        parts.append(tr("из слоя текста файла — {pages}", pages=_pages(layer)))
     if failed:
-        parts.append(f"не распознаны — {_pages(failed)}")
-    text = f"PDF, страниц — {meta['pages']}: {'; '.join(parts)}."
+        parts.append(tr("не распознаны — {pages}", pages=_pages(failed)))
+    text = tr("PDF, страниц — {count}: {parts}.", count=meta["pages"], parts="; ".join(parts))
     if layer and not meta.get("ocr_all"):
-        text += (" Если в оригинале не хватает текста с картинок или слой текста нечитаем — загрузите файл ещё раз "
-                 f"с отметкой «{OCR_ALL}».")
+        text += " " + tr(
+            "Если в оригинале не хватает текста с картинок или слой текста нечитаем — загрузите файл ещё раз "
+            "с отметкой «{ocr_all}».", ocr_all=tr(OCR_ALL),
+        )
     return text
 
 
-def _warnings(item: Item) -> list[str]:
+def _warnings(item: Item, *, tr=identity) -> list[str]:
     """Предупреждения экрана проверки о происхождении текста и о слоях (FR-2.5, FR-6.7). «Извлечено частично» —
     содержимое файла, которое не попало в текст или могло не попасть."""
     warnings = []
     if item.meta.get("ocr_pages"):
-        warnings.append(
-            f"Текст получен распознаванием изображения (страницы: {_pages(item.meta['ocr_pages'])}). "
-            "Распознавание ошибается в именах и числах — проверьте замены особенно внимательно."
-        )
+        warnings.append(tr(
+            "Текст получен распознаванием изображения (страницы: {pages}). "
+            "Распознавание ошибается в именах и числах — проверьте замены особенно внимательно.",
+            pages=_pages(item.meta["ocr_pages"]),
+        ))
     if item.meta.get("unread_pages"):
-        warnings.append(
-            f"Извлечено частично. На страницах {_pages(item.meta['unread_pages'])} распознавание не нашло текста: "
-            "их содержимое в очищенный текст не попало."
-        )
+        warnings.append(tr(
+            "Извлечено частично. На страницах {pages} распознавание не нашло текста: их содержимое в очищенный текст не попало.",
+            pages=_pages(item.meta["unread_pages"]),
+        ))
     if item.meta.get("failed_pages"):
-        warnings.append(
-            f"Извлечено частично. Страницы {_pages(item.meta['failed_pages'])} распознать не удалось: их содержимое в "
-            "очищенный текст не попало. Загрузите файл ещё раз или сверьте эти страницы с файлом."
-        )
+        warnings.append(tr(
+            "Извлечено частично. Страницы {pages} распознать не удалось: их содержимое в очищенный текст не попало. "
+            "Загрузите файл ещё раз или сверьте эти страницы с файлом.", pages=_pages(item.meta["failed_pages"]),
+        ))
     if item.meta.get("doubtful_pages"):
-        warnings.append(
-            f"Извлечено частично. На страницах {_pages(item.meta['doubtful_pages'])} изображение занимает большую часть "
+        warnings.append(tr(
+            "Извлечено частично. На страницах {pages} изображение занимает большую часть "
             "страницы, но распознать его не удалось: взят только слой текста, содержимое изображения могло не попасть "
-            "в очищенный текст. Загрузите файл ещё раз, когда распознавание будет доступно, или сверьте эти страницы с файлом."
-        )
+            "в очищенный текст. Загрузите файл ещё раз, когда распознавание будет доступно, или сверьте эти страницы с файлом.",
+            pages=_pages(item.meta["doubtful_pages"]),
+        ))
     if item.meta.get("hidden_sheets"):          # только число: имена листов — данные пользователя, а meta не шифруется
-        warnings.append(
-            f"Извлечено частично. Скрытые листы книги ({item.meta['hidden_sheets']}) не извлечены: их содержимое в "
-            "очищенный текст не попало. Если оно нужно — покажите листы в Excel и загрузите файл снова."
-        )
+        warnings.append(tr(
+            "Извлечено частично. Скрытые листы книги ({count}) не извлечены: их содержимое в очищенный текст не попало. "
+            "Если оно нужно — покажите листы в Excel и загрузите файл снова.", count=item.meta["hidden_sheets"],
+        ))
     if item.meta.get("images"):
-        warnings.append(
-            f"Встроенных изображений в документе — {item.meta['images']}: текст на них не распознаётся и в очищенный "
-            f"текст не попал. Если на них есть нужный текст — сохраните документ как PDF и загрузите его с отметкой «{OCR_ALL}»."
-        )
+        warnings.append(tr(
+            "Встроенных изображений в документе — {count}: текст на них не распознаётся и в очищенный текст не попал. "
+            "Если на них есть нужный текст — сохраните документ как PDF и загрузите его с отметкой «{ocr_all}».",
+            count=item.meta["images"], ocr_all=tr(OCR_ALL),
+        ))
     if count := item.meta.get("omitted_attachments"):
-        warnings.append(
-            f"Вложений письма вне очищенного текста — {count}. Загрузите нужные вложения отдельными файлами."
-        )
+        warnings.append(tr(
+            "Вложений письма вне очищенного текста — {count}. Загрузите нужные вложения отдельными файлами.", count=count,
+        ))
     ran = item.meta.get("layers")
     if ran is None:             # текст очищен до появления слоёв 4 и 5 (этап 1): выключенными они не были (m-12)
         return warnings
     for layer, label in LAYER_NAMES.items():
         if layer not in ran:
-            warnings.append(
-                f"Переключатель «{LAYER_LABELS[layer]}» ({label[0].lower()}{label[1:]}) был выключен: для этого текста "
+            layer_name = tr(label)
+            warnings.append(tr(
+                "Переключатель «{label}» ({layer_name}) был выключен: для этого текста "
                 "слой не выполнялся. Если он нужен — включите переключатель в шапке чата и нажмите «Очистить заново "
-                "всеми включёнными слоями»."
-            )
+                "всеми включёнными слоями».", label=tr(LAYER_LABELS[layer]), layer_name=layer_name[0].lower() + layer_name[1:],
+            ))
     return warnings
 
 
@@ -259,21 +268,23 @@ def _edit(
     )
 
 
-def _labels(state: ChatState, entity_id: str) -> str:
+def _labels(state: ChatState, entity_id: str, *, tr=identity) -> str:
     """Замены сущности для заголовка предпросмотра — метки, не значения."""
-    return ", ".join(render.surrogates_by_entity(state).get(entity_id, [])) or "сущность"
+    return ", ".join(render.surrogates_by_entity(state).get(entity_id, [])) or tr("сущность")
 
 
 @router.get("/chats/{chat_id}/items/{item_id}")
 def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depends(get_viewer)) -> Response:
     chat = own_chat(request, chat_id, viewer)
+    tr = for_request(request)
     view = service_of(request).view(chat_id, item_id)
     entry = input_view(view, item_id)
     item, state = entry.item, view.state
     if item.status != "done":
-        return page(request, "review.html", viewer, chat=chat, item=item, pending=True, retry=can_retry(item))
+        return page(request, "review.html", viewer, chat=chat, item=item, pending=True, retry=can_retry(item),
+                    progress=progress_text(tr, item.meta), error=error_text(tr, item.meta.get("error", "")))
     names = render.surrogates_by_entity(state)
-    why = _why(item, state, view.settings.policies)
+    why = _why(item, state, view.settings.policies, tr=tr)
     fragments, seen = [], set()
     for span in sorted(item.spans, key=lambda s: s["start"]):
         value = item.original[span["start"]:span["end"]]
@@ -282,26 +293,28 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
             continue
         seen.add(value.lower())
         fragments.append({
-            "value": value, "surrogate": span["surrogate"], "type": render.TYPE_NAMES[entity.type], "why": why[entity.id],
+            "value": value, "surrogate": span["surrogate"], "type": tr(render.TYPE_NAMES[entity.type]), "why": why[entity.id],
         })
     blocked = render.blocked_at(entry.blocked)
     notices = Counter(notice["code"] for notice in item.notices)
     sanitized = item.sanitized or ""
-    original_marks = render.original_marks(item, state)
-    sanitized_marks = render.sanitized_marks(item, state, entry.leaks, blocked)
-    opened_marks = render.opened_marks(item.original, state, original_marks), render.opened_marks(sanitized, state, sanitized_marks)
+    original_marks = render.original_marks(item, state, tr=tr)
+    sanitized_marks = render.sanitized_marks(item, state, entry.leaks, blocked, tr=tr)
+    opened_marks = (render.opened_marks(item.original, state, original_marks, tr=tr),
+                    render.opened_marks(sanitized, state, sanitized_marks, tr=tr))
     # Легенда в сводке — типы этого текста с числом замен (они же кнопки-фильтры: отдельного ряда значков типов нет),
     # затем состояния, которые тоже выделены цветом.
-    counts = dict(render.summary(item, state))
+    counts = {tr(label): count for label, count in render.summary(item, state)}
     legend = list(dict.fromkeys((f"t-{w['code']}", w["type"], counts.get(w["type"], 0))
                                 for w in sorted(why.values(), key=lambda w: w["code"])))
     if blocked:
-        legend.append(("blocked", "блокировка по политике", 0))
+        legend.append(("blocked", tr("блокировка по политике"), 0))
     if entry.leaks:
-        legend.append(("leak", "оригинал в очищенном", 0))
+        legend.append(("leak", tr("оригинал в очищенном"), 0))
     if any(opened_marks):
-        legend.append(("opened", render.OPENED.lower(), 0))
-    sources = [(code, label) for code, label in render.SOURCE_NAMES.items() if any(code in w["sources"] for w in why.values())]
+        legend.append(("opened", tr(render.OPENED).lower(), 0))
+    sources = [(code, tr(label)) for code, label in render.SOURCE_NAMES.items()
+               if any(code in w["sources"] for w in why.values())]
     next_review = next((other.id for other in repo_of(request).items(chat_id)
                         if other.kind == "input" and other.seq > item.seq and other.status == "done"), "")
     provider_id, _ = repo_of(request).chat_provider(chat_id)
@@ -314,13 +327,14 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
         fragments=fragments, why=why, legend=legend, sources=sources,
         # Предложение «Сохранить как эталон?» — сразу после «Отметить проверенным» (идея «Сбор собственного эталона…»).
         offer_gold=request.query_params.get("offer") == "gold" and entry.readiness == "reviewed",
-        notices=[(_NOTICES.get(code, code), count) for code, count in notices.items()],
+        notices=[(tr(_NOTICES[code]) if code in _NOTICES else code, count) for code, count in notices.items()],
         exposed=[", ".join(names.get(entity_id, ["?"])) for entity_id in item.exposed],
-        types=render.TYPE_NAMES, pending=False, retry=can_retry(item), warnings=_warnings(item), extraction=_extraction(item),
+        types=render.TYPE_NAMES, pending=False, retry=can_retry(item), warnings=_warnings(item, tr=tr),
+        extraction=_extraction(item, tr=tr),
         risk=repo_of(request).item_risk(chat_id, item_id) if item.risk_status == "done" else None, risk_kinds=KINDS,
         undo=repo_of(request).undo_action(chat_id), undo_names=UNDOABLE, next_review=next_review,
         transfer="send" if provider_id else "manual",
-        gold_secrets=[(entity.id, names.get(entity.id, ["Секрет"])[0]) for entity in state.entities.values()
+        gold_secrets=[(entity.id, names.get(entity.id, [tr("Секрет")])[0]) for entity in state.entities.values()
                       if entity.type is EntityType.SECRET and any(s["entity_id"] == entity.id for s in item.spans)],
     )
 
@@ -359,9 +373,11 @@ def save_gold(request: Request, chat_id: str, item_id: str, form: dict[str, str]
 @router.post("/chats/{chat_id}/mask")
 @router.post("/chats/{chat_id}/mask/preview")
 def mask(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
+    tr = for_request(request)
     return _edit(request, chat_id, viewer, form, lambda service, **edit: service.mask_value(
         chat_id, viewer.user.id, form.get("item_id", ""), form.get("value", ""), _type(form), **edit
-    ), lambda: f"Скрывать во всём чате «{form.get('value', '').strip()}» как «{render.TYPE_NAMES[_type(form)]}»")
+    ), lambda: tr("Скрывать во всём чате «{value}» как «{type_name}»",
+                  value=form.get("value", "").strip(), type_name=tr(render.TYPE_NAMES[_type(form)])))
 
 
 @router.post("/chats/{chat_id}/unmask")
@@ -369,7 +385,7 @@ def mask(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form
 def unmask(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     return _edit(request, chat_id, viewer, form, lambda service, **edit: service.unmask(
         chat_id, viewer.user.id, [form.get("value", "")], **edit
-    ), lambda: f"Снять замену во всём чате с «{form.get('value', '').strip()}»")
+    ), lambda: for_request(request)("Снять замену во всём чате с «{value}»", value=form.get("value", "").strip()))
 
 
 @router.post("/chats/{chat_id}/undo")
@@ -378,7 +394,8 @@ def undo(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form
     """Отмена последней правки — тоже через предпросмотр: она так же пересчитывает все тексты чата."""
     def what() -> str:
         last = repo_of(request).undo_action(chat_id)
-        return f"Отменить последнюю правку: {UNDOABLE.get(last[0], '') if last else ''}"
+        tr = for_request(request)
+        return tr("Отменить последнюю правку: {action}", action=tr(UNDOABLE.get(last[0], "")) if last else "")
 
     return _edit(request, chat_id, viewer, form, lambda service, **edit: service.undo(chat_id, viewer.user.id, **edit), what)
 
@@ -440,7 +457,9 @@ def merge(request: Request, chat_id: str, form: dict[str, str] = Depends(get_for
 
     def what() -> str:
         state = repo_of(request).load_state(chat_id)[0]
-        return f"Присоединить {form.get('surrogate', '').strip()} к {_labels(state, form.get('keep', ''))}"
+        tr = for_request(request)
+        return tr("Присоединить {surrogate} к {labels}", surrogate=form.get("surrogate", "").strip(),
+                  labels=_labels(state, form.get("keep", ""), tr=tr))
 
     return _edit(request, chat_id, viewer, form, action, what)
 
@@ -448,9 +467,12 @@ def merge(request: Request, chat_id: str, form: dict[str, str] = Depends(get_for
 @router.post("/chats/{chat_id}/entities/{entity_id}/retype")
 @router.post("/chats/{chat_id}/entities/{entity_id}/retype/preview")
 def retype(request: Request, chat_id: str, entity_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
+    tr = for_request(request)
     return _edit(request, chat_id, viewer, form, lambda service, **edit: service.retype(
         chat_id, viewer.user.id, entity_id, _type(form), **edit
-    ), lambda: f"Сменить тип {_labels(repo_of(request).load_state(chat_id)[0], entity_id)} на «{render.TYPE_NAMES[_type(form)]}»")
+    ), lambda: tr("Сменить тип {labels} на «{type_name}»",
+                  labels=_labels(repo_of(request).load_state(chat_id)[0], entity_id, tr=tr),
+                  type_name=tr(render.TYPE_NAMES[_type(form)])))
 
 
 @router.post("/chats/{chat_id}/entities/{entity_id}/restore-value")
@@ -468,8 +490,9 @@ def unmask_entity(request: Request, chat_id: str, entity_id: str, form: dict[str
         entity = repo_of(request).load_state(chat_id)[0].entities[entity_id]        # KeyError — 404
         return service.unmask(chat_id, viewer.user.id, entity.forms or [entity.restore_value], **edit)
 
-    return _edit(request, chat_id, viewer, form, action, lambda: (
-        f"Снять замену {_labels(repo_of(request).load_state(chat_id)[0], entity_id)} во всём чате"
+    tr = for_request(request)
+    return _edit(request, chat_id, viewer, form, action, lambda: tr(
+        "Снять замену {labels} во всём чате", labels=_labels(repo_of(request).load_state(chat_id)[0], entity_id, tr=tr),
     ))
 
 

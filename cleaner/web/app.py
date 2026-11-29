@@ -27,7 +27,7 @@ from cleaner.queueing import QueueFull
 from cleaner.service import ChatService
 from cleaner.storage.repo import Repository
 from cleaner.web import (
-    auth, routes_agent, routes_api, routes_auth, routes_chats, routes_keys, routes_manual, routes_review, routes_send,
+    auth, i18n, routes_agent, routes_api, routes_auth, routes_chats, routes_keys, routes_manual, routes_review, routes_send,
     routes_settings, routes_studio,
 )
 from cleaner.web.deps import AGENT_BODY_BYTES, MAX_BODY_BYTES, LoginRequired, Viewer, cached_viewer, is_workspace, page
@@ -284,6 +284,7 @@ def _back(request: Request, viewer: Viewer | None) -> tuple[str, str] | None:
 
 def _error_page(request: Request, status: int, message: str) -> Response:
     """Страница ошибки с шапкой вошедшего. Не собралась шапка (внутренняя ошибка могла быть в ней) — без шапки."""
+    message = i18n.error_text(i18n.for_request(request), message)
     viewer = _signed_in(request)
     if viewer is not None:
         try:
@@ -492,7 +493,8 @@ def create_app(
             return _json_error(exc.status_code, message, exc.headers)
         # Странице — так же: причина маршрута («Текст не найден») видна, стандартная фраза Starlette — по-русски.
         standard = exc.detail == HTTPStatus(exc.status_code).phrase
-        return _error_page(request, exc.status_code, _STATUS_TEXT.get(exc.status_code, exc.detail) if standard else exc.detail)
+        detail = str(exc.detail)
+        return _error_page(request, exc.status_code, _STATUS_TEXT.get(exc.status_code, detail) if standard else detail)
 
     @app.exception_handler(RequestValidationError)
     async def bad_request(request: Request, exc: RequestValidationError) -> Response:

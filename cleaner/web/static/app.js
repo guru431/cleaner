@@ -1,6 +1,13 @@
 // Копирование, парная подсветка замен (FR-6.1) и выделение фрагмента оригинала (FR-6.3).
 "use strict";
 
+const clientMessages = JSON.parse(document.body.dataset.messages || "{}");
+
+function uiText(message, values) {
+  const text = Object.hasOwn(clientMessages, message) ? clientMessages[message] : message;
+  return values ? text.replace(/\{(\w+)\}/g, (match, key) => values[key] ?? match) : text;
+}
+
 function requestPage(url, options) {
   if (!document.body.dataset.workspaceOrigin) return fetch(url, options);
   const headers = new Headers(options?.headers);
@@ -35,11 +42,11 @@ async function rememberManualRequest(button) {
   if (!manualReceipt) return;
   const body = new URLSearchParams({ csrf: manualCsrf, receipt: manualReceipt });
   const response = await requestPage(manualCopied, { method: "POST", body, credentials: "same-origin", keepalive: true });
-  if (!response.ok) throw new Error("Не удалось сохранить состав запроса");
+  if (!response.ok) throw new Error(uiText("Не удалось сохранить состав запроса"));
 }
 
 function showManualCopyError(button) {
-  copyState(button, "Скопировано. Вставьте ответ на этой странице", "failed", 8000);
+  copyState(button, uiText("Скопировано. Вставьте ответ на этой странице"), "failed", 8000);
 }
 
 const manualCopy = document.querySelector("[data-manual-receipt]");
@@ -66,12 +73,12 @@ document.addEventListener("click", (event) => {
       const selection = document.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
-      copyState(button, "Не удалось скопировать — текст выделен, нажмите Ctrl+C", "failed", 8000);
+      copyState(button, uiText("Не удалось скопировать — текст выделен, нажмите Ctrl+C"), "failed", 8000);
     };
     if (!navigator.clipboard) { failed(); return; }
     navigator.clipboard.writeText(source.textContent).then(() => {
       rememberManualRequest(button).then(
-        () => copyState(button, "Скопировано", "done", 2000),
+        () => copyState(button, uiText("Скопировано"), "done", 2000),
         () => showManualCopyError(button),
       );
     }, failed);
@@ -140,7 +147,7 @@ function editing(exceptForm = null) {
 // и закрытие вкладки; отправка своей формы считается явным завершением ввода.
 let leaving = false;
 window.addEventListener("pageshow", () => { leaving = false; });
-const leaveMessage = "На странице есть неотправленный ввод. Уйти и потерять изменения?";
+const leaveMessage = uiText("На странице есть неотправленный ввод. Уйти и потерять изменения?");
 window.addEventListener("beforeunload", (event) => {
   if (leaving || !editing()) return;
   event.preventDefault();
@@ -217,10 +224,16 @@ document.querySelectorAll("[data-key-form]").forEach((form) => {
     form.querySelectorAll("[data-key-models]").forEach((group) => display(group, mode.value === "connection" && group.dataset.keyModels === provider.value));
     const selected = provider.selectedOptions[0];
     const checked = [...form.querySelectorAll("[data-key-models] input:checked")].filter((field) => !field.disabled);
-    const models = mode.value === "client" ? "выбирает Studio у провайдера из запроса"
+    const models = mode.value === "client" ? uiText("выбирает Studio у провайдера из запроса")
       : mode.value === "subscription" ? form.elements.sub_models?.value.trim() : checked.map((field) => field.parentElement.textContent.trim()).join(", ");
     const layers = ["1–3", ...["ner", "llm"].flatMap((name, i) => form.elements[name]?.checked ? [String(i + 4)] : [])];
-    summary.textContent = `Владелец: ${form.dataset.owner}. ${agent ? `Протокол: ${selected.dataset.protocol}. Доступ: ${selected.dataset.connection}. Модели: ${models || "все модели выбранного доступа"}. Слои: ${layers.join(", ")}. Автоматическая отправка запросов агента без подтверждения каждого хода.` : "Только очистка API. Слои по настройкам чата. Облачная модель ключом не подключена."}`;
+    const details = agent
+      ? uiText("Протокол: {protocol}. Доступ: {connection}. Модели: {models}. Слои: {layers}. Автоматическая отправка запросов агента без подтверждения каждого хода.", {
+        protocol: selected.dataset.protocol, connection: selected.dataset.connection,
+        models: models || uiText("все модели выбранного доступа"), layers: layers.join(", "),
+      })
+      : uiText("Только очистка API. Слои по настройкам чата. Облачная модель ключом не подключена.");
+    summary.textContent = uiText("Владелец: {owner}. {details}", { owner: form.dataset.owner, details });
   };
   form.addEventListener("change", update);
   form.addEventListener("input", update);
@@ -230,24 +243,26 @@ document.querySelectorAll("[data-key-form]").forEach((form) => {
 // Предварительный список — имена и объём локально, содержимое читается лишь после явной отправки формы.
 document.querySelectorAll("[data-upload-batch]").forEach((field) => {
   const preview = field.form.querySelector("[data-upload-preview]");
-  const size = (bytes) => bytes < 1024 ? `${bytes} Б` : bytes < 1048576
-    ? `${(bytes / 1024).toLocaleString("ru", { maximumFractionDigits: 1 })} КБ`
-    : `${(bytes / 1048576).toLocaleString("ru", { maximumFractionDigits: 2 })} МБ`;
+  const locale = document.documentElement.lang || "ru";
+  const size = (bytes) => bytes < 1024 ? uiText("{size} Б", { size: bytes }) : bytes < 1048576
+    ? uiText("{size} КБ", { size: (bytes / 1024).toLocaleString(locale, { maximumFractionDigits: 1 }) })
+    : uiText("{size} МБ", { size: (bytes / 1048576).toLocaleString(locale, { maximumFractionDigits: 2 }) });
   field.addEventListener("change", () => {
     const files = [...field.files];
     const total = files.reduce((sum, file) => sum + file.size, 0);
     const invalid = files.length > 10 || total > Number(field.dataset.maxBytes);
-    field.setCustomValidity(invalid ? "Выберите до 10 файлов с общим объёмом в пределах лимита пакета." : "");
+    field.setCustomValidity(invalid ? uiText("Выберите до 10 файлов с общим объёмом в пределах лимита пакета.") : "");
     preview.replaceChildren();
     if (!files.length) { preview.hidden = true; return; }
     preview.hidden = false;
     const title = document.createElement("p");
-    title.textContent = `Файлов: ${files.length}; всего ${size(total)}${invalid ? " — превышен лимит пакета" : ""}.`;
+    const message = invalid ? "Файлов: {count}; всего {size} — превышен лимит пакета." : "Файлов: {count}; всего {size}.";
+    title.textContent = uiText(message, { count: files.length, size: size(total) });
     preview.append(title);
     const list = document.createElement("ul");
     files.forEach((file) => {
       const row = document.createElement("li");
-      row.textContent = `${file.name} · ${size(file.size)} · готов к загрузке`;
+      row.textContent = uiText("{name} · {size} · готов к загрузке", { name: file.name, size: size(file.size) });
       list.append(row);
     });
     preview.append(list);
@@ -307,20 +322,21 @@ function reload(what) {
     note.setAttribute("role", "status");
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = "Обновить результат";
-    button.title = "Перезагрузить страницу: не отправленный ввод в формах пропадёт";
+    button.textContent = uiText("Обновить результат");
+    button.title = uiText("Перезагрузить страницу: не отправленный ввод в формах пропадёт");
     button.addEventListener("click", refresh);
     note.append(document.createElement("span"), button);
     document.querySelector("main").before(note);
   }
-  note.firstChild.textContent = `Готово: ${finished.join(", ")}. Страница не обновлена, чтобы не сбросить ваш ввод.`;
+  note.firstChild.textContent = uiText("Готово: {jobs}. Страница не обновлена, чтобы не сбросить ваш ввод.",
+    { jobs: finished.join(", ") });
 }
 
 // Что готово — для строки выше: заголовок элемента ленты, иначе (проверка) — что именно шло.
 function finishedName(element) {
   const title = element.closest(".item") && element.closest(".item").querySelector(".title");
   if (title) return title.textContent.trim();
-  return element.dataset.pollField === "risk" ? "проверка остаточного риска" : "обработка текста";
+  return uiText(element.dataset.pollField === "risk" ? "проверка остаточного риска" : "обработка текста");
 }
 
 // Ответ облачной модели по мере получения (раздел 14): события сервера несут весь восстановленный к этому
@@ -346,7 +362,7 @@ document.querySelectorAll("[data-stream]").forEach((element) => {
     const message = document.createElement("p");
     message.className = "muted";
     message.setAttribute("role", "status");
-    message.textContent = "Поток ответа прерван. Обновите страницу, чтобы проверить результат.";
+    message.textContent = uiText("Поток ответа прерван. Обновите страницу, чтобы проверить результат.");
     element.after(message);
   };
 });
@@ -396,7 +412,7 @@ if (conversation) {
     const next = html.querySelector("[data-conversation-feed]");
     if (!response.ok || !next) {
       throw new Error(html.querySelector("main.center .panel-body > p")?.textContent.trim() ||
-        "Переписка недоступна. Обновите страницу.");
+        uiText("Переписка недоступна. Обновите страницу."));
     }
     const atEnd = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 3;
     const top = feed.getBoundingClientRect().top;
@@ -414,7 +430,7 @@ if (conversation) {
     if (refreshing) return;
     refreshing = requestPage(location.pathname, { credentials: "same-origin", cache: "no-store" })
       .then((response) => updateConversation(response, false))
-      .catch(() => showConversationError("Не удалось обновить переписку. Обновите страницу после сохранения черновика."))
+      .catch(() => showConversationError(uiText("Не удалось обновить переписку. Обновите страницу после сохранения черновика.")))
       .finally(() => { refreshing = null; });
   }
 
@@ -439,10 +455,10 @@ if (conversation) {
         await updateConversation(response, true);
         field.value = "";
         refreshNeeded = false;
-        live.textContent = "Сообщение добавлено";
+        live.textContent = uiText("Сообщение добавлено");
       } catch (failure) {
         showConversationError(failure instanceof TypeError
-          ? "Связь с Cleaner прервалась. Проверьте переписку перед повторной отправкой."
+          ? uiText("Связь с Cleaner прервалась. Проверьте переписку перед повторной отправкой.")
           : failure.message);
       } finally {
         field.readOnly = false;
@@ -637,7 +653,8 @@ function showWhy(mark) {
   const typeLabel = document.querySelector("[data-selected-type]");
   if (typeLabel) {
     typeLabel.hidden = !entry || !pane;
-    typeLabel.textContent = entry && pane ? `Тип: ${entry.dataset.typeName || entry.querySelector("p")?.textContent.trim() || mark.title}` : "";
+    typeLabel.textContent = entry && pane
+      ? uiText("Тип: {type}", { type: entry.dataset.typeName || entry.querySelector("p")?.textContent.trim() || mark.title }) : "";
   }
   if (!entry || !pane) {
     whyBody.replaceChildren(...whyEmpty.map((node) => node.cloneNode(true)));
@@ -646,7 +663,9 @@ function showWhy(mark) {
   }
   whyBody.replaceChildren(entry.cloneNode(true));
   const marks = [...pane.querySelectorAll("mark")];
-  place.textContent = `${pane.getAttribute("aria-label")}: ${marks.indexOf(mark) + 1} из ${marks.length}`;
+  place.textContent = uiText("{pane}: {index} из {count}", {
+    pane: pane.getAttribute("aria-label"), index: marks.indexOf(mark) + 1, count: marks.length,
+  });
 }
 
 // Выбор замены: у сущности подсвечивается пара во всех панелях (FR-6.1); в панелях проверки выбираются и метки без
@@ -783,8 +802,10 @@ document.querySelectorAll("#review-find").forEach((field) => {
       highlights.set("review-find-current", new Highlight(...(current >= 0 ? [hits[current].range] : [])));
     }
     const counts = reviewPanes.map((pane) => `${pane.getAttribute("aria-label").toLowerCase()} ${hits.filter((hit) => hit.pane === pane).length}`);
-    const more = hits.length >= FIND_LIMIT ? " (показаны первые — уточните запрос)" : "";
-    found.textContent = !field.value ? "" : hits.length ? `${current + 1} из ${hits.length}${more} · ${counts.join(", ")}` : "Не найдено";
+    const message = hits.length >= FIND_LIMIT
+      ? "{index} из {count} (показаны первые — уточните запрос) · {panes}" : "{index} из {count} · {panes}";
+    found.textContent = !field.value ? "" : hits.length
+      ? uiText(message, { index: current + 1, count: hits.length, panes: counts.join(", ") }) : uiText("Не найдено");
     if (current >= 0) reveal(hits[current].pane, hits[current].range.getBoundingClientRect());
   };
   let timer = null;
@@ -837,7 +858,7 @@ document.querySelectorAll("[data-filter-table]").forEach((bar) => {
       row.hidden = Boolean((chosen.type && row.dataset.type !== chosen.type) || (chosen.source && !row.dataset.sources.split(" ").includes(chosen.source)));
       if (!row.hidden) shown += 1;
     });
-    count.textContent = chosen.type || chosen.source ? `Показаны ${shown} из ${rows.length}` : "";
+    count.textContent = chosen.type || chosen.source ? uiText("Показаны {shown} из {count}", { shown, count: rows.length }) : "";
   };
   bar.addEventListener("change", apply);
   apply();
@@ -856,7 +877,9 @@ document.querySelectorAll("#entities-find").forEach((field) => {
       row.hidden = Boolean(needle) && !texts[index].includes(needle);
       if (!row.hidden) shown += 1;
     });
-    const pages = found.dataset.pages ? `; другие страницы (всего ${found.dataset.pages}) — отбором по типу или листанием` : "";
-    found.textContent = needle ? `Найдено на этой странице: ${shown} из ${rows.length}${pages}` : "";
+    const message = found.dataset.pages
+      ? "Найдено на этой странице: {shown} из {count}; другие страницы (всего {pages}) — отбором по типу или листанием"
+      : "Найдено на этой странице: {shown} из {count}";
+    found.textContent = needle ? uiText(message, { shown, count: rows.length, pages: found.dataset.pages }) : "";
   });
 });

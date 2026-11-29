@@ -17,6 +17,7 @@ from cleaner.core.restore import StreamRestorer
 from cleaner.service import EditRefused, Preview
 from cleaner.web import render
 from cleaner.web.deps import Viewer, get_form, get_viewer, own_chat, page, repo_of, service_of, writable_chat
+from cleaner.web.i18n import error_text, for_request, identity
 
 router = APIRouter()
 _TICK = 1.0           # как часто поток ответа показывает новые фрагменты, секунды: каждый показ — восстановление префикса
@@ -86,16 +87,17 @@ def _glued(preview: Preview) -> list[int]:
     return glued
 
 
-def _request(preview: Preview) -> dict[str, object]:
+def _request(preview: Preview, *, tr=identity) -> dict[str, object]:
     """Общее экранам отправки и переноса вручную: выбор состава, исключённое, итоговый объём и сам запрос."""
     picks = [
-        {"seq": seq, "role": render.ROLE_NAMES[role], "chars": chars, "on": seq not in preview.excluded}
+        {"seq": seq, "role": tr(render.ROLE_NAMES[role]), "chars": chars, "on": seq not in preview.excluded}
         for seq, role, chars in preview.candidates
     ]
     common = {
         "picks": picks, "excluded": [p for p in picks if not p["on"]], "glued": _glued(preview),
         "shown": ",".join(str(p["seq"]) for p in picks), "exclude": ",".join(map(str, preview.excluded)),
-        "skipped": preview.skipped, "refused": preview.refused,
+        "skipped": [(seq, tr(reason)) for seq, reason in preview.skipped],
+        "refused": error_text(tr, preview.refused).rstrip("."),
     }
     outgoing = preview.outgoing
     if outgoing is None:
@@ -103,7 +105,7 @@ def _request(preview: Preview) -> dict[str, object]:
     context = outgoing.context
 
     def marked(number: int, text: str):
-        return render.highlight(text, render.leak_marks([leak for index, leak in outgoing.leaks if index == number]))
+        return render.highlight(text, render.leak_marks([leak for index, leak in outgoing.leaks if index == number], tr=tr))
 
     return common | {
         "outgoing": outgoing, "system": marked(-1, context.system),
@@ -122,7 +124,7 @@ def confirm(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)
         preview = service_of(request).outgoing(chat_id, _exclude(request, chat_id))
     except EditRefused as exc:
         raise HTTPException(409, str(exc)) from None
-    shown = _request(preview)
+    shown = _request(preview, tr=for_request(request))
     outgoing = preview.outgoing
     return page(
         request, "send.html", viewer, chat=chat, provider=preview.provider,
@@ -141,13 +143,14 @@ def manual(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer))
         preview = service_of(request).manual(chat_id, _exclude(request, chat_id))
     except EditRefused as exc:
         # Собрать нечего (последним стоит ответ, текст ещё очищается): страница с причиной, а не «Ошибка 409».
-        preview = Preview(None, None, [], refused=str(exc).rstrip("."))
-    shown = _request(preview)
+        preview = Preview(None, None, [], refused=str(exc))
+    tr = for_request(request)
+    shown = _request(preview, tr=tr)
     outgoing = preview.outgoing
     text = None
     if outgoing is not None and not preview.stale:
         context = outgoing.context
-        text = render.dialogue(context.system, [(m.role, m.text) for m in context.messages], outgoing.leaks)
+        text = render.dialogue(context.system, [(m.role, m.text) for m in context.messages], outgoing.leaks, tr=tr)
     return page(
         request, "manual.html", viewer, chat=chat, text=text, stale=preview.stale, back="manual",
         manual_receipt=preview.manual_receipt, **shown,

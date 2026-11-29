@@ -13,6 +13,7 @@ from cleaner.core.restore import Segment
 from cleaner.core.types import ChatState
 from cleaner.core.types import EntityType as T
 from cleaner.storage.repo import Item
+from cleaner.web.i18n import identity
 
 TYPE_NAMES = {
     T.PERSON: "Человек", T.ORG: "Организация", T.ADDRESS: "Адрес", T.EMAIL: "Почта", T.PHONE: "Телефон",
@@ -68,20 +69,22 @@ def blocked_at(blocked: list[dict]) -> Blocked:
     return frozenset((entry["start"], entry["end"]) for entry in blocked)
 
 
-def _entity_mark(start: int, end: int, span: dict, state: ChatState, blocked: Blocked = frozenset()) -> Mark:
+def _entity_mark(start: int, end: int, span: dict, state: ChatState, blocked: Blocked = frozenset(), *, tr=identity) -> Mark:
     entity = state.entities.get(span["entity_id"])
     code = entity.type.value if entity else "X"
-    name = TYPE_NAMES[entity.type] if entity else "?"
+    name = tr(TYPE_NAMES[entity.type]) if entity else "?"
     classes = f"t-{code}" + (" blocked" if (span["start"], span["end"]) in blocked else "")
     return start, end, {"class": classes, "data-entity": span["entity_id"], "title": f"{name}: {span['surrogate']}"}
 
 
-def original_marks(item: Item, state: ChatState) -> list[Mark]:
+def original_marks(item: Item, state: ChatState, *, tr=identity) -> list[Mark]:
     """Заменённые фрагменты оригинала: цвет по типу, id сущности для парной подсветки (FR-6.1)."""
-    return [_entity_mark(span["start"], span["end"], span, state) for span in item.spans]
+    return [_entity_mark(span["start"], span["end"], span, state, tr=tr) for span in item.spans]
 
 
-def sanitized_marks(item: Item, state: ChatState, leaks: list[Leak], blocked: Blocked = frozenset()) -> list[Mark]:
+def sanitized_marks(
+    item: Item, state: ChatState, leaks: list[Leak], blocked: Blocked = frozenset(), *, tr=identity,
+) -> list[Mark]:
     """Те же фрагменты в очищенном тексте (со сдвигом на разницу длин), вставленные замены заблокированных сущностей и
     оригиналы, найденные проверкой утечек."""
     marks: list[Mark] = []
@@ -89,7 +92,7 @@ def sanitized_marks(item: Item, state: ChatState, leaks: list[Leak], blocked: Bl
     ends, shifts = [], []           # конец каждого фрагмента в оригинале и сдвиг после него
     for span in sorted(item.spans, key=lambda s: s["start"]):
         start = span["start"] + shift
-        marks.append(_entity_mark(start, start + len(span["surrogate"]), span, state, blocked))
+        marks.append(_entity_mark(start, start + len(span["surrogate"]), span, state, blocked, tr=tr))
         shift += len(span["surrogate"]) - (span["end"] - span["start"])
         ends.append(span["end"])
         shifts.append(shift)
@@ -98,16 +101,16 @@ def sanitized_marks(item: Item, state: ChatState, leaks: list[Leak], blocked: Bl
         if (notice["start"], notice["end"]) in blocked:
             i = bisect.bisect_right(ends, notice["start"]) - 1
             start = notice["start"] + (shifts[i] if i >= 0 else 0)
-            title = "Замена сущности с политикой «блокировать»"
+            title = tr("Замена сущности с политикой «блокировать»")
             marks.append((start, start + notice["end"] - notice["start"], {"class": "blocked", "title": title}))
-    marks += [(leak.start, leak.end, {"class": "leak", "title": "Оригинал в очищенном тексте"}) for leak in leaks]
+    marks += [(leak.start, leak.end, {"class": "leak", "title": tr("Оригинал в очищенном тексте")}) for leak in leaks]
     return marks
 
 
 OPENED = "Открыто по решению пользователя"
 
 
-def opened_marks(text: str, state: ChatState, marks: list[Mark]) -> list[Mark]:
+def opened_marks(text: str, state: ChatState, marks: list[Mark], *, tr=identity) -> list[Mark]:
     """Значения, с которых пользователь снял замену (правила unmask чата): без метки их видно только по счётчику. Поиск
     — как у проверки утечек (целыми словами); вхождение, которое задевает другую метку панели (часть замены
     «domain-1.example» при открытом «domain»), не выделяется — иначе highlight пропустил бы ту метку. В атрибутах —
@@ -123,35 +126,35 @@ def opened_marks(text: str, state: ChatState, marks: list[Mark]) -> list[Mark]:
     for start, end, _ in find_forms(text, [(value, "letters", None) for value in values]):
         i = bisect.bisect_left(starts, end) - 1
         if i < 0 or reach[i] <= start:
-            result.append((start, end, {"class": "opened", "title": OPENED}))
+            result.append((start, end, {"class": "opened", "title": tr(OPENED)}))
     return result
 
 
-def leak_marks(leaks: list[Leak]) -> list[Mark]:
+def leak_marks(leaks: list[Leak], *, tr=identity) -> list[Mark]:
     """Оригиналы, найденные проверкой утечек в исходящем тексте (FR-8.7)."""
-    return [(leak.start, leak.end, {"class": "leak", "title": "Оригинал в исходящем тексте"}) for leak in leaks]
+    return [(leak.start, leak.end, {"class": "leak", "title": tr("Оригинал в исходящем тексте")}) for leak in leaks]
 
 
 ROLE_NAMES = {"system": "Инструкция", "user": "Вопрос", "assistant": "Ответ модели"}
 
 
-def dialogue_heading(role: str) -> str:
-    return f"=== {ROLE_NAMES[role]} ===\n"
+def dialogue_heading(role: str, *, tr=identity) -> str:
+    return f"=== {tr(ROLE_NAMES[role])} ===\n"
 
 
-def dialogue(system: str, messages: list[tuple[str, str]], leaks: list[tuple[int, Leak]]) -> Markup:
+def dialogue(system: str, messages: list[tuple[str, str]], leaks: list[tuple[int, Leak]], *, tr=identity) -> Markup:
     """Очищенный диалог одним текстом для переноса вручную: роли — строками-заголовками, оригиналы, найденные проверкой
     утечек (номер сообщения, -1 — системная часть), выделены. Кнопка копирует textContent — этот же текст без разметки."""
     def part(number: int, role: str, text: str) -> Markup:
         found = [leak for index, leak in leaks if index == number]
-        return escape(dialogue_heading(role)) + highlight(text, leak_marks(found))
+        return escape(dialogue_heading(role, tr=tr)) + highlight(text, leak_marks(found, tr=tr))
 
     parts = [part(-1, "system", system)] + [part(number, role, text) for number, (role, text) in enumerate(messages)]
     return Markup("\n\n").join(parts)
 
 
-def restored_marks(segments: list[Segment]) -> list[Mark]:
-    return [(s.start, s.end, {"class": f"r-{s.kind}", "title": SEGMENT_NAMES.get(s.kind, s.kind)}) for s in segments]
+def restored_marks(segments: list[Segment], *, tr=identity) -> list[Mark]:
+    return [(s.start, s.end, {"class": f"r-{s.kind}", "title": tr(SEGMENT_NAMES.get(s.kind, s.kind))}) for s in segments]
 
 
 def surrogates_by_entity(state: ChatState) -> dict[str, list[str]]:

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
 {% block head %}<meta http-equiv="refresh" content="0; url={{ target }}">{% endblock %}
-{% block title %}Вход через Студию — Cleaner{% endblock %}
+{% block title %}{{ _("Вход через Студию — Cleaner") }}{% endblock %}
 {% block main_class %}center{% endblock %}
-{% block main %}<a class="btn primary" href="{{ target }}">{{ label }}</a>{% endblock %}
+{% block main %}<a class="btn primary" href="{{ target }}">{{ _(label) }}</a>{% endblock %}

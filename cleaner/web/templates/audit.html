@@ -1,20 +1,20 @@
 {% extends "_settings.html" %}
-{% block title %}Журнал — Cleaner{% endblock %}
+{% block title %}{{ _("Журнал — Cleaner") }}{% endblock %}
 {% block content %}
-<h1>Журнал</h1>
-<p class="lead">События службы с отбором по событию, пользователю и дням.</p>
+<h1>{{ _("Журнал") }}</h1>
+<p class="lead">{{ _("События службы с отбором по событию, пользователю и дням.") }}</p>
 <form method="get" action="/settings/audit" class="inline-form">
-  <select name="event" aria-label="Событие"><option value="">все события</option>{% for e in events %}<option{% if e == event %} selected{% endif %}>{{ e }}</option>{% endfor %}</select>
-  <select name="user" aria-label="Пользователь"><option value="">все пользователи</option>{% for u in users %}<option value="{{ u.id }}"{% if u.id == user %} selected{% endif %}>{{ u.login }}</option>{% endfor %}</select>
-  <label>с <input type="date" name="since" value="{{ since }}"></label>
-  <label>по <input type="date" name="until" value="{{ until }}"></label>
-  <button>Показать</button>
-  <button formaction="/settings/audit/export" title="Все строки с этим отбором, без предела страницы; выгрузка записывается в журнал">Выгрузить CSV</button>
+  <select name="event" aria-label="{{ _("Событие") }}"><option value="">{{ _("все события") }}</option>{% for e in events %}<option{% if e == event %} selected{% endif %}>{{ e }}</option>{% endfor %}</select>
+  <select name="user" aria-label="{{ _("Пользователь") }}"><option value="">{{ _("все пользователи") }}</option>{% for u in users %}<option value="{{ u.id }}"{% if u.id == user %} selected{% endif %}>{{ u.login }}</option>{% endfor %}</select>
+  <label>{{ _("с") }} <input type="date" name="since" value="{{ since }}"></label>
+  <label>{{ _("по") }} <input type="date" name="until" value="{{ until }}"></label>
+  <button>{{ _("Показать") }}</button>
+  <button formaction="/settings/audit/export" title="{{ _("Все строки с этим отбором, без предела страницы; выгрузка записывается в журнал") }}">{{ _("Выгрузить CSV") }}</button>
 </form>
 <section class="panel">
-  <p class="muted">Событий по отбору — {{ total }}{% if rows and rows | length < total %}; показаны {{ offset + 1 }}–{{ offset + rows | length }}, свежие первыми{% endif %}.</p>
+  <p class="muted">{{ _("Событий по отбору — {total}", total=total) }}{% if rows and rows | length < total %}{{ _("; показаны {offset_1}–{offset_rows_length}, свежие первыми", offset_1=offset + 1, offset_rows_length=offset + rows | length) }}{% endif %}.</p>
   <table class="grid">
-    <thead><tr><th>Время</th><th>Пользователь</th><th>Чат</th><th>Событие</th><th>Подробности</th></tr></thead>
+    <thead><tr><th>{{ _("Время") }}</th><th>{{ _("Пользователь") }}</th><th>{{ _("Чат") }}</th><th>{{ _("Событие") }}</th><th>{{ _("Подробности") }}</th></tr></thead>
     <tbody>
     {% for r in rows %}
     <tr>
@@ -25,14 +25,14 @@
       <td>{% for key, value in r.details.items() %}{{ key }}: {{ value }}{% if not loop.last %}; {% endif %}{% endfor %}</td>
     </tr>
     {% else %}
-    <tr><td colspan="5" class="empty">Событий нет</td></tr>
+    <tr><td colspan="5" class="empty">{{ _("Событий нет") }}</td></tr>
     {% endfor %}
     </tbody>
   </table>
   {% if newer or older %}
   <p class="buttons">
-    {% if newer %}<a class="btn" href="{{ newer }}">Новее</a>{% endif %}
-    {% if older %}<a class="btn" href="{{ older }}">Старше</a>{% endif %}
+    {% if newer %}<a class="btn" href="{{ newer }}">{{ _("Новее") }}</a>{% endif %}
+    {% if older %}<a class="btn" href="{{ older }}">{{ _("Старше") }}</a>{% endif %}
   </p>
   {% endif %}
 </section>

@@ -15,6 +15,7 @@ from cleaner.web.deps import (
     IDLE, MAX_AGE, SESSION_COOKIE, WORKSPACE_COOKIE, Viewer, get_form, get_viewer, is_workspace, page, repo_of, session_form,
     session_hash,
 )
+from cleaner.web.i18n import for_request
 
 router = APIRouter()
 LOGIN_COOKIE = "cleaner_login"      # токен формы входа: сессии ещё нет, проверяем двойной отправкой
@@ -50,7 +51,8 @@ async def login(request: Request, form: dict[str, str] = Depends(_login_fields))
     name = str(form.get("login", "")).strip()
     wait, user = await run_in_threadpool(_account, request, name)
     if wait:
-        return _login_page(request, expected, 429, f"Слишком много попыток. Повторите через {math.ceil(wait)} с")
+        error = for_request(request)("Слишком много попыток. Повторите через {seconds} с", seconds=math.ceil(wait))
+        return _login_page(request, expected, 429, error)
     try:
         password_ok = await auth.check_password(user.password_hash if user else None, str(form.get("password", "")))
     except auth.Busy:                   # пароль не проверялся: это не неудачная попытка
@@ -199,12 +201,12 @@ async def change_own_password(
     if new != str(form.get("repeat", "")):
         return await run_in_threadpool(_password_page, request, viewer, 400, "Новый пароль и повтор не совпадают")
     if len(new) < auth.MIN_PASSWORD:
-        return await run_in_threadpool(_password_page, request, viewer, 400, f"Новый пароль короче {auth.MIN_PASSWORD} знаков")
+        error = for_request(request)("Новый пароль короче {length} знаков", length=auth.MIN_PASSWORD)
+        return await run_in_threadpool(_password_page, request, viewer, 400, error)
     wait = await run_in_threadpool(throttle.attempt, login)          # в счёт паузы до проверки, как у входа
     if wait:
-        return await run_in_threadpool(
-            _password_page, request, viewer, 429, f"Слишком много попыток. Повторите через {math.ceil(wait)} с",
-        )
+        error = for_request(request)("Слишком много попыток. Повторите через {seconds} с", seconds=math.ceil(wait))
+        return await run_in_threadpool(_password_page, request, viewer, 429, error)
     try:
         password_ok = await auth.check_password(viewer.user.password_hash, str(form.get("current", "")))
     except auth.Busy:

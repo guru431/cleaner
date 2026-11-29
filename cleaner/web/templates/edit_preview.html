@@ -1,46 +1,46 @@
 {% extends "base.html" %}
-{% block title %}Предпросмотр правки — {{ chat.title }} — Cleaner{% endblock %}
+{% block title %}{{ _("Предпросмотр правки — {title} — Cleaner", title=chat.title) }}{% endblock %}
 {% block main %}
 {# Последствия правки, посчитанные без записи. Примеры — очищенные тексты, как на экране проверки: страница видна
    только владельцу чата, в журнал и в адрес ничего из неё не уходит. #}
 <div class="bar">
-  <nav class="crumbs"><a href="/chats/{{ chat.id }}" title="{{ chat.title }}">{{ chat.title }}</a><span class="sep">/</span><h1>Предпросмотр правки</h1></nav>
+  <nav class="crumbs"><a href="/chats/{{ chat.id }}" title="{{ chat.title }}">{{ chat.title }}</a><span class="sep">/</span><h1>{{ _("Предпросмотр правки") }}</h1></nav>
 </div>
 <p class="lead">{{ what }}</p>
 <section class="summary">
   <div class="badges">
-    <span class="badge">текстов изменится — {{ preview.texts | length }}</span>
-    <span class="badge">скрыто станет вхождений — {{ totals.hidden }}</span>
-    <span class="badge{% if totals.opened %} warn{% endif %}">открыто станет вхождений — {{ totals.opened }}</span>
-    <span class="badge">сменится замена у вхождений — {{ totals.relabeled }}</span>
+    <span class="badge">{{ _("текстов изменится — {texts}", texts=preview.texts | length) }}</span>
+    <span class="badge">{{ _("скрыто станет вхождений — {hidden}", hidden=totals.hidden) }}</span>
+    <span class="badge{% if totals.opened %} warn{% endif %}">{{ _("открыто станет вхождений — {opened}", opened=totals.opened) }}</span>
+    <span class="badge">{{ _("сменится замена у вхождений — {relabeled}", relabeled=totals.relabeled) }}</span>
   </div>
   {% if not preview.texts %}
-  <p class="flash warn">Ни один очищенный текст чата не изменится: правка подействует на следующие тексты.</p>
+  <p class="flash warn">{{ _("Ни один очищенный текст чата не изменится: правка подействует на следующие тексты.") }}</p>
   {% endif %}
   {% if sent %}
-  <p class="flash warn">Уже ушло облачной модели — после этих текстов в чате есть её ответ: {% for seq in sent %}текст {{ seq }}{% if not loop.last %}, {% endif %}{% endfor %}. Правка изменит их здесь и в следующих запросах, а состоявшуюся передачу отменить нельзя.</p>
+  <p class="flash warn">{{ _("Уже ушло облачной модели — после этих текстов в чате есть её ответ:") }} {% for seq in sent %}{{ _("текст {seq}", seq=seq) }}{% if not loop.last %}, {% endif %}{% endfor %}{{ _(". Правка изменит их здесь и в следующих запросах, а состоявшуюся передачу отменить нельзя.") }}</p>
   {% endif %}
   {% if totals.exposed %}
-  <p class="flash warn">Прежний вариант содержит открытым то, что теперь будет скрываться (значений — {{ totals.exposed }}): такие тексты будут помечены на экране проверки. Если прежний вариант уже передан, значение ушло открытым.</p>
+  <p class="flash warn">{{ _("Прежний вариант содержит открытым то, что теперь будет скрываться (значений — {exposed}): такие тексты будут помечены на экране проверки. Если прежний вариант уже передан, значение ушло открытым.", exposed=totals.exposed) }}</p>
   {% endif %}
   {% if preview.leaks %}
-  <p class="flash bad">После правки проверка утечек найдёт в текстах чата оригиналов — {{ preview.leaks }}: их выдача будет заблокирована.</p>
+  <p class="flash bad">{{ _("После правки проверка утечек найдёт в текстах чата оригиналов — {leaks}: их выдача будет заблокирована.", leaks=preview.leaks) }}</p>
   {% endif %}
-  <p class="muted">Скопированное и скачанное раньше правка не изменит.{% if undoable %} После применения её можно отменить кнопкой «Отменить последнюю правку…» на экране проверки и в таблице замен — пока в чате не записано ничего нового.{% endif %}</p>
+  <p class="muted">{{ _("Скопированное и скачанное раньше правка не изменит.") }}{% if undoable %} {{ _("После применения её можно отменить кнопкой «Отменить последнюю правку…» на экране проверки и в таблице замен — пока в чате не записано ничего нового.") }}{% endif %}</p>
 </section>
 {% if preview.texts %}
 <section class="panel">
   <table class="grid">
-    <thead><tr><th>Текст</th><th class="num">Скрыто</th><th class="num">Открыто</th><th class="num">Другая замена</th><th>Было</th><th>Станет</th></tr></thead>
+    <thead><tr><th>{{ _("Текст") }}</th><th class="num">{{ _("Скрыто") }}</th><th class="num">{{ _("Открыто") }}</th><th class="num">{{ _("Другая замена") }}</th><th>{{ _("Было") }}</th><th>{{ _("Станет") }}</th></tr></thead>
     <tbody>
     {% for t in preview.texts %}
     <tr>
-      <td class="nowrap"><a href="/chats/{{ chat.id }}/items/{{ t.item_id }}">{% if t.source == "file" %}Файл{% elif t.source == "instruction" %}Инструкция для модели{% elif t.source == "program" %}Текст из программы{% else %}Текст{% endif %} {{ t.seq }}</a>{% if t.sent %}<div class="sub">уже ушёл облаку</div>{% endif %}</td>
+      <td class="nowrap"><a href="/chats/{{ chat.id }}/items/{{ t.item_id }}">{% if t.source == "file" %}{{ _("Файл") }}{% elif t.source == "instruction" %}{{ _("Инструкция для модели") }}{% elif t.source == "program" %}{{ _("Текст из программы") }}{% else %}{{ _("Текст") }}{% endif %} {{ t.seq }}</a>{% if t.sent %}<div class="sub">{{ _("уже ушёл облаку") }}</div>{% endif %}</td>
       <td class="num">{{ t.hidden }}</td><td class="num">{{ t.opened }}</td><td class="num">{{ t.relabeled }}</td>
       {% if t.before or t.after %}
       <td class="mono example">{{ t.before }}</td><td class="mono example">{{ t.after }}</td>
       {% else %}
-      <td colspan="2" class="empty">пример — у первых текстов</td>
+      <td colspan="2" class="empty">{{ _("пример — у первых текстов") }}</td>
       {% endif %}
     </tr>
     {% endfor %}
@@ -49,12 +49,12 @@
 </section>
 {% endif %}
 <div class="sticky-bottom">
-  <a class="btn" href="{{ back }}">Вернуться без правки</a>
+  <a class="btn" href="{{ back }}">{{ _("Вернуться без правки") }}</a>
   <form method="post" action="{{ target }}">
     {% include "_csrf.html" %}
     {% for name, value in fields %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
     <input type="hidden" name="version" value="{{ preview.version }}">
-    <button class="primary">{% if target.endswith("/undo") %}Отменить правку{% else %}Применить правку{% endif %}</button>
+    <button class="primary">{% if target.endswith("/undo") %}{{ _("Отменить правку") }}{% else %}{{ _("Применить правку") }}{% endif %}</button>
   </form>
 </div>
 {% endblock %}

@@ -2,44 +2,53 @@
 {% macro icon(name) %}<svg class="icon" aria-hidden="true"><use href="/static/icons.svg#{{ name }}"></use></svg>{% endmacro %}
 {# Тема (09.11.2026): три кнопки-сегмента — выбранный режим виден сразу, без круга, где первое нажатие при светлой системе
    ничего не меняло. Нажатая — aria-pressed (app.js по data-theme). Без JS выбирать нечем — ряд не показывается. #}
-{% macro theme_set() %}<div class="segmented theme-set" role="group" aria-label="Тема">
-  <button type="button" data-theme-set="system" aria-pressed="false" title="Как в системе">{{ icon("auto") }}Система</button>
-  <button type="button" data-theme-set="light" aria-pressed="false">{{ icon("sun") }}Светлая</button>
-  <button type="button" data-theme-set="dark" aria-pressed="false">{{ icon("moon") }}Тёмная</button>
+{% macro theme_set() %}<div class="segmented theme-set" role="group" aria-label="{{ _("Тема") }}">
+  <button type="button" data-theme-set="system" aria-pressed="false" title="{{ _("Как в системе") }}">{{ icon("auto") }}{{ _("Система") }}</button>
+  <button type="button" data-theme-set="light" aria-pressed="false">{{ icon("sun") }}{{ _("Светлая") }}</button>
+  <button type="button" data-theme-set="dark" aria-pressed="false">{{ icon("moon") }}{{ _("Тёмная") }}</button>
 </div>{% endmacro %}
 {# Меню пользователя в шапке (09.11.2026): логин — заголовок, в нём свои страницы и выход. Работает и без JS (details). #}
 {% macro user_menu(viewer) %}<details class="menu user-menu">
-  <summary class="btn" title="Учётная запись {{ viewer.user.login }}"><span class="user-login">{{ viewer.user.login }}</span></summary>
-  <div class="pop" role="group" aria-label="Учётная запись">
-    <a href="/keys">Мои ключи</a>
-    <a href="/account/password">Сменить пароль</a>
-    <a href="/account/sessions">Мои сессии</a>
-    <form method="post" action="/logout">{% include "_csrf.html" %}<button>Выйти</button></form>
+  <summary class="btn" title="{{ _("Учётная запись {login}", login=viewer.user.login) }}"><span class="user-login">{{ viewer.user.login }}</span></summary>
+  <div class="pop" role="group" aria-label="{{ _("Учётная запись") }}">
+    <a href="/keys">{{ _("Мои ключи") }}</a>
+    <a href="/account/password">{{ _("Сменить пароль") }}</a>
+    <a href="/account/sessions">{{ _("Мои сессии") }}</a>
+    <form method="post" action="/logout">{% include "_csrf.html" %}<button>{{ _("Выйти") }}</button></form>
   </div>
 </details>{% endmacro %}
 {# Вид рабочего места: отметки — классы view-… на <html> (theme.js до отрисовки, app.js по нажатию), в localStorage
    только их имена. Без JS меню не показывается: переключать нечем. Без отметок — исходный компактный вид. #}
 {% macro view_toggle(name, label, hint) %}<button type="button" class="toggle" data-view-toggle="{{ name }}" aria-pressed="false" title="{{ hint }}"><span class="switch"></span>{{ label }}</button>{% endmacro %}
 {% macro view_menu() %}<details class="menu view-menu">
-  <summary class="btn" title="Вид рабочего места: тема, размер текста, плотность строк, свёрнутые панели">{{ icon("layout") }}Вид</summary>
-  <div class="pop" role="group" aria-label="Вид рабочего места">
+  <summary class="btn" title="{{ _("Вид рабочего места: тема, размер текста, плотность строк, свёрнутые панели") }}">{{ icon("layout") }}{{ _("Вид") }}</summary>
+  <div class="pop" role="group" aria-label="{{ _("Вид рабочего места") }}">
     {{ theme_set() }}
-    {{ view_toggle("text-large", "Текст элементов крупнее", "Тексты в ленте, на проверке и в таблицах — 14,5 px вместо 12,5") }}
-    {{ view_toggle("ui-large", "Весь интерфейс крупнее", "Увеличить элементы управления и подписи независимо от текста документов") }}
-    {{ view_toggle("contrast", "Контрастные замены", "Подчёркивание и рамка дополняют цвет; выбранный тип назван над панелями") }}
-    {{ view_toggle("rows-loose", "Строки свободнее", "Больше межстрочный интервал и отступы строк таблиц") }}
-    {{ view_toggle("side-folded", "Свернуть список чатов", "Список чатов — узкой полосой слева, лента и проверка шире") }}
-    {{ view_toggle("composer-folded", "Свернуть редактор", "Низ чата — до строки вкладок; нажатие на вкладку разворачивает его") }}
-    {{ view_toggle("reading", "Режим чтения на проверке", "Панели «Оригинал» и «Очищенный» — на высоту окна, короткая сводка с действиями остаётся сверху") }}
-    <small class="hint">Запоминается в этом браузере, только оформление.</small>
+    {{ view_toggle("text-large", _("Текст элементов крупнее"), _("Тексты в ленте, на проверке и в таблицах — 14,5 px вместо 12,5")) }}
+    {{ view_toggle("ui-large", _("Весь интерфейс крупнее"), _("Увеличить элементы управления и подписи независимо от текста документов")) }}
+    {{ view_toggle("contrast", _("Контрастные замены"), _("Подчёркивание и рамка дополняют цвет; выбранный тип назван над панелями")) }}
+    {{ view_toggle("rows-loose", _("Строки свободнее"), _("Больше межстрочный интервал и отступы строк таблиц")) }}
+    {{ view_toggle("side-folded", _("Свернуть список чатов"), _("Список чатов — узкой полосой слева, лента и проверка шире")) }}
+    {{ view_toggle("composer-folded", _("Свернуть редактор"), _("Низ чата — до строки вкладок; нажатие на вкладку разворачивает его")) }}
+    {{ view_toggle("reading", _("Режим чтения на проверке"), _("Панели «Оригинал» и «Очищенный» — на высоту окна, короткая сводка с действиями остаётся сверху")) }}
+    <small class="hint">{{ _("Запоминается в этом браузере, только оформление.") }}</small>
   </div>
 </details>{% endmacro %}
 {# Готовность текста к передаче (InputView.readiness): у элемента ленты и на проверке — слово о тексте, в маршруте чата
    (whole) — о чате. «Проверено» — отметка пользователя, а не гарантия (ТЗ, раздел 12). #}
 {% macro readiness(code, whole=false) %}
-{%- if code == "processing" %}<span class="state">{{ "обработка" if whole else "обрабатывается" }}…</span>
-{%- elif code == "review" %}<span class="badge warn" title="Сверьте замены с оригиналом на экране проверки и отметьте текст проверенным">требуется проверка</span>
-{%- elif code == "reviewed" %}<span class="badge reviewed" title="Отмечено пользователем на экране проверки; изменение очищенного текста снимает отметку. Замены не скрывают того, что следует из остального текста">{{ icon("check") }}{{ "проверено пользователем" if whole else "проверено" }}</span>
-{%- elif code == "blocked" %}<span class="badge bad" title="В очищенном тексте найден оригинал или фрагмент типа с политикой «блокировать»: выдачи нет">{{ icon("warning") }}{{ "блокировка" if whole else "заблокирован" }}</span>
-{%- elif code == "failed" %}<span class="badge bad">{{ icon("warning") }}ошибка обработки</span>
+{%- if code == "processing" %}<span class="state">{{ _("обработка") if whole else _("обрабатывается") }}…</span>
+{%- elif code == "review" %}<span class="badge warn" title="{{ _("Сверьте замены с оригиналом на экране проверки и отметьте текст проверенным") }}">{{ _("требуется проверка") }}</span>
+{%- elif code == "reviewed" %}<span class="badge reviewed" title="{{ _("Отмечено пользователем на экране проверки; изменение очищенного текста снимает отметку. Замены не скрывают того, что следует из остального текста") }}">{{ icon("check") }}{{ _("проверено пользователем") if whole else _("проверено") }}</span>
+{%- elif code == "blocked" %}<span class="badge bad" title="{{ _("В очищенном тексте найден оригинал или фрагмент типа с политикой «блокировать»: выдачи нет") }}">{{ icon("warning") }}{{ _("блокировка") if whole else _("заблокирован") }}</span>
+{%- elif code == "failed" %}<span class="badge bad">{{ icon("warning") }}{{ _("ошибка обработки") }}</span>
 {%- endif %}{% endmacro %}
+
+{# Смена языка перезагружает страницу, а выданный ключ показывается один раз. #}
+{% macro language_switch() %}
+{%- if language_url and not issued %}
+  {% set next_lang = 'ru' if language == 'en' else 'en' %}
+  {% set autonym = 'Русский' if next_lang == 'ru' else 'English' %}
+  <a class="language-switch" href="{{ language_url }}" lang="{{ next_lang }}" hreflang="{{ next_lang }}" title="{{ _("Язык интерфейса: {name}", name=autonym) }}">{{ autonym }}</a>
+{%- endif %}
+{% endmacro %}

@@ -29,6 +29,7 @@ from cleaner.storage.repo import SUFFIXES_KEY, CheckpointBusy, Provider, User
 from cleaner.web import auth, render
 from cleaner.web.deps import Viewer, get_admin, get_form, page, repo_of, service_of
 from cleaner.web.deps import _local as local_time
+from cleaner.web.i18n import Translation, error_text, for_request, identity
 from cleaner.web.routes_chats import LAYER_LABELS, LAYER_NAMES
 from cleaner.web.routes_keys import SUBSCRIPTION_NAMES
 
@@ -103,6 +104,7 @@ def preview_undo(request: Request, form: dict[str, str] = Depends(get_form), vie
 def _cards(request: Request, gold: dict) -> dict[str, tuple[str, str, str]]:
     """Главная настроек (идея аудита 09.11.2026): по разделу — состояние good / warn / bad, одно число словами и строка
     подробностей. Только из базы и памяти службы, без сетевых запросов."""
+    _ = for_request(request)
     repo, engines = repo_of(request), request.app.state.engines
     providers = repo.providers()
     enabled = sum(provider.enabled for provider in providers)
@@ -119,41 +121,45 @@ def _cards(request: Request, gold: dict) -> dict[str, tuple[str, str, str]]:
     events = repo.audit_count(since=since)
     errors = repo.audit_count("error", since=since)
     if engines is None:
-        local = ("bad", "не подключена", "слои 4 и 5 и сканы недоступны")
+        local = ("bad", _("не подключена"), _("слои 4 и 5 и сканы недоступны"))
     elif not engines.status()["key"]:
-        local = ("bad", "ключ шлюза не задан", f"переменная {GATEWAY_KEY_ENV} в окружении службы")
+        local = ("bad", _("ключ шлюза не задан"), _("переменная {key} в окружении службы", key=GATEWAY_KEY_ENV))
     else:
-        layer5 = "включена" if repo.layer_defaults()["llm"] else "выключена"
-        local = ("good", "ключ шлюза задан", f"допроверка в новых чатах {layer5}; доступность — кнопкой на странице")
+        detail = (_("допроверка в новых чатах включена; доступность — кнопкой на странице") if repo.layer_defaults()["llm"]
+                  else _("допроверка в новых чатах выключена; доступность — кнопкой на странице"))
+        local = ("good", _("ключ шлюза задан"), detail)
     return {
         "/settings/providers": (
-            ("good", f"включено — {enabled}", f"всего — {len(providers)}") if enabled else
-            ("warn", "включённых нет", "отправки из чата нет — только перенос вручную")
+            ("good", _("включено — {count}", count=enabled), _("всего — {count}", count=len(providers))) if enabled else
+            ("warn", _("включённых нет"), _("отправки из чата нет — только перенос вручную"))
         ),
         "/settings/local-llm": local,
         "/settings/policies": (
-            ("warn", f"не ищется типов — {off}", f"изменено от умолчаний — {changed}") if off else
-            ("good", f"изменено от умолчаний — {changed}", f"типов — {len(policies)}")
+            ("warn", _("не ищется типов — {count}", count=off), _("изменено от умолчаний — {count}", count=changed)) if off else
+            ("good", _("изменено от умолчаний — {count}", count=changed), _("типов — {count}", count=len(policies)))
         ),
         "/settings/dictionary": (
-            ("good" if rows else "warn", f"записей — {len(rows)}",
-             f"скрывать — {always}, не скрывать — {len(rows) - always}" if rows else "словарь организации пуст")
+            ("good" if rows else "warn", _("записей — {count}", count=len(rows)),
+             _("скрывать — {always}, не скрывать — {never}", always=always, never=len(rows) - always)
+             if rows else _("словарь организации пуст"))
         ),
         "/settings/patterns": (
-            "good", f"включено — {sum(p.enabled for p in patterns)}", f"всего — {len(patterns)}",
+            "good", _("включено — {count}", count=sum(p.enabled for p in patterns)), _("всего — {count}", count=len(patterns)),
         ),
         "/settings/builtin": (
-            "good", f"своих суффиксов — {len(stored_suffixes(repo))}",
-            f"своих «никогда не скрывать» — {len(rows) - always}",
+            "good", _("своих суффиксов — {count}", count=len(stored_suffixes(repo))),
+            _("своих «никогда не скрывать» — {count}", count=len(rows) - always),
         ),
-        "/settings/gold": (gold["state"], f"эталон — {gold['count']} из {GOLD_TARGET}", gold["detail"]),
+        "/settings/gold": (gold["state"], _("эталон — %d из %d") % (gold["count"], GOLD_TARGET), gold["detail"]),
         "/settings/labels": _labels_card(request),
         "/settings/users": (
-            "good", f"пользователей — {len(users) - disabled}",
-            f"администраторов — {sum(u.role == 'admin' and not u.disabled for u in users)}, отключено — {disabled}",
+            "good", _("пользователей — {count}", count=len(users) - disabled),
+            _("администраторов — {admins}, отключено — {disabled}",
+              admins=sum(u.role == "admin" and not u.disabled for u in users), disabled=disabled),
         ),
         "/settings/audit": (
-            ("warn" if errors else "good"), f"событий за сутки — {events}", f"ошибок за сутки — {errors}",
+            ("warn" if errors else "good"), _("событий за сутки — {count}", count=events),
+            _("ошибок за сутки — {count}", count=errors),
         ),
     }
 
@@ -161,13 +167,14 @@ def _cards(request: Request, gold: dict) -> dict[str, tuple[str, str, str]]:
 def _gold_state(request: Request) -> dict:
     """Собственный эталон для главной настроек (идея «Сбор собственного эталона»): сколько примеров из GOLD_TARGET и
     какие классы QA-3 пусты — напоминание администратору (warn), пока набор не полон. Без текстов примеров."""
+    _ = for_request(request)
     repo = repo_of(request)
     examples = repo.gold()
-    empty = [row["title"] for row in coverage.matrix(examples)["rows"] if not sum(row["cells"])]
+    empty = [_(row["title"]) for row in coverage.matrix(examples)["rows"] if not sum(row["cells"])]
     stored = runner.passport(repo).get(runner.GOLD)
-    measured = (f"последний замер — {local_time(stored['measured_at'], request.app.state.tz)}" if stored
-                else "замера не было")
-    detail = f"пустых классов — {len(empty)}: {', '.join(empty)}" if empty else measured
+    measured = (_("последний замер — {date}", date=local_time(stored["measured_at"], request.app.state.tz)) if stored
+                else _("замера не было"))
+    detail = _("пустых классов — {count}: {names}", count=len(empty), names=", ".join(empty)) if empty else measured
     state = "good" if len(examples) >= GOLD_TARGET and not empty else "warn"
     return {"count": len(examples), "target": GOLD_TARGET, "state": state, "detail": detail, "measured": measured}
 
@@ -199,6 +206,7 @@ def _service(request: Request, gold: dict | None = None) -> dict:
     очередь со сроками, отказы контрольной точки, размер базы, модели и внешние службы. Внешние службы здесь не
     опрашиваются (страница обновляется опросом): итога их проверки служба не хранит — «не проверялось».
     Только счётчики и время: ни владельцев, ни чатов, ни текстов."""
+    _ = for_request(request)
     app, repo, engines = request.app, repo_of(request), request.app.state.engines
     budget = app.state.jobs.budget
     jobs, used = budget.usage()
@@ -208,7 +216,7 @@ def _service(request: Request, gold: dict | None = None) -> dict:
         state = pool.overview()
         left = (datetime.fromisoformat(state["expires"]) - now).total_seconds() if state["expires"] else None
         pools.append(state | {
-            "name": POOL_NAMES[number] if number < len(POOL_NAMES) else "Другие задания",
+            "name": _(POOL_NAMES[number] if number < len(POOL_NAMES) else "Другие задания"),
             "left": None if left is None else max(0, int(left)),
             "state": "warn" if state["queued"] else "good",
         })
@@ -230,11 +238,11 @@ def _service(request: Request, gold: dict | None = None) -> dict:
         "models": {"present": sum(models.values()), "total": len(models)},
         "local": {"connected": engines is not None, "key": bool(engines is not None and engines.status()["key"]),
                   "model": local.model},
-        "ocr": local.ocr_model or "служба ocr-ru",
+        "ocr": local.ocr_model or _("служба ocr-ru"),
         "providers": {"enabled": sum(p.enabled for p in providers), "total": len(providers)},
         "gold": _gold_state(request) if gold is None else gold,
         "measure": app.state.measure["status"],
-        "not_checked": NOT_CHECKED,
+        "not_checked": _(NOT_CHECKED),
     }
 
 
@@ -471,12 +479,12 @@ def import_csv(request: Request, form: dict[str, str] = Depends(get_form), viewe
 
 # --- шаблоны (FR-10.4) -----------------------------------------------------------
 
-def _try_pattern(expression: str, sample: str) -> list[str]:
+def _try_pattern(request: Request, expression: str, sample: str) -> list[str]:
     """Совпадения на тестовой строке. Не разбирается, находит пустую строку, ищет слишком долго — отказ."""
     try:
         compiled = regex.compile(expression)
     except regex.error as exc:
-        raise HTTPException(400, f"Выражение не разбирается: {exc}") from None
+        raise HTTPException(400, for_request(request)("Выражение не разбирается: {detail}", detail=str(exc))) from None
     if compiled.match("") is not None:
         raise HTTPException(400, "Шаблон находит пустую строку")
     try:
@@ -496,7 +504,7 @@ def save_pattern(request: Request, form: dict[str, str] = Depends(get_form), vie
     if not name or not expression:
         raise HTTPException(400, "Укажите название и выражение")
     type_ = _type(form.get("type", ""))
-    matches = _try_pattern(expression, form.get("sample", ""))
+    matches = _try_pattern(request, expression, form.get("sample", ""))
     repo = repo_of(request)
     if form.get("action") == "save":
         repo.add_pattern(name, expression, type_)
@@ -605,7 +613,8 @@ def save_local_llm(request: Request, form: dict[str, str] = Depends(get_form), v
     try:
         save_local_settings(repo_of(request), settings)
     except ValueError as exc:
-        raise HTTPException(400, f"Адрес отклонён: {exc}") from None
+        _ = for_request(request)
+        raise HTTPException(400, _("Адрес отклонён: {detail}", detail=error_text(_, str(exc)))) from None
     repo_of(request).audit("settings_changed", viewer.user.id, section="local_llm")
     return _redirect("/settings/local-llm")
 
@@ -613,14 +622,15 @@ def save_local_llm(request: Request, form: dict[str, str] = Depends(get_form), v
 @router.post("/local-llm/check")
 def check_local_llm(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     """Тестовый запрос без пользовательских данных (по образцу FR-8.2)."""
+    _ = for_request(request)
     engines = request.app.state.engines
     try:
         if engines is None:
             raise DetectorError("локальная модель не подключена к приложению")
         engines.client().complete([{"role": "user", "content": "Ответь одним словом: готово"}], max_tokens=16)
     except (DetectorError, CompletionError) as exc:
-        return _local_page(request, viewer, f"Проверка не прошла: {exc}", failed=True)
-    return _local_page(request, viewer, "Локальная модель ответила.")
+        return _local_page(request, viewer, _("Проверка не прошла: {detail}", detail=error_text(_, str(exc))), failed=True)
+    return _local_page(request, viewer, _("Локальная модель ответила."))
 
 
 @router.post("/layers")
@@ -642,7 +652,7 @@ def _providers_page(request: Request, viewer: Viewer, result: str = "", failed: 
     )
 
 
-def _provider_form(form: dict[str, str], provider_id: str = "") -> tuple[Provider, str | None]:
+def _provider_form(request: Request, form: dict[str, str], provider_id: str = "") -> tuple[Provider, str | None]:
     """Подключение из формы и новый ключ (None — прежний). HTTPException 400 с причиной."""
     name, url = form.get("name", "").strip(), form.get("base_url", "").strip()
     protocol, auth_style = form.get("protocol", ""), form.get("auth_style", "")
@@ -660,7 +670,8 @@ def _provider_form(form: dict[str, str], provider_id: str = "") -> tuple[Provide
         extra = json.loads(form.get("extra_body", "").strip() or "{}")
         cloud.check_extra_body(extra)
     except ValueError as exc:
-        raise HTTPException(400, f"Подключение не сохранено: {exc}") from None
+        _ = for_request(request)
+        raise HTTPException(400, _("Подключение не сохранено: {detail}", detail=_(str(exc)))) from None
     if not 1 <= max_tokens <= 1_000_000:
         raise HTTPException(400, "Предел длины ответа — от 1 до 1 000 000 токенов")
     enabled = form.get("enabled") == "yes"
@@ -674,7 +685,7 @@ def providers(request: Request, viewer: Viewer = Depends(get_admin)) -> Response
 
 @router.post("/providers")
 def add_provider(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    provider, _ = _provider_form(form)
+    provider, _ = _provider_form(request, form)
     provider_id = repo_of(request).add_provider(provider)
     repo_of(request).audit("provider_changed", viewer.user.id, action="add", id=provider_id)
     return _redirect("/settings/providers")
@@ -685,7 +696,7 @@ def update_provider(request: Request, provider_id: str, form: dict[str, str] = D
     old = repo_of(request).provider(provider_id)
     if old is None:
         raise HTTPException(404, "Подключение не найдено")
-    provider, key = _provider_form(form, provider_id)
+    provider, key = _provider_form(request, form, provider_id)
     # Ключ уходит туда, куда указывает адрес: без нового ключа сменой адреса его можно было бы увести на свой узел
     # кнопкой «Проверить соединение» (FR-8.10). Схема — тоже: у адреса без порта она задаёт порт (443 или 80).
     new, before = urlsplit(provider.base_url), urlsplit(old.base_url)
@@ -717,13 +728,15 @@ def check_provider(request: Request, provider_id: str, form: dict[str, str] = De
     model = form.get("model", "")
     if model not in provider.models:
         raise HTTPException(400, "Выберите модель из списка подключения")
+    _ = for_request(request)
     try:
         answer = service_of(request).check_provider(provider, model)
     except ProviderError as exc:
-        return _providers_page(request, viewer, f"«{provider.name}», {model}: {exc}", failed=True, detail=exc.detail)
+        return _providers_page(request, viewer, f"«{provider.name}», {model}: {_(str(exc))}", failed=True, detail=exc.detail)
     except ValueError as exc:
-        return _providers_page(request, viewer, f"«{provider.name}»: {exc}", failed=True)
-    return _providers_page(request, viewer, f"«{provider.name}», {model} ответил: {answer or '(пустой ответ)'}")
+        return _providers_page(request, viewer, f"«{provider.name}»: {_(str(exc))}", failed=True)
+    return _providers_page(request, viewer, _("«{provider}», {model} ответил: {answer}", provider=provider.name,
+                                             model=model, answer=answer or _("(пустой ответ)")))
 
 
 # --- пользователи (FR-12.1) -------------------------------------------------------
@@ -926,14 +939,16 @@ LABEL_SOURCES = {"chat": "чаты", "agent": "агенты"}    # источн�
 _LABEL_COUNTERS = ("restored", "altered", "derived", "unknown", "kept")
 
 
-def _label_report(repo, since: str | None, before: str | None, source: str = "") -> list[dict]:
+def _label_report(repo, since: str | None, before: str | None, source: str = "", *,
+                  translate: Translation = identity) -> list[dict]:
     """Сводка событий restore за период по подключению, модели и виду метки (FR-5.10) — только числа журнала.
     Событие без подключения и модели (вставленный ответ или записанное до 09.11.2026) — в строке «модель не указана».
     Замены в ответе — восстановленные, из искажённой записи, выведенные и неизвестные; оставленные по политике (kept)
     в долю не входят: это решение политики, а не модели. Сначала помеченные, затем по числу замен.
     Ответы чатов и шлюза агентов (source="agent") одной модели — в одной строке: порог пометки — о модели; sources —
     откуда ответы строки, source — отбор одного источника ("chat" | "agent", "" — все)."""
-    names = {provider.id: provider.name for provider in repo.providers()} | SUBSCRIPTION_NAMES
+    names = {provider.id: provider.name for provider in repo.providers()}
+    names.update({provider: translate(label) for provider, label in SUBSCRIPTION_NAMES.items()})
     groups: dict[tuple, dict] = {}
     for sums in repo.audit_sums("restore", ("source", "provider", "model", "label_style"), _LABEL_COUNTERS, since, before):
         origin = sums["source"] or "chat"
@@ -943,14 +958,15 @@ def _label_report(repo, since: str | None, before: str | None, source: str = "")
         style = sums["label_style"] or ""
         group = groups.setdefault((provider, model, style), {
             "connection": names.get(provider, provider) if provider else "",
-            "model": model, "style": LABEL_STYLES.get(style, style), "answers": 0, "sources": set(),
+            "model": model, "style": translate(LABEL_STYLES[style]) if style in LABEL_STYLES else style,
+            "answers": 0, "sources": set(),
         } | dict.fromkeys(_LABEL_COUNTERS, 0))
         group["answers"] += sums["events"]
         group["sources"].add(origin)
         for counter in _LABEL_COUNTERS:
             group[counter] += int(sums[counter] or 0)
     for group in groups.values():
-        group["sources"] = ", ".join(LABEL_SOURCES[name] for name in LABEL_SOURCES if name in group["sources"])
+        group["sources"] = ", ".join(translate(label) for name, label in LABEL_SOURCES.items() if name in group["sources"])
         group["labels"] = group["restored"] + group["altered"] + group["derived"] + group["unknown"]
         group["share"] = (group["altered"] + group["unknown"]) / group["labels"] if group["labels"] else 0.0
         group["flagged"] = group["labels"] >= LABEL_MIN_LABELS and group["share"] > LABEL_DISTORTION_SHARE
@@ -959,14 +975,15 @@ def _label_report(repo, since: str | None, before: str | None, source: str = "")
 
 def _labels_card(request: Request) -> tuple[str, str, str]:
     """Карточка «Сохранность меток» на главной настроек: за LABEL_DAYS дней — модели, искажающие метки (warn)."""
+    _ = for_request(request)
     since = (request.app.state.clock.now() - timedelta(days=LABEL_DAYS)).isoformat(timespec="seconds")
     rows = _label_report(repo_of(request), since, None)
     flagged = [row for row in rows if row["flagged"]]
     if flagged:
-        return ("warn", f"искажают метки — {len(flagged)}",
-                ", ".join(row["model"] or "модель не указана" for row in flagged))
-    return ("good", f"ответов за {LABEL_DAYS} дней — {sum(row['answers'] for row in rows)}",
-            f"замен в них — {sum(row['labels'] for row in rows)}")
+        return ("warn", _("искажают метки — {count}", count=len(flagged)),
+                ", ".join(row["model"] or _("модель не указана") for row in flagged))
+    return ("good", _("ответов за {days} дней — {count}", days=LABEL_DAYS, count=sum(row["answers"] for row in rows)),
+            _("замен в них — {count}", count=sum(row["labels"] for row in rows)))
 
 
 @router.get("/labels")
@@ -980,7 +997,8 @@ def labels(
         since = (today - timedelta(days=LABEL_DAYS - 1)).isoformat()
     if source and source not in LABEL_SOURCES:
         raise HTTPException(400, "Неизвестный источник ответов")
-    rows = _label_report(repo_of(request), _day_start(request, since), _day_start(request, until, 1), source)
+    rows = _label_report(repo_of(request), _day_start(request, since), _day_start(request, until, 1), source,
+                         translate=for_request(request))
     return page(
         request, "labels.html", viewer, rows=rows, since=since, until=until, source=source, sources=LABEL_SOURCES,
         share=LABEL_DISTORTION_SHARE, minimum=LABEL_MIN_LABELS, styles=LABEL_STYLES, style=repo_of(request).label_style(),
@@ -1006,8 +1024,41 @@ GOLD_TARGET = 200          # QA-1: не меньше 200 примеров
 _MEASURING = threading.Lock()     # проверка «замер уже идёт» и постановка нового — одним шагом
 
 
-def _passport_view(dataset: str, entry: dict, current: str | None) -> dict:
+# Паспорта хранят строки сравнения для CLI. Разбираем знакомые строки только при показе страницы.
+_COMPARISON_NOTE = regex.compile(r"слои (?P<layers>[\d-]+)(?:, «(?P<title>[^»]+)»)?: (?P<note>.+)")
+_COMPARISON_DETAILS = tuple((regex.compile(pattern), label) for pattern, label in (
+    (r"базовый замер снят на другом наборе \(примеров было (?P<before>\d+), сейчас (?P<after>\d+)\)",
+     "базовый замер снят на другом наборе (примеров было {before}, сейчас {after})"),
+    (r"лишне скрытых знаков было (?P<before>\d+), стало (?P<after>\d+)",
+     "лишне скрытых знаков было {before}, стало {after}"),
+    (r"ложных срабатываний было (?P<before>\d+), стало (?P<after>\d+)",
+     "ложных срабатываний было {before}, стало {after}"),
+    (r"сущностей класса было (?P<before>\d+), сейчас (?P<after>\d+)",
+     "сущностей класса было {before}, сейчас {after}"),
+    (r"(?P<before>[\d.]+) → (?P<after>[\d.]+) \((?P<was>\d+) → (?P<now>\d+) из (?P<total>\d+)\)",
+     "{before} → {after} ({was} → {now} из {total})"),
+))
+
+
+def _comparison_note(translate: Translation, text: str) -> str:
+    matched = _COMPARISON_NOTE.fullmatch(text) if translate is not identity else None
+    if matched is None:
+        return text
+    layers, title, note = matched.group("layers", "title", "note")
+    for pattern, message in _COMPARISON_DETAILS:
+        if match := pattern.fullmatch(note):
+            note = translate(message, **match.groupdict())
+            break
+    else:
+        note = translate(note)
+    if title:
+        return translate("слои {layers}, «{title}»: {note}", layers=layers, title=translate(title), note=note)
+    return translate("слои {layers}: {note}", layers=layers, note=note)
+
+
+def _passport_view(request: Request, dataset: str, entry: dict, current: str | None) -> dict:
     """Паспорт замера для страницы: только счётчики, знаменатели и отпечатки (тексты в паспорт не входят)."""
+    _ = for_request(request)
     layers = entry["layers"]
     names = list(layers)
     first = layers[names[0]] if names else {"classes": {}, "types": {}}
@@ -1018,7 +1069,7 @@ def _passport_view(dataset: str, entry: dict, current: str | None) -> dict:
             "recalls": [runner.confidence(*layers[name]["classes"].get(title, (0, 0))) for name in names],
             "target": "не задана" if target is None else f"{target:.2f}",
         }
-        for title, _, target in CLASSES if title in first["classes"]
+        for title, _match, target in CLASSES if title in first["classes"]
     ]
 
     def total(name: str, key: str) -> int:
@@ -1040,13 +1091,15 @@ def _passport_view(dataset: str, entry: dict, current: str | None) -> dict:
         for name in names:
             counts = layers[name]["types"].get(type_, empty)
             cells.append(
-                f"{runner.share(*counts['entities'])}; по упоминаниям {runner.share(*counts['mentions'])}; "
-                f"точность {runner.share(counts['correct'], counts['found'])}"
+                _("{entities}; по упоминаниям {mentions}; точность {precision}",
+                  entities=runner.share(*counts["entities"]), mentions=runner.share(*counts["mentions"]),
+                  precision=runner.share(counts["correct"], counts["found"]))
             )
         by_type.append((type_, cells))
     versions = entry["versions"]
     shown = [("Код ядра", versions["code"][:12]), ("Настройки распознавания", versions["settings"][:12])]
-    shown += [(f"Модель {directory}", revision[:12]) for directory, revision in versions.get("models", {}).items()]
+    shown += [(_("Модель {model}", model=directory), revision[:12])
+              for directory, revision in versions.get("models", {}).items()]
     if "local_model" in versions:
         shown.append(("Локальная модель слоя 5", versions["local_model"]))
     source = entry.get("source") or {}
@@ -1054,22 +1107,26 @@ def _passport_view(dataset: str, entry: dict, current: str | None) -> dict:
     source_digest = source.get("sha256", "") if manifest_status else ""
     source_warnings = source.get("warnings", [])
     if source.get("source"):
-        pinned = "" if source.get("pinned") else ", ревизия на момент загрузки"
+        pinned = "" if source.get("pinned") else _(", ревизия на момент загрузки")
         shown.append((
             "Снимок",
-            f"{source['source']} @ {str(source.get('revision') or '—')[:12]}{pinned}; конвертер {source.get('converter')}",
+            _("{source} @ {revision}{pinned}; конвертер {converter}", source=source["source"],
+              revision=str(source.get("revision") or "—")[:12], pinned=pinned, converter=source.get("converter")),
         ))
     if not own and not manifest_status:
         source_warnings = ["В прежнем замере SHA-256 прочитанного файла не записан. Для сверки повторите замер."]
     return {
         "title": ("Собственный набор" if dataset == runner.GOLD else
-                  runner.PARTITIONS.get(dataset.removeprefix("gold:"), f"Открытый набор «{dataset.removeprefix(runner.OPEN_PREFIX)}»")),
+                  runner.PARTITIONS.get(dataset.removeprefix("gold:"),
+                                        _("Открытый набор «{dataset}»", dataset=dataset.removeprefix(runner.OPEN_PREFIX)))),
         "measured_at": entry["measured_at"], "examples": entry["examples"], "unit": entry["unit"],
         "fingerprint": entry["fingerprint"][:12], "changed": current is not None and current != entry["fingerprint"],
         "versions": shown, "layers": names, "classes": classes, "quality": quality, "types": by_type,
         "own": own, "source_digest": source_digest, "source_warnings": source_warnings,
         "manifest_checked": manifest_status == "match",
-        "drops": entry["drops"], "unchecked": entry["unchecked"], "warnings": entry.get("warnings", []),
+        "drops": [_comparison_note(_, note) for note in entry["drops"]],
+        "unchecked": [_comparison_note(_, note) for note in entry["unchecked"]],
+        "warnings": [_comparison_note(_, note) for note in entry.get("warnings", [])],
         "scenarios": [(dict(coverage.SCENARIOS).get(scenario, "Не указан"), title,
                        [runner.confidence(*layers[n].get("scenarios", {}).get(scenario, {}).get(title, (0, 0))) for n in names])
                       for scenario, counts in first.get("scenarios", {}).items() for title in counts],
@@ -1093,7 +1150,7 @@ def _measure(app, user_id: str, layers: list[str]) -> None:
             if examples:
                 runner.measure(repo, f"gold:{purpose}", examples, layers, engines, engines.models_dir)
     except DetectorError as exc:
-        state.update(status="failed", error=f"Замер не выполнен: {exc}")
+        state.update(status="failed", error="Замер не выполнен: {detail}", error_detail=str(exc))
         repo.audit("eval_run", user_id, dataset=runner.GOLD, layers=layers, outcome="failed")
         return
     except Exception:
@@ -1125,9 +1182,10 @@ def gold(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
     ]
     stored = runner.passport(repo)
     current = runner.fingerprint(runner.gold_examples(repo), repo.global_key)
-    own = _passport_view(runner.GOLD, stored[runner.GOLD], current) if runner.GOLD in stored else None
-    opened = [_passport_view(name, entry, None) for name, entry in sorted(stored.items()) if name.startswith(runner.OPEN_PREFIX)]
-    partitions = [_passport_view(f"gold:{purpose}", stored[f"gold:{purpose}"],
+    own = _passport_view(request, runner.GOLD, stored[runner.GOLD], current) if runner.GOLD in stored else None
+    opened = [_passport_view(request, name, entry, None) for name, entry in sorted(stored.items())
+              if name.startswith(runner.OPEN_PREFIX)]
+    partitions = [_passport_view(request, f"gold:{purpose}", stored[f"gold:{purpose}"],
                                 runner.fingerprint(runner.gold_examples(repo, purpose), repo.global_key))
                   for purpose in runner.PARTITIONS if f"gold:{purpose}" in stored]
     return page(

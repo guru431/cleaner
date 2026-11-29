@@ -5,21 +5,21 @@
 <form method="post" action="/chats/{{ chat.id }}/request" class="panel pick">
   {% include "_csrf.html" %}<input type="hidden" name="back" value="{{ back }}">
   <header class="panel-head">
-    <h2 class="title">Состав запроса</h2>
-    <span class="state">{% if outgoing %}итоговый объём — {{ total }} знаков, сообщений — {{ count }} и системная часть{% else %}не собран{% endif %}</span>
-    <span class="actions"><button title="Собрать запрос заново из отмеченных элементов: отправки или копирования без вашего действия не будет">Пересобрать</button></span>
+    <h2 class="title">{{ _("Состав запроса") }}</h2>
+    <span class="state">{% if outgoing %}{{ _("итоговый объём — {total} знаков, сообщений — {count} и системная часть", total=total, count=count) }}{% else %}{{ _("не собран") }}{% endif %}</span>
+    <span class="actions"><button title="{{ _("Собрать запрос заново из отмеченных элементов: отправки или копирования без вашего действия не будет") }}">{{ _("Пересобрать") }}</button></span>
   </header>
   <div class="panel-body">
     <input type="hidden" name="shown" value="{{ shown }}">
     <div class="pick-list">
-      {% for p in picks %}<label class="check"><input type="checkbox" name="in-{{ p.seq }}" value="yes"{% if p.on %} checked{% endif %}> {{ p.role }} {{ p.seq }} <span class="muted">— {{ p.chars }} знаков</span></label>{% endfor %}
+      {% for p in picks %}<label class="check"><input type="checkbox" name="in-{{ p.seq }}" value="yes"{% if p.on %} checked{% endif %}> {{ p.role }} {{ p.seq }} <span class="muted">{{ _("— {chars} знаков", chars=p.chars) }}</span></label>{% endfor %}
     </div>
-    <small class="hint">Уберите то, что модели для ответа не нужно: замены не скрывают того, что следует из остального текста (ТЗ, раздел 12). Правила чата и известные значения применяются ко всему, что остаётся.</small>
+    <small class="hint">{{ _("Уберите то, что модели для ответа не нужно: замены не скрывают того, что следует из остального текста (ТЗ, раздел 12). Правила чата и известные значения применяются ко всему, что остаётся.") }}</small>
     {% if excluded %}
-    <p class="muted">Исключено: {% for p in excluded %}{{ p.role }} {{ p.seq }} ({{ p.chars }} знаков){% if not loop.last %}; {% endif %}{% endfor %}.</p>
+    <p class="muted">{{ _("Исключено:") }} {% for p in excluded %}{{ _("{role} {seq} ({chars} знаков)", role=p.role, seq=p.seq, chars=p.chars) }}{% if not loop.last %}; {% endif %}{% endfor %}.</p>
     {% endif %}
     {% if glued %}
-    <p class="flash warn">Без ответа модели {{ glued | join(", ") }} соседние вопросы уйдут одним сообщением.</p>
+    <p class="flash warn">{{ _("Без ответа модели {glued} соседние вопросы уйдут одним сообщением.", glued=glued | join(", ")) }}</p>
     {% endif %}
   </div>
 </form>

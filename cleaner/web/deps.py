@@ -20,7 +20,7 @@ from cleaner.egress import studio_oidc
 from cleaner.queueing import Reservation
 from cleaner.service import STUDIO_MANUAL, ChatService
 from cleaner.storage.repo import ApiKey, Chat, Repository, Session, User
-from cleaner.web import auth
+from cleaner.web import auth, i18n
 
 SESSION_COOKIE = "cleaner_session"
 WORKSPACE_COOKIE = "__Host-cleaner_workspace"
@@ -45,6 +45,7 @@ def _local(iso: str, tz: tzinfo) -> str:
 
 templates.env.filters["local"] = _local
 templates.env.globals["build"] = version.current          # подвал страниц: отпечаток кода службы
+templates.env.globals["_"] = i18n.template_translation
 
 
 class LoginRequired(Exception):
@@ -86,13 +87,20 @@ def service_of(request: Request) -> ChatService:
 
 def display_chat(request: Request, chat: Chat) -> Chat:
     """Прежнее стандартное название показываем в новом виде без записи в базу."""
+    translate = i18n.for_request(request)
     if chat.kind == STUDIO_MANUAL:
-        title = f"Чат от {_local(chat.created_at, request.app.state.tz)}" if chat.title == "Studio" else chat.title
+        title = chat.title
+        if title == "Studio":
+            title = translate("Чат от {date}", date=_local(chat.created_at, request.app.state.tz))
         return replace(chat, kind="chat", title=title)
-    if chat.kind == "chat" and chat.created_at and chat.title.startswith("Консультация от "):
+    if chat.kind == "chat" and chat.created_at and chat.title.startswith(("Консультация от ", "Чат от ")):
         created = _local(chat.created_at, request.app.state.tz)
-        if chat.title == f"Консультация от {created}":
-            return replace(chat, title=f"Чат от {created}")
+        if chat.title in {f"Консультация от {created}", f"Чат от {created}"}:
+            return replace(chat, title=translate("Чат от {date}", date=created))
+    if translate is i18n.english and chat.kind == "agent" and chat.created_at and chat.title.startswith("Агент: "):
+        key, separator, date = chat.title.removeprefix("Агент: ").rpartition(", ")
+        if separator and date == datetime.fromisoformat(chat.created_at).strftime("%d.%m.%Y"):
+            return replace(chat, title=translate("Агент: {name}, {date}", name=key, date=date))
     return chat
 
 
@@ -303,7 +311,8 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
     """Файл из формы multipart. Предел — max_file_mb (FR-2.2); Cleaner файл на диск не пишет (FR-2.7).
     csrf — токен формы страницы; у программы его нет (None), её открывает ключ доступа."""
     limit = request.app.state.max_file_bytes
-    too_large = f"Файл больше {limit // (1024 * 1024)} МБ"
+    translate = i18n.for_request(request) if csrf is not None else i18n.identity
+    too_large = translate("Файл больше {limit} МБ", limit=limit // (1024 * 1024))
     length = request.headers.get("content-length", "0")
     if not length.isascii() or not length.isdigit():
         raise HTTPException(400, "Неверный размер запроса")
@@ -348,7 +357,7 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
         reservations = reserve.split([len(upload.data) * 2 + request.app.state.service.max_text_chars * 8 for upload in uploads])
         return [Upload(upload.filename, upload.data, upload.ocr_all, ticket) for upload, ticket in zip(uploads, reservations)]
     except MultiPartException:
-        raise HTTPException(400, f"Неверная форма загрузки (не больше {count} файлов)") from None
+        raise HTTPException(400, translate("Неверная форма загрузки (не больше {count} файлов)", count=count)) from None
     finally:
         try:
             if form is not None:
@@ -384,9 +393,17 @@ async def get_api_upload(request: Request, caller: ApiCaller = Depends(get_api_c
 
 
 def page(request: Request, name: str, viewer: Viewer | None, status_code: int = 200, **context: object) -> HTMLResponse:
-    return templates.TemplateResponse(
+    workspace = is_workspace(request)
+    language = i18n.language_for(request, workspace)
+    response = templates.TemplateResponse(
         request, name,
         {"viewer": viewer, "csrf": viewer.session.csrf if viewer else "", "tz": request.app.state.tz,
-         "workspace_origin": request.app.state.studio_oidc.issuer if viewer and is_workspace(request) else "", **context},
+         "workspace_origin": request.app.state.studio_oidc.issuer if viewer and workspace else "",
+         "language": language, "translate": i18n.translator(language),
+         "language_url": i18n.switch_url(request, name, language, context.get("back")),
+         "client_messages": i18n.CLIENT_MESSAGES if language == "en" else {}, **context},
         status_code=status_code,
     )
+    response.headers["Content-Language"] = language
+    i18n.remember_language(request, response, language, workspace)
+    return response

@@ -1,0 +1,151 @@
+"""Request-local labels for the web UI. Russian strings are the fallback catalog."""
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable
+from pathlib import Path
+from urllib.parse import urlencode
+
+from jinja2 import pass_context
+from jinja2.runtime import Context
+from starlette.requests import Request
+from starlette.responses import Response
+
+LANGUAGES = ("ru", "en")
+LANGUAGE_COOKIE = "cleaner_language"
+WORKSPACE_LANGUAGE_COOKIE = "__Host-cleaner_workspace_language"
+_COOKIE_AGE = 365 * 24 * 60 * 60
+
+Translation = Callable[..., str]
+
+_directory = Path(__file__).with_name("locales")
+CLIENT_MESSAGES: dict[str, str] = json.loads((_directory / "client.json").read_text(encoding="utf-8"))
+_ENGLISH = CLIENT_MESSAGES.copy()
+for _catalog in sorted(_directory.glob("*.json")):
+    if _catalog.name != "client.json":
+        _ENGLISH.update(json.loads(_catalog.read_text(encoding="utf-8")))
+
+# Numeric details in older stored errors and shared service errors are already formatted in Russian.
+_ERROR_DETAILS = tuple((re.compile(pattern), message) for pattern, message in (
+    (r"текст длиннее (?P<limit>\d+) знаков", "The text exceeds the {limit}-character limit"),
+    (r"Текст (?P<index>\d+) ещё обрабатывается: дождитесь очистки", "Text {index} is still being cleaned. Wait for it to finish"),
+    (r"Документ слишком большой: его текст заведомо длиннее (?P<limit>\d+) знаков\. Разделите его на части",
+     "The document exceeds the {limit}-character limit. Split it into smaller files"),
+    (r"Документ слишком большой для разбора: без сжатия больше (?P<limit>\d+) МБ",
+     "The document exceeds the {limit} MB uncompressed size limit"),
+    (r"Документ слишком большой для разбора: его разметка без сжатия больше (?P<limit>\d+) МБ\. Разделите его на части",
+     "The document markup exceeds the {limit} MB uncompressed limit. Split the document into smaller files"),
+    (r"Таблица слишком большая: её текст заведомо длиннее (?P<limit>\d+) знаков\. Загрузите нужную часть таблицы отдельным файлом",
+     "The spreadsheet exceeds the {limit}-character limit. Upload the required portion as a separate file"),
+    (r"Таблица слишком большая для разбора: в областях данных листов больше (?P<limit>\d+) клеток\. Загрузите нужную часть таблицы отдельным файлом",
+     "The spreadsheet has more than {limit} cells in its data ranges. Upload the required portion as a separate file"),
+    (r"Подключение «(?P<name>[^\r\n]*)» выключено администратором", "An administrator disabled the {name} connection"),
+    (r"шлюз отклонил ключ \((?P<status>\d+)\)", "The gateway rejected the key ({status})"),
+    (r"шлюз ответил (?P<status>\d+)", "The gateway returned HTTP {status}"),
+    (r"локальная модель ответила (?P<status>\d+)", "The local model returned HTTP {status}"),
+    (r"Локальная модель недоступна: в окружении службы не задан ключ шлюза (?P<variable>[A-Z_]+)",
+     "The local model is unavailable. Set the gateway key in the service environment variable {variable}"),
+    (r"Слой 4 недоступен: модели не загружены \((?P<models>[^\r\n]+)\); выполните models download",
+     "Layer 4 is unavailable. Run models download to install {models}"),
+    (r"шаблон «(?P<name>[^\r\n]*)» выполняется слишком долго", "Pattern {name} took too long to run"),
+))
+_ERROR_PREFIXES = {
+    "Распознавание текста не выполнено: ": "Text recognition failed",
+    "Адрес локальной модели отклонён: ": "Local model address rejected",
+    "Проверка остаточного риска: ": "Residual risk check",
+    "Слой 5: ": "Layer 5",
+}
+
+
+def identity(message: str, /, **values: object) -> str:
+    return message.format(**values) if values else message
+
+
+def english(message: str, /, **values: object) -> str:
+    return identity(_ENGLISH.get(message, message), **values)
+
+
+def error_text(translate: Translation, message: str) -> str:
+    if translate is not english:
+        return message
+    translated = english(message)
+    if translated != message:
+        return translated
+    for pattern, text in _ERROR_DETAILS:
+        if match := pattern.fullmatch(message):
+            return text.format(**match.groupdict())
+    for prefix, label in _ERROR_PREFIXES.items():
+        if message.startswith(prefix):
+            return f"{label}: {english(message.removeprefix(prefix))}"
+    return message
+
+
+def progress_text(translate: Translation, meta: dict) -> str:
+    progress = meta.get("progress", "")
+    estimate = meta.get("estimate")
+    if translate is english and estimate and "pages" in estimate and progress.startswith("страниц "):
+        if estimate.get("ocr_pages") and "minutes" in estimate:
+            return translate("страниц {pages}, из них сканов {ocr_pages}, ≈{minutes} мин распознавания", **estimate)
+        return translate("страниц {pages}", pages=estimate["pages"])
+    return progress
+
+
+def requested_language(request: Request) -> str | None:
+    values = request.query_params.getlist("lang")
+    return values[0] if request.method == "GET" and len(values) == 1 and values[0] in LANGUAGES else None
+
+
+def language_cookie(request: Request, workspace: bool) -> str:
+    name = WORKSPACE_LANGUAGE_COOKIE if workspace else LANGUAGE_COOKIE
+    return request.cookies.get(name, "ru")
+
+
+def language_for(request: Request, workspace: bool = False) -> str:
+    language = requested_language(request) or language_cookie(request, workspace)
+    return language if language in LANGUAGES else "ru"
+
+
+def translator(language: str) -> Translation:
+    return english if language == "en" else identity
+
+
+def for_request(request: Request) -> Translation:
+    from cleaner.web.deps import is_workspace
+
+    path = request.scope.get("path")
+    if path is None or path.startswith(("/api/", "/agent/")):
+        return identity
+    return translator(language_for(request, is_workspace(request)))
+
+
+@pass_context
+def template_translation(context: Context, message: str, /, **values: object) -> str:
+    return context["translate"](message, **values)
+
+
+def switch_url(request: Request, template: str, language: str, back: object) -> str:
+    target = "en" if language == "ru" else "ru"
+    if template == "login.html":
+        # A failed Studio login can render this page at the callback URL with one-time parameters.
+        return f"/login?lang={target}"
+    if template in {"studio_workspace.html", "studio_redirect.html"}:
+        return ""
+    if request.method != "GET":
+        return f"{back[0]}?lang={target}" if template == "error.html" and isinstance(back, tuple) else ""
+    query = [(key, value) for key, value in request.query_params.multi_items() if key != "lang"]
+    return "?" + urlencode([*query, ("lang", target)])
+
+
+def remember_language(request: Request, response: Response, language: str, workspace: bool) -> None:
+    if requested_language(request) is None or language_cookie(request, workspace) == language:
+        return
+    if workspace:
+        # The service also runs on Python 3.12, where SimpleCookie cannot emit Partitioned.
+        response.headers.append(
+            "Set-Cookie",
+            f"{WORKSPACE_LANGUAGE_COOKIE}={language}; HttpOnly; Max-Age={_COOKIE_AGE}; Path=/; SameSite=None; Secure; Partitioned",
+        )
+    else:
+        response.set_cookie(LANGUAGE_COOKIE, language, max_age=_COOKIE_AGE, httponly=True, samesite="lax",
+                            secure=request.app.state.secure_cookies)

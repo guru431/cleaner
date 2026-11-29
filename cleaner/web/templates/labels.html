@@ -1,28 +1,28 @@
 {% extends "_settings.html" %}
-{% from "_ui.html" import icon %}
-{% block title %}Сохранность меток — Cleaner{% endblock %}
+{% from "_ui.html" import icon with context %}
+{% block title %}{{ _("Сохранность меток — Cleaner") }}{% endblock %}
 {% block content %}
-<h1>Сохранность меток</h1>
-<p class="lead">Как облачные модели возвращают метки, по счётчикам восстановления в журнале: по подключению, модели и виду метки за период. Только числа — без текстов и значений.</p>
+<h1>{{ _("Сохранность меток") }}</h1>
+<p class="lead">{{ _("Как облачные модели возвращают метки, по счётчикам восстановления в журнале: по подключению, модели и виду метки за период. Только числа — без текстов и значений.") }}</p>
 <form method="get" action="/settings/labels" class="inline-form">
-  <label>с <input type="date" name="since" value="{{ since }}"></label>
-  <label>по <input type="date" name="until" value="{{ until }}"></label>
-  <label>ответы <select name="source">
-    <option value=""{% if not source %} selected{% endif %}>все</option>
-    {% for value, name in sources.items() %}<option value="{{ value }}"{% if source == value %} selected{% endif %}>{{ name }}</option>{% endfor %}
+  <label>{{ _("с") }} <input type="date" name="since" value="{{ since }}"></label>
+  <label>{{ _("по") }} <input type="date" name="until" value="{{ until }}"></label>
+  <label>{{ _("ответы") }} <select name="source">
+    <option value=""{% if not source %} selected{% endif %}>{{ _("все") }}</option>
+    {% for value, name in sources.items() %}<option value="{{ value }}"{% if source == value %} selected{% endif %}>{{ _(name) }}</option>{% endfor %}
   </select></label>
-  <button>Показать</button>
+  <button>{{ _("Показать") }}</button>
 </form>
-<p class="sub">Искажено — восстановлено из искажённой записи и неизвестные метки, доля — от замен в ответах; оставленные по политике в долю не входят. Модель искажает метки, если доля больше {{ "%g"|format(share * 100) }} % при не меньше {{ minimum }} замен за период. Ответы чатов и шлюза агентов одной модели — в одной строке; у агентов считается текст модели, аргументы инструментов — нет. Модель вставленных вручную ответов и событий до 09.11.2026 не указана, ответы агентов — с 09.11.2026.</p>
+<p class="sub">{{ _("Искажено — восстановлено из искажённой записи и неизвестные метки, доля — от замен в ответах; оставленные по политике в долю не входят. Модель искажает метки, если доля больше {g_format_share_100} % при не меньше {minimum} замен за период. Ответы чатов и шлюза агентов одной модели — в одной строке; у агентов считается текст модели, аргументы инструментов — нет. Модель вставленных вручную ответов и событий до 09.11.2026 не указана, ответы агентов — с 09.11.2026.", g_format_share_100="%g"|format(share * 100), minimum=minimum) }}</p>
 <section class="panel">
   <table class="grid">
-    <thead><tr><th>Подключение</th><th>Модель</th><th>Вид метки</th><th>Источник</th><th>Ответов</th><th>Замен</th><th>Восстановлено</th><th>Из искажённой записи</th><th>Выведено</th><th>Неизвестных</th><th>По политике</th><th>Доля искажённых</th></tr></thead>
+    <thead><tr><th>{{ _("Подключение") }}</th><th>{{ _("Модель") }}</th><th>{{ _("Вид метки") }}</th><th>{{ _("Источник") }}</th><th>{{ _("Ответов") }}</th><th>{{ _("Замен") }}</th><th>{{ _("Восстановлено") }}</th><th>{{ _("Из искажённой записи") }}</th><th>{{ _("Выведено") }}</th><th>{{ _("Неизвестных") }}</th><th>{{ _("По политике") }}</th><th>{{ _("Доля искажённых") }}</th></tr></thead>
     <tbody>
     {% for r in rows %}
     <tr>
       <td>{{ r.connection or "—" }}</td>
-      <td class="mono">{{ r.model or "модель не указана" }}</td>
-      <td class="mono nowrap">{{ r.style or "не указан" }}</td>
+      <td class="mono">{{ r.model or _("модель не указана") }}</td>
+      <td class="mono nowrap">{{ r.style or _("не указан") }}</td>
       <td class="nowrap">{{ r.sources }}</td>
       <td>{{ r.answers }}</td>
       <td>{{ r.labels }}</td>
@@ -31,21 +31,22 @@
       <td>{{ r.derived }}</td>
       <td>{{ r.unknown }}</td>
       <td>{{ r.kept }}</td>
-      <td class="nowrap">{{ ("%.1f"|format(r.share * 100)).replace(".", ",") }} %{% if r.flagged %} <span class="badge warn">{{ icon("warning") }}искажает метки</span>{% endif %}</td>
+      {% set percent = "%.1f"|format(r.share * 100) %}
+      <td class="nowrap">{{ percent.replace(".", ",") if language == "ru" else percent }} %{% if r.flagged %} <span class="badge warn">{{ icon("warning") }}{{ _("искажает метки") }}</span>{% endif %}</td>
     </tr>
     {% else %}
-    <tr><td colspan="12" class="empty">Восстановленных ответов за период нет</td></tr>
+    <tr><td colspan="12" class="empty">{{ _("Восстановленных ответов за период нет") }}</td></tr>
     {% endfor %}
     </tbody>
   </table>
 </section>
 <section class="panel">
-  <header class="panel-head"><h2 class="title">Вид метки в новых чатах</h2><span class="state">обычные чаты, чаты шлюза агентов и чаты API без своего выбора; созданные чаты сохраняют свой вид</span></header>
+  <header class="panel-head"><h2 class="title">{{ _("Вид метки в новых чатах") }}</h2><span class="state">{{ _("обычные чаты, чаты шлюза агентов и чаты API без своего выбора; созданные чаты сохраняют свой вид") }}</span></header>
   <div class="panel-body">
     <form method="post" action="/settings/label-style" class="inline-form">
       {% include "_csrf.html" %}
-      {% for value, shown in styles.items() %}<label class="check"><input type="radio" name="style" value="{{ value }}"{% if value == style %} checked{% endif %}> <span class="mono">{{ shown }}</span></label>
-      {% endfor %}<button class="primary">Сохранить</button>
+      {% for value, shown in styles.items() %}<label class="check"><input type="radio" name="style" value="{{ value }}"{% if value == style %} checked{% endif %}> <span class="mono">{{ _(shown) }}</span></label>
+      {% endfor %}<button class="primary">{{ _("Сохранить") }}</button>
     </form>
   </div>
 </section>

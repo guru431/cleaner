@@ -25,6 +25,7 @@ from cleaner.web.deps import (
     Upload, Viewer, display_chat, get_form, get_upload, get_viewer, own_chat, page, repo_of, service_of, templates,
     writable_chat,
 )
+from cleaner.web.i18n import error_text, for_request, identity, progress_text
 
 router = APIRouter()
 _TITLE = 200
@@ -36,18 +37,21 @@ OCR_ALL = "Распознать текст на всех страницах PDF"
 _LISTED_PAGES = 5           # больше — в заголовке ленты число, а не номера: список целиком — на экране проверки
 
 
-def partial_extraction(meta: dict[str, object]) -> str:
+def partial_extraction(meta: dict[str, object], *, tr=identity) -> str:
     """Что из файла не попало в текст или могло не попасть — для «извлечено частично» в ленте. Только номера
     страниц и счётчики из meta (FR-11.2)."""
     pages = sorted(set(meta.get("unread_pages", [])) | set(meta.get("doubtful_pages", [])) | set(meta.get("failed_pages", [])))
     parts = []
     if pages:
-        parts.append(f"страниц — {len(pages)}" if len(pages) > _LISTED_PAGES else
-                     f"страниц{'а' if len(pages) == 1 else 'ы'} {', '.join(str(number) for number in pages)}")
+        if len(pages) > _LISTED_PAGES:
+            parts.append(tr("страниц — {count}", count=len(pages)))
+        else:
+            listed = ", ".join(map(str, pages))
+            parts.append(tr("страница {pages}" if len(pages) == 1 else "страницы {pages}", pages=listed))
     if meta.get("hidden_sheets"):
-        parts.append(f"скрытых листов — {meta['hidden_sheets']}")
+        parts.append(tr("скрытых листов — {count}", count=meta["hidden_sheets"]))
     if meta.get("omitted_attachments"):
-        parts.append(f"вложений — {meta['omitted_attachments']}")
+        parts.append(tr("вложений — {count}", count=meta["omitted_attachments"]))
     return "; ".join(parts)
 
 
@@ -218,12 +222,14 @@ def _unavailable(request: Request, provider_id: str | None, model: str) -> str:
     if provider is None or model not in provider.models:
         return "Выбранной модели больше нет в подключениях: выберите модель ниже или скопируйте очищенное вручную"
     if not provider.enabled:
-        return (f"Подключение «{provider.name}» выключено администратором: выберите другую модель ниже или скопируйте "
-                "очищенное вручную, ответ — во вкладку «Ответ вручную»")
+        return for_request(request)(
+            "Подключение «{provider}» выключено администратором: выберите другую модель ниже или скопируйте "
+            "очищенное вручную, ответ — во вкладку «Ответ вручную»", provider=provider.name,
+        )
     return ""
 
 
-def _entries(view: ChatView) -> list[dict[str, object]]:
+def _entries(view: ChatView, *, tr=identity) -> list[dict[str, object]]:
     names = render.surrogates_by_entity(view.state)
     entries: list[dict[str, object]] = []
     for entry in view.items:
@@ -235,25 +241,27 @@ def _entries(view: ChatView) -> list[dict[str, object]]:
             }
             if item.status != "done":
                 entries.append(common | {
-                    "error": item.meta.get("error", ""), "progress": item.meta.get("progress", ""),
+                    "error": error_text(tr, item.meta.get("error", "")), "progress": progress_text(tr, item.meta),
                     "retry": can_retry(item),
                 })
                 continue
             blocked = render.blocked_at(entry.blocked)
             entries.append(common | {
                 "deliverable": entry.deliverable, "leaks": len(entry.leaks), "blocked": len(entry.blocked),
-                "partial": partial_extraction(item.meta), "layers": layers_ran(item),
+                "partial": partial_extraction(item.meta, tr=tr), "layers": layers_ran(item),
                 "ocr": len(item.meta.get("ocr_pages", [])),
                 "exposed": [", ".join(names.get(entity_id, ["?"])) for entity_id in item.exposed],
-                "html": render.highlight(item.sanitized or "", render.sanitized_marks(item, view.state, entry.leaks, blocked)),
+                "html": render.highlight(
+                    item.sanitized or "", render.sanitized_marks(item, view.state, entry.leaks, blocked, tr=tr),
+                ),
                 "pickable": True, "excluded": item.excluded,
             })
         else:
             entries.append({
                 "kind": "answer", "id": item.id, "seq": item.seq, "raw": item.original, "source": item.source,
-                "status": item.status, "error": item.meta.get("error", ""), "model": item.meta.get("model", ""),
+                "status": item.status, "error": error_text(tr, item.meta.get("error", "")), "model": item.meta.get("model", ""),
                 "provider": item.meta.get("provider", ""), "counters": entry.result.counters,
-                "html": render.highlight(entry.result.text, render.restored_marks(entry.result.segments)),
+                "html": render.highlight(entry.result.text, render.restored_marks(entry.result.segments, tr=tr)),
                 # Переключатель «не входит в запросы» — у ответа, который может стать ходом запроса (ChatService._turns).
                 "pickable": item.source != "local" and item.status in ("done", "partial") and bool(item.original)
                 and not item.meta.get("aborted"), "excluded": item.excluded,
@@ -275,9 +283,10 @@ def _local_hint(request: Request) -> str:
         loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
     except ValueError:
         loopback = False
+    tr = for_request(request)
     if loopback:
-        return f"Без очистки: оригиналы остаются на этом сервере (локальная модель по адресу {node})"
-    return f"Без очистки: оригиналы уходят локальной модели на узел {node}"
+        return tr("Без очистки: оригиналы остаются на этом сервере (локальная модель по адресу {node})", node=node)
+    return tr("Без очистки: оригиналы уходят локальной модели на узел {node}", node=node)
 
 
 def _choices(request: Request) -> list[tuple[str, str]]:
@@ -311,25 +320,32 @@ BLOCK_NAMES = {
     "text": "текст", "tool_result": "результат инструмента", "tool_use": "вызов инструмента", "image": "изображение",
     "document": "документ", "unreadable": "повреждённая запись",
 }
+_UNREADABLE_NODE = {"type": "unreadable", "text": "Запись журнала повреждена: содержимое недоступно"}
 
 
 def _ledger_node(raw: str) -> object:
     try:
         return json.loads(raw)
     except (ValueError, UnicodeError):
-        return {"type": "unreadable", "text": "Запись журнала повреждена: содержимое недоступно"}
+        return _UNREADABLE_NODE
 
 
-def _block_name(node: object) -> str:
+def _ledger_html(node: object, tr):
+    if node is _UNREADABLE_NODE:
+        node = _UNREADABLE_NODE | {"text": tr(_UNREADABLE_NODE["text"])}
+    return render.highlight(json.dumps(node, ensure_ascii=False, indent=1), [])
+
+
+def _block_name(node: object, *, tr=identity) -> str:
     if isinstance(node, dict) and "input_schema" in node:
-        return "описание инструмента"
+        return tr("описание инструмента")
     kind = node.get("type") if isinstance(node, dict) else None
-    return BLOCK_NAMES.get(kind, str(kind) if kind else "блок")
+    return tr(BLOCK_NAMES.get(kind, "блок")) if kind in BLOCK_NAMES or not kind else str(kind)
 
 
-def _type_name(value: str) -> str:
+def _type_name(value: str, *, tr=identity) -> str:
     try:
-        return render.TYPE_NAMES[EntityType(value)]
+        return tr(render.TYPE_NAMES[EntityType(value)])
     except (ValueError, KeyError):
         return value
 
@@ -356,6 +372,7 @@ def _agent_chat(request: Request, chat: Chat, viewer: Viewer, q: str) -> Respons
     По запросу, а не при каждом открытии: проверка утечек стоит около 1,6 с на миллион знаков (замер 12.11.2026),
     а журнал хранит все разговоры за 30 дней."""
     repo = repo_of(request)
+    tr = for_request(request)
     raw = request.query_params.get("offset", "0")
     offset = int(raw) if raw.isdigit() and len(raw) < 9 else 0
     every = request.query_params.get("open") == "1" and not request.query_params.get("request")
@@ -383,11 +400,11 @@ def _agent_chat(request: Request, chat: Chat, viewer: Viewer, q: str) -> Respons
         conversation = conversations.get(entry.conversation)
         rows.append({
             "time": first_seen, "conversation": entry.conversation[:8], "session": conversation.session if conversation else "",
-            "direction": "агент → модель" if entry.direction == "in" else "модель → агент", "kind": _block_name(local),
-            "size": len(entry.local), "withheld": REASON_NAMES.get(entry.withheld, entry.withheld), "open": open_here,
-            "counts": ", ".join(f"{_type_name(type_)}: {count}" for type_, count in sorted(entry.counts.items())),
-            "local": render.highlight(json.dumps(local, ensure_ascii=False, indent=1), []),
-            "wire": render.highlight(json.dumps(wire, ensure_ascii=False, indent=1), []),
+            "direction": tr("агент → модель" if entry.direction == "in" else "модель → агент"),
+            "kind": _block_name(local, tr=tr), "size": len(entry.local), "open": open_here,
+            "withheld": tr(REASON_NAMES[entry.withheld]) if entry.withheld in REASON_NAMES else entry.withheld,
+            "counts": ", ".join(f"{_type_name(type_, tr=tr)}: {count}" for type_, count in sorted(entry.counts.items())),
+            "local": _ledger_html(local, tr), "wire": _ledger_html(wire, tr),
         })
     return page(
         request, "agent_chat.html", viewer, chat=chat, chats=chat_list(request, viewer, q), q=q, rows=rows,
@@ -410,12 +427,13 @@ def _client_chat(request: Request, chat: Chat, viewer: Viewer, q: str) -> Respon
     if "open" in request.query_params or "request" in request.query_params:
         raise HTTPException(404, "Чат не найден")
     repo = repo_of(request)
+    tr = for_request(request)
     state, _ = repo.load_state(chat.id)
     types = Counter(entity.type for entity in state.entities.values())
     return page(
         request, "client_chat.html", viewer, chat=chat, chats=chat_list(request, viewer, q), q=q,
         requests=sum(c.requests for c in repo.chat_conversations(chat.id)),
-        types=[(_type_name(type_.value), count) for type_, count in sorted(types.items(), key=lambda pair: pair[0].value)],
+        types=[(_type_name(type_.value, tr=tr), count) for type_, count in sorted(types.items(), key=lambda pair: pair[0].value)],
     )
 
 
@@ -428,7 +446,7 @@ def chat_page(request: Request, chat_id: str, q: str = "", viewer: Viewer = Depe
         return _agent_chat(request, chat, viewer, q)
     view = service_of(request).view(chat_id)
     return page(request, "conversation.html", viewer, chat=chat, chats=chat_list(request, viewer, q), q=q,
-                entries=_entries(view), transfer=repo_of(request).manual_transfer(chat_id))
+                entries=_entries(view, tr=for_request(request)), transfer=repo_of(request).manual_transfer(chat_id))
 
 
 @router.get("/chats/{chat_id}/advanced")
@@ -438,7 +456,8 @@ def advanced_chat(request: Request, chat_id: str, q: str = "", viewer: Viewer = 
     provider_id, model = repo_of(request).chat_provider(chat_id)
     off = _unavailable(request, provider_id, model)
     return page(
-        request, "chat.html", viewer, chat=chat, chats=chat_list(request, viewer, q), q=q, entries=_entries(view),
+        request, "chat.html", viewer, chat=chat, chats=chat_list(request, viewer, q), q=q,
+        entries=_entries(view, tr=for_request(request)),
         max_file_mb=request.app.state.max_file_bytes // (1024 * 1024), ocr_all=OCR_ALL,
         layers=service_of(request).layers(chat_id), layer_names=LAYER_NAMES, layer_labels=LAYER_LABELS,
         choices=_choices(request), chosen=f"{provider_id}|{model}" if provider_id else "",
@@ -519,6 +538,7 @@ JOB_NAMES = {"file": "Извлечение файла", "text": "Очистка 
 
 def _my_jobs(request: Request, viewer: Viewer) -> list[dict]:
     repo = repo_of(request)
+    tr = for_request(request)
     rows = []
     for pool in request.app.state.job_pools:
         for job in pool.owned(viewer.user.id):
@@ -526,8 +546,9 @@ def _my_jobs(request: Request, viewer: Viewer) -> list[dict]:
             if chat is None or chat.user_id != viewer.user.id:
                 continue
             item = repo.item(chat.id, job["item_id"])
-            rows.append(job | {"chat_title": display_chat(request, chat).title, "name": JOB_NAMES.get(job["kind"], "Обработка"),
-                               "progress": item.meta.get("progress", "") if item else ""})
+            rows.append(job | {"chat_title": display_chat(request, chat).title,
+                               "name": tr(JOB_NAMES.get(job["kind"], "Обработка")),
+                               "progress": progress_text(tr, item.meta) if item else ""})
     rows.sort(key=lambda row: row["created_at"])
     for position, row in enumerate([row for row in rows if row["status"] == "queued"], 1):
         row["position"] = position
@@ -596,7 +617,8 @@ def item_status(request: Request, chat_id: str, item_id: str, viewer: Viewer = D
     item = repo_of(request).item(chat_id, item_id)
     if item is None:
         raise HTTPException(404, "Текст не найден")
-    return JSONResponse({"status": item.status, "risk": item.risk_status, "progress": item.meta.get("progress", "")})
+    return JSONResponse({"status": item.status, "risk": item.risk_status,
+                         "progress": progress_text(for_request(request), item.meta)})
 
 
 @router.post("/chats/{chat_id}/items/{item_id}/retry")

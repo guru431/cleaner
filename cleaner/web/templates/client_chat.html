@@ -1,6 +1,6 @@
 {% extends "base.html" %}
-{% from "_ui.html" import icon %}
-{% block title %}Контекст Studio — Cleaner{% endblock %}
+{% from "_ui.html" import icon with context %}
+{% block title %}{{ _("Контекст Studio — Cleaner") }}{% endblock %}
 {% block main_class %}split{% endblock %}
 {% block main %}
 {% include "_sidebar.html" %}
@@ -8,24 +8,24 @@
    журнал отправленного и квитанции не показываются никому — что ушло модели, Studio получает своим ключом. #}
 <section class="work chat">
   <header class="chat-head">
-    <h1>Контекст Studio</h1>
+    <h1>{{ _("Контекст Studio") }}</h1>
     <span class="spacer"></span>
     <details class="menu">
-      <summary class="btn" title="Ещё" aria-label="Ещё">{{ icon("more") }}</summary>
+      <summary class="btn" title="{{ _("Ещё") }}" aria-label="{{ _("Ещё") }}">{{ icon("more") }}</summary>
       <div class="pop">
         <form method="post" action="/chats/{{ chat.id }}/delete">
           {% include "_csrf.html" %}
-          <label class="check"><input type="checkbox" name="confirm" value="yes" required> Удалить контекст безвозвратно, вместе с журналом отправленного, таблицей замен и ключом</label>
-          <button class="danger">Удалить</button>
+          <label class="check"><input type="checkbox" name="confirm" value="yes" required> {{ _("Удалить контекст безвозвратно, вместе с журналом отправленного, таблицей замен и ключом") }}</label>
+          <button class="danger">{{ _("Удалить") }}</button>
         </form>
       </div>
     </details>
   </header>
-  <p class="sub">Чат служебного ключа Studio: содержимое в интерфейсе Cleaner не показывается — ни текст, ни таблица замен, ни журнал отправленного.</p>
+  <p class="sub">{{ _("Чат служебного ключа Studio: содержимое в интерфейсе Cleaner не показывается — ни текст, ни таблица замен, ни журнал отправленного.") }}</p>
   <section class="panel">
     <div class="panel-body">
-      <p>Создан {{ chat.created_at | local(tz) }}. Обновлён {{ chat.updated_at | local(tz) }}. Запросов: {{ requests }}.</p>
-      <p>Замены по типам: {% for name, count in types %}{{ name }}: {{ count }}{% if not loop.last %}, {% endif %}{% else %}—{% endfor %}.</p>
+      <p>{{ _("Создан {created_at}. Обновлён {updated_at}. Запросов: {requests}.", created_at=chat.created_at | local(tz), updated_at=chat.updated_at | local(tz), requests=requests) }}</p>
+      <p>{{ _("Замены по типам:") }} {% for name, count in types %}{{ name }}: {{ count }}{% if not loop.last %}, {% endif %}{% else %}—{% endfor %}.</p>
     </div>
   </section>
 </section>

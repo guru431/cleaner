@@ -1,6 +1,6 @@
 {# Сетка страниц настроек: меню разделов слева, содержимое справа. #}
 {% extends "base.html" %}
-{% from "_settings_nav.html" import nav %}
+{% from "_settings_nav.html" import nav with context %}
 {% block main_class %}split{% endblock %}
 {% block main %}
 {{ nav(request.url.path) }}

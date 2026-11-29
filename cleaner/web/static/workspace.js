@@ -24,7 +24,7 @@ async function openWorkspace() {
     const { target } = await response.json();
     location.replace(target);
   } catch {
-    start.textContent = "Не удалось войти в Cleaner через Студию.";
+    start.textContent = uiText("Не удалось войти в Cleaner через Студию.");
     tellStudio("cleaner-unavailable");
   }
 }

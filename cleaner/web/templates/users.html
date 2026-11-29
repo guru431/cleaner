@@ -1,36 +1,35 @@
 {% extends "_settings.html" %}
-{% block title %}Пользователи — Cleaner{% endblock %}
+{% block title %}{{ _("Пользователи — Cleaner") }}{% endblock %}
 {% block content %}
-<h1>Пользователи</h1>
-<p class="lead">Смена пароля и отключение закрывают все сессии пользователя. Удалить можно только отключённую учётную запись.
-Роль меняется сразу, чаты и ключи остаются; снять роль администратора с себя и с последнего активного администратора нельзя.</p>
+<h1>{{ _("Пользователи") }}</h1>
+<p class="lead">{{ _("Смена пароля и отключение закрывают все сессии пользователя. Удалить можно только отключённую учётную запись.\nРоль меняется сразу, чаты и ключи остаются; снять роль администратора с себя и с последнего активного администратора нельзя.") }}</p>
 <section class="panel">
   <table class="grid">
-    <thead><tr><th>Логин</th><th>Роль</th><th>Состояние</th><th>Новый пароль</th><th></th></tr></thead>
+    <thead><tr><th>{{ _("Логин") }}</th><th>{{ _("Роль") }}</th><th>{{ _("Состояние") }}</th><th>{{ _("Новый пароль") }}</th><th></th></tr></thead>
     <tbody>
     {% for u in rows %}
     <tr>
-      <td>{{ u.login }}{% if u.auth_source == "studio" %} <span class="muted">· Студия</span>{% endif %}</td>
+      <td>{{ u.login }}{% if u.auth_source == "studio" %} <span class="muted">{{ _("· Студия") }}</span>{% endif %}</td>
       <td>
         <form method="post" action="/settings/users/{{ u.id }}/role">
           {% include "_csrf.html" %}
-          <select name="role" aria-label="Роль {{ u.login }}">
-            <option value="user"{% if u.role != "admin" %} selected{% endif %}>пользователь</option>
-            <option value="admin"{% if u.role == "admin" %} selected{% endif %}>администратор</option>
+          <select name="role" aria-label="{{ _("Роль {u_login}", u_login=u.login) }}">
+            <option value="user"{% if u.role != "admin" %} selected{% endif %}>{{ _("пользователь") }}</option>
+            <option value="admin"{% if u.role == "admin" %} selected{% endif %}>{{ _("администратор") }}</option>
           </select>
-          <button>Сменить</button>
+          <button>{{ _("Сменить") }}</button>
         </form>
       </td>
-      <td>{% if u.disabled %}<span class="badge bad">отключён</span>{% else %}<span class="badge good">активен</span>{% endif %}</td>
+      <td>{% if u.disabled %}<span class="badge bad">{{ _("отключён") }}</span>{% else %}<span class="badge good">{{ _("активен") }}</span>{% endif %}</td>
       <td>
-        {% if u.auth_source == "studio" %}<span class="muted">Пароль меняется в Студии</span>{% else %}
+        {% if u.auth_source == "studio" %}<span class="muted">{{ _("Пароль меняется в Студии") }}</span>{% else %}
         <form method="post" action="/settings/users/{{ u.id }}/password">
           {% include "_csrf.html" %}
           {# Чей это пароль — для менеджера паролей браузера: без логина он записал бы его к учётной записи вошедшего. Без name: на сервер не уходит. #}
           <input hidden autocomplete="username" value="{{ u.login }}">
-          <input name="password" type="password" minlength="{{ min_password }}" autocomplete="new-password" required aria-label="Новый пароль для {{ u.login }}">
-          <small class="hint">Не короче {{ min_password }} знаков</small>
-          <button>Сменить</button>
+          <input name="password" type="password" minlength="{{ min_password }}" autocomplete="new-password" required aria-label="{{ _("Новый пароль для {u_login}", u_login=u.login) }}">
+          <small class="hint">{{ _("Не короче {min_password} знаков", min_password=min_password) }}</small>
+          <button>{{ _("Сменить") }}</button>
         </form>
         {% endif %}
       </td>
@@ -38,18 +37,18 @@
         <form method="post" action="/settings/users/{{ u.id }}/disable">
           {% include "_csrf.html" %}
           <input type="hidden" name="disabled" value="{{ 'no' if u.disabled else 'yes' }}">
-          <button{% if not u.disabled %} class="danger"{% endif %}>{{ "Включить" if u.disabled else "Отключить" }}</button>
+          <button{% if not u.disabled %} class="danger"{% endif %}>{{ _("Включить") if u.disabled else _("Отключить") }}</button>
         </form>
         {% if u.disabled %}
         <details class="menu">
-          <summary class="btn">Удалить…</summary>
+          <summary class="btn">{{ _("Удалить…") }}</summary>
           <div class="pop">
-            <strong class="menu-group">Удаление «{{ u.login }}»</strong>
+            <strong class="menu-group">{{ _("Удаление «{u_login}»", u_login=u.login) }}</strong>
             <form method="post" action="/settings/users/{{ u.id }}/delete">
               {% include "_csrf.html" %}
-              <label class="field"><span>Логин для подтверждения</span><input name="confirm" autocomplete="off" required aria-label="Логин {{ u.login }} для подтверждения"></label>
-              <small class="hint">Учётная запись, её ключи доступа и все её чаты удаляются безвозвратно, вместе с таблицами замен и ключами.</small>
-              <button class="danger">Удалить вместе с чатами</button>
+              <label class="field"><span>{{ _("Логин для подтверждения") }}</span><input name="confirm" autocomplete="off" required aria-label="{{ _("Логин {u_login} для подтверждения", u_login=u.login) }}"></label>
+              <small class="hint">{{ _("Учётная запись, её ключи доступа и все её чаты удаляются безвозвратно, вместе с таблицами замен и ключами.") }}</small>
+              <button class="danger">{{ _("Удалить вместе с чатами") }}</button>
             </form>
           </div>
         </details>
@@ -61,37 +60,37 @@
   </table>
 </section>
 <section class="panel">
-  <header class="panel-head"><h2 class="title">Новая локальная учётная запись</h2></header>
+  <header class="panel-head"><h2 class="title">{{ _("Новая локальная учётная запись") }}</h2></header>
   <div class="panel-body">
     <form method="post" action="/settings/users" class="form">
       {% include "_csrf.html" %}
-      <label class="field"><span>Логин</span><input name="login" autocomplete="username" required></label>
-      <label class="field"><span>Пароль</span><span class="control">
+      <label class="field"><span>{{ _("Логин") }}</span><input name="login" autocomplete="username" required></label>
+      <label class="field"><span>{{ _("Пароль") }}</span><span class="control">
         <input name="password" type="password" minlength="{{ min_password }}" autocomplete="new-password" required>
-        <small class="hint">Не короче {{ min_password }} знаков</small>
+        <small class="hint">{{ _("Не короче {min_password} знаков", min_password=min_password) }}</small>
       </span></label>
-      <label class="field"><span>Роль</span><select name="role"><option value="user">пользователь</option><option value="admin">администратор</option></select></label>
-      <div class="buttons"><button class="primary">Создать</button></div>
+      <label class="field"><span>{{ _("Роль") }}</span><select name="role"><option value="user">{{ _("пользователь") }}</option><option value="admin">{{ _("администратор") }}</option></select></label>
+      <div class="buttons"><button class="primary">{{ _("Создать") }}</button></div>
     </form>
   </div>
 </section>
 {% if studio_access is not none %}
 <section class="panel">
-  <header class="panel-head"><h2 class="title">Вход через Студию</h2></header>
+  <header class="panel-head"><h2 class="title">{{ _("Вход через Студию") }}</h2></header>
   <div class="panel-body">
-    <p>У пользователей Студии отдельные учётные записи Cleaner. Они создаются при первом входе через Студию.</p>
+    <p>{{ _("У пользователей Студии отдельные учётные записи Cleaner. Они создаются при первом входе через Студию.") }}</p>
     {% if studio_access %}
       <table class="grid">
-        <thead><tr><th>Идентификатор Студии</th><th>Профиль Cleaner</th><th>Состояние</th><th></th></tr></thead>
+        <thead><tr><th>{{ _("Идентификатор Студии") }}</th><th>{{ _("Профиль Cleaner") }}</th><th>{{ _("Состояние") }}</th><th></th></tr></thead>
         <tbody>{% for access in studio_access %}
         <tr>
           <td class="mono">{{ access.subject }}</td>
-          <td>{{ studio_logins.get(access.user_id, "При первом входе") }}</td>
-          <td>{{ "Отключён" if not access.enabled else "Создан" if access.user_id else "Ожидает входа" }}</td>
+          <td>{{ studio_logins.get(access.user_id, _("При первом входе")) }}</td>
+          <td>{{ _("Отключён") if not access.enabled else _("Создан") if access.user_id else _("Ожидает входа") }}</td>
           <td><form method="post" action="/settings/users/studio/{{ access.subject }}">
             {% include "_csrf.html" %}
             <input type="hidden" name="enabled" value="{{ 'no' if access.enabled else 'yes' }}">
-            <button{% if access.enabled %} class="danger"{% endif %}>{{ "Отозвать" if access.enabled else "Включить" }}</button>
+            <button{% if access.enabled %} class="danger"{% endif %}>{{ _("Отозвать") if access.enabled else _("Включить") }}</button>
           </form></td>
         </tr>
         {% endfor %}</tbody>

@@ -501,6 +501,7 @@ details.panel:not([open]) > summary { border-bottom: 0; border-radius: var(--rad
 .btn.studio-login:focus-visible { outline-color: var(--studio-action); }
 .login-theme { display: flex; justify-content: center; margin-top: 12px; }
 .login-theme .segmented { width: 100%; }
+.login-language { margin-top: 12px; text-align: center; }
 .narrow { max-width: 560px; }
 
 /* --- опасные действия ------------------------------------------------------------- */

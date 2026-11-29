@@ -17,6 +17,7 @@ from cleaner.storage.db import transaction
 from cleaner.storage.repo import ApiKey
 from cleaner.web import auth
 from cleaner.web.deps import Viewer, get_form, get_viewer, page, repo_of
+from cleaner.web.i18n import for_request
 
 router = APIRouter()
 SUBSCRIPTION_NAMES = {"claude-subscription": "Подписка Claude", "chatgpt-subscription": "Подписка ChatGPT"}
@@ -64,7 +65,8 @@ def _claude_code(request: Request, key: str, model: str) -> str:
     env = {
         "ANTHROPIC_BASE_URL": f"{request.base_url}agent/anthropic", "ANTHROPIC_AUTH_TOKEN": key,
         "ANTHROPIC_MODEL": model, "ANTHROPIC_DEFAULT_OPUS_MODEL": model, "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL": model, "NODE_EXTRA_CA_CERTS": CERT, "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": model, "NODE_EXTRA_CA_CERTS": for_request(request)(CERT),
+        "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
     }
     return json.dumps({"env": env}, ensure_ascii=False, indent=2)
 
@@ -74,7 +76,7 @@ def _claude_subscription(request: Request, key: str) -> str:
     ANTHROPIC_AUTH_TOKEN и ANTHROPIC_API_KEY (они заменили бы вход claude.ai)."""
     env = {
         "ANTHROPIC_BASE_URL": f"{request.base_url}agent/anthropic", "ANTHROPIC_CUSTOM_HEADERS": f"X-Cleaner-Key: {key}",
-        "NODE_EXTRA_CA_CERTS": CERT,
+        "NODE_EXTRA_CA_CERTS": for_request(request)(CERT),
     }
     return json.dumps({"env": env}, ensure_ascii=False, indent=2)
 
@@ -92,8 +94,9 @@ def _codex(request: Request, key: str, model: str, subscription: bool) -> str:
              "[model_providers.cleaner]", 'name = "Cleaner"', f'base_url = "{request.base_url}agent/openai/v1"',
              'wire_api = "responses"', 'env_http_headers = { "X-Cleaner-Key" = "CLEANER_KEY" }',
              "requires_openai_auth = true" if subscription else 'env_key = "CLEANER_KEY"']
-    env = [f'$env:CLEANER_KEY = "{key}"', f'$env:CODEX_CA_CERTIFICATE = "{CERT}"']
-    return "\n".join(lines) + "\n\n# PowerShell, перед запуском codex:\n" + "\n".join(env)
+    translate = for_request(request)
+    env = [f'$env:CLEANER_KEY = "{key}"', f'$env:CODEX_CA_CERTIFICATE = "{translate(CERT)}"']
+    return "\n".join(lines) + "\n\n" + translate("# PowerShell, перед запуском codex:") + "\n" + "\n".join(env)
 
 
 def _opencode(request: Request, key: str, model: str) -> str:
@@ -111,9 +114,10 @@ def _opencode(request: Request, key: str, model: str) -> str:
 
 
 def _sdk(request: Request, key: str, model: str) -> str:
+    greeting = _quoted(for_request(request)("Привет"))
     return (
         f'from openai import OpenAI\n\nclient = OpenAI(base_url="{request.base_url}agent/openai/v1", api_key={_quoted(key)})\n'
-        f'reply = client.chat.completions.create(model={_quoted(model)}, messages=[{{"role": "user", "content": "Привет"}}])'
+        f'reply = client.chat.completions.create(model={_quoted(model)}, messages=[{{"role": "user", "content": {greeting}}}])'
     )
 
 
@@ -140,10 +144,13 @@ def _page(request: Request, viewer: Viewer, issued: str = "", issued_key: ApiKey
     keys = repo.api_keys(None if viewer.is_admin else viewer.user.id)
     logins = {user.id: user.login for user in repo.users()} if viewer.is_admin else {}
     providers = repo.providers()
-    names = {f"provider:{p.id}": p.name for p in providers} | SUBSCRIPTION_NAMES
+    translate = for_request(request)
+    names = {f"provider:{p.id}": p.name for p in providers} | {
+        kind: translate(label) for kind, label in SUBSCRIPTION_NAMES.items()
+    }
     access = {
-        key.id: "только API" if not key.upstream else CLIENT_NAME if key.upstream == CLIENT
-        else f"{names.get(key.upstream, 'подключение удалено')}: {', '.join(key.models) or 'все модели'}"
+        key.id: translate("только API") if not key.upstream else translate(CLIENT_NAME) if key.upstream == CLIENT
+        else f"{names.get(key.upstream, translate('подключение удалено'))}: {', '.join(key.models) or translate('все модели')}"
         for key in keys
     }
     gateway = [p for p in providers if p.enabled and p.protocol in GATEWAY_PROTOCOLS]
@@ -157,22 +164,27 @@ def _page(request: Request, viewer: Viewer, issued: str = "", issued_key: ApiKey
             PROTOCOL_LABELS["openai"] if key.upstream == CLIENT else "")
         enabled = key.layers or {}
         layer_text = "1–3" + (", 4" if enabled.get("ner") else "") + (", 5" if enabled.get("llm") else "")
-        guard = "" if key.hold_secrets else " · секреты в адресах чужих узлов восстанавливаются"
-        details[key.id] = f"{protocol} · слои {layer_text}{guard} · автоматическая отправка" if key.upstream else "Слои по настройкам чата"
+        guard = "" if key.hold_secrets else translate(" · секреты в адресах чужих узлов восстанавливаются")
+        details[key.id] = (
+            translate("{protocol} · слои {layers}{guard} · автоматическая отправка", protocol=protocol,
+                      layers=layer_text, guard=guard)
+            if key.upstream else translate("Слои по настройкам чата")
+        )
     settings = _agent_settings(request, issued, issued_key, providers) if issued and issued_key and issued_key.upstream else []
     check = ""
     if settings:
         # Самопроверка агента (…/v1/cleaner/check): маршрут того протокола, на котором агент говорит со шлюзом.
         provider = provider_by_upstream.get(issued_key.upstream)
         anthropic = issued_key.upstream == "claude-subscription" or (provider is not None and provider.protocol == "anthropic")
-        cacert = f'--cacert "{CERT}" ' if request.app.state.cert_file else ""
+        cacert = f'--cacert "{translate(CERT)}" ' if request.app.state.cert_file else ""
         check = (f'curl {cacert}-H "X-Cleaner-Key: {issued}" '
                  f'{request.base_url}agent/{"anthropic" if anthropic else "openai"}/v1/cleaner/check')
     return page(
         request, "keys.html", viewer, keys=keys, logins=logins, issued=issued, endpoint=f"{request.base_url}api/v1/chats",
         access=access, gateway=gateway, protocols=PROTOCOL_LABELS, agent_settings=settings, cert=bool(request.app.state.cert_file),
-        subscriptions=SUBSCRIPTION_OPTIONS if viewer.is_admin else {}, key_details=details, check_command=check,
-        client_name=CLIENT_NAME if viewer.is_admin else "", issued_client=bool(issued_key and issued_key.upstream == CLIENT),
+        subscriptions={kind: translate(label) for kind, label in SUBSCRIPTION_OPTIONS.items()} if viewer.is_admin else {},
+        key_details=details, check_command=check, client_name=translate(CLIENT_NAME) if viewer.is_admin else "",
+        issued_client=bool(issued_key and issued_key.upstream == CLIENT),
     )
 
 
@@ -214,7 +226,8 @@ def create_key(request: Request, form: dict[str, str] = Depends(get_form), viewe
         try:
             upstream, models = gateway_access(repo, provider_id, wanted, admin=viewer.is_admin)
         except ValueError as exc:
-            raise HTTPException(400, f"Доступ к модели: {exc}") from None
+            translate = for_request(request)
+            raise HTTPException(400, translate("Доступ к модели: {reason}", reason=translate(str(exc)))) from None
         layers = {"ner": form.get("ner") == "1", "llm": form.get("llm") == "1"}
         # Ответ ключа client показывает браузер Studio: защиту адресов чужих узлов отметка не снимает (спецификация
         # Studio 2026-11-22, 6.2 п. 6).
