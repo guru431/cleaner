@@ -5,7 +5,7 @@ import string
 import pytest
 
 from cleaner.core.detect import secrets
-from cleaner.core.detect.base import DetectContext
+from cleaner.core.detect.base import DetectContext, DetectorError
 from cleaner.core.detect.merge import merge
 from cleaner.core.pipeline import sanitize
 from cleaner.core.types import ChatState, EntityType, Settings, Span
@@ -99,6 +99,65 @@ def test_openssh_public_keys_in_config_are_hidden():
             f"g_ssh_key_root='ssh-ed25519 {second} test_owner'\nport=443")
     cleaned = sanitize(ChatState("ssh-test", bytes(32)), text, Settings()).sanitized
     assert cleaned == 'g_ssh_key_user="<SECRET_1>"\ng_ssh_key_root=\'<SECRET_2>\'\nport=443'
+
+
+def test_vpn_shared_secrets_in_config_are_hidden():
+    text = (
+        'g_vpn_pass="fixture-pass-27"\n'
+        'g_vpn_psk="fixture-psk-62"\n'
+        'g_ipsec_sec="2031.2032"\n'
+        'WIFI_PSK=482621\n'
+        'vpn.pre-shared-key: "fixture key"\n'
+        'psk_identity=device\n'
+        'ipsec_timeout_sec=3600\n'
+        'vpn_psk_mode=required'
+    )
+    cleaned = sanitize(ChatState("vpn-test", bytes(32)), text, Settings()).sanitized
+    assert cleaned == (
+        'g_vpn_pass="<SECRET_1>"\n'
+        'g_vpn_psk="<SECRET_2>"\n'
+        'g_ipsec_sec="<SECRET_3>"\n'
+        'WIFI_PSK=<SECRET_4>\n'
+        'vpn.pre-shared-key: "<SECRET_5>"\n'
+        'psk_identity=device\n'
+        'ipsec_timeout_sec=3600\n'
+        'vpn_psk_mode=required'
+    )
+
+
+def test_strict_config_masks_values_independent_of_their_names_and_contents():
+    text = (
+        '# note with a value\r\n'
+        'export A="on"\r\n'
+        "X='a b' # open comment\r\n"
+        'B=1\r\n'
+        'C="some\\"value"\r\n'
+        'D="<SECRET_10>"\r\n'
+        'EMPTY=\r\n'
+    )
+    result = sanitize(ChatState("config", bytes(32)), text, Settings(), strict_config=True)
+    assert result.sanitized == (
+        '#<SECRET_1>\r\n'
+        'export A="<SECRET_2>"\r\n'
+        "X='<SECRET_3>' #<SECRET_4>\r\n"
+        'B=<SECRET_5>\r\n'
+        'C="<SECRET_6>"\r\n'
+        'D="<SECRET_7>"\r\n'
+        'EMPTY=\r\n'
+    )
+    assert result.deliverable
+
+
+def test_strict_config_rejects_multiline_values_before_creating_labels():
+    state = ChatState("config", bytes(32))
+    with pytest.raises(DetectorError, match="Строка 2"):
+        sanitize(state, 'A=simple\nB="line one\nC=line two"', Settings(), strict_config=True)
+    assert state.entities == {}
+
+
+def test_strict_config_refuses_open_values_from_the_exception_list():
+    with pytest.raises(DetectorError, match="оставляет значение .env открытым"):
+        sanitize(ChatState("config", bytes(32)), "A=example", Settings(never=frozenset({"example"})), strict_config=True)
 
 
 def test_openssh_public_key_lines_and_embedded_host_key():

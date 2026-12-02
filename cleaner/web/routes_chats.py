@@ -509,7 +509,8 @@ def add_input(request: Request, chat_id: str, form: dict[str, str] = Depends(get
         with repo.lock:
             if repo.manual_transfer(chat_id) is not None:
                 raise HTTPException(409, "Сначала восстановите ответ или отмените перенос")
-            item = service_of(request).add_input(chat_id, viewer.user.id, text, form.get("source", "paste"))
+            source = "config" if form.get("strict_config") == "yes" else form.get("source", "paste")
+            item = service_of(request).add_input(chat_id, viewer.user.id, text, source)
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
     except EditRefused as exc:

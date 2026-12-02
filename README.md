@@ -26,6 +26,7 @@ Use Cleaner from its web app, through the [Studio integration](docs/studio-api.m
 ### Review text and documents
 
 - Paste text or upload files in Advanced mode. Cleaner extracts text from formats such as PDF, DOCX, XLSX, PPTX, HTML and email. Scanned PDFs and PNG/JPEG images can use OCR through a configured local gateway. The review screen reports partial extraction when it occurs.
+- For pasted configuration with one `NAME=value` assignment per line, select **Hide all .env values and comments**. This masks values with arbitrary names, including short strings and numbers. Lines with unsupported syntax stop the cleanup and report their line number.
 - Inspect original and cleaned text side by side. Search both panels, filter highlights by entity type, and select a replacement to see why it was made. Mask missed values, adjust a match, or reprocess the text after a rule change.
 - Customize detection with entity policies, patterns and dictionaries. Use **Always mask** and **Never mask** entries for recurring names and terms, and set policies to hold text containing specified entity types.
 

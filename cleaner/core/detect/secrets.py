@@ -10,7 +10,7 @@ from functools import lru_cache
 
 import regex
 
-from cleaner.core.detect.base import DetectContext
+from cleaner.core.detect.base import DetectContext, DetectorError
 from cleaner.core.entities.names import part_of_speech
 from cleaner.core.types import EntityType, Span
 
@@ -105,12 +105,20 @@ _KEY_NAME = re.compile(r"""(?<![\w.-])(?P<key>[\w.-]++)["']?\s*(?P<sep>[:=])(?P<
 # «password:\n  user: app») — нет: поле пусто. Иначе следующее поле становилось искомым секретом чата. Поле — имя-ключ
 # с тем же разделителем, что у ключа (_next_field): «Пароль:\nQwerty=2024x», «token:\n  dGhp…==» — значения.
 _FIELD = re.compile(r"""(?P<q>["']?)(?P<name>[^\W\d][\w.-]*+)(?P=q)[ \t]*+(?P<sep>=|:(?=[\s"']|$))""")
+# PSK и IPsec sec — суффиксы поля, чтобы не скрывать psk_identity и ipsec_timeout_sec.
+_SHARED_KEY_END = r"(?<![^_.-])(?i:psk|ipsec[_.-]sec|pre[_.-]?shared[_.-]?key)$"
 _KEY_WORD = re.compile(
     r"password|passwd|passphrase|pass|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
-    r"|credential|пароль",
+    rf"|credential|пароль|{_SHARED_KEY_END}",
     re.IGNORECASE,
 )
 _VALUE_AT = re.compile(_VALUE)
+# Строгий режим для строк .env: границы значения определяет синтаксис, включая экранирование в двойных кавычках.
+_CONFIG_LINE = re.compile(
+    r"""[ \t]*+(?:(?:export[ \t]++)?[A-Za-z_][\w.-]*+[ \t]*+=[ \t]*+"""
+    r"""(?:"(?P<dq>(?:[^"\\\r]|\\[^\r])*+)"|'(?P<sq>[^'\r]*+)'|(?P<bare>[^ \t\r'"\\#;|&<>`]*+))[ \t]*+)?"""
+    r"""(?:#(?P<comment>[^\r]*))?"""
+)
 # Имена ключей, которые содержат те же слова, но хранят не секрет: счётчики токенов,
 # политики паролей, атрибуты Active Directory, обычные слова с «pass».
 _NOT_SECRET_KEY = re.compile(
@@ -130,6 +138,7 @@ _NOT_SECRET_KEY = re.compile(
 _SECRET_END = re.compile(
     r"(?:^|[_.-])(?i:password|passwd|passphrase|pass|pwd|secret|token|key|credentials?|пароль)$"
     r"|(?<=[a-z])(?:Password|Passwd|Passphrase|Pass|Pwd|Secret|Token|Key|Credentials?)$"
+    rf"|{_SHARED_KEY_END}"
 )
 _XML = re.compile(
     r"<(?P<tag>[\w.-]{0,64}(?:password|passwd|secret|token|api[_-]?key)[\w.-]{0,64})>"
@@ -775,6 +784,22 @@ def _status_code(text: str, m: re.Match[str]) -> bool:
     if before and before[-1].lower() in _PREPOSITIONS:
         before.pop()
     return bool(before) and _STATUS_WORD.fullmatch(before[-1]) is not None
+
+
+def detect_config(text: str) -> list[Span]:
+    """В режиме .env каждое значение и текст комментария скрываются независимо от имени и вида значения."""
+    spans: list[Span] = []
+    offset = 0
+    for number, line in enumerate(text.split("\n"), 1):
+        match = _CONFIG_LINE.fullmatch(line.removesuffix("\r"))
+        if match is None:
+            raise DetectorError(f"Строка {number} не подходит для строгой очистки .env")
+        for start, end in (match.span(group) for group in ("dq", "sq", "bare", "comment")):
+            if start < end:
+                # Короткие значения вроде «1» и «on» не становятся искомыми словами во всём чате.
+                spans.append(Span(offset + start, offset + end, EntityType.SECRET, name, searchable=False))
+        offset += len(line) + 1
+    return spans
 
 
 def detect(text: str, ctx: DetectContext) -> list[Span]:

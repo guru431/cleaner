@@ -25,7 +25,7 @@
       <div class="panel conversation-cell">
         {% if input %}
         <header class="panel-head">
-          <span class="title">{% if e.source == "instruction" %}{{ _("Инструкция") }}{% elif e.source == "file" %}{{ _("Файл") }}{% elif e.source == "program" %}{{ _("Текст из программы") }}{% else %}{{ _("Ваш текст") }}{% endif %}</span>
+          <span class="title">{% if e.source == "instruction" %}{{ _("Инструкция") }}{% elif e.source == "file" %}{{ _("Файл") }}{% elif e.source == "program" %}{{ _("Текст из программы") }}{% elif e.source == "config" %}{{ _("Конфигурация .env") }}{% else %}{{ _("Ваш текст") }}{% endif %}</span>
         </header>
         {% if e.original %}<pre class="text">
 {{ e.original }}</pre>{% endif %}
@@ -93,6 +93,7 @@
       <input type="hidden" name="back" value="conversation">
       <textarea name="text" rows="3" required autocomplete="off" placeholder="{{ _("Исходный текст") }}" aria-label="{{ _("Исходный текст для очистки") }}"{% if transfer %} disabled{% endif %}></textarea>
       <button class="primary"{% if transfer %} disabled{% endif %}>{{ _("Очистить →") }}</button>
+      <label class="check"><input type="checkbox" name="strict_config" value="yes"{% if transfer %} disabled{% endif %}> {{ _("Скрыть все значения и комментарии .env") }}</label>
     </form>
     <form method="post" action="{{ url }}/answer"{% if not transfer %} data-conversation-form{% endif %}>
       {% include "_csrf.html" %}

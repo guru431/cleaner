@@ -58,7 +58,7 @@ _EXAMPLES = 5                       # примеров «было → стане
 _EXAMPLE_CONTEXT, _EXAMPLE_WIDTH = 40, 120
 _RISK_IDLE = ("", "done", "failed", "interrupted")     # состояния проверки риска, из которых её можно запустить
 # Вставленный текст, инструкция пользователя для модели (FR-8.5) и текст, присланный программой по /api/v1 (FR-13.3).
-INPUT_SOURCES = ("paste", "instruction", "program")
+INPUT_SOURCES = ("paste", "instruction", "program", "config")
 LOCAL_ANSWER_TOKENS = 4096
 _SEND_INTERNAL = "Внутренняя ошибка отправки"
 _STOPPED = "Остановлено"
@@ -648,7 +648,10 @@ class ChatService:
         def work(state: ChatState, items: list[Item], settings: Settings) -> tuple[list[Item], list[Item]]:
             nonlocal cache
             # Модели — один раз: при повторе на свежем состоянии (StaleState) их находки берутся из первого прогона.
-            result = sanitize(state, item.original, settings, layers if cache is None else Layers(cached=cache))
+            result = sanitize(
+                state, item.original, settings, layers if cache is None else Layers(cached=cache),
+                strict_config=item.source == "config",
+            )
             cache = tuple(result.model_spans)
             report.clear()
             report.update(
@@ -934,7 +937,7 @@ class ChatService:
                     continue
                 layers, _ = _cached_layers(item, on)
                 role = "system" if item.source == "instruction" else "user"
-                turns.append(Turn(role, item.original, layers.cached or ()))
+                turns.append(Turn(role, item.original, layers.cached or (), strict_config=item.source == "config"))
             elif item.source == "local":
                 skipped.append((item.seq, "ответ локальной модели: в нём оригиналы"))
                 continue
@@ -965,6 +968,8 @@ class ChatService:
         excluded = sorted(exclude & {seq for seq, _, _ in candidates})
         try:
             outgoing = build_outgoing(state, turns, settings, provider.id if provider else "", model)
+        except DetectorError as exc:
+            raise SendRefused(str(exc)) from None
         except NotSendable as exc:
             if not excluded:
                 raise SendRefused(str(exc)) from None
@@ -1255,7 +1260,10 @@ class ChatService:
                 if item.kind != "input" or item.status != "done":
                     continue
                 layers, ran = _cached_layers(item, on)
-                result = sanitize(state, item.original, settings, layers)
+                try:
+                    result = sanitize(state, item.original, settings, layers, strict_config=item.source == "config")
+                except DetectorError as exc:
+                    raise EditRefused(str(exc)) from None
                 leaks["count"] += len(result.leaks)
                 for span in result.spans if added else ():
                     value = item.original[span.start:span.end]

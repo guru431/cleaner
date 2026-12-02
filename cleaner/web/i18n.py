@@ -30,6 +30,7 @@ for _catalog in sorted(_directory.glob("*.json")):
 _ERROR_DETAILS = tuple((re.compile(pattern), message) for pattern, message in (
     (r"текст длиннее (?P<limit>\d+) знаков", "The text exceeds the {limit}-character limit"),
     (r"Текст (?P<index>\d+) ещё обрабатывается: дождитесь очистки", "Text {index} is still being cleaned. Wait for it to finish"),
+    (r"Строка (?P<index>\d+) не подходит для строгой очистки \.env", "Line {index} has unsupported .env syntax"),
     (r"Документ слишком большой: его текст заведомо длиннее (?P<limit>\d+) знаков\. Разделите его на части",
      "The document exceeds the {limit}-character limit. Split it into smaller files"),
     (r"Документ слишком большой для разбора: без сжатия больше (?P<limit>\d+) МБ",

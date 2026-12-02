@@ -15,7 +15,7 @@ from urllib.parse import parse_qsl, urlencode
 from cleaner.core import leakcheck, restore, surrogates
 from cleaner.core.detect import dictionary, infra, ner, orgs, rules, secrets
 from cleaner.core.detect import credentials
-from cleaner.core.detect.base import DetectContext, Detector
+from cleaner.core.detect.base import DetectContext, Detector, DetectorError
 from cleaner.core.detect.merge import MergedSpan, merge
 from cleaner.core.entities import hostmap, labels, netmap, ops
 from cleaner.core.entities.resolve import ResolvedSpan, Resolver, name_parts, name_rules
@@ -369,19 +369,32 @@ def _pasted_code(state: ChatState, key: str) -> str:
     return "surrogate_in_input"
 
 
+def _check_config_coverage(values: list[Span], resolved: list[ResolvedSpan]) -> None:
+    replacements = iter(resolved)
+    replacement = next(replacements, None)
+    for value in values:
+        while replacement is not None and replacement.end <= value.start:
+            replacement = next(replacements, None)
+        if replacement is None or replacement.start > value.start or replacement.end < value.end:
+            raise DetectorError("Исключение из очистки оставляет значение .env открытым")
+
+
 def sanitize(
     state: ChatState, text: str, settings: Settings, layers: Layers = Layers(),
-    detectors: tuple[ModuleType, ...] = DETECTORS,
+    detectors: tuple[ModuleType, ...] = DETECTORS, *, strict_config: bool = False,
 ) -> SanitizeResult:
     """Заменяет чувствительные фрагменты и обновляет state. Исключения слоёв не перехватываются (FR-3.7).
     detectors — слои 1–3; у ответа модели в исходящем запросе — только известные значения (FR-8.11)."""
-    hits = surrogates.Finder(state, loose=True).finditer(text)
+    if strict_config and settings.policies.get(EntityType.SECRET) is Policy.OFF:
+        raise DetectorError("Для строгой очистки .env включите скрытие секретов")
+    config_spans = secrets.detect_config(text) if strict_config else []
+    hits = [] if strict_config else surrogates.Finder(state, loose=True).finditer(text)
     protected = [hit.span() for hit in hits]
     notices = [
         Notice(_pasted_code(state, hit.key), hit.start(), hit.end(), held)
         for hit, held in zip(hits, _pasted(state, settings, hits))
     ]
-    for m in labels.SHAPE.finditer(text):
+    for m in () if strict_config else labels.SHAPE.finditer(text):
         if m.group() not in state.surrogates:
             state.foreign_labels.add(m.group())
             notices.append(Notice("foreign_label", m.start(), m.end()))
@@ -397,13 +410,15 @@ def sanitize(
             # уже очищенный слоями 1–4, и иначе не может дать ему тип SECRET. Без слоя 5 находка остаётся: отбросить её —
             # открыть сам пароль (на pii_benchmark так открылись бы почта и номер полиса, записанные с пробелами и словами).
             extra = [span for span in extra if not ner.identifier(text, span)]
-    resolved, found = _passes(state, text, settings, protected, starts, extra, detectors)
+    resolved, found = _passes(state, text, settings, protected, starts, extra + config_spans, detectors)
+    _check_config_coverage(config_spans, resolved)
     if layers.cached is None and layers.llm is not None:
         # Слой 5 — один раз, по тексту, который уже очистили слои 1–4; затем проходы повторяются с его находками.
         second = layers.llm.find(text, _apply(text, resolved), state)
         if second:
             extra = extra + second
-            resolved, found = _passes(state, text, settings, protected, starts, extra, detectors)
+            resolved, found = _passes(state, text, settings, protected, starts, extra + config_spans, detectors)
+            _check_config_coverage(config_spans, resolved)
     resolved = _held(text, resolved, found, state, settings)
     sanitized = _apply(text, resolved)
     policies = settings.policies
@@ -427,6 +442,7 @@ class Turn:
     role: str
     text: str
     cached: tuple[Span, ...] = ()
+    strict_config: bool = False
 
 
 @dataclass(frozen=True)
@@ -519,7 +535,7 @@ def build_outgoing(
                 continue
             result = sanitize(state, turn.text, settings, detectors=(dictionary,))
         else:
-            result = sanitize(state, turn.text, settings, Layers(cached=turn.cached))
+            result = sanitize(state, turn.text, settings, Layers(cached=turn.cached), strict_config=turn.strict_config)
             # Замена заблокированной сущности, вставленная пользователем, держит отправку, как оригинал (FR-4.2). В ответе
             # модели — нет, последовательно с тем, что в нём ищется (FR-8.11): только оригиналы, в том числе скрытые внутри
             # другой метки (_held). Замена в ответе — эхо того, что облаку уже отправили; сущность замены пришла из

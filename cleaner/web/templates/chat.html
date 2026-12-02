@@ -67,7 +67,7 @@
       {% if e.kind == "input" %}
       {% set polling = e.status in ("queued", "running") %}
       <header class="panel-head"{% if polling %} data-poll="/chats/{{ chat.id }}/items/{{ e.id }}/status"{% endif %}>
-        <span class="title">{% if e.source == "file" %}{{ _("Файл") }}{% elif e.source == "instruction" %}{{ _("Инструкция для модели") }}{% elif e.source == "program" %}{{ _("Текст из программы") }}{% else %}{{ _("Текст") }}{% endif %} {{ e.seq }}</span>
+        <span class="title">{% if e.source == "file" %}{{ _("Файл") }}{% elif e.source == "instruction" %}{{ _("Инструкция для модели") }}{% elif e.source == "program" %}{{ _("Текст из программы") }}{% elif e.source == "config" %}{{ _("Конфигурация .env") }}{% else %}{{ _("Текст") }}{% endif %} {{ e.seq }}</span>
         {% if polling %}
         <span class="state">{% if e.status == "queued" %}{{ _("В очереди") }}{% else %}{{ _("Обрабатывается") }}{% endif %}… <span data-progress>{{ e.progress }}</span></span>
         {% elif e.status == "done" %}
@@ -209,6 +209,7 @@
           {% include "_csrf.html" %}
           <textarea name="text" rows="4" required placeholder="{{ _("Текст для очистки") }}" aria-label="{{ _("Текст для очистки") }}"></textarea>
           <button class="primary">{{ _("Очистить") }}</button>
+          <label class="check"><input type="checkbox" name="strict_config" value="yes"> {{ _("Скрыть все значения и комментарии .env") }}</label>
         </form>
       </div>
       <div class="tab-panel" role="tabpanel" data-tab-panel="file">

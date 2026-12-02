@@ -38,6 +38,24 @@ def test_input_is_shown_cleaned_and_downloadable(ivan):
     assert download.headers["content-disposition"].startswith("attachment")
 
 
+def test_strict_config_is_applied_to_download_refresh_and_outgoing_request(ivan, repo):
+    chat_id = ivan.chat()
+    base = f"/chats/{chat_id}"
+    response = ivan.post(f"{base}/input", text='X="on"\nY=1', strict_config="yes")
+    assert response.status_code == 303
+    item_path = response.headers["location"]
+    expected = 'X="<SECRET_1>"\nY=<SECRET_2>'
+    assert ivan.get(f"{item_path}/download").text == expected
+
+    app_service = service.ChatService(repo)
+    user_id = repo.chat(chat_id).user_id
+    app_service.refresh(chat_id, user_id)
+    assert ivan.get(f"{item_path}/download").text == expected
+    preview = app_service.manual(chat_id)
+    assert preview.outgoing.sendable and not preview.stale
+    assert preview.outgoing.context.messages[0].text == expected
+
+
 def test_answer_is_restored_with_the_view_as_received(ivan):
     chat_id = ivan.chat()
     ivan.post(f"/chats/{chat_id}/input", text="почта a@x.example")
