@@ -2,8 +2,6 @@
 ANTHROPIC_BASE_URL=https://<cleaner>:5464/agent/anthropic. OpenAI Chat Completions и Responses: OpenCode, Codex, SDK
 OpenAI — base_url https://<cleaner>:5464/agent/openai/v1. Открывается только ключом доступа с доступом к модели;
 ошибки — в виде протокола (обработчики — app.py)."""
-from __future__ import annotations
-
 import asyncio
 import functools
 import json

@@ -1,7 +1,5 @@
 """Облачная модель и локальная вместо облачной (FR-8, FR-9.4): выбор подключения, экран подтверждения,
 поток ответа событиями сервера, остановка."""
-from __future__ import annotations
-
 import asyncio
 import json
 import threading

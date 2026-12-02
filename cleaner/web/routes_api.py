@@ -1,7 +1,5 @@
 """JSON-API для программ (FR-13; спецификация 2026-10-28, раздел 15): тонкий вход в ту же ChatService, что у
 веб-интерфейса. Открывается только ключом доступа; чаты API — обычные чаты владельца ключа, видимые в интерфейсе."""
-from __future__ import annotations
-
 import asyncio
 import hmac
 import json

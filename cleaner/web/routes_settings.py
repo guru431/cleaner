@@ -1,6 +1,4 @@
 """Настройки администратора: политики, словарь и импорт, шаблоны, встроенные списки, пользователи, журнал."""
-from __future__ import annotations
-
 import csv
 import io
 import json

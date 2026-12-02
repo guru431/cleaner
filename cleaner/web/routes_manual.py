@@ -1,6 +1,4 @@
 """Studio's manual-text workspace, with no completion or provider route."""
-from __future__ import annotations
-
 import hashlib
 import uuid
 from dataclasses import dataclass

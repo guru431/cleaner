@@ -1,6 +1,4 @@
 """Чаты: список с поиском, лента, ввод текста и ответа модели, состояние обработки, скачивание."""
-from __future__ import annotations
-
 import bisect
 import hashlib
 import ipaddress

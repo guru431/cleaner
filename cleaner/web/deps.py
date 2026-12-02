@@ -1,6 +1,4 @@
 """Общее для маршрутов: вошедший пользователь, токен формы, страница по шаблону."""
-from __future__ import annotations
-
 import hmac
 import io
 import math

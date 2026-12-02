@@ -1,6 +1,4 @@
 """Экран проверки, правки пользователя и таблица замен чата (FR-6, FR-1.6)."""
-from __future__ import annotations
-
 import re
 from collections import Counter
 from collections.abc import Callable, Mapping

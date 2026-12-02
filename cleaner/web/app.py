@@ -1,6 +1,4 @@
 """Сборка веб-приложения: маршруты, заголовки безопасности, страницы ошибок."""
-from __future__ import annotations
-
 import asyncio
 import logging
 import os
@@ -430,6 +428,7 @@ def create_app(
     _interrupt(repo)            # служба одна, очередь в памяти: всё «в работе» прервано (остановка без lifespan, сбой)
     routes_settings.apply_suffixes(repo)        # внутренние суффиксы, добавленные на странице встроенных списков
     app.mount("/static", StaticFiles(directory=Path(__file__).with_name("static")), name="static")
+    # FastAPI собирает зависимости заново для каждого приложения, поэтому в маршрутах типы заданы напрямую.
     app.include_router(routes_auth.router)
     app.include_router(routes_studio.router)
     app.include_router(routes_chats.router)
