@@ -22,7 +22,8 @@ from cleaner.integration import IntegrationService, provider_for
 from cleaner.core.restore import StreamRestorer, restore as restore_text
 from cleaner.web import auth, render
 from cleaner.web.deps import (
-    ApiCaller, Upload, api_chat, api_writable_chat, bearer_token, get_api_caller, get_api_upload, repo_of, service_of,
+    MAX_BODY_BYTES, ApiCaller, Upload, api_chat, api_writable_chat, bearer_token, get_api_caller, get_api_upload,
+    repo_of, service_of,
 )
 from cleaner.web.routes_chats import extraction_ocr_pages, input_view
 
@@ -39,6 +40,7 @@ _STUDIO_DELETE = re.compile(r"sd1_[A-Za-z0-9_-]{43}")
 _TITLE = 200
 _WORKING = ("queued", "running")
 _POLL = 0.2                 # как часто маршрут texts смотрит, готов ли текст, пока ждёт wait секунд
+_RECEIPT_LIMIT = MAX_BODY_BYTES - len(b'{"receipt": ""}')  # ASCII base64 + стандартная JSON-обёртка
 
 
 class Body(BaseModel):
@@ -101,7 +103,7 @@ class RequestIn(StudioBody):
 
 
 class SendRequestIn(StudioBody):
-    receipt: str = Field(min_length=1, max_length=24_000_000)
+    receipt: str = Field(min_length=1, max_length=_RECEIPT_LIMIT)
 
 
 class LocalRequestIn(StudioBody):
@@ -221,7 +223,7 @@ def prepare_local_request(request: Request, chat_id: str, body: LocalRequestIn,
         raise HTTPException(422, "Последним в запросе должен быть вопрос")
     try:
         result = IntegrationService.from_service(service_of(request)).prepare_local_request(
-            chat_id, caller.user.id, caller.key, [m.model_dump() for m in body.messages])
+            chat_id, caller.user.id, caller.key, [m.model_dump() for m in body.messages], receipt_limit=_RECEIPT_LIMIT)
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
     except (SendRefused, EditRefused, DetectorError) as exc:

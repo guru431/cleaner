@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Sequence
 
 from cleaner.core.types import EntityType
-from cleaner.eval.metrics import CLASSES
+from cleaner.eval.metrics import CLASSES, entity_classes
 
 SCENARIOS = (
     ("log", "Журнал"), ("config", "Конфигурация"), ("correspondence", "Переписка"),
@@ -45,9 +45,11 @@ def matrix(examples: Sequence) -> dict:
         for span in row.spans:
             entities.setdefault(span["entity"], []).append(span)
         repeated += sum(len(mentions) > 1 for mentions in entities.values())
-        for title, belongs, _ in CLASSES:
-            if any(belongs(EntityType(s["type"]), s.get("origin", ""), s.get("secret_context", "")) for s in row.spans):
-                counts[title, scenario] += 1
+        present = {
+            title for mentions in entities.values()
+            for title in entity_classes((EntityType(s["type"]), s.get("origin", ""), s.get("secret_context", "")) for s in mentions)
+        }
+        counts.update((title, scenario) for title in present)
     return {
         "scenarios": scenarios,
         "rows": [{"title": title, "cells": [counts[title, scenario] for scenario, _ in scenarios]} for title, _, _ in CLASSES],

@@ -4,6 +4,8 @@ OpenAI — base_url https://<cleaner>:5464/agent/openai/v1. Открываетс
 ошибки — в виде протокола (обработчики — app.py)."""
 import asyncio
 import functools
+import gzip
+import io
 import json
 import zlib
 from collections.abc import AsyncIterator, Callable
@@ -38,15 +40,26 @@ def _refused(status: int, message: str) -> AgentRefused:
 
 def _inflate(raw: bytes, encoding: str) -> bytes:
     """gzip и deflate (zlib или без обёртки) с пределом распакованного: сжатая «бомба» не распаковывается целиком."""
-    for wbits in ((31,) if encoding == "gzip" else (15, -15)):
+    limit_error = f"тело запроса после распаковки больше {MAX_BODY // (1024 * 1024)} МиБ"
+    if encoding == "gzip":
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+                out = stream.read(MAX_BODY + 1)
+        except (OSError, EOFError, zlib.error):
+            raise _refused(400, "тело запроса не распаковывается") from None
+        if len(out) > MAX_BODY:
+            raise _refused(413, limit_error)
+        return out
+    for wbits in (15, -15):
         decoder = zlib.decompressobj(wbits)
         try:
             out = decoder.decompress(raw, MAX_BODY + 1)
         except zlib.error:
             continue
         if len(out) > MAX_BODY or decoder.unconsumed_tail:
-            raise _refused(413, f"тело запроса после распаковки больше {MAX_BODY // (1024 * 1024)} МиБ")
-        return out
+            raise _refused(413, limit_error)
+        if decoder.eof and not decoder.unused_data:
+            return out
     raise _refused(400, "тело запроса не распаковывается")
 
 

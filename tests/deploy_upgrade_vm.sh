@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Интеграционный тест. Запускать только от root в новой одноразовой Ubuntu 24.04.
+set -euo pipefail
+
+[[ "${CLEANER_DEPLOY_TEST_VM:-}" == 1 && "$EUID" == 0 ]] || {
+    echo "Требуется одноразовая Ubuntu-ВМ: sudo CLEANER_DEPLOY_TEST_VM=1 bash $0 <предыдущая ревизия>" >&2
+    exit 2
+}
+[[ ! -e /etc/cleaner && ! -e /opt/cleaner && ! -e /var/lib/cleaner ]] || {
+    echo "На ВМ уже есть установка Cleaner" >&2
+    exit 2
+}
+
+ROOT=$(git rev-parse --show-toplevel)
+PREVIOUS=$(git rev-parse --verify --end-of-options "${1:?укажите предыдущую ревизию}^{commit}")
+WORK=$(mktemp -d)
+trap 'rc=$?; if (( rc )); then journalctl -u cleaner.service -u cleaner-egress.service -u cleaner-egress-watch.service -n 60 --no-pager; fi' EXIT
+stage() {
+    mkdir "$2"
+    git -C "$ROOT" archive "$1" | tar -xf - -C "$2"
+    sed -e 's/^CLIENTS=.*/CLIENTS="192.0.2.0\/24"/' \
+        -e 's/^INTERNAL=.*/INTERNAL="127.0.0.0\/8 192.0.2.0\/24"/' \
+        "$2/deploy/hosts/example.conf" > "$2/deploy/hosts/upgrade-test.conf"
+}
+stage "$PREVIOUS" "$WORK/old"
+stage HEAD "$WORK/new"
+stage HEAD "$WORK/fail"
+export CLEANER_HOST=upgrade-test
+export NO_PROXY=127.0.0.1
+CERT=/etc/cleaner/tls/cert.pem
+DB=/var/lib/cleaner/cleaner.db
+URL=https://127.0.0.1:5464
+
+https() { curl --fail-with-body --silent --show-error --max-time 10 --cacert "$CERT" "$@"; }
+schema() {
+    runuser -u cleaner -- python3.12 -c +        'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version").fetchone()[0])' "$DB"
+}
+installed() {
+    systemctl is-active --quiet cleaner.service
+    systemctl is-active --quiet cleaner-egress.service
+    systemctl is-active --quiet cleaner-egress-watch.timer
+    /usr/local/sbin/cleaner-egress.sh check
+    https "$URL/login" >/dev/null
+    cmp "$1/deploy/cleaner.service" /etc/systemd/system/cleaner.service
+    cmp "$1/deploy/cleaner-egress.service" /etc/systemd/system/cleaner-egress.service
+    cmp "$1/deploy/cleaner-egress-watch.service" /etc/systemd/system/cleaner-egress-watch.service
+    cmp "$1/deploy/cleaner-egress-watch.timer" /etc/systemd/system/cleaner-egress-watch.timer
+}
+
+ufw --force enable
+printf '%s\n' 'Invented-vm-password-456' 'Invented-vm-password-456' |
+    setsid --wait bash "$WORK/old/deploy/install-cleaner.sh" "$WORK/old" test-admin
+systemctl stop ufw-failsafe.timer
+https "$URL/login" >/dev/null
+old_schema=$(schema)
+cert_digest=$(sha256sum "$CERT")
+# Файл с главным ключом остаётся закрытым; вывод apikey содержит только ключ тестового пользователя.
+key=$(
+    set -a
+    . /etc/cleaner/cleaner.env
+    CLEANER_CONFIG=/etc/cleaner/cleaner.toml
+    set +a
+    cd /opt/cleaner
+    runuser -u cleaner --preserve-environment -- .venv/bin/python -m cleaner apikey add test-admin --name vm-test
+)
+chat=$(https -H "X-Cleaner-Key: $key" -H 'Content-Type: application/json' \
+    -d '{"title":"Synthetic upgrade chat"}' "$URL/api/v1/chats" | python3.12 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+check_chat() {
+    https -H "X-Cleaner-Key: $key" "$URL/api/v1/chats" |
+        python3.12 -c 'import json, sys; assert any(row["id"] == sys.argv[1] for row in json.load(sys.stdin))' "$chat"
+}
+
+bash "$WORK/new/deploy/install-cleaner.sh" "$WORK/new"
+installed "$WORK/new"
+check_chat
+new_schema=$(schema)
+[[ "$new_schema" -ge "$old_schema" && "$(sha256sum "$CERT")" == "$cert_digest" ]]
+expected=$(find "$WORK/new/cleaner/storage/migrations" -name '*.sql' -printf '%f\n' | sort | tail -n 1)
+[[ "$new_schema" -eq $((10#${expected%%_*})) ]]
+
+# Дополнительное правило меняет таблицу без расширения доступа. Watch должен сверить всю таблицу.
+nft add rule inet cleaner_egress input counter
+if /usr/local/sbin/cleaner-egress.sh check; then exit 1; fi
+systemctl start cleaner-egress-watch.service
+/usr/local/sbin/cleaner-egress.sh check
+
+# Пробная версия поднимает схему и служит на динамическом порту: проверка HTTPS на 5464 запускает откат.
+printf 'CREATE TABLE upgrade_test_marker (id INTEGER);\n' > \
+    "$WORK/fail/cleaner/storage/migrations/$(printf '%04d' "$((new_schema + 1))")_vm_test.sql"
+sed -i 's/host=cfg.host, port=cfg.port,/host=cfg.host, port=0,/' "$WORK/fail/cleaner/__main__.py"
+if bash "$WORK/fail/deploy/install-cleaner.sh" "$WORK/fail" > "$WORK/rollback.log" 2>&1; then
+    echo "Ожидался откат после отказа проверки готовности" >&2
+    exit 1
+fi
+cat "$WORK/rollback.log"
+grep -q 'служба не ответила по HTTPS' "$WORK/rollback.log"
+grep -q 'новая версия успела изменить её схему' "$WORK/rollback.log"
+installed "$WORK/new"
+check_chat
+[[ "$(schema)" -eq "$new_schema" && "$(sha256sum "$CERT")" == "$cert_digest" ]]
+cmp "$WORK/new/cleaner/__main__.py" /opt/cleaner/cleaner/__main__.py
+echo "Установка, обновление, восстановление правил и откат проверены."

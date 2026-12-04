@@ -147,3 +147,46 @@ def test_local_recipient_change_and_other_owner_invalidate_consent(local, repo, 
     assert sent == []
     repo.set_setting("local_llm.url", "https://public.example/v1")
     assert prepare(local).status_code == 409 and sent == []
+
+
+@pytest.mark.parametrize("change", ["model", "key"])
+def test_queued_local_send_requires_current_consent(local, app, repo, change):
+    program, chat, sent = local
+    executor = Deferred()
+    app.state.service.send_submit = Jobs(executor).submit
+    shown = prepare(local).json()
+    result = program.post(f"/api/v1/chats/{chat}/local-requests/send", json={"receipt": shown["receipt"]})
+    assert result.status_code == 202
+    if change == "model":
+        repo.set_setting("local_llm.model", "another-local-model")
+    else:
+        repo.disable_api_key(program.key_id)
+    executor.run()
+    item = repo.item(chat, result.json()["item_id"])
+    assert item.status == "failed" and "проверьте запрос ещё раз" in item.meta["error"]
+    assert repo.audit_events("local_answer") == [] and sent == []
+
+
+@pytest.mark.parametrize("character", ["Я", "😀"])
+def test_local_preview_receipt_fits_the_send_route(local, app, character):
+    program, chat, sent = local
+    app.state.service.max_text_chars = 1_100_000
+    text = character * 1_100_000
+    prefix = f"/api/v1/chats/{chat}/local-requests"
+    shown = program.post(prefix, json={"messages": [{"role": "user", "content": text}]})
+    assert shown.status_code == 200 and shown.json()["messages"][0]["content"] == text
+    response = program.post(prefix + "/send", json={"receipt": shown.json()["receipt"]})
+    assert response.status_code == 202
+    assert len(sent) == 1 and json.loads(sent[0].content)["messages"][0]["content"] == text
+
+
+def test_preview_over_receipt_limit_is_rejected_without_invalidating_previous_preview(local, repo, monkeypatch):
+    from cleaner.web import routes_api
+
+    program, chat, _ = local
+    valid = prepare(local).json()
+    before = repo.chat_version(chat)
+    monkeypatch.setattr(routes_api, "_RECEIPT_LIMIT", 128)
+    assert prepare(local).status_code == 413 and repo.chat_version(chat) == before
+    result = program.post(f"/api/v1/chats/{chat}/local-requests/send", json={"receipt": valid["receipt"]})
+    assert result.status_code == 202

@@ -13,7 +13,7 @@ import zipfile
 import zlib
 from collections import Counter
 from collections.abc import Callable, Sequence
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from email import message_from_bytes
 from email.message import Message
@@ -429,16 +429,26 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int]:
     return cells.hidden, images
 
 
+@contextmanager
 def _open_pdf(data: bytes):
+    from docling.utils.locks import pypdfium2_lock
+
     import pypdfium2 as pdfium
     import pypdfium2.raw as pdfium_c
 
+    # Блокировка та же, которую берёт PDFium-бэкенд Docling в своих рабочих потоках.
+    with pypdfium2_lock:
+        try:
+            pdf = pdfium.PdfDocument(data)
+        except pdfium.PdfiumError as exc:
+            if exc.err_code == pdfium_c.FPDF_ERR_PASSWORD:
+                raise ExtractError(_LOCKED) from None
+            raise ExtractError("PDF повреждён или не разбирается") from None
     try:
-        return pdfium.PdfDocument(data)
-    except pdfium.PdfiumError as exc:
-        if exc.err_code == pdfium_c.FPDF_ERR_PASSWORD:
-            raise ExtractError(_LOCKED) from None
-        raise ExtractError("PDF повреждён или не разбирается") from None
+        yield pdf
+    finally:
+        with pypdfium2_lock:
+            pdf.close()
 
 
 _Box = tuple[float, float, float, float]       # лево, низ, право, верх в координатах страницы
@@ -494,10 +504,12 @@ def _page_kinds(data: bytes, pdf=None) -> list[tuple[str, bool, int]]:
     """Вид страницы, есть ли на ней изображения и непробельных знаков в её слое текста. scan — в слое текста нет
     знаков, а изображение есть: только распознавание; mixed — слой текста есть, но изображения покрывают заметную долю
     страницы, а слой их не покрывает (_LAYER_AREA): и слой, и распознавание; text — только слой текста."""
-    owned = pdf is None
-    if owned:
-        pdf = _open_pdf(data)
-    try:
+    if pdf is None:
+        with _open_pdf(data) as document:
+            return _page_kinds(data, document)
+    from docling.utils.locks import pypdfium2_lock
+
+    with pypdfium2_lock:
         result = []
         for index in range(len(pdf)):
             with closing(pdf[index]) as page, closing(page.get_textpage()) as textpage:
@@ -518,9 +530,6 @@ def _page_kinds(data: bytes, pdf=None) -> list[tuple[str, bool, int]]:
                     kind = "text" if _layer_inside(textpage, boxes) * _LAYER_AREA >= covered else "mixed"
                 result.append((kind, found or truncated, chars))
         return result
-    finally:
-        if owned:
-            pdf.close()
 
 
 @dataclass(frozen=True)
@@ -586,7 +595,7 @@ def _merge(recognised: str, layer: str) -> str:
             if len(matching) == 1 and counts[plain] == 1:
                 ocr_lines[matching[0]] = line
                 continue
-        elif key in seen_text:
+        elif re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", seen_text):
             continue
         extra.append(line)
     return "\n\n".join(part for lines in (ocr_lines, extra) if (part := "\n".join(lines).strip()))
@@ -600,7 +609,10 @@ def _scale(width: float, height: float) -> float:
 
 def _render(pdf, number: int) -> bytes:
     """Страница скана — PNG для ocr-ru."""
-    with closing(pdf[number - 1]) as page, closing(page.render(scale=_scale(*page.get_size()))) as bitmap, bitmap.to_pil() as image:
+    from docling.utils.locks import pypdfium2_lock
+
+    with (pypdfium2_lock, closing(pdf[number - 1]) as page,
+          closing(page.render(scale=_scale(*page.get_size()))) as bitmap, bitmap.to_pil() as image):
         buffer = io.BytesIO()
         image.save(buffer, format="PNG")
         return buffer.getvalue()

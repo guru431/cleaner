@@ -13,10 +13,11 @@ import uuid
 from collections import Counter
 from dataclasses import asdict
 
-from cleaner.core.pipeline import Layers, Turn, build_outgoing, local_context, sanitize
+from cleaner.core.detect.base import DetectorError
 from cleaner.core.entities import ops
+from cleaner.core.pipeline import Layers, Turn, build_outgoing, local_context, sanitize
 from cleaner.core.types import EntityType, Span
-from cleaner.service import LAYERS, ChatService, EditRefused, SendRefused, _stricter, admitted, link
+from cleaner.service import LAYERS, ChatService, EditRefused, SendRefused, TextTooLong, _stricter, admitted, link
 from cleaner.storage import crypto
 from cleaner.storage.repo import Item, StaleState
 
@@ -58,15 +59,25 @@ class IntegrationService(ChatService):
         return hashlib.sha256(json.dumps(asdict(client.config), sort_keys=True).encode()).hexdigest()
 
     @admitted("text")
-    def prepare_local_request(self, chat_id, user_id, key, messages):
+    def prepare_local_request(self, chat_id, user_id, key, messages, *, receipt_limit: int):
         self._check_length("".join(m["content"] for m in messages))
         client = self._local_client()
-        version = []
-        self._apply(chat_id, lambda state, items, settings: ([], []), after=version.append)
-        payload = {"mode": "local", "key": key.id, "version": version[0], "messages": messages,
+        payload = {"mode": "local", "key": key.id, "messages": messages,
                    "expires": self.repo.clock.now().timestamp() + RECEIPT_SECONDS, "local": self._local_binding(client)}
-        receipt = base64.urlsafe_b64encode(crypto.seal(self.repo.chat_secret(chat_id), json.dumps(payload).encode(),
-                                                     f"request:{chat_id}")).decode()
+        receipt = ""
+
+        def validate() -> None:
+            nonlocal receipt
+            payload["version"] = self.repo.chat_version(chat_id) + 1
+            receipt = base64.urlsafe_b64encode(crypto.seal(
+                self.repo.chat_secret(chat_id),
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(),
+                f"request:{chat_id}",
+            )).decode("ascii")
+            if len(receipt) > receipt_limit:
+                raise TextTooLong("Локальная квитанция превышает предел отправки: сократите историю запроса")
+
+        self._apply(chat_id, lambda state, items, settings: ([], []), validate=validate)
         self.repo.audit("request_prepared", user_id, chat_id, route="local", messages=len(messages))
         return {"receipt": receipt, "deliverable": True, "messages": messages, "counts": {}, "replacements": [],
                 "blocked": 0, "leaks": 0, "destination": {"url": client.config.base_url, "model": client.config.model},
@@ -104,6 +115,19 @@ class IntegrationService(ChatService):
         context = local_context(chat_id, client.config.model, messages)
         item_id = uuid.uuid4().hex
 
+        def current_client():
+            active_key = self.repo.api_key(payload["key"])
+            user = self.repo.user(user_id)
+            if active_key is None or active_key.disabled or active_key.user_id != user_id or user is None or user.disabled:
+                raise SendRefused("Ключ отключён: проверьте запрос ещё раз")
+            try:
+                active_client = self._local_client()
+            except DetectorError:
+                raise SendRefused("Локальное подключение изменилось: проверьте запрос ещё раз") from None
+            if payload["local"] != self._local_binding(active_client):
+                raise SendRefused("Локальное подключение изменилось: проверьте запрос ещё раз")
+            return active_client
+
         def work(state, items, settings):
             if any(i.kind == "answer" and i.status in ("running", "queued") for i in items):
                 raise SendRefused("Предыдущий ответ ещё идёт")
@@ -116,7 +140,7 @@ class IntegrationService(ChatService):
         except BaseException:
             self.live.finish(item_id)
             raise
-        self._submit(self.send_submit, self.run_send, chat_id, item.id, user_id, context, None, 0, client,
+        self._submit(self.send_submit, self.run_send, chat_id, item.id, user_id, context, None, 0, current_client,
                      {"messages": len(messages), "via": "api"})        # local_answer — когда задание началось
         return item
 

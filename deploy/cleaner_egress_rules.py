@@ -1,0 +1,51 @@
+"""Compare nft's installed table with the rules rendered from the host profile."""
+from __future__ import annotations
+
+import ipaddress
+import re
+import sys
+
+_IP = r"(?:\d{1,3}\.){3}\d{1,3}"
+_IP_MATCH = re.compile(r"(ip [sd]addr (?:!= )?)(\{[^{}]+\}|" + _IP + r"(?:/\d+)?)")
+
+
+def _networks(match: re.Match[str]) -> str:
+    networks = []
+    for token in match[2].strip("{} ").split(","):
+        token = token.strip()
+        if "-" in token:
+            first, last = map(ipaddress.IPv4Address, token.split("-"))
+            networks.extend(ipaddress.summarize_address_range(first, last))
+        else:
+            networks.append(ipaddress.IPv4Network(token))
+    return match[1] + ",".join(str(net) for net in ipaddress.collapse_addresses(networks))
+
+
+def canonical(rules: str) -> list[str]:
+    rows = []
+    for raw in rules.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = _IP_MATCH.sub(_networks, line)
+        line = line.replace("priority filter;", "priority 0;")
+        # nft omits redundant protocol matches and may render default values explicitly.
+        line = line.replace("meta nfproto ipv6 ip6 saddr", "ip6 saddr")
+        line = line.replace(" burst 5 packets", "")
+        if line.endswith(' log prefix "cleaner-egress: " level warn'):
+            line = line.removesuffix(" level warn")
+        if line == "reject with icmpx type port-unreachable":
+            line = "reject"
+        rows.append(line)
+    return rows
+
+
+def matches(expected: str, installed: str) -> bool:
+    try:
+        return canonical(expected) == canonical(installed)
+    except ValueError:
+        return False
+
+
+if __name__ == "__main__":
+    sys.exit(0 if matches(*sys.argv[1:]) else 1)

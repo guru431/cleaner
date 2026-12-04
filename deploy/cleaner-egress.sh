@@ -3,7 +3,7 @@
 # рабочие сети задаёт профиль, который установщик кладёт в /etc/cleaner/host.env.
 #
 #   cleaner-egress.sh          — поставить таблицу nftables inet cleaner_egress (юнит cleaner-egress.service)
-#   cleaner-egress.sh check    — код 0, если таблица на месте и кончается отказом (ExecStartPre=+ у cleaner.service)
+#   cleaner-egress.sh check    — код 0, если таблица совпадает с профилем (ExecStartPre=+ у cleaner.service)
 #   cleaner-egress.sh watch    — check, а при провале — заново поставить таблицу (cleaner-egress-watch.timer)
 #
 # Пакеты учётной записи cleaner:
@@ -22,6 +22,7 @@ set -euo pipefail
 USER_NAME=cleaner
 TABLE=cleaner_egress
 PORT=5464
+readonly PORT
 CLIENTS=127.0.0.0/8
 # Внутренние сети и сети клиентов задаются вместе в локальном профиле хоста.
 INTERNAL="127.0.0.0/8"
@@ -30,39 +31,17 @@ HOST_ENV=/etc/cleaner/host.env
 if [[ -f "$HOST_ENV" ]]; then . "$HOST_ENV"; fi
 
 check() {
-    local rules
-    rules=$(nft list table inet "$TABLE" 2>/dev/null) \
+    local installed
+    installed=$(nft -sy list table inet "$TABLE" 2>/dev/null) \
         || { echo "cleaner-egress: нет таблицы $TABLE — выход наружу не ограничен" >&2; return 1; }
-    grep -q "skuid .* jump cleaner" <<< "$rules" && grep -q "reject with tcp reset" <<< "$rules" \
-        || { echo "cleaner-egress: таблица $TABLE без отбора по учётной записи или без отказа" >&2; return 1; }
+    if ! python3 "$(dirname "$0")/cleaner_egress_rules.py" "$(ruleset)" "$installed"; then
+        echo "cleaner-egress: правила таблицы $TABLE не совпадают с профилем" >&2
+        return 1
+    fi
 }
 
-if [[ "${1:-}" == "check" ]]; then
-    if check; then exit 0; fi
-    exit 1
-fi
-
-# Таблицу снимает «flush ruleset», с которого начинается /etc/nftables.conf Debian и Ubuntu
-# (systemctl restart nftables, nft -f /etc/nftables.conf): выход наружу открывается, второй слой входа пропадает,
-# а служба работает дальше. Таймер раз в 5 минут ставит таблицу заново; «<4>» — уровень warning в журнале systemd.
-if [[ "${1:-}" == "watch" ]]; then
-    if check 2>/dev/null; then exit 0; fi
-    echo "<4>cleaner-egress: таблица $TABLE пропала или неполна — ставлю заново" >&2
-    systemctl restart cleaner-egress.service
-    if check; then
-        echo "<4>cleaner-egress: таблица $TABLE поставлена заново" >&2
-        exit 0
-    fi
-    exit 1
-fi
-
-uid=$(id -u "$USER_NAME") || { echo "нет пользователя $USER_NAME" >&2; exit 1; }
-nets=$(tr ' ' ',' <<< "$INTERNAL")
-clients=$(tr ' ' ',' <<< "$CLIENTS")
-
-nft -f - <<EOF
-table inet $TABLE
-delete table inet $TABLE
+ruleset() {
+    cat <<EOF
 table inet $TABLE {
     # Только пакеты, у которых владелец сокета точно cleaner. У пакетов без сокета пользователя (туннели ядра,
     # WireGuard, ответы ядра) владельца нет: «skuid != …» на них не срабатывает, и они провалились бы в отказ —
@@ -84,8 +63,41 @@ table inet $TABLE {
     # IPAddressDeny= юнита (он ограничивал оба направления и снят ради выхода на 443).
     chain input {
         type filter hook input priority filter; policy accept;
-        tcp dport $PORT ip saddr != { $clients, 127.0.0.0/8 } drop
+        tcp dport $PORT ip saddr != { $clients } drop
         tcp dport $PORT meta nfproto ipv6 ip6 saddr != ::1 drop
     }
 }
 EOF
+}
+
+uid=$(id -u "$USER_NAME") || { echo "нет пользователя $USER_NAME" >&2; exit 1; }
+# Сверяем множества адресов. Убираем дубликаты петли и перекрывающиеся сети перед передачей nft.
+networks=$(python3 - "$INTERNAL" "$CLIENTS 127.0.0.0/8" <<'PY'
+import ipaddress
+import sys
+
+for group in sys.argv[1:]:
+    print(",".join(str(net) for net in ipaddress.collapse_addresses(map(ipaddress.IPv4Network, group.split()))))
+PY
+)
+nets=${networks%$'\n'*}
+clients=${networks##*$'\n'}
+
+if [[ "${1:-}" == "check" ]]; then
+    check
+    exit
+fi
+
+# Таймер восстанавливает и исчезнувшую, и частично изменённую таблицу.
+if [[ "${1:-}" == "watch" ]]; then
+    if check 2>/dev/null; then exit 0; fi
+    echo "<4>cleaner-egress: таблица $TABLE пропала или неполна — ставлю заново" >&2
+    systemctl restart cleaner-egress.service
+    if check; then
+        echo "<4>cleaner-egress: таблица $TABLE поставлена заново" >&2
+        exit 0
+    fi
+    exit 1
+fi
+
+{ printf 'table inet %s\ndelete table inet %s\n' "$TABLE" "$TABLE"; ruleset; } | nft -f -

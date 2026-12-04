@@ -22,6 +22,13 @@ from cleaner.core.detect.ner import ADDRESS_GAP, ADDRESS_GAP_MAX
 # список людей, как в слое 4 (ревью 26.10.2026): в pii_benchmark так разошёлся один пример из 2139, hivetrace и jayguard
 # совпали байт в байт.
 CONVERTER = 3
+PUBLIC_SOURCES = {
+    "pii_benchmark": "redmadrobot-rnd/pii_benchmark",
+    "hivetrace": "hivetrace/pii-bench",
+    "jayguard": "just-ai/jayguard-ner-benchmark",
+}
+_REVISION = re.compile(r"[0-9a-f]{7,64}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 # Метка набора -> тип ТЗ или часть: person — часть имени, street — улица, дом или весь адрес, place — город, регион, страна.
 LABELS = {
@@ -169,9 +176,12 @@ def check_snapshot(path: Path, *, sha256: str | None = None) -> tuple[str, dict 
     problems = []
     if manifest.get("sha256") != (file_sha256(path) if sha256 is None else sha256):
         problems.append("файл не совпадает с манифестом (sha256): снимок изменён после загрузки")
-    if manifest.get("converter") != CONVERTER:
+    converter = manifest.get("converter")
+    if type(converter) is not int:
+        converter = None
+    if converter != CONVERTER:
         problems.append(
-            f"снимок собран конвертером версии {manifest.get('converter')}, нынешняя — {CONVERTER}: "
+            f"снимок собран конвертером версии {converter if converter is not None else 'неизвестно'}, нынешняя — {CONVERTER}: "
             "скачайте наборы заново (scripts/fetch_open_sets.py)"
         )
     return str(manifest.get("name") or path.stem), manifest, problems
@@ -181,12 +191,41 @@ def read_snapshot(path: Path) -> tuple[str, bytes, dict]:
     """Контрольная сумма и разметка получаются из одних прочитанных байтов."""
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
-    name, manifest, problems = check_snapshot(path, sha256=digest)
+    _, manifest, problems = check_snapshot(path, sha256=digest)
     if manifest is None:
         status = "missing"
     elif manifest.get("sha256") != digest:
         status = "mismatch"
     else:
         status = "match"
-    source = (manifest or {}) | {"sha256": digest, "manifest_status": status, "warnings": problems}
-    return name, data, source
+    source = snapshot_metadata((manifest or {}) | {"sha256": digest, "manifest_status": status})
+    return source.get("name", ""), data, source | {"warnings": problems}
+
+
+def snapshot_metadata(raw: dict) -> dict:
+    """Паспорт содержит только диагностику и идентификаторы известных открытых наборов."""
+    meta = {}
+    if (status := raw.get("manifest_status")) in ("match", "mismatch", "missing"):
+        meta["manifest_status"] = status
+    if isinstance(digest := raw.get("sha256"), str) and _SHA256.fullmatch(digest):
+        meta["sha256"] = digest
+    for field in ("converter", "examples"):
+        if type(value := raw.get(field)) is int and 0 <= value <= 2**31 - 1:
+            meta[field] = value
+    name = raw.get("name")
+    if isinstance(name, str) and name in PUBLIC_SOURCES and raw.get("source") == PUBLIC_SOURCES[name]:
+        meta.update(name=name, source=PUBLIC_SOURCES[name])
+        if isinstance(revision := raw.get("revision"), str) and _REVISION.fullmatch(revision):
+            meta["revision"] = revision
+        if isinstance(pinned := raw.get("pinned"), bool):
+            meta["pinned"] = pinned
+    if status == "missing":
+        meta["warnings"] = ["нет манифеста: источник, ревизия и версия конвертера неизвестны"]
+    elif status in ("match", "mismatch"):
+        warnings = []
+        if status == "mismatch":
+            warnings.append("файл не совпадает с манифестом (sha256): снимок изменён после загрузки")
+        if meta.get("converter") != CONVERTER:
+            warnings.append("версия конвертера снимка отличается: скачайте наборы заново (scripts/fetch_open_sets.py)")
+        meta["warnings"] = warnings
+    return meta

@@ -557,10 +557,11 @@ class Repository:
         )
         return chat_id
 
-    _CHAT_COLUMNS = "id, user_id, title_enc, updated_at, kind, created_at"
+    _CHAT_COLUMNS = "id, user_id, title_enc, dek_wrapped, updated_at, kind, created_at"
 
     def _chat(self, row: sqlite3.Row) -> Chat:
-        title = self._dec(self._dek(row["id"]), row["title_enc"], f"chats.title:{row['id']}")
+        dek = crypto.unseal(self.master, row["dek_wrapped"], f"chat-dek:{row['id']}")
+        title = self._dec(dek, row["title_enc"], f"chats.title:{row['id']}")
         return Chat(row["id"], row["user_id"], title, row["updated_at"], row["kind"], row["created_at"])
 
     def chat(self, chat_id: str) -> Chat | None:
@@ -700,8 +701,9 @@ class Repository:
         raw = crypto.unseal(self._dek(chat_id), row["undo_enc"], f"chats.undo:{chat_id}")
         return state_from_json(raw), row["undo_action"], row["undo_version"], row["version"]
 
-    def clear_undo(self, chat_id: str) -> None:
-        self._run("UPDATE chats SET undo_enc = NULL, undo_action = NULL, undo_version = NULL WHERE id = ?", chat_id)
+    def clear_undo(self, chat_id: str, undo_version: int) -> None:
+        self._run("UPDATE chats SET undo_enc = NULL, undo_action = NULL, undo_version = NULL "
+                  "WHERE id = ? AND undo_version = ?", chat_id, undo_version)
 
     def _item(self, row: sqlite3.Row, key: bytes) -> Item:
         sanitized = row["sanitized_enc"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import base64
 import getpass
+import json
 import logging
 import os
 import sqlite3
@@ -180,13 +181,13 @@ def cmd_init(args: argparse.Namespace) -> int:
     cfg.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     key = crypto.new_key()
     _write_private(cfg.db_path, b"")     # резервирует общий путь даже при разных --env-file
-    sidecars = (Path(f"{cfg.db_path}-wal"), Path(f"{cfg.db_path}-shm"))
+    sidecars = _sqlite_sidecars(cfg.db_path)
     opened_database = False
     wrote_key = False
     try:
         if any(path.exists() or path.is_symlink() for path in sidecars):
             raise ValueError(f"рядом с {cfg.db_path} уже есть журнал SQLite; проверьте его перед init")
-        _write_private(env_file, f"{crypto.key_line(key)}\n".encode("ascii"))  # ключ — до записи данных SQLite
+        _write_private(env_file, f"{crypto.key_line(key)}\n".encode("ascii"), durable=True)
         wrote_key = True
         opened_database = True
         with _repository(cfg, key, create=True) as repo:
@@ -345,16 +346,23 @@ def cmd_apikey(args: argparse.Namespace) -> int:
     return 0
 
 
-def _check_database_key(conn: sqlite3.Connection, master: bytes) -> int:
+def _database_keys(conn: sqlite3.Connection, master: bytes) -> tuple[bytes, Iterator[tuple[str, bytes]]]:
     row = conn.execute("SELECT value FROM settings WHERE key = 'global_dek'").fetchone()
     if row is None:
         raise ValueError("в базе нет обёртки общего ключа")
-    crypto.unseal(master, base64.b64decode(row[0]), "global-dek")
-    count = 0
-    for chat_id, wrapped in conn.execute("SELECT id, dek_wrapped FROM chats"):
-        crypto.unseal(master, wrapped, f"chat-dek:{chat_id}")
-        count += 1
-    return count
+    global_key = crypto.unseal(master, base64.b64decode(row[0], validate=True), "global-dek")
+
+    def chats() -> Iterator[tuple[str, bytes]]:
+        for chat_id, wrapped in conn.execute("SELECT id, dek_wrapped FROM chats"):
+            if not isinstance(wrapped, bytes):
+                raise crypto.CryptoError("повреждена обёртка ключа чата")
+            yield chat_id, crypto.unseal(master, wrapped, f"chat-dek:{chat_id}")
+
+    return global_key, chats()
+
+
+def _check_database_key(conn: sqlite3.Connection, master: bytes) -> int:
+    return sum(1 for _ in _database_keys(conn, master)[1])
 
 
 def _check_live_database_key(path: Path, master: bytes) -> int:
@@ -445,15 +453,37 @@ def cmd_key(args: argparse.Namespace) -> int:
     return 0
 
 
+def _sqlite_sidecars(path: Path) -> tuple[Path, ...]:
+    return tuple(Path(f"{path}{suffix}") for suffix in ("-wal", "-shm", "-journal"))
+
+
+def _has_sqlite_sidecars(path: Path) -> bool:
+    return any(file.exists() or file.is_symlink() for file in _sqlite_sidecars(path))
+
+
+def _open_backup(path: Path):
+    return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True))
+
+
 def cmd_backup(args: argparse.Namespace) -> int:
     target = Path(args.target)
     if target.exists() or target.is_symlink():
         raise FileExistsError(f"файл уже есть: {target}")
+    if _has_sqlite_sidecars(target):
+        raise ValueError("рядом с назначением уже есть журнал SQLite: выберите другой путь")
+    key = crypto.master_key_from_env()
     with TemporaryDirectory(prefix=".cleaner-backup-", dir=target.parent) as directory:
         staged = Path(directory) / "backup.db"
         _write_private(staged, b"")         # права 0600 — до того, как в файл попадут данные
-        with _repository(_config(args)) as repo:
+        with _repository(_config(args), key) as repo:
             repo.backup(staged)
+        try:
+            with _open_backup(staged) as conn:
+                _check_database_key(conn, key)
+        except crypto.CryptoError:
+            raise ValueError("ключ копии изменился или повреждён: проверьте главный ключ и повторите backup") from None
+        if _has_sqlite_sidecars(target):
+            raise ValueError("рядом с назначением появился журнал SQLite: выберите другой путь")
         if os.name == "nt":
             staged.rename(target)          # на Windows rename отклоняет существующее назначение
         else:
@@ -464,17 +494,30 @@ def cmd_backup(args: argparse.Namespace) -> int:
 
 def cmd_backup_verify(args: argparse.Namespace) -> int:
     target = Path(args.target).resolve()
-    if not target.is_file() or any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-journal")):
+    if not target.is_file() or _has_sqlite_sidecars(target):
         raise ValueError("укажите отдельный файл, созданный командой backup")
     key = crypto.import_key(Path(args.key_file).read_bytes(), _secret(args.passphrase_file, "Пароль файла ключа: "))
-    with closing(sqlite3.connect(target.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+    checked = None
+    with _open_backup(target) as conn:
         if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or conn.execute("PRAGMA foreign_key_check").fetchone():
             raise ValueError("проверка целостности копии не пройдена")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if not 1 <= version <= db.SCHEMA_VERSION:
             raise ValueError(f"неподдерживаемая версия схемы копии: {version}")
-        chats = _check_database_key(conn, key)
-    print(f"Копия проверена: версия схемы {version}, обёрток ключей чатов {chats}.")
+        global_key, chat_keys = _database_keys(conn, key)
+        if args.full:
+            from cleaner.storage.backup import verify_content
+
+            chats = dict(chat_keys)
+            checked = verify_content(conn, version, global_key, chats)
+            count = len(chats)
+        else:
+            count = sum(1 for _ in chat_keys)
+    if checked is not None:
+        for field, count in sorted(checked.items()):
+            print(f"{field}: {count}")
+        print(f"Проверено зашифрованных полей: {checked.total()}.")
+    print(f"Копия проверена: версия схемы {version}, обёрток ключей чатов {count}.")
     return 0
 
 
@@ -513,9 +556,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if args.jsonl:
             path = Path(args.jsonl)
             name, data, source = datasets.read_snapshot(path)
-            for problem in source["warnings"]:
-                print(f"НАБОР: {problem}")
-            dataset = runner.OPEN_PREFIX + name
+            if not args.json:
+                for problem in source["warnings"]:
+                    print(f"НАБОР: {problem}")
+            dataset = runner.OPEN_PREFIX + (name or runner.file_label(path, repo.global_key))
             verified = source["manifest_status"] == "match" and source.get("converter") == datasets.CONVERTER
             unit = runner.UNIT_OPEN if verified else runner.UNIT_FILE
             examples = runner.jsonl_examples(path, data=data)
@@ -524,21 +568,31 @@ def cmd_eval(args: argparse.Namespace) -> int:
             dataset = f"gold:{purpose}" if purpose else runner.GOLD
             examples = runner.gold_examples(repo, purpose)
         if args.require_targets and not examples:
-            print("QA-3: контрольный набор пуст.", file=sys.stderr)
+            failure = "контрольный набор пуст"
+            if args.json:
+                print(json.dumps(runner.json_report(None, runner.Comparison(), [failure], targets=True, saved=False),
+                                 ensure_ascii=False))
+            else:
+                print(f"QA-3: {failure}.", file=sys.stderr)
             return 3
         if not examples:
             raise ValueError("эталонный набор пуст: примеры сохраняются кнопкой «Сохранить как эталон» на экране проверки")
         done = runner.measure(repo, dataset, examples, args.layers, Engines(repo, cfg.models_dir), cfg.models_dir, unit, source)
-        print(f"Набор: {dataset}; единица подсчёта — {unit}")
-        if source:
-            print(f"Снимок: {source.get('source') or 'файл JSONL'} @ {source.get('revision') or '—'}, sha256 {source['sha256']}")
-        print(runner.format_results(done.results, done.examples, dataset=dataset))
-        print()
         failures = runner.target_failures(done.results) if args.require_targets else []
         saving = (args.save_baseline or args.replace_baseline) and not failures
         comparison = runner.save_baseline(
             repo, dataset, done.results, done.fingerprint, done.examples, replace=args.replace_baseline,
         ) if saving else done.comparison
+        if args.json:
+            saved = saving and (args.replace_baseline or not (comparison.drops or comparison.replace))
+            print(json.dumps(runner.json_report(done, comparison, failures, targets=args.require_targets, saved=saved),
+                             ensure_ascii=False))
+            return 3 if failures else 1 if comparison.drops else 2 if comparison.unchecked else 0
+        print(f"Набор: {dataset}; единица подсчёта — {unit}")
+        if source:
+            print(f"Снимок: {source.get('source') or 'файл JSONL'} @ {source.get('revision') or '—'}, sha256 {source['sha256']}")
+        print(runner.format_results(done.results, done.examples, dataset=dataset, transitions=done.transitions))
+        print()
         for line in comparison.lines():
             print(line)
         if failures:
@@ -604,6 +658,7 @@ def main(argv: list[str] | None = None) -> int:
     verify_backup.add_argument("target", help="файл копии")
     verify_backup.add_argument("--key-file", required=True, help="файл, созданный командой key export")
     verify_backup.add_argument("--passphrase-file", help="пароль файла ключа — первой строкой файла")
+    verify_backup.add_argument("--full", action="store_true", help="проверить расшифровку всех зашифрованных полей")
 
     commands.add_parser("verify", help="самопроверка очистки и восстановления на подложенных значениях")
 
@@ -614,6 +669,7 @@ def main(argv: list[str] | None = None) -> int:
     evaluate = commands.add_parser("eval", help="измерение качества на эталонном наборе (FR-12.5)")
     evaluate.add_argument("--layers", nargs="+", choices=("1-3", "1-4", "1-5"), default=["1-3", "1-4"])
     evaluate.add_argument("--jsonl", help="вместо эталонного набора — файл JSONL (открытые наборы, QA-4)")
+    evaluate.add_argument("--json", action="store_true", help="вывести счётчики и результаты проверок как JSON")
     evaluate.add_argument("--partition", choices=("tuning", "control"), default="", help="собственный набор: настройка или независимый контроль; отдельный baseline")
     evaluate.add_argument("--require-targets", action="store_true", help="для --partition control: код 3 при недостигнутой цели QA-3")
     evaluate.add_argument(

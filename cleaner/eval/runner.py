@@ -19,6 +19,7 @@ from cleaner.core.entities import hostmap
 from cleaner.core.pipeline import Layers, sanitize
 from cleaner.core.types import ChatState, EntityType, Settings
 from cleaner.engines import local_settings
+from cleaner.eval.datasets import snapshot_metadata
 from cleaner.eval.metrics import CLASSES, Example, GoldSpan, Predict, Report, evaluate, interval, recall_by_class
 from cleaner.storage.db import transaction
 
@@ -59,10 +60,24 @@ def gold_examples(repo, purpose: str = "") -> list[Example]:
 
 def jsonl_examples(path: Path, *, data: bytes | None = None) -> list[Example]:
     examples = []
-    for line in (path.read_bytes() if data is None else data).decode("utf-8").split("\n"):
+    for number, line in enumerate((path.read_bytes() if data is None else data).split(b"\n"), 1):
         if line.strip():
-            record = json.loads(line)
-            examples.append(example_from(record["text"], record["spans"]))
+            try:
+                record = json.loads(line.decode("utf-8"))
+                text, spans = record["text"], record["spans"]
+                if not isinstance(text, str) or not isinstance(spans, list):
+                    raise TypeError
+                text.encode("utf-8")
+                bounds = [(span["start"], span["end"]) for span in spans]
+            except (TypeError, KeyError, ValueError):
+                raise ValueError(f"строка JSONL {number}: неверная запись или разметка") from None
+            if any(type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text)
+                   for start, end in bounds):
+                raise ValueError(f"строка JSONL {number}: недопустимые границы интервала разметки")
+            try:
+                examples.append(example_from(text, spans))
+            except (TypeError, KeyError, ValueError, OverflowError):
+                raise ValueError(f"строка JSONL {number}: неверный тип или номер сущности") from None
     return examples
 
 
@@ -84,9 +99,33 @@ def predictor(settings: Settings, layers: Layers) -> Predict:
     return predict
 
 
-def run(examples: Sequence[Example], settings: Settings, layer_sets: Sequence[str], engines: Any) -> dict[str, Report]:
+def run(
+    examples: Sequence[Example], settings: Settings, layer_sets: Sequence[str], engines: Any,
+    *, transitions: list[dict] | None = None,
+) -> dict[str, Report]:
+    results = {}
+    previous: list[bool] = []
+    preceding = None
     with hostmap.using_suffixes(settings.internal_suffixes):
-        return {name: evaluate(examples, predictor(settings, layers_for(name, engines))) for name in layer_sets}
+        for name in (name for name in LAYER_SETS if name in layer_sets):
+            current = []
+            changes = {}
+
+            def observe(classes: tuple[str, ...], hidden: bool) -> None:
+                if preceding is not None:
+                    was_hidden = previous[len(current)]
+                    for title in classes:
+                        totals = changes.setdefault(title, {"gained": 0, "lost": 0})
+                        totals["gained"] += not was_hidden and hidden
+                        totals["lost"] += was_hidden and not hidden
+                current.append(hidden)
+
+            results[name] = evaluate(examples, predictor(settings, layers_for(name, engines)),
+                                     observe if transitions is not None else None)
+            if transitions is not None and preceding is not None:
+                transitions.append({"from": preceding, "to": name, "classes": changes})
+            previous, preceding = current, name
+    return results
 
 
 def share(part: int, whole: int) -> str:
@@ -99,7 +138,7 @@ def confidence(part: int, whole: int) -> str:
     return share(part, whole) + (f"; 95% [{bounds[0]:.3f}, {bounds[1]:.3f}]" if bounds else "")
 
 
-def format_results(results: dict[str, Report], count: int, *, dataset: str = GOLD) -> str:
+def format_results(results: dict[str, Report], count: int, *, dataset: str = GOLD, transitions: Sequence[dict] = ()) -> str:
     own = not dataset.startswith(OPEN_PREFIX)
     lines = [
         f"Примеров: {count}",
@@ -142,6 +181,10 @@ def format_results(results: dict[str, Report], count: int, *, dataset: str = GOL
             f"{share(report.overmasked, report.candidates)}"
         )
         lines.append(f"Ложные срабатывания вне эталона: {sum(report.found.values()) - sum(report.correct.values())}")
+    for pair in transitions:
+        lines += ["", f"Слои {pair['from']} → {pair['to']}",
+                  "Класс | стали скрыты | перестали скрываться"]
+        lines.extend(f"{title} | {counts['gained']} | {counts['lost']}" for title, counts in pair["classes"].items())
     return "\n".join(lines)
 
 
@@ -164,6 +207,11 @@ def fingerprint(examples: Sequence[Example], key: bytes) -> str:
         for example in examples
     )
     return _keyed(key, "\n".join(digests).encode("ascii"))
+
+
+def file_label(path: Path, key: bytes) -> str:
+    """Стабильный идентификатор пользовательского набора без сохранения пути в настройках."""
+    return "file-" + _keyed(key, str(path.resolve()).encode("utf-8"))[:24]
 
 
 def settings_fingerprint(settings: Settings, key: bytes) -> str:
@@ -349,12 +397,33 @@ class Measurement:
     comparison: Comparison
     fingerprint: str
     examples: int
+    transitions: list[dict] = field(default_factory=list)
+
+
+def json_report(
+    done: Measurement | None, comparison: Comparison, failures: list[str], *, targets: bool, saved: bool,
+) -> dict:
+    """Машиночитаемый результат без имён наборов, источников и конфигурации."""
+    qa6 = ("failed" if comparison.drops else "unchecked" if comparison.unchecked or done is None else "passed")
+    return {
+        "version": 1,
+        "examples": done.examples if done is not None else 0,
+        "fingerprint": done.fingerprint if done is not None else None,
+        "layers": {name: summary(report) for name, report in done.results.items()} if done is not None else {},
+        "transitions": done.transitions if done is not None else [],
+        "qa3": {"status": ("failed" if failures else "passed") if targets else "unchecked", "failures": failures},
+        "qa6": {"status": qa6, "drops": comparison.drops, "unchecked": comparison.unchecked,
+                "warnings": comparison.warnings, "baseline_saved": saved},
+    }
 
 
 def passport(repo) -> dict[str, dict]:
     """Последний замер каждого набора: набор -> запись measure."""
     raw = repo.setting(PASSPORT_KEY)
-    return json.loads(raw) if raw else {}
+    stored = json.loads(raw) if raw else {}
+    for entry in stored.values():
+        entry["source"] = snapshot_metadata(entry.get("source") or {})
+    return stored
 
 
 def measure(
@@ -363,7 +432,8 @@ def measure(
 ) -> Measurement:
     """Замер, сравнение с базовым и запись в паспорт как последнего замера этого набора."""
     settings = repo.settings(apply_suffixes=False)
-    results = run(examples, settings, layer_sets, engines)
+    transitions: list[dict] = []
+    results = run(examples, settings, layer_sets, engines, transitions=transitions)
     fp = fingerprint(examples, repo.global_key)
     versions = {
         "code": code_fingerprint(), "settings": settings_fingerprint(settings, repo.global_key),
@@ -373,12 +443,13 @@ def measure(
         versions["local_model"] = local_settings(repo).model
     entry = {
         "measured_at": repo.clock.now().isoformat(timespec="seconds"), "examples": len(examples), "fingerprint": fp,
-        "unit": unit, "versions": versions, "source": source or {},
+        "unit": unit, "versions": versions, "source": snapshot_metadata(source or {}),
         "layers": {name: summary(report) for name, report in results.items()},
+        "transitions": transitions,
     }
     with repo.lock, transaction(repo.conn):
         comparison = compare(results, baselines(repo).get(dataset, {}), fp, len(examples))
         stored = passport(repo)
         stored[dataset] = entry | {"drops": comparison.drops, "unchecked": comparison.unchecked, "warnings": comparison.warnings}
         repo.set_setting(PASSPORT_KEY, json.dumps(stored, ensure_ascii=False))
-    return Measurement(results, comparison, fp, len(examples))
+    return Measurement(results, comparison, fp, len(examples), transitions)

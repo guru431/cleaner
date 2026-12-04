@@ -618,7 +618,7 @@ def test_open_set_passport_is_shown_apart_from_the_own_set(boss, repo):
     source |= {"manifest_status": "mismatch", "warnings": ["Файл не совпадает с манифестом"], "sha256": "a" * 64}
     runner.measure(repo, "open:hivetrace", [record], ["1-3"], None, None, runner.UNIT_FILE, source)
     section = boss.get("/settings/gold").text.split("Открытый набор «hivetrace»", 1)[1]
-    assert "Файл не совпадает с манифестом" in section
+    assert "файл не совпадает с манифестом" in section
     assert "SHA-256 прочитанного файла" in section and "a" * 32 + "<wbr>" + "a" * 32 in section
     assert "Класс QA-3" not in section and ">Цель<" not in section and "1.000 (1/1); 95%" in section
 

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import urllib.error
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import httpx
@@ -110,10 +111,11 @@ def test_scan_document_is_not_reopened_for_each_page(monkeypatch):
     opened = []
     original = extract._open_pdf
 
+    @contextmanager
     def counted(data):
-        document = original(data)
-        opened.append(document)
-        return document
+        with original(data) as document:
+            opened.append(document)
+            yield document
 
     monkeypatch.setattr(extract, "_open_pdf", counted)
     result = extract.Extractor(Documents(), Ocr()).extract("scan.pdf", make_pdf([None] * 3))

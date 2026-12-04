@@ -1081,7 +1081,8 @@ class ChatService:
     def run_send(
         self, chat_id: str, item_id: str, user_id: str, context: OutgoingContext | LocalContext, connection: cloud.Connection | None,
         in_request: int,
-        local_client=None, sent: dict | None = None, validate_cloud: Callable[[], None] | None = None,
+        get_local_client: Callable[[], Any] | None = None, sent: dict | None = None,
+        validate_cloud: Callable[[], None] | None = None,
     ) -> None:
         """Задание: поток ответа — в память для страницы, по окончании — в элемент чата. Обрыв сохраняет полученное.
         in_request — «замен в запросе» (FR-7.5) на момент отправки: для журнала, вместе со счётчиками восстановления.
@@ -1104,15 +1105,19 @@ class ChatService:
         try:
             state, _ = self.repo.load_state(chat_id)
             settings = self.repo.settings()
-            if local_client is None:
+            if get_local_client is None:
                 stream = self.cloud_send(
                     context, connection, state, settings, cancel=live.cancel, outcome=outcome, on_open=live.on_open,
                     before_send=before_send,
                 )
             else:
                 messages = [{"role": m.role, "content": m.text} for m in context.messages]
-                if sent is not None and not live.cancel.is_set():
-                    self.repo.audit("local_answer", user_id, chat_id, **sent)
+                with self.repo.lock:
+                    if live.cancel.is_set():
+                        raise SendRefused(live.reason or _STOPPED)
+                    local_client = get_local_client()
+                    if sent is not None:
+                        self.repo.audit("local_answer", user_id, chat_id, **sent)
                 stream = local_client.answer_stream(messages, max_tokens=LOCAL_ANSWER_TOKENS, cancel=live.cancel,
                                                     outcome=outcome, on_open=live.on_open)
             for piece in stream:
@@ -1156,7 +1161,7 @@ class ChatService:
             self.live.finish(item_id)
         if live.cancel.is_set() and (live.reason or _STOPPED) == _STOPPED:
             self.repo.audit("job_cancelled", user_id, chat_id, item_id=item_id)
-        if text and state is not None and local_client is None:
+        if text and state is not None and get_local_client is None:
             # Подключение, модель и вид метки — для отчёта «Сохранность меток» (/settings/labels): только
             # идентификатор подключения и имя модели из настроек, данных пользователя в них нет (FR-11.2).
             self.repo.audit(
@@ -1376,7 +1381,7 @@ class ChatService:
             if "before" in done:
                 self.repo.save_undo(chat_id, done["before"], committed, action)
             elif action == "undo":
-                self.repo.clear_undo(chat_id)
+                self.repo.clear_undo(chat_id, committed - 1)
 
         self._apply(chat_id, work, expected=version, after=after)
         # В журнал — вид правки и сколько текстов она изменила, без значений (FR-11.2).
@@ -1403,7 +1408,7 @@ class ChatService:
         before, kind, made, current = snapshot
         if made != current:
             if not dry:
-                self.repo.clear_undo(chat_id)         # устаревший снимок больше ни к чему
+                self.repo.clear_undo(chat_id, made)
             raise EditRefused(_UNDO_STALE)
         if version is not None and version != made:
             raise EditRefused(_CHANGED)

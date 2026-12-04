@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 import math
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 
 from cleaner.core.detect.base import DetectContext
@@ -48,8 +48,20 @@ CLASSES: tuple[tuple[str, Callable[[EntityType, str, str], bool], float | None],
     ("Словарь организации", lambda t, o, c: o == "dictionary", 1.00),
     ("ФИО", lambda t, o, c: t is T.PERSON, 0.90),
     ("Организации и почтовые адреса", lambda t, o, c: t in {T.ORG, T.ADDRESS}, 0.80),
-    ("Хосты и учётные записи", lambda t, o, c: t in {T.HOST, T.ACCOUNT}, None),
+    ("Хосты и учётные записи", lambda t, o, c: t in {T.HOST, T.ACCOUNT} and o != "dictionary", None),
 )
+_HOST_CLASS = "Хосты и учётные записи"
+
+
+def entity_classes(mentions: Iterable[tuple[EntityType, str, str]]) -> tuple[str, ...]:
+    evidence = tuple(mentions)
+    from_dictionary = any(origin == "dictionary" for _, origin, _ in evidence)
+    return tuple(
+        title for title, belongs, _ in CLASSES
+        if (title != _HOST_CLASS or not from_dictionary) and any(belongs(*mention) for mention in evidence)
+    )
+
+
 _VERSION = re.compile(r"(?<![\w.])v?\d+\.\d+(?:\.\d+)?(?![\w.])")          # 2.4, 10.0.19045 — но не IPv4
 _ERROR = re.compile(
     r"(?<![\w-])(?:0x[0-9A-Fa-f]{4,8}|[A-Z]{2,10}-\d{3,6}|(?:HTTP|код|code|error|ошибка)\s+\d{3,5})(?![\w-])",
@@ -124,7 +136,9 @@ def _candidates(text: str) -> list[tuple[int, int]]:
     return found
 
 
-def evaluate(examples: Sequence[Example], predict: Predict) -> Report:
+def evaluate(
+    examples: Sequence[Example], predict: Predict, observe: Callable[[tuple[str, ...], bool], None] | None = None,
+) -> Report:
     report = Report()
     for example in examples:
         if example.source:
@@ -143,14 +157,16 @@ def evaluate(examples: Sequence[Example], predict: Predict) -> Report:
             report.protected[first.type] += hidden
             report.mentions[first.type] += len(mentions)
             report.mentions_hidden[first.type] += sum(closed)
-            for title, belongs, _ in CLASSES:
-                if any(belongs(m.type, m.origin, m.secret_context) for m in mentions):
-                    counts = report.classes.setdefault(title, [0, 0])
-                    counts[0] += hidden
-                    counts[1] += 1
-                    counts = report.scenarios.setdefault(example.scenario, {}).setdefault(title, [0, 0])
-                    counts[0] += hidden
-                    counts[1] += 1
+            classes = entity_classes((m.type, m.origin, m.secret_context) for m in mentions)
+            for title in classes:
+                counts = report.classes.setdefault(title, [0, 0])
+                counts[0] += hidden
+                counts[1] += 1
+                counts = report.scenarios.setdefault(example.scenario, {}).setdefault(title, [0, 0])
+                counts[0] += hidden
+                counts[1] += 1
+            if observe is not None:
+                observe(classes, hidden)
         for start, end, type_ in predicted:
             report.found[type_] += 1
             report.correct[type_] += _overlaps(start, end, gold)

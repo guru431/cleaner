@@ -41,16 +41,16 @@ def load(path: Path) -> Config:
     )
 
 
-def _loopback(host: str) -> bool:
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
 def check_transport(config: Config) -> None:
-    """SEC-8: не на петлевом адресе служба работает только по TLS."""
-    if not _loopback(config.host) and not (config.tls_cert and config.tls_key):
+    """SEC-8: один адрес привязки, TLS обязателен вне петлевого адреса."""
+    if config.host == "localhost":
+        return
+    try:
+        address = ipaddress.ip_address(config.host)
+    except ValueError:
+        raise ValueError("укажите IP-адрес одного интерфейса или localhost") from None
+    address = getattr(address, "ipv4_mapped", None) or address
+    if int(address) == 0:
+        raise ValueError("привязка ко всем интерфейсам запрещена")
+    if not address.is_loopback and not (config.tls_cert and config.tls_key):
         raise ValueError(f"адрес {config.host} не петлевой: нужны tls_cert и tls_key")

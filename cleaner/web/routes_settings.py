@@ -1120,6 +1120,7 @@ def _passport_view(request: Request, dataset: str, entry: dict, current: str | N
         "measured_at": entry["measured_at"], "examples": entry["examples"], "unit": entry["unit"],
         "fingerprint": entry["fingerprint"][:12], "changed": current is not None and current != entry["fingerprint"],
         "versions": shown, "layers": names, "classes": classes, "quality": quality, "types": by_type,
+        "transitions": entry.get("transitions", []),
         "own": own, "source_digest": source_digest, "source_warnings": source_warnings,
         "manifest_checked": manifest_status == "match",
         "drops": [_comparison_note(_, note) for note in entry["drops"]],

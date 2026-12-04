@@ -32,6 +32,15 @@
   {% endfor %}
   </tbody>
 </table>
+{% for pair in p.transitions %}
+<div class="table-scroll"><table class="grid">
+  <caption>{{ _("Изменение защиты при переходе {previous} → {current}", previous=pair["from"], current=pair["to"]) }}</caption>
+  <thead><tr><th>{{ _("Класс") }}</th><th class="num">{{ _("Стали скрыты") }}</th><th class="num">{{ _("Перестали скрываться") }}</th></tr></thead>
+  <tbody>{% for title, counts in pair.classes.items() %}
+  <tr><td>{{ _(title) }}</td><td class="num">{{ counts.gained }}</td><td class="num">{{ counts.lost }}</td></tr>
+  {% endfor %}</tbody>
+</table></div>
+{% endfor %}
 {% if p.scenarios %}
 <div class="table-scroll"><table class="grid"><thead><tr><th>{{ _("Сценарий") }}</th><th>{{ _("Класс") }}</th>{% for name in p.layers %}<th>{{ _("Слои {name}: скрыто / всего, интервал 95%", name=name) }}</th>{% endfor %}</tr></thead>
 <tbody>{% for scenario, title, values in p.scenarios %}<tr><td>{{ _(scenario) }}</td><td>{{ _(title) }}</td>{% for value in values %}<td>{{ value }}</td>{% endfor %}</tr>{% endfor %}</tbody></table></div>

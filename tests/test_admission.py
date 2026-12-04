@@ -3,6 +3,7 @@ import asyncio
 import io
 import json
 from concurrent.futures import Executor, Future
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -219,13 +220,31 @@ def test_stalled_body_gets_408_and_frees_the_reservation(app, monkeypatch):
 def test_body_pause_bounds_each_wait_not_the_whole_body_or_the_reply(monkeypatch):
     """Медленное, но идущее тело принимается, хотя всё вместе дольше паузы; после тела ожидание разрыва без срока
     (поток ответа агенту и SSE идут минутами)."""
-    monkeypatch.setattr(app_module, "BODY_PAUSE", 0.1)
+    monkeypatch.setattr(app_module, "BODY_PAUSE", 5)
     app = SimpleNamespace(state=SimpleNamespace(agent_slots=None, jobs=SimpleNamespace(budget=Budget())))
     chunks = [{"type": "http.request", "body": b"x", "more_body": True}] * 5 + [{"type": "http.request", "body": b""}]
     seen = []
+    elapsed = 0
+    deadline = None
+    waits = 0
+
+    @asynccontextmanager
+    async def timeout(pause):
+        nonlocal deadline, waits
+        deadline = elapsed + pause
+        waits += 1
+        try:
+            yield
+        finally:
+            deadline = None
+
+    monkeypatch.setattr(app_module, "asyncio", SimpleNamespace(timeout=timeout))
 
     async def receive():
-        await asyncio.sleep(0.02 if chunks else 0.15)       # тело — 0,12 с кусками по 0,02; разрыв — через 0,15
+        nonlocal elapsed
+        elapsed += 1 if chunks else 6
+        if deadline is not None and elapsed >= deadline:
+            raise TimeoutError
         return chunks.pop(0) if chunks else {"type": "http.disconnect"}
 
     async def inner(scope, receive_, send):
@@ -236,6 +255,7 @@ def test_body_pause_bounds_each_wait_not_the_whole_body_or_the_reply(monkeypatch
     scope = {"type": "http", "method": "POST", "path": "/api/v1/chats", "app": app, "headers": [], "client": None}
     asyncio.run(BodyLimit(inner)(scope, receive, None))
     assert seen == ["chunk"] * 5 + [{"type": "http.disconnect"}]
+    assert waits == 6
 
 
 def test_upload_admission_refuses_before_streaming_raw_bytes(app):

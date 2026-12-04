@@ -32,11 +32,13 @@ TLS=$ETC/tls
 UNIT=/etc/systemd/system/cleaner.service
 CHECK=/usr/local/sbin/check-cleaner.sh
 EGRESS=/usr/local/sbin/cleaner-egress.sh
+EGRESS_RULES=/usr/local/sbin/cleaner_egress_rules.py
 EGRESS_UNIT=/etc/systemd/system/cleaner-egress.service
 EGRESS_WATCH=/etc/systemd/system/cleaner-egress-watch
 HOST_ENV=$ETC/host.env
 DRAIN_SOCKET=/run/cleaner/drain.sock
 PORT=5464
+readonly PORT
 STAMP=$(date +%Y%m%d-%H%M%S)
 
 log() { echo "[cleaner] $*"; }
@@ -117,8 +119,22 @@ FIRST_INSTALL=1
 # Иначе проверка HTTPS по новому адресу получила бы «код 000» и откатила код, а новый host.env остался бы.
 # Сверка — до любых изменений, host.env записывается после неё.
 REISSUE_HINT="sudo ${CLEANER_HOST:+CLEANER_HOST=$HOST_NAME }CLEANER_REISSUE_CERT=1 bash $SRC/deploy/install-cleaner.sh $SRC (переменные — после sudo: sudo сбрасывает окружение)"
+port_config=$CONF
+[[ -f "$CONF" ]] || port_config="$SRC/deploy/cleaner.toml"
+config_socket=$(python3.12 - "$port_config" "$PORT" <<'PY'
+import sys
+import tomllib
+
+with open(sys.argv[1], "rb") as config:
+    server = tomllib.load(config).get("server", {})
+print(str(server.get("host", "127.0.0.1")))
+print(int(server.get("port", sys.argv[2])))
+PY
+) || fail "не удалось прочитать [server] в $port_config"
+conf_host=${config_socket%$'\n'*}
+conf_port=${config_socket##*$'\n'}
+[[ "$conf_port" == "$PORT" ]] || fail "в $port_config порт ${conf_port}, профиль Linux поддерживает только порт ${PORT}"
 if [[ -f "$CONF" ]]; then
-    conf_host=$(sed -n 's/^host *= *"\([^"]*\)".*/\1/p' "$CONF" | head -n 1)
     [[ "$conf_host" == "$HOST_IP" ]] || fail "в $CONF host = \"${conf_host}\", а в профиле HOST_IP=${HOST_IP}. \
 Смена адреса: поправьте host через sudoedit $CONF и выпустите сертификат заново: ${REISSUE_HINT}; \
 адрес не менялся — верните HOST_IP в профиле"
@@ -141,7 +157,7 @@ fi
 # не дал бы стартовать и прежней службе (ExecStartPre её юнита). Копия — до первой записи (после ловушки отката).
 # host.env не возвращается: сверка выше гарантирует, что он совпадает с host в cleaner.toml, а прежний
 # профиль разошёлся бы с адресом, который слушает служба, и check-cleaner.sh проверял бы не тот адрес.
-AUX_FILES=("$CHECK" /usr/local/sbin/cleaner-check-ipv6.py "$EGRESS" "$EGRESS_UNIT"
+AUX_FILES=("$CHECK" /usr/local/sbin/cleaner-check-ipv6.py "$EGRESS" "$EGRESS_RULES" "$EGRESS_UNIT"
            "$EGRESS_WATCH.service" "$EGRESS_WATCH.timer")
 AUX_PREV=$(mktemp -d)
 AUX_KEEP=0
@@ -215,6 +231,7 @@ PREV_UNIT=""
 DB_BACKUP=""
 SCHEMA_BEFORE=""
 STOPPED=0
+START_ATTEMPTED=0
 # Работающая служба останавливается до замены окружения и кода: её путь к пакету — $APP/cleaner, и после замены
 # ленивые импорты брали бы новые модули вперемешку с уже загруженными старыми, до самого перезапуска.
 # Останавливается в любом состоянии, кроме inactive и failed: служба, падающая по кругу (Restart=always), между
@@ -222,7 +239,10 @@ STOPPED=0
 stop_service() {
     local state drain_status
     state=$(systemctl is-active cleaner.service 2>/dev/null || true)
-    if [[ $STOPPED -eq 0 && -n "$state" && "$state" != "inactive" && "$state" != "failed" ]]; then
+    if [[ $STOPPED -eq 0 && -z "$state" ]]; then
+        rollback "не удалось определить состояние cleaner.service"
+    fi
+    if [[ $STOPPED -eq 0 && "$state" != "inactive" && "$state" != "failed" ]]; then
         if [[ "$state" == "active" || "$state" == "reloading" ]]; then
             STOPPED=1           # drain уже мог остановить службу к моменту сигнала
             if python3.12 "$SRC/deploy/drain_cleaner.py" "$DRAIN_SOCKET" "${CLEANER_DRAIN_TIMEOUT:-900}"; then
@@ -270,6 +290,15 @@ rollback() {
     AUX_KEEP=1
     log "ОТКАТ: $1"
     local swapped=0 aux=0 failed=0
+    if [[ ${START_ATTEMPTED:-0} -eq 1 ]]; then
+        local state
+        if ! systemctl stop cleaner.service ||
+           ! state=$(systemctl show cleaner.service --property=ActiveState --value) ||
+           [[ "$state" != "inactive" && "$state" != "failed" ]]; then
+            log "откат прерван: остановка cleaner.service не подтверждена; рабочие файлы и копия $DB_BACKUP сохранены"
+            exit "${2:-1}"
+        fi
+    fi
     if [[ -n "$PREV_CODE" && -d "$PREV_CODE" ]]; then
         rm -rf "$APP/cleaner"
         mv -T -- "$PREV_CODE" "$APP/cleaner"
@@ -286,10 +315,15 @@ rollback() {
     fi
     rm -rf "$APP/.venv.new" "$APP/cleaner.new"
     # Новая версия могла успеть поднять схему базы при старте: прежний код такую базу не откроет.
-    if [[ -n "$DB_BACKUP" && "$(schema_version 2>/dev/null || echo '?')" != "$SCHEMA_BEFORE" ]]; then
-        systemctl stop cleaner.service || true
+    if [[ ${START_ATTEMPTED:-0} -eq 1 && -n "$DB_BACKUP" && "$(schema_version 2>/dev/null || echo '?')" != "$SCHEMA_BEFORE" ]]; then
+        local restored
+        if ! restored=$(mktemp "$DATA/.cleaner-restore.XXXXXX") ||
+           ! install -o cleaner -g cleaner -m 0600 "$DB_BACKUP" "$restored"; then
+            log "не удалось подготовить копию для восстановления базы; служба оставлена остановленной"
+            exit "${2:-1}"
+        fi
         rm -f "$DATA/cleaner.db-wal" "$DATA/cleaner.db-shm"
-        install -o cleaner -g cleaner -m 0600 "$DB_BACKUP" "$DATA/cleaner.db"
+        mv -T -- "$restored" "$DATA/cleaner.db"
         log "база возвращена из копии $DB_BACKUP: новая версия успела изменить её схему"
     fi
     systemctl daemon-reload || failed=1
@@ -384,6 +418,7 @@ install -o root -g root -m 0755 "$SRC/deploy/check-cleaner.sh" "$CHECK"
 install -o root -g root -m 0644 "$SRC/deploy/check_ipv6.py" /usr/local/sbin/cleaner-check-ipv6.py
 # Границы выхода наружу (этап 3): цепочка ставится до перезапуска службы — без неё служба не стартует.
 install -o root -g root -m 0755 "$SRC/deploy/cleaner-egress.sh" "$EGRESS"
+install -o root -g root -m 0644 "$SRC/deploy/cleaner_egress_rules.py" "$EGRESS_RULES"
 install -o root -g root -m 0644 "$SRC/deploy/cleaner-egress.service" "$EGRESS_UNIT"
 # Таймер ставит таблицу заново, если её снял «flush ruleset» перезапуска nftables (раздел 15 спецификации).
 install -o root -g root -m 0644 "$SRC/deploy/cleaner-egress-watch.service" "$EGRESS_WATCH.service"
@@ -428,6 +463,7 @@ fi
 ( cd "$APP" && runuser -u cleaner -- "$APP/.venv/bin/python" -m cleaner verify ) \
     || rollback "самопроверка на подложенных значениях не прошла"
 systemctl enable cleaner.service >/dev/null 2>&1
+START_ATTEMPTED=1
 systemctl restart cleaner.service
 code=""
 for _ in $(seq 1 30); do

@@ -14,6 +14,7 @@ set -uo pipefail
 UNIT=cleaner.service
 HOST_IP=127.0.0.1
 PORT=5464
+readonly PORT
 CLIENTS=127.0.0.0/8
 APP=/opt/cleaner
 DATA=/var/lib/cleaner
@@ -234,15 +235,10 @@ else
         bad "соединения на 443 нет в журнале ядра (cleaner-out:) — проба прошла мимо таблицы"
     fi
 fi
-input_rule=$(nft list chain inet cleaner_egress input 2>/dev/null | grep "tcp dport ${PORT} ip saddr != {" | grep " drop" || true)
-absent=""
-for net in $CLIENTS 127.0.0.0/8; do
-    grep -qF "$net" <<< "$input_rule" || absent="$absent $net"
-done
-if [[ -n "$input_rule" && -z "$absent" ]]; then
-    ok "входящие на ${PORT} в таблице cleaner_egress — только из ${CLIENTS} и петли"
+if /usr/local/sbin/cleaner-egress.sh check; then
+    ok "входящие и исходящие правила таблицы cleaner_egress совпадают с профилем"
 else
-    bad "в таблице cleaner_egress нет входного фильтра порта ${PORT}${absent:+ (нет сетей:$absent)}"
+    bad "правила таблицы cleaner_egress расходятся с профилем"
 fi
 if [[ "$SERVER_GUARD" != "1" ]]; then
     skip "check-egress.sh сервера vLLM на этом хосте нет"

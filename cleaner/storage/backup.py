@@ -1,0 +1,62 @@
+"""Проверка зашифрованных полей закрытой резервной копии без вывода расшифрованных данных."""
+from __future__ import annotations
+
+import sqlite3
+from collections import Counter
+
+from cleaner.storage import crypto
+
+# Имя таблицы, ключ строки, ключ шифрования и версии появления зашифрованных полей.
+_TABLES = (
+    ("chats", "id", "id", {"title": 1, "state": 1, "undo": 5}),
+    ("items", "id", "chat_id", {"original": 1, "sanitized": 1, "risk": 2}),
+    ("dictionary", "id", None, {"value": 1, "aliases": 1, "comment": 1}),
+    ("gold", "id", None, {"text": 2, "spans": 2, "metadata": 9}),
+    ("providers", "id", None, {"api_key": 3}),
+    ("api_keys", "id", None, {"name": 7}),
+    ("studio_sessions", "token_hash", None, {"access_token": 15}),
+)
+
+
+def verify_content(
+    conn: sqlite3.Connection, version: int, global_key: bytes, chat_keys: dict[str, bytes],
+) -> Counter[str]:
+    checked: Counter[str] = Counter()
+
+    def verify(kind: str, key: bytes, blob: bytes, aad: str) -> None:
+        try:
+            if not isinstance(blob, bytes):
+                raise crypto.CryptoError()
+            crypto.unseal(key, blob, aad)
+        except crypto.CryptoError:
+            raise ValueError(f"не удалось расшифровать поле {kind} после {checked[kind]} успешных проверок") from None
+        checked[kind] += 1
+
+    for table, identity, chat_column, fields in _TABLES:
+        for field, since in fields.items():
+            if version < since:
+                continue
+            column = f"{field}_enc"
+            for record_id, chat_id, blob in conn.execute(
+                f"SELECT {identity}, {chat_column or 'NULL'}, {column} FROM {table} WHERE {column} IS NOT NULL"
+            ):
+                kind = f"{table}.{field}"
+                verify(kind, global_key if chat_column is None else chat_keys[chat_id], blob, f"{kind}:{record_id}")
+
+    if version >= 8:
+        for chat_id, conv, direction, digest, local, wire in conn.execute(
+            "SELECT c.chat_id, l.conversation, l.direction, l.digest, l.local_enc, l.wire_enc "
+            "FROM agent_ledger l JOIN agent_conversations c ON c.id = l.conversation"
+        ):
+            for field, blob in (("local", local), ("wire", wire)):
+                kind = f"agent_ledger.{field}"
+                verify(kind, chat_keys[chat_id], blob, f"{kind}:{conv}:{direction}:{digest}")
+    if version >= 10:
+        for chat_id, record_id, blob in conn.execute(
+            "SELECT c.chat_id, r.id, r.content_enc FROM agent_receipts r JOIN agent_conversations c ON c.id = r.conversation"
+        ):
+            verify("agent_receipts.content", chat_keys[chat_id], blob, f"agent_receipts.content:{record_id}")
+    if version >= 16:
+        for chat_id, record_id, blob in conn.execute("SELECT chat_id, id, state_enc FROM manual_transfers"):
+            verify("manual_transfers.state", chat_keys[chat_id], blob, f"manual-transfer:{chat_id}:{record_id}")
+    return checked

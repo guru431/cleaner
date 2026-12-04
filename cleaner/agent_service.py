@@ -18,6 +18,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
+from weakref import WeakValueDictionary
 
 from cleaner.clock import Clock
 from cleaner.core import pipeline
@@ -277,7 +278,7 @@ class AgentService:
         # Только для тестов: заглушка вместо закреплённых адресов подписок.
         self.subscription_urls = {access: url for access, (_, url) in SUBSCRIPTIONS.items()} | dict(subscription_urls or {})
         self._guard = threading.Lock()
-        self._locks: dict[str, threading.Lock] = {}
+        self._locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._states: OrderedDict[str, tuple[int, ChatState]] = OrderedDict()
         repo.on_chat_deleted(self.forget_chat)
         self._pruned: datetime | None = None
@@ -328,6 +329,8 @@ class AgentService:
         with self._guard:
             if state is None:
                 self._states.pop(chat_id, None)
+                return
+            if state.cache_lease is None or not state.cache_lease.active:
                 return
             self._states[chat_id] = (version, state)
             self._states.move_to_end(chat_id)

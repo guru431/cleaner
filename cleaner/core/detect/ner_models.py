@@ -50,7 +50,7 @@ class RubertTagger:
 
 
 class GlinerTagger:
-    """knowledgator/gliner-pii-base-v1.0: окна по 200 слов с перекрытием 40 — модель не видит дальше ~512 токенов."""
+    """knowledgator/gliner-pii-base-v1.0: перекрывающиеся окна по токенам её словного токенизатора."""
 
     def __init__(self, path: Path):
         import torch
@@ -73,7 +73,9 @@ class GlinerTagger:
 
     def tag(self, text: str) -> list[Found]:
         found: list[Found] = []
-        for start, end in windows(text):
+        size = min(200, self._model.config.max_len)
+        splitter = self._model.data_processor.words_splitter
+        for start, end in windows(text, size, min(40, size - 1), splitter=splitter):
             with _RUN:
                 entities = self._model.predict_entities(text[start:end], list(GLINER_LABELS), threshold=THRESHOLD)
             found += [Found(start + int(e["start"]), start + int(e["end"]), str(e["label"]), float(e["score"])) for e in entities]

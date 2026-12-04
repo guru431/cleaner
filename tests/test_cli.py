@@ -17,7 +17,7 @@ from argon2 import PasswordHasher
 from cleaner import __main__ as cli
 from cleaner.__main__ import main
 from cleaner.storage import crypto, db
-from cleaner.storage.repo import Provider, Repository
+from cleaner.storage.repo import Item, Provider, Repository
 from cleaner.web import auth
 
 
@@ -70,6 +70,24 @@ def test_init_creates_the_database_the_key_and_the_admin(home, clock):
     repo.conn.close()
     again = ["init", "--admin", "boss", "--env-file", str(home / "other.env"), "--password-file", str(home / "secret.txt")]
     assert main(again) == 1 and not (home / "other.env").exists()
+
+
+def test_init_flushes_the_key_before_opening_sqlite(home, monkeypatch):
+    fsync, connect = os.fsync, db.connect
+    order = []
+
+    def flush(fd):
+        order.append("flush")
+        fsync(fd)
+
+    def open_db(path):
+        order.append("open")
+        return connect(path)
+
+    monkeypatch.setattr(cli.os, "fsync", flush)
+    monkeypatch.setattr(db, "connect", open_db)
+    init(home)
+    assert order[0] == "flush" and order[-1] == "open"
 
 
 def test_init_that_failed_to_create_the_database_leaves_nothing_behind(home, monkeypatch, clock):
@@ -173,6 +191,56 @@ def test_backup_publishes_without_replacing_a_concurrent_target(home, monkeypatc
     monkeypatch.setattr(Repository, "backup", race)
     assert main(["backup", str(target)]) == 1
     assert target.read_bytes() == b"another owner" and not list(home.glob(".cleaner-backup-*"))
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_backup_refuses_a_destination_with_an_existing_sqlite_sidecar(home, monkeypatch, suffix):
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, init(home))
+    target = home / "backup.db"
+    sidecar = target.with_name(target.name + suffix)
+    sidecar.write_bytes(b"existing file")
+    assert main(["backup", str(target)]) == 1
+    assert not target.exists() and sidecar.read_bytes() == b"existing file"
+
+
+def test_backup_checks_staged_snapshot_against_the_callers_key(home, monkeypatch, capsys):
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, init(home))
+    backup = Repository.backup
+
+    def rotate_then_snapshot(self, staged):
+        self.rotate_master(crypto.new_key())
+        backup(self, staged)
+
+    monkeypatch.setattr(Repository, "backup", rotate_then_snapshot)
+    target = home / "backup.db"
+    assert main(["backup", str(target)]) == 1
+    assert "ключ копии изменился" in capsys.readouterr().err and not target.exists()
+
+
+def test_backup_verify_full_authenticates_the_encrypted_contents(home, monkeypatch, clock, capsys):
+    key = init(home)
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, key)
+    repo = open_repo(home / "data" / "cleaner.db", key, clock)
+    chat_id = repo.create_chat(repo.user_by_login("boss").id, "invented title")
+    repo.add_item(chat_id, Item("invented-item", 0, "input", "invented original", None))
+    repo.conn.close()
+    target, keyfile = home / "copy.db", home / "key.bin"
+    passphrase = ["--passphrase-file", str(home / "secret.txt")]
+    assert main(["key", "export", str(keyfile), *passphrase]) == 0
+    assert main(["backup", str(target)]) == 0
+    verify = ["backup-verify", str(target), "--key-file", str(keyfile), *passphrase]
+    original = target.read_bytes()
+    assert main([*verify, "--full"]) == 0 and target.read_bytes() == original
+    output = capsys.readouterr().out
+    assert "items.original: 1" in output and "invented original" not in output
+    conn = sqlite3.connect(target)
+    with conn:
+        conn.execute("UPDATE items SET original_enc = ?", (b"\x00" * 30,))
+    conn.close()
+    assert main(verify) == 0
+    assert main([*verify, "--full"]) == 1
+    error = capsys.readouterr().err
+    assert "items.original" in error and "invented-item" not in error
 
 
 def test_user_role_keeps_the_last_active_admin(home, monkeypatch, clock):
@@ -616,11 +684,11 @@ def test_eval_of_an_open_set_checks_its_manifest_and_keeps_its_own_baseline(home
     key = init(home)
     monkeypatch.setenv(crypto.MASTER_KEY_ENV, key)
     record = {"text": "почта a@x.example", "spans": [{"start": 6, "end": 17, "type": "EMAIL", "entity": 0}]}
-    path = write_snapshot(home, "set", [record], "org/set", "abc123", True)
+    path = write_snapshot(home, "hivetrace", [record], "hivetrace/pii-bench", "abc1234", True)
     assert main(["eval", "--jsonl", str(path), "--layers", "1-3", "--save-baseline"]) == 2
     out = capsys.readouterr().out
-    assert "Набор: open:set; единица подсчёта — сущности после преобразования" in out and "НАБОР:" not in out
-    assert "Снимок: org/set @ abc123" in out
+    assert "Набор: open:hivetrace; единица подсчёта — сущности после преобразования" in out and "НАБОР:" not in out
+    assert "Снимок: hivetrace/pii-bench @ abc1234" in out
     assert "Жёсткий формат и контрольная сумма | 1.000 (1/1); 95%" in out
     assert "Класс QA-3" not in out and "достигнута" not in out
     original = file_sha256(path)
@@ -628,8 +696,33 @@ def test_eval_of_an_open_set_checks_its_manifest_and_keeps_its_own_baseline(home
     assert main(["eval", "--jsonl", str(path), "--layers", "1-3"]) == 0
     assert "НАБОР: файл не совпадает с манифестом" in capsys.readouterr().out
     repo = open_repo(home / "data" / "cleaner.db", key, clock)
-    assert set(json.loads(repo.setting("eval.baseline"))["datasets"]) == {"open:set"}
-    source = json.loads(repo.setting("eval.passport"))["open:set"]["source"]
+    assert set(json.loads(repo.setting("eval.baseline"))["datasets"]) == {"open:hivetrace"}
+    source = json.loads(repo.setting("eval.passport"))["open:hivetrace"]["source"]
     assert source["sha256"] == file_sha256(path) != original
     assert source["manifest_status"] == "mismatch"
     repo.conn.close()
+
+
+def test_eval_json_and_passport_exclude_private_manifest_values(home, monkeypatch, capsys, clock, offline_env):
+    from cleaner.eval.datasets import manifest_path, write_snapshot
+
+    key = init(home)
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, key)
+    record = {"text": "почта a@x.example", "spans": [{"start": 6, "end": 17, "type": "EMAIL", "entity": 0}]}
+    path = write_snapshot(home, "private-filename", [record], "internal/set", "private-revision", True)
+    manifest = json.loads(manifest_path(path).read_text(encoding="utf-8"))
+    manifest_path(path).write_text(json.dumps(manifest | {"comment": "private-note", "converter": ["private-list"]}),
+                                   encoding="utf-8")
+    capsys.readouterr()
+    assert main(["eval", "--jsonl", str(path), "--layers", "1-3", "--json"]) == 2
+    raw = capsys.readouterr().out
+    report = json.loads(raw)
+    assert report["version"] == 1 and len(report["fingerprint"]) == 64
+    assert report["qa6"]["status"] == "unchecked"
+    assert report["layers"]["1-3"]["types"]["EMAIL"]["entities"] == [1, 1]
+    repo = open_repo(home / "data" / "cleaner.db", key, clock)
+    passport = repo.setting("eval.passport")
+    repo.conn.close()
+    assert list(json.loads(passport))[0].startswith("open:file-")
+    for private in ("private-", "internal/set", "a@x.example"):
+        assert private not in raw and private not in passport

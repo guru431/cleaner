@@ -412,20 +412,19 @@ def sanitize(
         extra = list(layers.cached)
     else:
         extra = layers.ner.detect(text, _context(state, settings)) if layers.ner is not None else []
-        if layers.llm is not None:
-            # Пароль, который слой 4 принял за имя («sunflower77» → <PERSON_1>), остаётся слою 5: он видит текст,
-            # уже очищенный слоями 1–4, и иначе не может дать ему тип SECRET. Без слоя 5 находка остаётся: отбросить её —
-            # открыть сам пароль (на pii_benchmark так открылись бы почта и номер полиса, записанные с пробелами и словами).
-            extra = [span for span in extra if not ner.identifier(text, span)]
-    resolved, found = _passes(state, text, settings, protected, starts, extra + config_spans, detectors)
-    _check_config_coverage(config_spans, resolved)
     if layers.cached is None and layers.llm is not None:
-        # Слой 5 — один раз, по тексту, который уже очистили слои 1–4; затем проходы повторяются с его находками.
+        # Слой 5 видит похожие на пароли находки NER для уточнения типа.
+        # При итоговой очистке исходные находки участвуют в выборе замены и политик.
+        visible = [span for span in extra if not ner.identifier(text, span)]
+        resolved, found = _passes(state, text, settings, protected, starts, visible + config_spans, detectors)
+        _check_config_coverage(config_spans, resolved)
         second = layers.llm.find(text, _apply(text, resolved), state)
-        if second:
+        if second or len(visible) != len(extra):
             extra = extra + second
             resolved, found = _passes(state, text, settings, protected, starts, extra + config_spans, detectors)
-            _check_config_coverage(config_spans, resolved)
+    else:
+        resolved, found = _passes(state, text, settings, protected, starts, extra + config_spans, detectors)
+    _check_config_coverage(config_spans, resolved)
     resolved = _held(text, resolved, found, state, settings)
     for span in resolved:
         if not span.held:

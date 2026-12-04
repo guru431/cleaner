@@ -59,7 +59,7 @@ def decode(data: bytes) -> str:
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as exc:
-        if exc.reason == "unexpected end of data":
+        if exc.reason == "unexpected end of data" and not data[:exc.start].isascii():
             return data[:exc.start].decode("utf-8")      # файл обрезан посреди знака: последний знак неполный
     mixed = _utf8_with_foreign_lines(data)
     if mixed is not None:

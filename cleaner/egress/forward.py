@@ -272,8 +272,8 @@ def reach(base_url: str, *, transport: httpx.BaseTransport | None = None) -> int
     client = httpx.Client(transport=transport, trust_env=False, follow_redirects=False, timeout=_REACH_TIMEOUT,
                           verify=urlsplit(base_url).scheme != "http")
     try:
-        with client:
-            return client.get(base_url).status_code
+        with client, client.stream("GET", base_url) as response:
+            return response.status_code
     except httpx.TimeoutException:
         raise ProviderTimeout() from None
     except httpx.HTTPError:

@@ -13,6 +13,7 @@ from tempfile import TemporaryFile
 import pytest
 
 from cleaner import config
+from deploy.cleaner_egress_rules import matches
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
@@ -58,9 +59,9 @@ def test_egress_table_allows_internal_nets_and_443_and_rejects_the_rest():
     text = EGRESS.read_text(encoding="utf-8")
     assert text.startswith("#!/usr/bin/env bash\n") and "\r" not in text
     assert _internal(EGRESS) == {"127.0.0.0/8"}
-    rules = text[text.index("nft -f - <<EOF"):]
+    rules = text[text.index("ruleset() {"):text.index("uid=$(id -u")]
     order = [rules.index(part) for part in (
-        "table inet $TABLE\ndelete table inet $TABLE\n", "type filter hook output priority filter; policy accept;",
+        "type filter hook output priority filter; policy accept;",
         "meta skuid $uid jump cleaner", "chain cleaner {", "ip daddr { $nets } return", "ip6 daddr ::1 return",
         'log prefix "cleaner-out: "', "meta nfproto ipv4 tcp dport 443 return", 'log prefix "cleaner-egress: "',
         "meta l4proto tcp reject with tcp reset", "        reject\n",
@@ -74,9 +75,10 @@ def test_egress_table_allows_internal_nets_and_443_and_rejects_the_rest():
     cfg = config.load(DEPLOY / "cleaner.toml")
     assert f"PORT={cfg.port}" in text.splitlines() and "CLIENTS=127.0.0.0/8" in text.splitlines()
     # Профиль хоста переопределяет сети до построения таблицы; сетей клиентов может быть несколько.
-    assert text.index('. "$HOST_ENV"') < text.index("nft -f - <<EOF")
-    assert "clients=$(tr ' ' ',' <<< \"$CLIENTS\")" in text.splitlines()
-    assert "tcp dport $PORT ip saddr != { $clients, 127.0.0.0/8 } drop" in rules
+    assert text.index('. "$HOST_ENV"') < text.index("ruleset() {")
+    assert '"$INTERNAL" "$CLIENTS 127.0.0.0/8"' in text
+    assert "tcp dport $PORT ip saddr != { $clients } drop" in rules
+    assert "printf 'table inet %s\\ndelete table inet %s\\n'" in text
     unit = (DEPLOY / "cleaner-egress.service").read_text(encoding="utf-8").splitlines()
     for line in ("Type=oneshot", "RemainAfterExit=yes", "ExecStart=/usr/local/sbin/cleaner-egress.sh",
                  "After=network-online.target", "Before=cleaner.service", "WantedBy=multi-user.target"):
@@ -103,7 +105,7 @@ def test_timer_restores_the_egress_table_after_a_ruleset_flush():
     при старте службы. Таймер раз в 5 минут сверяет таблицу и при провале ставит её заново; установщик ставит таймер
     вместе с таблицей, check-cleaner.sh проверяет, что он активен."""
     text = EGRESS.read_text(encoding="utf-8")
-    watch = text[text.index('if [[ "${1:-}" == "watch" ]]; then'):text.index("uid=$(id -u")]
+    watch = text[text.index('if [[ "${1:-}" == "watch" ]]; then'):]
     assert watch.index("if check 2>/dev/null; then exit 0; fi") < watch.index("systemctl restart cleaner-egress.service")
     assert "<4>cleaner-egress:" in watch
     service = (DEPLOY / "cleaner-egress-watch.service").read_text(encoding="utf-8")
@@ -256,7 +258,7 @@ def test_installer_refuses_a_profile_address_the_config_and_certificate_do_not_c
     """Находка 12.11.2026: адрес в cleaner.toml и SAN сертификата ставятся один раз. После смены HOST_IP проверка
     HTTPS по новому адресу откатывала код, а новый host.env оставался. Сверка — до любых изменений, с подсказкой."""
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
-    checks = text.index('conf_host=$(sed -n')
+    checks = text.index('config_socket=$(python3.12')
     assert text.index('FIRST_INSTALL=1') < checks < text.index("useradd --system")
     write_profile = text.index('install -o root -g root -m 0644 "$PROFILE" "$HOST_ENV"')
     assert checks < write_profile < text.index("\nsystemctl restart cleaner-egress.service\n")
@@ -318,11 +320,11 @@ def test_installer_rollback_returns_the_egress_files_with_the_code_and_keeps_the
     Ревью 12.11.2026: host.env не возвращается — он сверен с host в cleaner.toml, а прежний разошёлся бы с ним."""
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
     aux = text[text.index("AUX_FILES=("):text.index("AUX_PREV=")]
-    for name in ("$CHECK", "cleaner-check-ipv6.py", "$EGRESS", "$EGRESS_UNIT", "$EGRESS_WATCH.service",
+    for name in ("$CHECK", "cleaner-check-ipv6.py", "$EGRESS", "$EGRESS_RULES", "$EGRESS_UNIT", "$EGRESS_WATCH.service",
                  "$EGRESS_WATCH.timer"):
         assert name in aux, name
     assert "$HOST_ENV" not in aux
-    targets = {'"$CHECK"', "/usr/local/sbin/cleaner-check-ipv6.py", '"$EGRESS"', '"$EGRESS_UNIT"',
+    targets = {'"$CHECK"', "/usr/local/sbin/cleaner-check-ipv6.py", '"$EGRESS"', '"$EGRESS_RULES"', '"$EGRESS_UNIT"',
                '"$EGRESS_WATCH.service"', '"$EGRESS_WATCH.timer"'}
     writes = [line for line in text.splitlines() if line.startswith("install ") and line.split()[-1] in targets]
     assert len(writes) == len(targets)
@@ -403,7 +405,8 @@ def test_installer_copies_the_database_before_the_new_version_and_rollback_resto
     Копия снимается до перезапуска службы, откат возвращает её, если схема успела измениться."""
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
     rollback = text[text.index("rollback() {"):text.index("trap 'rollback")]
-    assert 'install -o cleaner -g cleaner -m 0600 "$DB_BACKUP" "$DATA/cleaner.db"' in rollback
+    assert 'install -o cleaner -g cleaner -m 0600 "$DB_BACKUP" "$restored"' in rollback
+    assert 'mv -T -- "$restored" "$DATA/cleaner.db"' in rollback
     assert text.index('DB_BACKUP="$DATA/cleaner.db.bak-$STAMP"') < text.index("systemctl restart cleaner.service\ncode=")
 
 
@@ -483,6 +486,91 @@ def _run_bash(script, tmp_path, **environment):
         return subprocess.CompletedProcess(
             result.args, result.returncode, stdout.read().decode("utf-8"), stderr.read().decode("utf-8"),
         )
+
+
+def test_egress_check_matches_the_complete_ruleset():
+    script = EGRESS.read_text(encoding="utf-8")
+    rules = script.split("cat <<EOF\n")[1].split("\nEOF")[0]
+    profile = (rules.replace("$TABLE", "cleaner_egress").replace("$uid", "970").replace("$PORT", "5464")
+               .replace("$nets", "127.0.0.0/8,192.0.2.0/24").replace("$clients", "127.0.0.0/8,192.0.2.0/25"))
+    installed = (profile.replace("priority filter", "priority 0")
+                 .replace("127.0.0.0/8,192.0.2.0/25", "192.0.2.0/25, 127.0.0.0/8"))
+    assert matches(profile, installed)
+    outgoing_allow = "        meta nfproto ipv4 tcp dport 443 return\n"
+    outgoing_reject = "        meta l4proto tcp reject with tcp reset\n"
+    changed = (
+        installed.split("    chain input {")[0] + "}",
+        installed.replace("skuid 970", "skuid 971"),
+        installed.replace("192.0.2.0/25", "192.0.2.0/24"),
+        installed.replace(outgoing_allow, "").replace(outgoing_reject, outgoing_reject + outgoing_allow),
+        installed.replace("hook input", "hook output"),
+    )
+    assert all(not matches(profile, table) for table in changed)
+
+
+@pytest.mark.integration
+def test_egress_watch_rechecks_after_reinstalling_the_table(tmp_path):
+    script = EGRESS.read_text(encoding="utf-8")
+    watch = script[script.index('if [[ "${1:-}" == "watch" ]]; then'):script.index("{ printf 'table")]
+    result = _run_bash(r'''
+set -euo pipefail
+TABLE=cleaner_egress
+restarted=0
+check() { [[ "$restarted" -eq 1 ]]; }
+systemctl() {
+    [[ "$*" == "restart cleaner-egress.service" ]] || return 1
+    restarted=1
+    echo restarted
+}
+set -- watch
+''' + watch, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["restarted"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("stop_failed", ["1", "0"])
+def test_rollback_preserves_database_and_code_until_shutdown_is_confirmed(tmp_path, stop_failed):
+    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    rollback = text[text.index("rollback() {"):text.index("trap 'rollback")]
+    for path in ("app/cleaner/version", "prev/version", "cleaner.db", "cleaner.db-wal", "cleaner.db-shm", "backup.db"):
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(path, encoding="utf-8")
+    result = _run_bash(r'''
+set -euo pipefail
+APP="$TEST_DIR/app" DATA="$TEST_DIR"
+PREV_CODE="$TEST_DIR/prev" PREV_VENV="" PREV_UNIT="" EGRESS_UNIT=""
+DB_BACKUP="$TEST_DIR/backup.db" SCHEMA_BEFORE=1 START_ATTEMPTED=1 STOPPED=1 FIRST_INSTALL=0
+log() { printf '%s\n' "$*"; }
+systemctl() {
+    case "$1" in
+        stop) [[ "$STOP_FAILED" == 0 ]] ;;
+        show) echo active ;;
+        *) return 1 ;;
+    esac
+}
+schema_version() { return 1; }
+''' + rollback + 'rollback failed\n', tmp_path, STOP_FAILED=stop_failed)
+    assert result.returncode == 1, result.stderr
+    assert "остановка cleaner.service не подтверждена" in result.stdout
+    for path in ("app/cleaner/version", "prev/version", "cleaner.db", "cleaner.db-wal", "cleaner.db-shm", "backup.db"):
+        assert (tmp_path / path).read_text(encoding="utf-8") == path
+
+
+@pytest.mark.integration
+def test_installer_rejects_an_unsupported_port_before_changing_files(tmp_path):
+    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    preflight = text[text.index("port_config=$CONF"):text.index('if [[ "${CLEANER_REISSUE_CERT:-0}"')]
+    (tmp_path / "cleaner.toml").write_text('[server]\nhost = "127.0.0.1"\nport = 6543\n', encoding="utf-8")
+    result = _run_bash(r'''
+set -euo pipefail
+CONF="$TEST_DIR/cleaner.toml" HOST_IP=127.0.0.1 PORT=5464
+python3.12() { "$PYTHON_EXEC" "$@"; }
+fail() { printf '%s\n' "$1" >&2; exit 1; }
+''' + preflight, tmp_path)
+    assert result.returncode == 1
+    assert "6543" in result.stderr and "5464" in result.stderr
 
 
 @pytest.mark.integration

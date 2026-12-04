@@ -1,0 +1,32 @@
+name: Linux deployment integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      previous_revision:
+        description: Previous revision to install and upgrade from
+        default: HEAD^
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  deployment:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nftables ufw python3.12-venv
+      - name: Install, upgrade and roll back Cleaner
+        env:
+          PREVIOUS_REVISION: ${{ inputs.previous_revision }}
+        run: |
+          sudo git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          sudo CLEANER_DEPLOY_TEST_VM=1 bash tests/deploy_upgrade_vm.sh "$PREVIOUS_REVISION"

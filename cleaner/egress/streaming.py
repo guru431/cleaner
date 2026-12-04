@@ -30,7 +30,7 @@ def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BY
             yield pending[start:boundary.start()].decode("utf-8", errors="replace")
             start = boundary.end()
         pending = pending[start:]
-        if len(pending) > event_bytes:
+        if len(pending) - pending.endswith(b"\r") > event_bytes:
             raise ResponseLimit()
     if pending:
         if max_lines is not None and count >= max_lines:

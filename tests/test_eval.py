@@ -43,6 +43,45 @@ def test_entity_is_protected_only_when_every_mention_is_hidden():
     assert evaluate([ex], lambda text: [(0, 6, T.PERSON), (20, 26, T.TERM)]).protected[T.PERSON] == 1
 
 
+def test_dictionary_evidence_on_one_mention_excludes_the_whole_host_from_the_other_class():
+    from types import SimpleNamespace
+
+    from cleaner.eval.coverage import matrix
+
+    ex = example("srv srv host", (0, 3, T.HOST, 0, "dictionary"), (4, 7, T.HOST, 0, ""), (8, 12, T.HOST, 1, ""))
+    predict = lambda text: [(0, 3, T.HOST), (4, 7, T.HOST)]
+    report = evaluate([ex], predict)
+    assert report.classes["Словарь организации"] == [1, 1]
+    assert report.classes["Хосты и учётные записи"] == [0, 1]
+    older = {"1-3": {"fingerprint": "same", "examples": 1, "classes": {"Хосты и учётные записи": [1, 2]}}}
+    compared = runner.compare({"1-3": report}, older, "same", 1)
+    assert compared.replace == ["1-3"] and not compared.drops
+    row = SimpleNamespace(metadata={"scenario": "log"}, spans=[
+        {"type": span.type, "origin": span.origin, "entity": span.entity} for span in ex.spans[:2]
+    ])
+    cells = {entry["title"]: entry["cells"] for entry in matrix([row])["rows"]}
+    assert cells["Словарь организации"][0] == 1 and cells["Хосты и учётные записи"][0] == 0
+
+
+@pytest.mark.parametrize(("start", "end"), [(1, 1), (2, 1), (-1, 1), (0, 4), (True, 2), ("1", 2)])
+def test_jsonl_rejects_nonempty_out_of_range_or_noninteger_annotations(tmp_path, start, end):
+    record = {"text": "ABC", "spans": [{"start": start, "end": end, "type": "EMAIL", "entity": 0}]}
+    with pytest.raises(ValueError, match="строка JSONL 2: недопустимые границы"):
+        runner.jsonl_examples(tmp_path / "synthetic.jsonl", data=b"\n" + json.dumps(record).encode())
+
+
+def test_layer_transitions_show_a_gain_and_loss_with_the_same_recall(repo, monkeypatch):
+    ex = example("one two", (0, 3, T.PERSON, 0, ""), (4, 7, T.PERSON, 1, ""))
+    monkeypatch.setattr(runner, "layers_for", lambda name, engines: name)
+    monkeypatch.setattr(runner, "predictor", lambda settings, name: lambda text:
+                        [(0, 3, T.PERSON)] if name == "1-3" else [(4, 7, T.PERSON)])
+    done = runner.measure(repo, runner.GOLD, [ex], ["1-3", "1-4"], None, None)
+    assert done.results["1-3"].classes == done.results["1-4"].classes == {"ФИО": [1, 2]}
+    expected = [{"from": "1-3", "to": "1-4", "classes": {"ФИО": {"gained": 1, "lost": 1}}}]
+    assert done.transitions == runner.passport(repo)[runner.GOLD]["transitions"] == expected
+    assert "ФИО | 1 | 1" in runner.format_results(done.results, 1, transitions=done.transitions)
+
+
 def test_one_replacement_over_the_whole_text_is_caught_by_the_new_measures():
     """Отрицательный контроль измерителя (аудит 21.10.2026, находка о точности по пересечениям): одна замена SECRET
     на весь текст с одним именем даёт полноту ФИО и точность по пересечению 1,0. Плохой её показывают точность типа
@@ -205,6 +244,22 @@ def test_measurement_goes_to_the_passport_without_texts(repo):
     assert entry["unchecked"] == ["слои 1-3: базового замера нет"] and entry["measured_at"] == "2026-10-14T09:00:00+00:00"
 
 
+def test_migration_removes_legacy_untrusted_passport_fields(repo):
+    legacy = {"open:hivetrace": {"examples": 1, "source": {
+        "name": "hivetrace", "source": "hivetrace/pii-bench", "revision": "abcdef1",
+        "pinned": False, "converter": 3, "manifest_status": "match", "extra": ["private-note"],
+        "warnings": ["private-warning"],
+    }}}
+    repo.set_setting(runner.PASSPORT_KEY, json.dumps(legacy))
+    repo.conn.execute("PRAGMA user_version=18")
+    db.migrate(repo.conn)
+    saved = repo.setting(runner.PASSPORT_KEY)
+    assert "private-" not in saved
+    expected = dict(legacy["open:hivetrace"]["source"])
+    del expected["extra"], expected["warnings"]
+    assert json.loads(saved)["open:hivetrace"] == {"examples": 1, "source": expected}
+
+
 def test_measurement_records_the_suffixes_used_during_the_run(repo, monkeypatch):
     text = "Подключение srv01.branch.evaltest"
     value = text.split()[-1]
@@ -214,10 +269,10 @@ def test_measurement_records_the_suffixes_used_during_the_run(repo, monkeypatch)
     repo.set_setting(SUFFIXES_KEY, json.dumps(["evaltest"]))
     run = runner.run
 
-    def change_suffixes_during_run(*args):
+    def change_suffixes_during_run(*args, **kwargs):
         repo.set_setting(SUFFIXES_KEY, "[]")
         repo.settings()
-        return run(*args)
+        return run(*args, **kwargs)
 
     monkeypatch.setattr(runner, "run", change_suffixes_during_run)
     changed = runner.measure(repo, runner.GOLD, examples, ["1-3"], None, None)

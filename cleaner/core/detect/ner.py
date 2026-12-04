@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -65,15 +65,19 @@ class Tagger(Protocol):
     def tag(self, text: str) -> list[Found]: ...
 
 
-def windows(text: str, size: int = 200, overlap: int = 40) -> list[tuple[int, int]]:
-    """Окна по size слов с перекрытием overlap: модель с пределом около 512 токенов видит весь текст."""
-    words = [m.span() for m in _WORD.finditer(text)]
+def windows(
+    text: str, size: int = 200, overlap: int = 40, *,
+    splitter: Callable[[str], Iterable[tuple[str, int, int]]] | None = None,
+) -> list[tuple[int, int]]:
+    """Окна по токенам модели с перекрытием и смещениями в исходном тексте."""
+    words = ([(start, end) for _, start, end in splitter(text)] if splitter is not None
+             else [m.span() for m in _WORD.finditer(text)])
     out: list[tuple[int, int]] = []
     index = 0
     while index < len(words):
-        chunk = words[index:index + size]
-        out.append((chunk[0][0], chunk[-1][1]))
-        if index + size >= len(words):
+        end = min(index + size, len(words))
+        out.append((words[index][0], words[end - 1][1]))
+        if end == len(words):
             break
         index += size - overlap
     return out
