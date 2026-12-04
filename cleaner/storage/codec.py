@@ -9,7 +9,7 @@ from cleaner.core.types import ChatRule, ChatState, Entity, EntityType, Surrogat
 # Список сверяется с полями ChatState тестом: новое поле без сериализации — красный тест.
 FIELDS = (
     "chat_id", "net_key", "label_style", "entities", "surrogates", "issued", "rules",
-    "key_alias", "foreign_labels", "counters", "net6", "written",
+    "key_alias", "foreign_labels", "counters", "net6", "written", "surrogate_held",
 )
 
 
@@ -34,6 +34,10 @@ def state_to_json(state: ChatState) -> bytes:
         "counters": state.counters,
         "net6": state.net6,
         "written": state.written,
+        "surrogate_held": {
+            key: None if types is None else [type_.value for type_ in types]
+            for key, types in state.surrogate_held.items()
+        },
     }
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
@@ -63,6 +67,7 @@ def _state_from_json(raw: bytes) -> ChatState:
         )
         for e in data["entities"]
     }
+    held = data.get("surrogate_held")
     return ChatState(
         chat_id=data["chat_id"],
         net_key=base64.b64decode(data["net_key"], validate=True),
@@ -77,4 +82,8 @@ def _state_from_json(raw: bytes) -> ChatState:
         counters={key: int(value) for key, value in data["counters"].items()},
         net6={key: int(value) for key, value in data["net6"].items()},
         written=bool(data.get("written", False)),       # чаты до плана 5Б — обычные
+        surrogate_held=dict.fromkeys(data["surrogates"]) if held is None else {
+            key: None if types is None else tuple(map(EntityType, types))
+            for key, types in held.items()
+        },
     )

@@ -27,7 +27,7 @@ def test_language_choice_survives_login_logout_and_preserves_filters(browser):
     assert_language(english, "en")
     assert "Sign in" in english.text and "data-messages=" in english.text
     assert user.login("ivan").status_code == 303
-    chats = user.get("/chats", kind="agent", q="пример & test")
+    chats = user.post("/chats/search?kind=agent", q="пример & test")
     assert_language(chats, "en")
     assert ">Chats</a>" in chats.text and ">My sessions</a>" in chats.text
 
@@ -38,7 +38,7 @@ def test_language_choice_survives_login_logout_and_preserves_filters(browser):
     assert_language(user.get("/chats", lang="de"), "en")
 
     russian_url = switch(chats, "ru")
-    assert "kind=agent" in russian_url and "q=%D0%BF" in russian_url
+    assert "kind=agent" in russian_url and "q=" not in russian_url
     russian = user.get(russian_url)
     assert_language(russian, "ru")
     assert_language(user.get(switch(russian, "en")), "en")

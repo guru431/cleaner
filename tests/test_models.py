@@ -1,6 +1,8 @@
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -86,17 +88,47 @@ def test_verify_reports_file_entries_that_are_not_sha256(tmp_path, files):
     assert models.verify(tmp_path, fake_spec()) == ["нет манифеста или он повреждён"]
 
 
-def test_install_refuses_an_existing_directory_and_replaces_a_broken_download(tmp_path):
+def test_install_reuses_a_verified_directory_and_refuses_a_broken_installation(tmp_path):
     (tmp_path / "demo.incoming").mkdir()
     (tmp_path / "demo.incoming" / "half.bin").write_bytes(b"x")
     final = models.install(tmp_path, fake_spec())
     assert not (final / "half.bin").exists()
-    with pytest.raises(ValueError):
+    assert models.install(tmp_path, fake_spec()) == final
+    (final / "half.bin").write_bytes(b"x")
+    with pytest.raises(ValueError, match="models download --only demo"):
         models.install(tmp_path, fake_spec())
 
 
+def test_parallel_downloads_can_publish_the_same_verified_model(tmp_path):
+    spec = fake_spec()
+    staged = Barrier(2, timeout=3)
+
+    def fetch(target):
+        spec.fetch(target)
+        staged.wait()
+
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(lambda _: models.install(tmp_path, spec, fetch), range(2))) == [tmp_path / "demo"] * 2
+    assert list(tmp_path.iterdir()) == [tmp_path / "demo"] and not models.verify(tmp_path, spec)
+
+
+def test_download_resumes_after_partial_success(tmp_path, monkeypatch):
+    from cleaner.__main__ import main
+
+    second = fake_spec("second")
+    pending = models.ModelSpec(second.directory, second.source, second.revision, lambda path: path.joinpath("missing").read_bytes())
+    config = tmp_path / "cleaner.toml"
+    config.write_text(f'[paths]\nmodels_dir = "{tmp_path.as_posix()}"\n', encoding="utf-8")
+    args = ["--config", str(config), "models", "download"]
+    monkeypatch.setattr(models, "SPECS", (fake_spec(), pending))
+    assert main(args) == 1
+    monkeypatch.setattr(models, "SPECS", (fake_spec(), second))
+    assert main(args) == 0 and not models.verify(tmp_path, second)
+
+
 def test_download_environment_allows_the_hub_only_for_this_command(tmp_path, monkeypatch):
-    for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HOME", "HF_HUB_DISABLE_TELEMETRY"):
+    for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HOME", "HF_HUB_DISABLE_TELEMETRY",
+                 "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_XET_CACHE"):
         monkeypatch.setenv(name, "1")
     cache = models.prepare_download(tmp_path)
     assert "HF_HUB_OFFLINE" not in os.environ and "TRANSFORMERS_OFFLINE" not in os.environ

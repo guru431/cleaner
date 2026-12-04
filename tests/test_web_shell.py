@@ -122,8 +122,8 @@ def test_chat_list_shows_what_needs_action_and_groups_by_day(ivan, repo, clock):
     ]
     needed = ivan.get("/chats", kind="all", need="1").text
     assert chat_items(needed) == ["Вчера", "Вчерашняя: требуется проверка"]
-    assert 'href="/chats?kind=all" aria-current="page"' in needed and 'name="need" value="1"' in needed
-    assert "Ничего не требует действия" in ivan.get("/chats", kind="chat", need="1", q="нет такого").text
+    assert 'href="/chats?kind=all&amp;need=1" aria-current="page"' in needed and '/chats/search?kind=all&amp;need=1' in needed
+    assert "Ничего не требует действия" in ivan.post("/chats/search?kind=chat&need=1", q="нет такого").text
 
 
 def card(page: str, href: str) -> tuple[str, str, str]:

@@ -219,6 +219,7 @@
           <button class="primary">{{ _("Загрузить и очистить") }}</button>
           <div class="upload-preview" data-upload-preview hidden aria-live="polite"></div>
           <label class="check"><input type="checkbox" name="ocr" value="all"> {{ _(ocr_all) }}</label>
+          <label class="check"><input type="checkbox" name="strict_config" value="yes"> {{ _("Скрыть все значения и комментарии .env") }}</label>
           <details class="upload-help"><summary>{{ _("Форматы и ограничения") }}</summary>
             <ul class="hint">
               <li>{{ _("До 10 файлов, весь пакет до {max_file_mb} МБ: DOCX, XLSX, PPTX, PDF (и скан), EML, MSG, HTML, CSV, текст, PNG, JPEG.", max_file_mb=max_file_mb) }}</li>

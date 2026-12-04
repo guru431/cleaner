@@ -176,7 +176,7 @@ def _snapshot(state: ChatState) -> ChatState:
                          for key, entity in state.entities.items()},
         surrogates=dict(state.surrogates), issued=dict(state.issued),
         rules=list(state.rules), key_alias=dict(state.key_alias), foreign_labels=set(state.foreign_labels),
-        counters=dict(state.counters), net6=dict(state.net6),
+        counters=dict(state.counters), net6=dict(state.net6), surrogate_held=dict(state.surrogate_held),
     )
 
 
@@ -787,7 +787,7 @@ class AgentService:
                 raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный непрозрачный блок", "opaque", chat_id=chat_id) from None
             groups["out" if proto.is_model_block(unit) or unit.kind == "opaque" and unit.role == "assistant" else "in"].append(unit)
         known = {
-            direction: self.repo.ledger_get(
+            direction: self.repo.ledger_wire(
                 chat_id, conv_id, direction, [digests[u.path] for u in group] + [legacy[u.path] for u in group if u.path in legacy],
             )
             for direction, group in groups.items()
@@ -802,12 +802,12 @@ class AgentService:
         for direction, group in groups.items():
             for unit in group:
                 digest = digests[unit.path]
-                entry = known[direction].get(digest)
-                if entry is None and unit.path in legacy:
+                wire = known[direction].get(digest)
+                if wire is None and unit.path in legacy:
                     digest = legacy[unit.path]
-                    entry = known[direction].get(digest)
-                if entry is not None:
-                    repeated[unit.path] = json.loads(entry.wire)
+                    wire = known[direction].get(digest)
+                if wire is not None:
+                    repeated[unit.path] = json.loads(wire)
                     result.repeated[direction].append(digest)
                 else:
                     fresh.append((direction, unit))

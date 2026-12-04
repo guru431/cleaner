@@ -1145,11 +1145,11 @@ def restore_answers(state: ChatState, settings: Settings) -> Callable[[str], Res
     return run
 
 
-def _restore(restorer: _Restorer, answer: str) -> RestoreResult:
+def _restore(restorer: _Restorer, answer: str, *, streaming: bool = False) -> RestoreResult:
     """Восстановление готовым _Restorer: от прежнего ответа остаются только сведения о таблице чата."""
     restorer.counters = dict.fromkeys(restorer.counters, 0)
     restorer.tags = None
-    restorer.base = _BASE.search(answer) is not None
+    restorer.base = streaming or _BASE.search(answer) is not None
     parts: list[str] = []
     segments: list[Segment] = []
     position = 0
@@ -1274,29 +1274,22 @@ _LINK_OPENER = re.compile(
 )
 
 
+def _whitespace_cut(text: str) -> int:
+    return max(text.rfind(" "), text.rfind("\n"), text.rfind("\t"), text.rfind("\r")) + 1
+
+
 def safe_cut(text: str) -> int:
     """Где в потоке замена не может оборваться: после последнего пробельного знака (запись замены пробелов не
     содержит); хвост без пробелов длиннее 512 знаков (минифицированный JSON) — после последнего знака, который не
     входит ни в одну запись замены, а нет такого — за 512 знаков до конца: замена длиннее не бывает, а копить хвост
     (провайдер шлёт мегабайт букв) — квадратичное время на каждой дельте. Разрез внутри такой записи оставляет её
     заменой — безопасная сторона."""
-    end = max(text.rfind(" "), text.rfind("\n"), text.rfind("\t"), text.rfind("\r")) + 1
+    end = _whitespace_cut(text)
     if len(text) - end > _HOLD:
         tail = text[end:]
         split = _LAST_SPLIT.match(tail)
         end += split.end() if split else len(tail) - _HOLD
     return end
-
-
-def _unclosed_link(text: str) -> int:
-    """Начало первой незакрытой ссылки в text или len(text). Закрытые проверяются поиском закрывающего знака
-    от своего начала — время пропорционально их длине; на первой незакрытой поиск кончается."""
-    for m in _LINK_OPENER.finditer(text):
-        token = m.group()
-        closer = m.group("quote") or (">" if token.endswith("<") else ";" if m.group("imp") else ")")
-        if text.find(closer, m.end()) < 0:
-            return m.start()
-    return len(text)
 
 
 # Для потока шлюза (stream.DeltaRestorer, ключ client): где кончается ссылка — так же, как её берёт _LINK по целому
@@ -1439,8 +1432,8 @@ def opener_tail(text: str, end: int) -> int | None:
 class StreamRestorer:
     """Потоковый режим (раздел 7): показывается восстановление префикса, в котором замена не может оборваться.
 
-    Префикс кончается последним пробельным знаком. Хвост без пробелов длиннее 512 знаков (минифицированный
-    JSON) отдаётся до последнего знака, который не входит ни в одну запись замены. Незакрытая ссылка
+    Восстанавливаемый префикс кончается последним пробельным знаком. Длинный хвост без пробелов
+    (например, минифицированный JSON или голый адрес) можно показать с заменами. Незакрытая ссылка
     останавливает показ перед собой. feed возвращает весь показываемый текст, а не прирост. Итог — finish():
     полное восстановление всего ответа.
 
@@ -1459,13 +1452,30 @@ class StreamRestorer:
 
     def feed(self, chunk: str) -> str:
         self.text += chunk
-        cut = safe_cut(self.text)
-        cut = _unclosed_link(self.text[:cut])
+        cut = prefix = _whitespace_cut(self.text)
+        limit = 256
+        spans = link_spans(self.text, cut, limit)
+        if spans is None:
+            return self._shown
+        for _ in range(limit + 1):
+            previous = cut
+            opener = opener_tail(self.text, cut)
+            if opener is not None:
+                cut = opener
+            for start, end, _ in spans:
+                if start < cut and (end is None or end > cut):
+                    cut = start
+            if previous == cut:
+                break
+        else:
+            return self._shown
         if cut != self._cut:
             self._cut = cut
             if self._restorer is None:
                 self._restorer = _Restorer(self.state, self.settings)
-            self._shown = _restore(self._restorer, self.text[:cut]).text
+            self._shown = _restore(self._restorer, self.text[:cut], streaming=True).text
+        if cut == prefix:
+            return self._shown + self.text[cut:safe_cut(self.text)]
         return self._shown
 
     def finish(self) -> RestoreResult:

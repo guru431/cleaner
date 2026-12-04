@@ -48,7 +48,9 @@ def test_local_preview_shows_originals_and_needs_no_cloud_provider(local, repo):
     item_id = result.json()["item_id"]
     events = program.get(f"/api/v1/chats/{cid}/answers/{item_id}/events")
     assert 'Local <EMAIL_1>' in events.text and repo.item(cid, item_id).source == "local"
-    assert program.post(f"/api/v1/chats/{cid}/local-requests/send", json=receipt).status_code == 409
+    retry = program.post(f"/api/v1/chats/{cid}/local-requests/send", json=receipt)
+    assert retry.status_code == 202 and retry.json() == {"item_id": item_id, "status": "done"}
+    assert len(sent) == 1
     assert program.post(f"/api/v1/chats/{cid}/answers/{item_id}/stop").status_code == 204
 
 

@@ -120,6 +120,7 @@ class ChatState:
     counters: dict[str, int] = field(default_factory=dict)
     net6: dict[str, int] = field(default_factory=dict)               # подсеть /64 -> её номер
     written: bool = False      # режим написаний (чат шлюза): каждое написание — своя замена, восстанавливается точно
+    surrogate_held: dict[str, tuple[EntityType, ...] | None] = field(default_factory=dict)
     cache_lease: CacheLease | None = field(default=None, repr=False, compare=False, metadata={"persistent": False})
 
 

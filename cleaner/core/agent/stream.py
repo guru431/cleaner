@@ -109,6 +109,8 @@ class DeltaRestorer:
         link_context: LinkContext | None = None,
     ):
         self._link_context = link_context or LinkContext()
+        if links:
+            self._link_context.base = True  # До конца потока нельзя исключить появление <base>.
         self.original = original or originals(state, settings, links=links, link_context=self._link_context)
         self.links = links
         self.text = ""

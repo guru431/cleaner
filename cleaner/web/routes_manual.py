@@ -185,7 +185,8 @@ def view(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner))
             transfer = repo.manual_transfer(chat_id)
             preview = _preview(request, chat_id, [entry.item for entry in dialogue.items])
             preview.pop("receipt", None)
-            if transfer is not None and transfer["digest"] != preview.get("digest"):
+            digest = preview.get("digest")
+            if transfer is not None and (not digest or transfer["digest"] != repo.manual_digest(chat_id, digest)):
                 preview.pop("text", None)
                 preview.pop("body", None)
                 preview.pop("digest", None)
@@ -289,7 +290,7 @@ def copy(request: Request, chat_id: str, body: ConfirmCopy, caller: ManualCaller
                 raise HTTPException(409, _CHANGE)
             active = repo.manual_transfer(chat_id)
             if active is not None:
-                if active["digest"] != body.digest:
+                if active["digest"] != repo.manual_digest(chat_id, body.digest):
                     raise HTTPException(409, _PENDING)
                 return {"transfer": active["id"], "text": preview["text"]}
             transfer = uuid.uuid4().hex

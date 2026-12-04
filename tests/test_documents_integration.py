@@ -101,11 +101,12 @@ def test_hidden_sheets_are_left_out_by_docling_and_counted(docling, no_network):
     book.active.append(["Сотрудник", "Петров Иван"])
     for state in ("hidden", "veryHidden"):
         sheet = book.create_sheet(state)
-        sheet.append(["Почта", CANARY])
+        for _ in range(170):
+            sheet.append(["Почта", CANARY])
         sheet.sheet_state = state
     data = io.BytesIO()
     book.save(data)
-    result = Extractor(docling, lambda image, mime: "").extract("book.xlsx", data.getvalue())
+    result = Extractor(docling, lambda image, mime: "", max_chars=300).extract("book.xlsx", data.getvalue())
     assert ("Петров Иван" in result.text, CANARY in result.text, result.hidden_sheets) == (True, False, 2)
 
 

@@ -544,6 +544,29 @@ def test_ledger_is_written_with_the_chat_state_and_encrypted(tmp_path, repo):
         assert secret.encode("utf-8") not in raw, secret
 
 
+def test_repeated_ledger_block_opens_only_the_wire_copy_and_updates_changed_time(repo, clock, monkeypatch):
+    _, key_id, chat = gateway(repo)
+    repo.add_conversation("c1", chat, key_id, "")
+    block = entry("d1")
+    repo.add_ledger(chat, [block])
+    decrypted = []
+    decode = repo._dec
+
+    def track(key, value, aad):
+        decrypted.append(aad)
+        return decode(key, value, aad)
+
+    monkeypatch.setattr(repo, "_dec", track)
+    assert repo.ledger_wire(chat, "c1", "in", ["d1"]) == {"d1": block.wire}
+    assert decrypted == ["agent_ledger.wire:c1:in:d1"]
+    before = repo.conn.total_changes
+    repo.touch_ledger(chat, "c1", "in", ["d1"])
+    assert repo.conn.total_changes == before
+    clock.advance(seconds=1)
+    repo.touch_ledger(chat, "c1", "in", ["d1"])
+    assert repo.conn.total_changes == before + 1
+
+
 def test_parallel_ledger_insert_keeps_the_first(repo, clock):
     """Блок, который записал параллельный запрос, остаётся первым: его вид уже ушёл провайдеру."""
     user, key_id, chat = gateway(repo)
@@ -627,6 +650,19 @@ def test_service_prunes_a_sleeping_key_without_gateway_traffic(app, repo, clock,
         assert expired.wait(0.8)
     assert repo.api_key(key_id).chat_id is None and repo.conversation("idle-conversation") is None
     assert repo.api_key(other_key).chat_id == active and repo.conversation("active-conversation") is not None
+
+
+def test_chat_deletion_retries_a_checkpoint_after_an_external_snapshot(repo, tmp_path, wal_reader):
+    _, chat = new_chat(repo)
+    wal = tmp_path / "cleaner.db-wal"
+    wrapped = repo.conn.execute("SELECT dek_wrapped FROM chats WHERE id = ?", (chat,)).fetchone()[0]
+    with pytest.raises(CheckpointBusy):
+        repo.delete_chat(chat)
+    assert repo.chat(chat) is None and wrapped in wal.read_bytes()
+    wal_reader.execute("COMMIT")
+    wal_reader.execute("BEGIN")
+    repo.prune_agent("2000-01-01")
+    assert not wal.read_bytes()
 
 
 def test_finish_answer_writes_text_status_and_meta(repo):

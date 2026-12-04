@@ -7,6 +7,7 @@ from __future__ import annotations
 import ctypes
 import io
 import math
+import posixpath
 import re
 import zipfile
 import zlib
@@ -25,7 +26,6 @@ from cleaner.core.detect.llm import CompletionError
 from cleaner.ingest import textfiles
 
 OCR_DPI = 200                       # страница A4 — около 1650×2340 точек, в пределах ocr-ru
-_SCANNED_BELOW = 20                 # меньше стольких знаков в слое текста — страница считается сканом
 # Изображения покрывают не меньше этой доли страницы — на них может быть основное содержимое: скан с цифровым
 # заголовком, частичный слой распознавания сканера. Такая страница распознаётся и при слое текста. Логотип, подпись,
 # печать и фото в тексте занимают заметно меньше; лишнее распознавание дороже по времени, но не теряет текст.
@@ -208,7 +208,7 @@ class _Cells:
 
     def __init__(self, max_chars: int):
         self.max_chars = max_chars
-        self.shown = 0          # клетки, которые попадут в Markdown: со значением и под объединением, во всех листах
+        self.shown = 0          # клетки видимых листов, которые попадут в Markdown
         self.area = 0                                       # клетки областей прочитанных листов
         self.box: tuple[int, int, int, int] | None = None   # область текущего листа: верх, лево, низ, право
         self.hidden = 0         # листы hidden и veryHidden из каталога книги (workbook.xml)
@@ -225,10 +225,11 @@ class _Cells:
     def full(self) -> bool:
         return self.text_too_long() or self.cells() > _SHEET_AREA
 
-    def read(self, package: zipfile.ZipFile, part: zipfile.ZipInfo) -> None:
+    def read(self, package: zipfile.ZipFile, part: zipfile.ZipInfo, *, visible: bool) -> None:
         self.area, self.box = self.cells(), None
         self.depth = self.row_depth = self.cell_depth = self.row = self.column = 0
         self.has_value = self.book = False
+        self.visible = visible
         parser = expat.ParserCreate()
         parser.StartElementHandler, parser.EndElementHandler = self._start, self._end
         _parse(package, part, parser, self.full)
@@ -265,12 +266,12 @@ class _Cells:
             first, _, last = attrs["ref"].partition(":")
             (top, left), (bottom, right) = _point(first, False), _point(last or first, True)
             self._cover(top, left, bottom, right)
-            if local == "mergeCell":            # текст объединения Docling повторяет в каждой его клетке
+            if self.visible and local == "mergeCell":    # Docling повторяет текст объединения в каждой клетке
                 self.shown += (bottom - top + 1) * (right - left + 1)
 
     def _end(self, name: str) -> None:
         if self.depth == self.cell_depth:
-            self.shown += self.has_value
+            self.shown += self.visible and self.has_value
             self.cell_depth = 0
         elif self.depth == self.row_depth:
             self.row_depth = 0
@@ -346,6 +347,39 @@ def _is_markup(package: zipfile.ZipFile, part: zipfile.ZipInfo) -> bool:
     return head.replace(b"\x00", b"").lstrip(b"\xef\xbb\xbf\xff\xfe \t\r\n").startswith(b"<")
 
 
+def _hidden_worksheets(package: zipfile.ZipFile) -> set[str]:
+    # Те же типы книги и нормализация связей, которые использует openpyxl.
+    from openpyxl.xml.constants import ARC_WORKBOOK, XLSM, XLSX, XLTM, XLTX
+
+    def read(part: str, tag: str) -> list[dict[str, str]]:
+        rows = []
+        if part in package.NameToInfo:
+            parser = expat.ParserCreate(namespace_separator=" ")
+            def start(name, attrs):
+                if name.rpartition(" ")[2] == tag:
+                    rows.append(attrs)
+            parser.StartElementHandler = start
+            _parse(package, package.getinfo(part), parser, lambda: False)
+        return rows
+
+    types = (XLTM, XLTX, XLSM, XLSX)
+    declared = {row.get("ContentType"): row["PartName"].lstrip("/")
+                for row in read("[Content_Types].xml", "Override") if "PartName" in row}
+    book = next((declared[content] for content in types if content in declared), ARC_WORKBOOK)
+    parent, name = posixpath.split(book)
+    rels = {
+        row["Id"]: (target[1:] if target.startswith("/") else posixpath.normpath(posixpath.join(parent, target)))
+        for row in read(posixpath.join(parent, "_rels", name + ".rels"), "Relationship")
+        if "Id" in row and (target := row.get("Target")) and row.get("TargetMode") != "External"
+    }
+    visible, hidden = set(), set()
+    for row in read(book, "sheet"):
+        relation = next((value for attr, value in row.items() if attr.endswith(" id")), None)
+        if relation in rels:
+            (visible if row.get("state", "visible") == "visible" else hidden).add(rels[relation])
+    return hidden - visible
+
+
 def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int]:
     """Отказ до Docling, когда разбор не уместится в память службы (MemoryMax) или его текст всё равно будет
     отклонён: ZIP-бомба, слишком много XML, таблица с заведомо длинным текстом или огромной областью листов,
@@ -367,8 +401,9 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int]:
         if sum(part.file_size for part in parts) > _UNPACKED:
             raise ExtractError(f"Документ слишком большой для разбора: без сжатия больше {_UNPACKED // 2**20} МБ")
         if kind == "xlsx":             # таблица — точнее, по ячейкам: причина отказа понятнее пользователю
+            hidden = _hidden_worksheets(package)
             for part in parts:
-                cells.read(package, part)      # каждая часть: лист может лежать под любым именем, путь — в связях книги
+                cells.read(package, part, visible=part.filename not in hidden)
                 if cells.text_too_long():
                     raise ExtractError(
                         f"Таблица слишком большая: её текст заведомо длиннее {max_chars} знаков. {_SPLIT_TABLE}"
@@ -456,7 +491,7 @@ def _layer_inside(textpage, boxes: list[_Box]) -> int:
 
 
 def _page_kinds(data: bytes, pdf=None) -> list[tuple[str, bool, int]]:
-    """Вид страницы, есть ли на ней изображения и непробельных знаков в её слое текста. scan — в слое текста почти нет
+    """Вид страницы, есть ли на ней изображения и непробельных знаков в её слое текста. scan — в слое текста нет
     знаков, а изображение есть: только распознавание; mixed — слой текста есть, но изображения покрывают заметную долю
     страницы, а слой их не покрывает (_LAYER_AREA): и слой, и распознавание; text — только слой текста."""
     owned = pdf is None
@@ -475,7 +510,7 @@ def _page_kinds(data: bytes, pdf=None) -> list[tuple[str, bool, int]]:
                 covered = min(sum((box[2] - box[0]) * (box[3] - box[1]) for box in boxes), max(area, 0))
                 if truncated:
                     kind = "mixed" if chars else "scan"
-                elif chars < _SCANNED_BELOW:
+                elif not chars:
                     kind = "scan" if found else "text"
                 elif area <= 0 or covered < _IMAGE_SHARE * area:
                     kind = "text"
@@ -661,7 +696,8 @@ class Extractor:
         if len(image) > _OCR_LIMIT:
             raise _PageRefused("Изображение больше 20 МБ: распознавание его не примет")
         try:
-            return self.ocr(image, mime), ()
+            text = self.ocr(image, mime)
+            return (text, ()) if text.strip() else ("", (number,))
         except DetectorError as exc:
             raise ExtractError(f"Распознавание текста не выполнено: {exc}") from None
         except CompletionError as exc:
@@ -674,7 +710,7 @@ class Extractor:
         progress(0, 1)
         text, unread = self._page(data, "image/png" if data.startswith(_PNG) else "image/jpeg", 1)
         progress(1, 1)
-        return Extracted(text, "image", 1, (1,), unread)
+        return Extracted(text, "image", 1, () if unread else (1,), unread)
 
     def _over_layer(self, pdf, number: int) -> tuple[str | None, bool]:
         """Распознавание страницы, у которой есть и слой текста. Отказ не прерывает разбор: слой остаётся, страница —
@@ -728,6 +764,7 @@ class Extractor:
                     refused = refused or exc
                     continue
                 unread += missed
+                blank.extend(missed)
                 self._too_long(texts)
                 continue
             recognised, down = (None, True) if down else self._over_layer(pdf, number)

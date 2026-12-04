@@ -1,6 +1,7 @@
 import uuid
 
 from cleaner.core.types import EntityType, Policy
+from cleaner.storage.repo import Repository
 
 
 def create(client):
@@ -81,3 +82,17 @@ def test_policy_blocks_preview_and_stale_copy(api, repo):
     assert (blocked["blocked"] or blocked["stale"]) and "text" not in blocked
     assert result["items"][0]["blocked"] and "sanitized" not in result["items"][0]
     assert client.post(url + "/copy", {"digest": before["digest"]}).status_code == 409
+
+
+def test_legacy_manual_transfer_digest_is_protected_without_losing_the_transfer(api, repo):
+    client = api()
+    url, chat = create(client)
+    client.post(url + "/texts", {"text": "Почта test@example.org", "previous": None})
+    preview = client.get(url).json()["preview"]
+    copied = client.post(url + "/copy", {"digest": preview["digest"]}).json()
+    row = repo.manual_transfer(chat)
+    assert row["digest"] != preview["digest"]
+    repo.conn.execute("UPDATE manual_transfers SET digest = ? WHERE chat_id = ?", (preview["digest"], chat))
+    Repository(repo.conn, repo.master, repo.clock)
+    assert repo.manual_transfer(chat)["digest"] == row["digest"]
+    assert client.post(url + "/copy", {"digest": preview["digest"]}).json() == copied

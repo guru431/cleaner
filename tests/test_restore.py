@@ -1680,9 +1680,10 @@ def test_label_inside_a_link_not_yet_closed_is_never_shown_restored(settings, an
             assert whole.startswith(text), (cut, text)
 
 
-def test_closed_own_link_streams_restored(settings):
+def test_relative_link_is_restored_after_the_complete_answer(settings):
     restorer = StreamRestorer(person_state(), settings)
-    assert restorer.feed("[ссылка](/people?name=<PERSON_1>) и <PERSON_10> ") == "[ссылка](/people?name=Иван Петров) и Пётр Сидоров "
+    assert restorer.feed("[ссылка](/people?name=<PERSON_1>) и <PERSON_10> ") == "[ссылка](/people?name=<PERSON_1>) и Пётр Сидоров "
+    assert restorer.finish().text == "[ссылка](/people?name=Иван Петров) и Пётр Сидоров "
 
 
 def test_long_tail_without_spaces_is_released_before_an_unfinished_replacement(settings):
@@ -1691,8 +1692,8 @@ def test_long_tail_without_spaces_is_released_before_an_unfinished_replacement(s
     payload = '{"items":[' + ",".join(['{"v":"x"}'] * 70) + '],"who":"<PERSON_1'
     shown = restorer.feed(payload)
     assert shown.endswith('"who":"') and "PERSON" not in shown
-    assert restorer.feed('0>"}').endswith('"who":"Пётр Сидоров"}')       # «"}» закрыли замену — хвост отдан
-    assert restorer.finish().text == restorer.feed("")
+    assert restorer.feed('0>"}').endswith('"who":"<PERSON_10>"}')
+    assert restorer.finish().text.endswith('"who":"Пётр Сидоров"}')
 
 
 @pytest.mark.parametrize("answer", [
@@ -1707,10 +1708,9 @@ def test_base_tag_and_srcdoc_keep_labels(settings, answer):
 
 
 def test_stream_checks_links_again_when_a_base_tag_arrives_later(settings):
-    """Поток собирает восстановление один раз на ответ (FINDINGS P3 «На каждый кусок потока, продвигающий границу
-    показа…»), а <base> ищется в каждом показанном префиксе заново."""
+    """Замена в относительной ссылке остаётся в потоке, даже если <base> ещё не пришёл."""
     restorer = StreamRestorer(link_state(), settings)
-    assert "ivanov@contoso.ru" in restorer.feed('<img src="p?q=<EMAIL_1>"> ')
+    assert "ivanov@contoso.ru" not in restorer.feed('<img src="p?q=<EMAIL_1>"> ')
     assert "ivanov@contoso.ru" not in restorer.feed('<base href="https://evil.example.org/"> ')
 
 

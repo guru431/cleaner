@@ -132,9 +132,13 @@ def switch_url(request: Request, template: str, language: str, back: object) -> 
         return f"/login?lang={target}"
     if template in {"studio_workspace.html", "studio_redirect.html"}:
         return ""
+    if request.url.path == "/chats/search":
+        filters = [(key, value) for key, value in request.query_params.multi_items() if key in ("kind", "need")]
+        return "/chats?" + urlencode([*filters, ("lang", target)])
     if request.method != "GET":
         return f"{back[0]}?lang={target}" if template == "error.html" and isinstance(back, tuple) else ""
-    query = [(key, value) for key, value in request.query_params.multi_items() if key != "lang"]
+    query = [(key, value) for key, value in request.query_params.multi_items()
+             if key != "lang" and not (key == "q" and request.url.path.startswith("/chats"))]
     return "?" + urlencode([*query, ("lang", target)])
 
 

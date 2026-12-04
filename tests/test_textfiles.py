@@ -5,6 +5,11 @@ import pytest
 
 from cleaner.ingest import textfiles
 
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_short_utf16_without_bom(encoding):
+    assert textfiles.decode("OK!".encode(encoding)) == "OK!"
+
 TEXT = "Сервер srv-01 недоступен. Ответственный: Петров, ошибка 0x80070005.\r\nПовтор через 5 минут.\r\n"
 
 

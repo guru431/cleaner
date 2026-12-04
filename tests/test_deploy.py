@@ -291,7 +291,7 @@ def test_installer_stops_the_service_before_it_replaces_the_code_and_rollback_st
     """Ревью 26.10.2026: служба, работающая над подменённым каталогом, лениво импортировала бы новые модули вперемешку
     со старыми — до перезапуска шли ещё копия базы и самопроверка."""
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
-    for swap in ('mv "$APP/.venv" "$APP/.venv.prev"', 'mv -T -- "$APP/cleaner" "$APP/cleaner.bak-$STAMP"'):
+    for swap in ('mv "$APP/.venv" "$PREV_VENV"', 'mv -T -- "$APP/cleaner" "$PREV_CODE"'):
         preceding = text[:text.index(swap)].splitlines()[-3:]
         assert "stop_service" in [line.strip() for line in preceding], swap
     rollback = text[text.index("rollback() {"):text.index("trap 'rollback")]
@@ -513,6 +513,37 @@ journalctl() { :; }
     assert "restart cleaner.service" in result.stdout
     assert (app / "cleaner" / "working.py").read_text(encoding="utf-8") == "working"
     assert not (app / "cleaner.new").exists()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("signal", "status"), [("INT", 130), ("TERM", 143)])
+def test_interrupt_after_code_swap_restores_code_and_auxiliary_files(tmp_path, signal, status):
+    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    rollback = text[text.index("restore_aux() {"):text.index("# Код готовится целиком")]
+    app = tmp_path / "app"
+    (app / "cleaner").mkdir(parents=True)
+    (app / "cleaner" / "version").write_text("new", encoding="utf-8")
+    (app / "old").mkdir()
+    (app / "old" / "version").write_text("old", encoding="utf-8")
+    (tmp_path / "snapshots").mkdir()
+    (tmp_path / "snapshots" / "helper").write_text("old helper", encoding="utf-8")
+    (tmp_path / "helper").write_text("new helper", encoding="utf-8")
+    result = _run_bash(
+        r'''
+set -euo pipefail
+APP="$TEST_DIR/app"
+PREV_CODE="$APP/old" PREV_VENV="" PREV_UNIT="" DB_BACKUP="" STOPPED=1 FIRST_INSTALL=0
+AUX_FILES=("$TEST_DIR/helper") AUX_PREV="$TEST_DIR/snapshots" EGRESS_UNIT="$TEST_DIR/egress.service"
+log() { :; }
+systemctl() { printf '%s\n' "$*"; }
+journalctl() { :; }
+''' + rollback + 'kill -s "$INSTALL_TEST_SIGNAL" "$$"\n',
+        tmp_path, INSTALL_TEST_SIGNAL=signal,
+    )
+    assert result.returncode == status, result.stderr
+    assert "restart cleaner.service" in result.stdout
+    assert (app / "cleaner" / "version").read_text(encoding="utf-8") == "old"
+    assert (tmp_path / "helper").read_text(encoding="utf-8") == "old helper"
 
 
 @pytest.mark.integration

@@ -16,14 +16,15 @@ from dataclasses import dataclass, field, replace
 from functools import wraps
 from typing import Any
 
-from cleaner.core import leakcheck, risk
+from cleaner.core import leakcheck, risk, surrogates
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError
 from cleaner.core.entities import hostmap, labels, ops, resolve
 from cleaner.core.leakcheck import Leak
 from cleaner.core.match import normalize
 from cleaner.core.pipeline import (
-    Layers, LocalContext, NotSendable, Outgoing, OutgoingContext, SanitizeResult, Turn, build_outgoing, probe_context, sanitize,
+    Layers, LocalContext, NotSendable, Notice, Outgoing, OutgoingContext, SanitizeResult, Turn, build_outgoing,
+    pasted_notices, probe_context, sanitize,
 )
 from cleaner.core.restore import RestoreResult, restore, restore_answers
 from cleaner.core.types import STRICTNESS, ChatState, EntityType, Policy, Settings, Span
@@ -165,8 +166,8 @@ def _spans(result: SanitizeResult) -> list[dict]:
     ]
 
 
-def _notices(result: SanitizeResult) -> list[dict]:
-    return [{"code": n.code, "start": n.start, "end": n.end} | _held(n.held) for n in result.notices]
+def _notices(notices: Iterable[Notice]) -> list[dict]:
+    return [{"code": n.code, "start": n.start, "end": n.end} | _held(n.held) for n in notices]
 
 
 def _blocks(policies: Mapping[EntityType, Policy], types: Iterable[str]) -> bool:
@@ -543,16 +544,19 @@ class ChatService:
     # --- входные тексты: очередь и задание (раздел 14) ----------------------------
 
     @admitted("text")
-    def add_input(self, chat_id: str, user_id: str, text: str, source: str = "paste") -> Item:
+    def add_input(self, chat_id: str, user_id: str, text: str, source: str = "paste",
+                  *, strict_config: bool = False) -> Item:
         self._check_length(text)
         if source not in INPUT_SOURCES:
             raise EditRefused("неизвестный вид текста")
-        item = self.repo.add_item(chat_id, Item(uuid.uuid4().hex, 0, "input", text, None, source=source, status="queued"))
+        item = self.repo.add_item(chat_id, Item(uuid.uuid4().hex, 0, "input", text, None, source=source, status="queued",
+                                                meta={"strict_config": True} if strict_config else {}))
         self._submit(self.submit, self.process, chat_id, item.id, user_id)
         return self.repo.item(chat_id, item.id) or item
 
     @admitted("file")
-    def add_file(self, chat_id: str, user_id: str, filename: str, data: bytes, ocr_all: bool = False) -> Item:
+    def add_file(self, chat_id: str, user_id: str, filename: str, data: bytes, ocr_all: bool = False,
+                 *, strict_config: bool = False) -> Item:
         """Файл — в очередь. Его байты живут только в памяти задания; имя нужно лишь для расширения (FR-2.7).
         ocr_all — распознать каждую страницу PDF: выбор пользователя, когда слой текста неполон или нечитаем.
         У PDF до очереди — оценка (страниц, сканов, минут распознавания) в ходе обработки, а текст заведомо длиннее
@@ -569,6 +573,8 @@ class ChatService:
                 estimate.check(self.max_text_chars)
         except ExtractError as exc:
             refused = exc if meta else None     # PDF не открылся — причину скажет само задание, как раньше
+        if strict_config:
+            meta["strict_config"] = True
         item = self.repo.add_item(
             chat_id, Item(uuid.uuid4().hex, 0, "input", "", None, source="file", status="queued", meta=meta),
         )
@@ -609,7 +615,10 @@ class ChatService:
 
         if self.engines is None:
             raise ExtractError("Разбор файлов не подключён")
-        if detect_kind(filename, data) == "text" and len(data) > 4 * self.max_text_chars:
+        kind = detect_kind(filename, data)
+        if item.strict_config and kind != "text":
+            raise ExtractError("Для строгой очистки .env нужен текстовый файл")
+        if kind == "text" and len(data) > 4 * self.max_text_chars:
             raise TextTooLong(f"текст длиннее {self.max_text_chars} знаков")
         extracted = self.engines.extractor().extract(
             filename, data, lambda done, total: self.repo.set_item_progress(chat_id, item.id, f"{done}/{total}"),
@@ -618,6 +627,8 @@ class ChatService:
         # До записи: текст, который всё равно не очистить, не хранится, и повторить нечего (файл не хранится).
         self._check_length(extracted.text)
         meta: dict[str, object] = {"kind": extracted.kind}
+        if item.strict_config:
+            meta["strict_config"] = True
         if "estimate" in item.meta:
             meta["estimate"] = item.meta["estimate"]        # оценка при загрузке (add_file): её видит и программа
         if extracted.pages:
@@ -650,7 +661,7 @@ class ChatService:
             # Модели — один раз: при повторе на свежем состоянии (StaleState) их находки берутся из первого прогона.
             result = sanitize(
                 state, item.original, settings, layers if cache is None else Layers(cached=cache),
-                strict_config=item.source == "config",
+                strict_config=item.strict_config,
             )
             cache = tuple(result.model_spans)
             report.clear()
@@ -663,7 +674,7 @@ class ChatService:
             if item.meta.get("kind"):
                 report["kind"] = item.meta["kind"]
             done = replace(
-                item, sanitized=result.sanitized, spans=_spans(result), notices=_notices(result), status="done",
+                item, sanitized=result.sanitized, spans=_spans(result), notices=_notices(result.notices), status="done",
                 meta={k: v for k, v in item.meta.items() if k not in ("error", "progress")} | {"layers": ran},
                 model_spans=_model_spans(result),
             )
@@ -882,7 +893,13 @@ class ChatService:
                     span for span in item.spans
                     if span["entity_id"] in state.entities
                     and _blocks(policies, (state.entities[span["entity_id"]].type, *span.get("held", ())))
-                ] + [notice for notice in item.notices if _blocks(policies, notice.get("held", ()))]
+                ]
+                if Policy.BLOCK in policies.values() and any(
+                    notice["code"] in ("surrogate_in_input", "surrogate_private_ip") for notice in item.notices
+                ):
+                    hits = surrogates.Finder(state, loose=True).finditer(item.original)
+                    blocked.extend(notice for notice in _notices(pasted_notices(state, settings, hits))
+                                   if _blocks(policies, notice.get("held", ())))
                 views.append(InputView(item, leaks, blocked))
             elif item.source == STUDIO_MANUAL:
                 # The pasted answer was restored against the snapshot of the copied request.
@@ -937,7 +954,7 @@ class ChatService:
                     continue
                 layers, _ = _cached_layers(item, on)
                 role = "system" if item.source == "instruction" else "user"
-                turns.append(Turn(role, item.original, layers.cached or (), strict_config=item.source == "config"))
+                turns.append(Turn(role, item.original, layers.cached or (), strict_config=item.strict_config))
             elif item.source == "local":
                 skipped.append((item.seq, "ответ локальной модели: в нём оригиналы"))
                 continue
@@ -1007,12 +1024,27 @@ class ChatService:
             preview.manual_receipt = base64.urlsafe_b64encode(blob).decode("ascii")
         return preview
 
+    def _queued_cloud_guard(self, provider: Provider, model: str, settings: Settings,
+                            current: Callable[[], tuple[Provider, str]]) -> Callable[[], None]:
+        binding = provider.binding()
+        policies = dict(settings.policies)
+
+        def validate() -> None:
+            try:
+                active, active_model = current()
+            except SendRefused:
+                raise SendRefused("Подключение изменилось: проверьте запрос ещё раз") from None
+            if active.binding() != binding or active_model != model or self.repo.policies() != policies:
+                raise SendRefused("Подключение или политика типов изменились: проверьте запрос ещё раз")
+
+        return validate
+
     @admitted("send")
     def send(self, chat_id: str, user_id: str, digest: str, exclude: frozenset[int] = frozenset()) -> Item:
         """FR-8.4: запрос собирается заново и уходит, только если он совпал с показанным на экране подтверждения.
         exclude — исключённые пользователем элементы, как на экране: с другим составом отпечаток не совпадёт."""
         provider, model = self._connection(chat_id)
-        built: dict[str, OutgoingContext] = {}
+        built = {}
         in_request = excluded = 0
 
         def work(state: ChatState, items: list[Item], settings: Settings) -> tuple[list[Item], list[Item]]:
@@ -1029,6 +1061,7 @@ class ChatService:
             if not outgoing.sendable:
                 raise SendRefused("В запросе найден оригинал или фрагмент запрещённого типа: отправка заблокирована")
             built["context"] = outgoing.context
+            built["validate"] = self._queued_cloud_guard(provider, model, settings, lambda: self._connection(chat_id))
             in_request, excluded = _in_request(items, exclude)[-1], len(preview.excluded)
             # Число — то, что ушло: вид чата пересчитать его не может, исключённые элементы запрос не хранит (FR-7.5).
             meta = {"provider": provider.name, "model": model, "in_request": in_request}
@@ -1041,33 +1074,45 @@ class ChatService:
             "chars": sum(len(text) for text in context.texts()), "excluded": excluded,
         }
         self.live.start(item.id)
-        self._submit(self.send_submit, self.run_send, chat_id, item.id, user_id, context, link(provider), in_request, None, sent)
+        self._submit(self.send_submit, self.run_send, chat_id, item.id, user_id, context, link(provider), in_request,
+                     None, sent, built["validate"])
         return item
 
     def run_send(
         self, chat_id: str, item_id: str, user_id: str, context: OutgoingContext | LocalContext, connection: cloud.Connection | None,
         in_request: int,
-        local_client=None, sent: dict | None = None,
+        local_client=None, sent: dict | None = None, validate_cloud: Callable[[], None] | None = None,
     ) -> None:
         """Задание: поток ответа — в память для страницы, по окончании — в элемент чата. Обрыв сохраняет полученное.
         in_request — «замен в запросе» (FR-7.5) на момент отправки: для журнала, вместе со счётчиками восстановления.
         sent — поля события cloud_send (local_answer — у локальной модели): оно пишется здесь, когда запрос уходит, а не
         при постановке в очередь — снятая с очереди отправка модели не достигла."""
         live = self.live.start(item_id)
-        if sent is not None:
-            self.repo.audit("cloud_send" if local_client is None else "local_answer", user_id, chat_id, **sent)
         outcome: dict = {}
         error, aborted = "", False
         state, settings = None, None
+
+        def before_send() -> None:
+            with self.repo.lock:
+                if validate_cloud is not None:
+                    validate_cloud()
+                if live.cancel.is_set():
+                    raise SendRefused(live.reason or _STOPPED)
+                if sent is not None:
+                    self.repo.audit("cloud_send", user_id, chat_id, **sent)
+
         try:
             state, _ = self.repo.load_state(chat_id)
             settings = self.repo.settings()
             if local_client is None:
                 stream = self.cloud_send(
                     context, connection, state, settings, cancel=live.cancel, outcome=outcome, on_open=live.on_open,
+                    before_send=before_send,
                 )
             else:
                 messages = [{"role": m.role, "content": m.text} for m in context.messages]
+                if sent is not None and not live.cancel.is_set():
+                    self.repo.audit("local_answer", user_id, chat_id, **sent)
                 stream = local_client.answer_stream(messages, max_tokens=LOCAL_ANSWER_TOKENS, cancel=live.cancel,
                                                     outcome=outcome, on_open=live.on_open)
             for piece in stream:
@@ -1083,6 +1128,10 @@ class ChatService:
         except cloud.LeakDetected as exc:
             error = "В исходящем тексте найден оригинал: запрос не отправлен"
             self.repo.audit("leak", user_id, chat_id, count=exc.count, stage="send")
+        except SendRefused as exc:
+            error = str(exc)
+            if not live.cancel.is_set():
+                self.repo.audit("error", user_id, chat_id, kind=type(exc).__name__, stage="send")
         except (ProviderError, CompletionError) as exc:
             error, aborted = str(exc), True
             self.repo.audit("error", user_id, chat_id, kind=type(exc).__name__, stage="send", status=getattr(exc, "status", None))
@@ -1105,6 +1154,8 @@ class ChatService:
             pass                                          # чат удалили
         finally:
             self.live.finish(item_id)
+        if live.cancel.is_set() and (live.reason or _STOPPED) == _STOPPED:
+            self.repo.audit("job_cancelled", user_id, chat_id, item_id=item_id)
         if text and state is not None and local_client is None:
             # Подключение, модель и вид метки — для отчёта «Сохранность меток» (/settings/labels): только
             # идентификатор подключения и имя модели из настроек, данных пользователя в них нет (FR-11.2).
@@ -1261,7 +1312,7 @@ class ChatService:
                     continue
                 layers, ran = _cached_layers(item, on)
                 try:
-                    result = sanitize(state, item.original, settings, layers, strict_config=item.source == "config")
+                    result = sanitize(state, item.original, settings, layers, strict_config=item.strict_config)
                 except DetectorError as exc:
                     raise EditRefused(str(exc)) from None
                 leaks["count"] += len(result.leaks)
@@ -1292,7 +1343,7 @@ class ChatService:
                         applied = True
                 # Текст, очищенный до слоёв 4 и 5 (этап 1), отметки о них не получает: выключенными они не были (m-12).
                 meta = (item.meta | {"layers": ran}) if "layers" in item.meta else item.meta
-                spans, notices = _spans(result), _notices(result)
+                spans, notices = _spans(result), _notices(result.notices)
                 # Тот же текст с другой разметкой — тоже запись: типы, которые держат блокировку (held), у текстов,
                 # очищенных раньше, появляются при обновлении чата.
                 if result.sanitized != item.sanitized or meta != item.meta or (spans, notices) != (item.spans, item.notices):

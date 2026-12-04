@@ -2,7 +2,7 @@ import hashlib
 import json
 from collections import Counter
 
-from cleaner.eval.datasets import CONVERTER, bio_to_spans, check_snapshot, convert, manifest_path, write_snapshot
+from cleaner.eval.datasets import CONVERTER, bio_to_spans, check_snapshot, convert, manifest_path, read_snapshot, write_snapshot
 
 
 def test_tokens_are_found_in_the_text_and_parts_join():
@@ -119,6 +119,17 @@ def test_snapshot_keeps_the_accepted_file_and_is_checked_against_its_manifest(tm
     stale = json.loads(manifest_path(previous).read_text(encoding="utf-8")) | {"converter": 1}
     manifest_path(previous).write_text(json.dumps(stale), encoding="utf-8")
     assert "конвертером версии 1" in check_snapshot(previous)[2][0]
+
+
+def test_snapshot_round_trip_with_unicode_line_separator(tmp_path):
+    from cleaner.eval.runner import jsonl_examples
+
+    text = "Заголовок\u2028значение"
+    span = {"start": 10, "end": len(text), "type": "TERM", "entity": 0}
+    path = write_snapshot(tmp_path, "unicode", [{"text": text, "spans": [span]}], "test", "rev", True)
+    _, raw, meta = read_snapshot(path)
+    assert meta["manifest_status"] == "match"
+    assert [example.text for example in jsonl_examples(path, data=raw)] == [text]
 
 
 def test_snapshot_without_a_manifest_gives_way_to_the_new_one(tmp_path):

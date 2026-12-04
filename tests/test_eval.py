@@ -18,6 +18,22 @@ def example(text, *spans):
     return Example(text, tuple(GoldSpan(start, end, type_, entity, origin) for start, end, type_, entity, origin in spans))
 
 
+def test_baseline_save_compares_the_latest_result_inside_the_write(repo):
+    report = {"1-3": classes(fio=(2, 2))}
+    weaker = {"1-3": classes(fio=(1, 2))}
+    assert not runner.save_baseline(repo, runner.GOLD, report, "fp", 2).drops
+    assert runner.save_baseline(repo, runner.GOLD, weaker, "fp", 2).drops
+    assert runner.baselines(repo)[runner.GOLD]["1-3"]["classes"]["ФИО"] == [2, 2]
+    assert runner.save_baseline(repo, runner.GOLD, weaker, "fp", 2, replace=True).drops
+    assert runner.baselines(repo)[runner.GOLD]["1-3"]["classes"]["ФИО"] == [1, 2]
+
+
+def test_control_gate_reports_below_target_and_missing_classes():
+    failures = runner.target_failures({"1-3": classes(fio=(1, 2))})
+    assert any("ФИО" in failure and "0.500" in failure for failure in failures)
+    assert any("Словарь организации" in failure and "нет размеченных" in failure for failure in failures)
+
+
 def test_entity_is_protected_only_when_every_mention_is_hidden():
     """QA-2: сущность защищена, только если скрыты все её упоминания; тип замены не важен.
     Полнота по упоминаниям считается рядом — ею меряются открытые наборы до объединения упоминаний."""

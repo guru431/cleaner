@@ -59,7 +59,7 @@ def gold_examples(repo, purpose: str = "") -> list[Example]:
 
 def jsonl_examples(path: Path, *, data: bytes | None = None) -> list[Example]:
     examples = []
-    for line in (path.read_bytes() if data is None else data).decode("utf-8").splitlines():
+    for line in (path.read_bytes() if data is None else data).decode("utf-8").split("\n"):
         if line.strip():
             record = json.loads(line)
             examples.append(example_from(record["text"], record["spans"]))
@@ -259,7 +259,8 @@ def baselines(repo) -> dict[str, dict[str, dict]]:
     return data.get("datasets", {})
 
 
-def save_baseline(repo, dataset: str, results: dict[str, Report], fp: str, examples: int) -> None:
+def save_baseline(repo, dataset: str, results: dict[str, Report], fp: str, examples: int,
+                  *, replace: bool = False) -> Comparison:
     """Заменяет базовый замер только измеренных слоёв этого набора; записи прежнего формата отбрасываются."""
     update = {
         name: {"fingerprint": fp, "examples": examples, **summary(report)}
@@ -267,9 +268,27 @@ def save_baseline(repo, dataset: str, results: dict[str, Report], fp: str, examp
     }
     with repo.lock, transaction(repo.conn):
         stored = baselines(repo)
+        comparison = compare(results, stored.get(dataset, {}), fp, examples)
+        if not replace and (comparison.drops or comparison.replace):
+            return comparison
         layers = {name: entry for name, entry in stored.get(dataset, {}).items() if entry}
         stored[dataset] = layers | update
         repo.set_setting(BASELINE_KEY, json.dumps({"version": 2, "datasets": stored}, ensure_ascii=False))
+    return comparison
+
+
+def target_failures(results: dict[str, Report]) -> list[str]:
+    failures = []
+    for name, report in results.items():
+        recalls = recall_by_class(report)
+        for title, _, target in CLASSES:
+            if target is None:
+                continue
+            if title not in recalls:
+                failures.append(f"слои {name}, «{title}»: нет размеченных сущностей")
+            elif recalls[title] < target:
+                failures.append(f"слои {name}, «{title}»: {recalls[title]:.3f} < {target:.2f}")
+    return failures
 
 
 def compare(results: dict[str, Report], baseline: dict[str, dict], fp: str, examples: int) -> Comparison:

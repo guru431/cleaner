@@ -49,7 +49,7 @@ EVENTS = (
     "provider_changed", "cloud_send", "local_answer", "eval_run", "reviewed", "api_auth_failed",
     "key_created", "key_disabled", "agent_send", "agent_refused", "agent_withheld", "agent_chat_created", "agent_pruned",
     "key_restarted", "request_prepared",
-    "user_deleted", "master_key_rotated", "logout_all", "audit_export", "egress_refused", "service_started",
+    "user_deleted", "master_key_rotated", "master_key_checkpoint", "logout_all", "audit_export", "egress_refused", "service_started",
     "studio_access_granted", "studio_access_revoked", "studio_linked",
     "settings_previewed", "api_keys_revoked_all", "user_role_changed", "audit_purged",
 )

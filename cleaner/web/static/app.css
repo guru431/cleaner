@@ -319,7 +319,7 @@ mark.leak, mark.blocked { background: var(--t-secret); outline: 1px solid var(--
 .chat-mode { overflow-wrap: anywhere; }
 .chat-mode .icon { width: 12px; height: 12px; margin-right: 4px; }
 .chat-kinds { display: flex; gap: 2px; flex-wrap: wrap; }
-.chat-kinds a { color: var(--fg); padding: 3px 5px; border: 1px solid var(--line); border-radius: var(--radius); font-size: 11px; }
+.chat-kinds :is(a, button) { color: var(--fg); padding: 3px 5px; border: 1px solid var(--line); border-radius: var(--radius); font-size: 11px; }
 .chat-kinds [aria-current="page"] { border-color: var(--accent); font-weight: 600; background: var(--bg); }
 .chat-list .empty { padding: 6px 12px; color: var(--muted); }
 /* Состояние чата, группы по дням и отбор «Требует действия» (идея аудита 09.11.2026). */

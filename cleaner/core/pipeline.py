@@ -286,13 +286,12 @@ def _held(
     проверки (очистка, экран чата, сборка запроса), и смена политики повторной очистки не требует. Открытое значение
     (FR-3.6, FR-6.2) не держит ничего, как и вне фрагмента; правило пользователя — не находка. Находки одного типа
     сливаются, и каждый фрагмент проходится один раз на интервал слияния: время линейно."""
-    policies = settings.policies
     opened = ops.open_values(state, settings)
     longest = max(map(len, opened), default=0)
     addresses: set[str] | None = None
     intervals: dict[EntityType, list[tuple[int, int]]] = {}
     for span in found:
-        if span.source == "manual" or span.end <= span.start or policies.get(span.type, Policy.MASK) is Policy.OFF:
+        if span.source == "manual" or span.end <= span.start:
             continue
         # Как в merge: имя через «\.» — то же имя, адрес — в любой записи. Длиннее открытых значений — не открытое
         # (написание длиной в текст не сравнивается).
@@ -352,9 +351,13 @@ def _pasted(state: ChatState, settings: Settings, hits: list[surrogates.Hit]) ->
 
     for hit in hits:
         if hit.key not in by_key:
-            by_key[hit.key] = tuple(dict.fromkeys(
-                type_ for type_ in map(own, surrogates.owners(state, hit.key)) if type_ is not None
-            ))
+            types = [type_ for type_ in map(own, surrogates.owners(state, hit.key)) if type_ is not None]
+            if own(state.surrogates[hit.key].entity_id) is not None:
+                nested = state.surrogate_held.get(hit.key, ())
+                # Для прежней замены без истории нельзя исключить вложенный заблокированный тип.
+                types.extend(nested if nested is not None else
+                             (type_ for type_, policy in settings.policies.items() if policy is Policy.BLOCK))
+            by_key[hit.key] = tuple(dict.fromkeys(types))
     return [by_key[hit.key] for hit in hits]
 
 
@@ -367,6 +370,13 @@ def _pasted_code(state: ChatState, key: str) -> str:
     if surrogate is not None and surrogate.kind in ("ip", "ip6") and netmap.shares_range(netmap.parse(key)[0]):
         return "surrogate_private_ip"
     return "surrogate_in_input"
+
+
+def pasted_notices(state: ChatState, settings: Settings, hits: list[surrogates.Hit]) -> list[Notice]:
+    return [
+        Notice(_pasted_code(state, hit.key), hit.start(), hit.end(), held)
+        for hit, held in zip(hits, _pasted(state, settings, hits))
+    ]
 
 
 def _check_config_coverage(values: list[Span], resolved: list[ResolvedSpan]) -> None:
@@ -390,10 +400,7 @@ def sanitize(
     config_spans = secrets.detect_config(text) if strict_config else []
     hits = [] if strict_config else surrogates.Finder(state, loose=True).finditer(text)
     protected = [hit.span() for hit in hits]
-    notices = [
-        Notice(_pasted_code(state, hit.key), hit.start(), hit.end(), held)
-        for hit, held in zip(hits, _pasted(state, settings, hits))
-    ]
+    notices = pasted_notices(state, settings, hits)
     for m in () if strict_config else labels.SHAPE.finditer(text):
         if m.group() not in state.surrogates:
             state.foreign_labels.add(m.group())
@@ -420,6 +427,12 @@ def sanitize(
             resolved, found = _passes(state, text, settings, protected, starts, extra + config_spans, detectors)
             _check_config_coverage(config_spans, resolved)
     resolved = _held(text, resolved, found, state, settings)
+    for span in resolved:
+        if not span.held:
+            continue
+        old = state.surrogate_held.get(span.surrogate, ())
+        if old is not None:
+            state.surrogate_held[span.surrogate] = tuple(dict.fromkeys((*old, *span.held)))
     sanitized = _apply(text, resolved)
     policies = settings.policies
     blocked = [

@@ -18,11 +18,19 @@ def _utf16_without_bom(data: bytes) -> str | None:
     других кодировок этих байтов нет. Остальные старшие байты не перечисляются: рамки «─», «✓», «≥» и греческие
     буквы тоже бывают в выгрузках. Двоичный файл отсеивает decode — строгое декодирование и доля печатных знаков."""
     sample = data[:_SAMPLE]
-    if len(sample) < 8 or len(sample) % 2:
+    if len(sample) < 6 or len(sample) % 2:
         return None
-    for codec, high in (("utf-16-le", sample[1::2]), ("utf-16-be", sample[0::2])):
-        if high.count(0x00) + high.count(0x04) >= len(high) // 2:
-            return codec
+    counts = [(high.count(0x00) + high.count(0x04), codec)
+              for codec, high in (("utf-16-le", sample[1::2]), ("utf-16-be", sample[0::2]))]
+    for count, codec in sorted(counts, key=lambda pair: pair[0], reverse=True):
+        if count * 4 < len(sample):
+            break
+        try:
+            text = data.decode(codec)
+        except UnicodeDecodeError:
+            continue
+        if _printable(text):
+            return text
     return None
 
 
@@ -44,14 +52,8 @@ def decode(data: bytes) -> str:
                 return data.decode(codec)
             except UnicodeDecodeError:
                 raise NotText("файл с меткой кодировки не декодируется") from None
-    utf16 = _utf16_without_bom(data)
-    if utf16:
-        try:
-            text = data.decode(utf16)
-        except UnicodeDecodeError:
-            text = ""
-        if text and _printable(text):
-            return text
+    if (text := _utf16_without_bom(data)) is not None:
+        return text
     if b"\x00" in data[:_SAMPLE]:
         raise NotText("это двоичный файл")
     try:

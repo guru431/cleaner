@@ -300,7 +300,7 @@ def test_partial_extraction_is_shown_in_the_feed_and_on_the_review(ivan, repo):
     feed = ivan.get(f"/chats/{chat_id}").text
     assert feed.count("извлечено частично") == 1 and "извлечено частично: страницы 2, 5, 7" in feed
     review = ivan.get(f"/chats/{chat_id}/items/{scan.id}").text
-    assert "PDF, страниц — 7: распознаванием — 1–4; из слоя текста файла — 5, 6; не распознаны — 7." in review
+    assert "PDF, страниц — 7: распознаванием — 1, 3, 4; из слоя текста файла — 5, 6; не распознаны — 2, 7." in review
     assert "Извлечено частично. На страницах 2 распознавание не нашло текста" in review
     assert "Извлечено частично. Страницы 7 распознать не удалось: их содержимое в очищенный текст не попало" in review
     assert "Извлечено частично. На страницах 5 изображение занимает большую часть страницы" in review

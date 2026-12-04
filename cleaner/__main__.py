@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import getpass
 import logging
 import os
-import shutil
 import sqlite3
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from datetime import timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -58,7 +58,7 @@ def _windows_private(path: Path) -> None:
         kernel.LocalFree(descriptor)
 
 
-def _write_private(path: Path, data: bytes) -> None:
+def _write_private(path: Path, data: bytes, *, durable: bool = False) -> None:
     """Новый файл: POSIX 0600, Windows — защищённая ACL владельца до записи данных.
     Существующий не перезаписывается (FileExistsError)."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
@@ -67,6 +67,15 @@ def _write_private(path: Path, data: bytes) -> None:
             if os.name == "nt":
                 _windows_private(path)
             handle.write(data)
+            if durable:
+                handle.flush()
+                os.fsync(handle.fileno())
+        if durable and os.name != "nt":
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     except BaseException:
         with suppress(OSError):
             path.unlink()
@@ -336,9 +345,27 @@ def cmd_apikey(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_database_key(conn: sqlite3.Connection, master: bytes) -> int:
+    row = conn.execute("SELECT value FROM settings WHERE key = 'global_dek'").fetchone()
+    if row is None:
+        raise ValueError("в базе нет обёртки общего ключа")
+    crypto.unseal(master, base64.b64decode(row[0]), "global-dek")
+    count = 0
+    for chat_id, wrapped in conn.execute("SELECT id, dek_wrapped FROM chats"):
+        crypto.unseal(master, wrapped, f"chat-dek:{chat_id}")
+        count += 1
+    return count
+
+
+def _check_live_database_key(path: Path, master: bytes) -> int:
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        return _check_database_key(conn, master)
+
+
 def _rotate_key(args: argparse.Namespace) -> int:
     """Новый главный ключ: сначала в новый файл окружения (базу, перешифрованную ключом, которого нигде нет, не открыть),
-    затем перешифровка обёрток одной транзакцией. Не удалась — база под прежним ключом, новый файл удаляется.
+    затем перешифровка обёрток одной транзакцией. Новый файл удаляется только после проверки прежнего ключа.
     Службу на время смены останавливают: она держит прежний ключ в памяти (docs/deployment.md). Работает — отказ до
     создания файла (замок службы); пока идёт смена, служба не стартует."""
     if not args.env_file:
@@ -347,12 +374,15 @@ def _rotate_key(args: argparse.Namespace) -> int:
     busy = "служба работает: остановите её (systemctl stop cleaner.service) — она держит прежний ключ в памяти"
     with _service_lock(cfg, busy):
         env_file, key = Path(args.env_file), crypto.new_key()
-        _write_private(env_file, f"{crypto.key_line(key)}\n".encode("ascii"))
+        old_key = crypto.master_key_from_env()
+        written = False
         committed = False
         audit_failed = False
         wal = "busy"
         try:
-            with _repository(cfg) as repo:
+            with _repository(cfg, old_key) as repo:
+                _write_private(env_file, f"{crypto.key_line(key)}\n".encode("ascii"), durable=True)
+                written = True
                 chats = repo.rotate_master(key)
                 committed = True
                 try:
@@ -364,9 +394,13 @@ def _rotate_key(args: argparse.Namespace) -> int:
                 except sqlite3.Error:
                     audit_failed = True
         except BaseException:
-            if not committed:                   # база под прежним ключом: новый ключ ничего не открывает
-                with suppress(OSError):
+            if written and not committed:
+                # После выхода из прежнего соединения читаем фактически зафиксированные обёртки.
+                with suppress(OSError, ValueError, sqlite3.Error, crypto.CryptoError):
+                    _check_live_database_key(cfg.db_path, old_key)
                     env_file.unlink()
+                if env_file.exists():
+                    print(f"Проверьте, какой ключ открывает базу. Новый ключ сохранён в {env_file}.", file=sys.stderr)
             raise
     truncated = wal == "truncated"
     print(f"Главный ключ сменён: новый — в {env_file}, прежний базу больше не открывает. Ключей чатов: {chats}.")
@@ -376,16 +410,26 @@ def _rotate_key(args: argparse.Namespace) -> int:
     if not truncated:
         print(
             "ошибка: журнал WAL не усечён — базу держит другое соединение (backup, eval), и прежние обёртки "
-            "ключей остаются в cleaner.db-wal до контрольной точки. Остановите его и выполните rotate ещё раз — уже "
+            "ключей остаются в cleaner.db-wal до контрольной точки. Освободите базу и выполните key checkpoint "
             "с новым ключом в окружении.", file=sys.stderr,
         )
-        return 1
-    return 1 if audit_failed else 0
+    return 2 if not truncated or audit_failed else 0
 
 
 def cmd_key(args: argparse.Namespace) -> int:
     if args.action == "rotate":
         return _rotate_key(args)
+    if args.action == "check":
+        count = _check_live_database_key(_config(args).db_path, crypto.master_key_from_env())
+        print(f"Главный ключ проверен: обёрток ключей чатов {count}.")
+        return 0
+    if args.action == "checkpoint":
+        cfg = _config(args)
+        with _service_lock(cfg, "остановите службу перед обслуживанием WAL"), _repository(cfg) as repo:
+            if repo.truncate_wal() != "truncated":
+                raise ValueError("журнал WAL занят: закройте другие соединения с базой")
+            repo.audit("master_key_checkpoint", wal="truncated", by="cli")
+        return 0
     if not args.file:
         raise ValueError(f"для {args.action} укажите файл ключа")
     passphrase = _secret(args.passphrase_file, "Пароль файла ключа: ")
@@ -418,19 +462,32 @@ def cmd_backup(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_backup_verify(args: argparse.Namespace) -> int:
+    target = Path(args.target).resolve()
+    if not target.is_file() or any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-journal")):
+        raise ValueError("укажите отдельный файл, созданный командой backup")
+    key = crypto.import_key(Path(args.key_file).read_bytes(), _secret(args.passphrase_file, "Пароль файла ключа: "))
+    with closing(sqlite3.connect(target.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+        if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or conn.execute("PRAGMA foreign_key_check").fetchone():
+            raise ValueError("проверка целостности копии не пройдена")
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if not 1 <= version <= db.SCHEMA_VERSION:
+            raise ValueError(f"неподдерживаемая версия схемы копии: {version}")
+        chats = _check_database_key(conn, key)
+    print(f"Копия проверена: версия схемы {version}, обёрток ключей чатов {chats}.")
+    return 0
+
+
 def cmd_models(args: argparse.Namespace) -> int:
     from cleaner import models
 
     cfg = _config(args)
     specs = [spec for spec in models.SPECS if args.only in (None, spec.directory)]
     if args.action == "download":
-        cache = models.prepare_download(cfg.models_dir)
-        try:
+        with models.download_cache(cfg.models_dir):
             for spec in specs:
-                print(f"загрузка {spec.directory} ({spec.source} @ {spec.revision()})…")
+                print(f"проверка или загрузка {spec.directory} ({spec.source} @ {spec.revision()})…")
                 print(f"готово: {models.install(cfg.models_dir, spec)}")
-        finally:
-            shutil.rmtree(cache, ignore_errors=True)
         return 0
     failures = 0
     for spec in specs:
@@ -449,6 +506,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
     from cleaner.eval import datasets, runner
 
     cfg = _config(args)
+    if args.require_targets and (args.jsonl or args.partition != "control"):
+        raise ValueError("--require-targets требует --partition control")
     with _repository(cfg) as repo:
         unit, source = runner.UNIT_GOLD, None
         if args.jsonl:
@@ -464,6 +523,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
             purpose = args.partition
             dataset = f"gold:{purpose}" if purpose else runner.GOLD
             examples = runner.gold_examples(repo, purpose)
+        if args.require_targets and not examples:
+            print("QA-3: контрольный набор пуст.", file=sys.stderr)
+            return 3
         if not examples:
             raise ValueError("эталонный набор пуст: примеры сохраняются кнопкой «Сохранить как эталон» на экране проверки")
         done = runner.measure(repo, dataset, examples, args.layers, Engines(repo, cfg.models_dir), cfg.models_dir, unit, source)
@@ -472,10 +534,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
             print(f"Снимок: {source.get('source') or 'файл JSONL'} @ {source.get('revision') or '—'}, sha256 {source['sha256']}")
         print(runner.format_results(done.results, done.examples, dataset=dataset))
         print()
-        comparison = done.comparison
+        failures = runner.target_failures(done.results) if args.require_targets else []
+        saving = (args.save_baseline or args.replace_baseline) and not failures
+        comparison = runner.save_baseline(
+            repo, dataset, done.results, done.fingerprint, done.examples, replace=args.replace_baseline,
+        ) if saving else done.comparison
         for line in comparison.lines():
             print(line)
-        if args.save_baseline or args.replace_baseline:
+        if failures:
+            for failure in failures:
+                print(f"QA-3: {failure}", file=sys.stderr)
+            return 3
+        if saving:
             if comparison.drops and not args.replace_baseline:
                 print("Замер не сохранён как базовый: полнота упала.")
             elif comparison.replace and not args.replace_baseline:
@@ -484,7 +554,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     "наборе или в прежнем формате. Принять новый замер — явным решением, ключом --replace-baseline."
                 )
             else:
-                runner.save_baseline(repo, dataset, done.results, done.fingerprint, done.examples)
                 print(
                     f"Замер сохранён как базовый для слоёв {', '.join(done.results)} (QA-6); "
                     "базовые замеры других слоёв не тронуты."
@@ -524,13 +593,17 @@ def main(argv: list[str] | None = None) -> int:
     apikey.add_argument("--model", action="append", default=[], help="add: разрешённая модель подключения или подписки (можно несколько; нет — все)")
 
     key = commands.add_parser("key", help="выгрузка, загрузка и смена главного ключа")
-    key.add_argument("action", choices=("export", "import", "rotate"))
+    key.add_argument("action", choices=("export", "import", "rotate", "check", "checkpoint"))
     key.add_argument("file", nargs="?", default="", help="export, import: файл ключа, защищённый паролем")
     key.add_argument("--passphrase-file", help="пароль файла ключа — первой строкой файла")
     key.add_argument("--env-file", help="для import и rotate: новый файл окружения для ключа")
 
     backup = commands.add_parser("backup", help="копия базы без остановки службы")
     backup.add_argument("target", help="новый файл копии")
+    verify_backup = commands.add_parser("backup-verify", help="проверить отдельную копию базы и выгрузку её ключа")
+    verify_backup.add_argument("target", help="файл копии")
+    verify_backup.add_argument("--key-file", required=True, help="файл, созданный командой key export")
+    verify_backup.add_argument("--passphrase-file", help="пароль файла ключа — первой строкой файла")
 
     commands.add_parser("verify", help="самопроверка очистки и восстановления на подложенных значениях")
 
@@ -542,6 +615,7 @@ def main(argv: list[str] | None = None) -> int:
     evaluate.add_argument("--layers", nargs="+", choices=("1-3", "1-4", "1-5"), default=["1-3", "1-4"])
     evaluate.add_argument("--jsonl", help="вместо эталонного набора — файл JSONL (открытые наборы, QA-4)")
     evaluate.add_argument("--partition", choices=("tuning", "control"), default="", help="собственный набор: настройка или независимый контроль; отдельный baseline")
+    evaluate.add_argument("--require-targets", action="store_true", help="для --partition control: код 3 при недостигнутой цели QA-3")
     evaluate.add_argument(
         "--save-baseline", action="store_true",
         help="сохранить замер как базовый для измеренных слоёв, если полнота не упала и набор тот же",
@@ -559,7 +633,7 @@ def main(argv: list[str] | None = None) -> int:
         return selfcheck.run(print)
     handlers = {
         "init": cmd_init, "serve": cmd_serve, "user": cmd_user, "key": cmd_key, "backup": cmd_backup, "models": cmd_models,
-        "eval": cmd_eval, "apikey": cmd_apikey,
+        "eval": cmd_eval, "apikey": cmd_apikey, "backup-verify": cmd_backup_verify,
     }
     try:
         return handlers[args.command](args)

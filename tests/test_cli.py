@@ -132,6 +132,13 @@ def test_users_key_export_import_and_backup(home, monkeypatch, clock):
     assert main(["key", "import", str(home / "key.bin"), "--passphrase-file", secret, "--env-file", str(restored)]) == 0
     assert restored.read_text(encoding="ascii") == (home / "cleaner.env").read_text(encoding="ascii")
     assert main(["backup", str(home / "copy.db")]) == 0
+    verify = ["backup-verify", str(home / "copy.db"), "--key-file", str(home / "key.bin"), "--passphrase-file", secret]
+    copy_bytes = (home / "copy.db").read_bytes()
+    assert main(verify) == 0 and (home / "copy.db").read_bytes() == copy_bytes
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, crypto.encode_key(crypto.new_key()))
+    assert main(["key", "export", str(home / "wrong.bin"), "--passphrase-file", secret]) == 0
+    assert main(verify[:3] + [str(home / "wrong.bin")] + verify[4:]) == 1
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, key)
     copy = open_repo(home / "copy.db", key, clock)
     assert {(u.login, u.disabled) for u in copy.users()} == {("boss", False), ("ivan", True)}
     copy.conn.close()
@@ -231,13 +238,30 @@ def test_rotation_audit_failure_reports_the_committed_key(home, monkeypatch, clo
         raise sqlite3.OperationalError("synthetic audit failure")
 
     monkeypatch.setattr(Repository, "audit", unavailable)
-    assert main(["key", "rotate", "--env-file", str(home / "new.env")]) == 1
+    assert main(["key", "rotate", "--env-file", str(home / "new.env")]) == 2
     captured = capsys.readouterr()
     assert "Главный ключ сменён" in captured.out
     assert "аудит" in captured.err
     new_key = (home / "new.env").read_text(encoding="ascii").strip().split("=", 1)[1]
     fresh = open_repo(home / "data" / "cleaner.db", new_key, clock)
     fresh.conn.close()
+
+
+def test_rotation_preserves_the_new_key_if_interrupted_after_commit(home, monkeypatch):
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, init(home))
+    target = home / "new.env"
+    rotate = Repository.rotate_master
+
+    def interrupted(repo, key):
+        assert target.is_file()
+        rotate(repo, key)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Repository, "rotate_master", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        main(["key", "rotate", "--env-file", str(target)])
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, target.read_text(encoding="ascii").strip().split("=", 1)[1])
+    assert main(["key", "check"]) == 0
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows DACL")
@@ -271,9 +295,7 @@ def test_private_write_protects_the_acl_and_grants_only_owner_rights(tmp_path):
     assert target.read_bytes() == b"synthetic key"
 
 
-def test_key_rotate_with_the_wal_held_by_another_connection_asks_to_repeat(home, monkeypatch, capsys, clock):
-    """Смена необратима: если базу держит другое соединение (копия, eval), прежние обёртки ключей остаются в
-    cleaner.db-wal — команда сохраняет новый ключ, но возвращает 1 и просит повторить rotate."""
+def test_key_rotation_and_separate_checkpoint_with_an_external_reader(home, monkeypatch, capsys, clock):
     key = init(home)
     monkeypatch.setenv(crypto.MASTER_KEY_ENV, key)
     database = home / "data" / "cleaner.db"
@@ -290,7 +312,7 @@ def test_key_rotate_with_the_wal_held_by_another_connection_asks_to_repeat(home,
     monkeypatch.setattr(db, "connect", impatient)
     capsys.readouterr()
     try:
-        assert main(["key", "rotate", "--env-file", str(home / "new.env")]) == 1
+        assert main(["key", "rotate", "--env-file", str(home / "new.env")]) == 2
     finally:
         reader.execute("COMMIT")
         reader.close()
@@ -300,6 +322,8 @@ def test_key_rotate_with_the_wal_held_by_another_connection_asks_to_repeat(home,
     fresh = open_repo(database, new_key, clock)
     assert fresh.audit_events("master_key_rotated")[0].details == {"chats": 0, "wal": "busy", "by": "cli"}
     fresh.conn.close()
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, new_key)
+    assert main(["key", "check"]) == main(["key", "checkpoint"]) == 0
 
 
 def test_key_rotate_refuses_while_the_service_runs(home, monkeypatch, offline_env, capsys, clock):
@@ -528,6 +552,12 @@ def test_service_process_ends_right_after_the_stop_marks_unfinished_jobs(home, m
         [sys.executable, "-c", _STUCK_SERVE, str(port), sig], cwd=root, env=env, capture_output=True, timeout=20,
     )
     assert done.returncode == 0 or sig == "SIGTERM", done.stderr.decode(errors="replace")[-2000:]
+
+
+def test_eval_control_gate_rejects_an_empty_control_partition(home, monkeypatch, capsys):
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, init(home))
+    assert main(["eval", "--partition", "control", "--layers", "1-3", "--require-targets"]) == 3
+    assert "QA-3" in capsys.readouterr().err
 
 
 def test_models_verify_names_what_is_missing(home, capsys):

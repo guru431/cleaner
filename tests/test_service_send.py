@@ -1,10 +1,12 @@
 """Отправка облачной модели и вопрос локальной модели (FR-8, FR-9.4) на уровне службы. Облако подменено."""
+import json
 import pytest
 from dataclasses import replace
 
-from cleaner.core.types import EntityType as T
+from cleaner.core.types import EntityType as T, Policy
 from cleaner.egress import ProviderError, cloud
 from cleaner.service import AnswerView, ChatService, SendRefused
+from cleaner.storage import crypto
 from cleaner.storage.codec import state_to_json
 from cleaner.storage.repo import Item, Provider
 
@@ -18,7 +20,14 @@ class FakeCloud:
         self.pieces, self.error, self.stop_after, self.truncated = pieces, error, stop_after, truncated
         self.calls: list[tuple] = []
 
-    def __call__(self, ctx, connection, state, settings, *, cancel=None, outcome=None, transport=None, on_open=None):
+    def __call__(self, ctx, connection, state, settings, *, cancel=None, outcome=None, transport=None, on_open=None,
+                 before_send=None):
+        if self.error is not None and isinstance(self.error, cloud.LeakDetected):
+            raise self.error
+        if cancel is not None and cancel.is_set():
+            return
+        if before_send is not None:
+            before_send()
         self.calls.append((ctx, connection, state is not None))
         for number, piece in enumerate(self.pieces):
             if cancel is not None and cancel.is_set():
@@ -257,7 +266,8 @@ def test_answer_longer_than_the_text_limit_is_cut(repo, chat, provider):
 def test_answer_over_the_limit_is_not_read_further_by_the_service_itself(repo, chat, provider):
     """Ревью 26.10.2026: на пределе чтение кончает сама служба, а не только проверка остановки в egress."""
 
-    def deaf(ctx, connection, state, settings, *, cancel=None, outcome=None, transport=None, on_open=None):
+    def deaf(ctx, connection, state, settings, **kwargs):
+        kwargs["before_send"]()
         yield from ["слово "] * 50                 # остановку не проверяет
 
     service = ready(repo, chat, provider, deaf, max_text_chars=60)
@@ -312,6 +322,50 @@ def test_leak_at_send_fails_the_answer_and_is_audited(repo, chat, provider):
     stored = answer(repo, chat)
     assert (stored.status, stored.meta["error"]) == ("failed", "В исходящем тексте найден оригинал: запрос не отправлен")
     assert repo.audit_events("leak")[0].details == {"count": 1, "stage": "send"}
+    assert repo.audit_events("cloud_send") == []
+
+
+@pytest.mark.parametrize("change", ["policy", "disabled", "credentials", "cancelled"])
+def test_queued_send_checks_the_current_permissions_at_the_network_boundary(repo, chat, provider, change):
+    jobs = []
+    fake = FakeCloud("Ответ")
+    service = ready(repo, chat, provider, fake, text="token=+79161234567abcdef",
+                    send_submit=lambda fn, *args: jobs.append((fn, args)))
+    item = send(service, chat)
+    if change == "policy":
+        repo.set_policy(T.PHONE, Policy.BLOCK)
+    elif change == "disabled":
+        repo.update_provider(replace(provider, enabled=False), None)
+    elif change == "credentials":
+        repo.update_provider(provider, "changed-test-key")
+    else:
+        service.stop(chat[1], item.id)
+    fn, args = jobs.pop()
+    fn(*args)
+    stored = answer(repo, chat)
+    assert stored.status == "failed"
+    assert ("проверьте запрос" in stored.meta["error"]) == (change != "cancelled")
+    assert not fake.calls and not repo.audit_events("cloud_send")
+    assert repo.audit_events("job_cancelled" if change == "cancelled" else "error")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_pasted_composite_keeps_its_nested_policy_after_reload(repo, chat, legacy):
+    user, cid = chat
+    service = ChatService(repo)
+    original = service.add_input(cid, user, "token=+79161234567abcdef")
+    [span] = original.spans
+    assert span["held"] == ["PHONE"]
+    if legacy:
+        state, _ = repo.load_state(cid)
+        data = json.loads(state_to_json(state))
+        del data["surrogate_held"]
+        sealed = crypto.seal(repo._dek(cid), json.dumps(data).encode(), f"chats.state:{cid}")
+        repo.conn.execute("UPDATE chats SET state_enc = ? WHERE id = ?", (sealed, cid))
+    pasted = service.add_input(cid, user, f"Проверьте {span['surrogate']}")
+    assert service.view(cid, pasted.id).items[0].deliverable
+    repo.set_policy(T.PHONE, Policy.BLOCK)
+    assert not service.view(cid, pasted.id).items[0].deliverable
 
 
 def test_instruction_is_cleaned_and_goes_to_the_system_part(repo, chat, provider):

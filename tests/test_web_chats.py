@@ -1,6 +1,8 @@
 import re
 import uuid
 
+import pytest
+
 from cleaner import service
 from cleaner.core.pipeline import SanitizeResult
 from cleaner.core.types import EntityType as T, Policy
@@ -13,7 +15,9 @@ def test_new_chat_gets_a_dated_title_and_the_list_is_searchable(ivan):
     chat_id = ivan.chat(title="")
     assert "Чат от 14.10.2026 09:00" in ivan.get(f"/chats/{chat_id}").text
     ivan.chat("Сервер почты")
-    found = ivan.get("/chats", q="ПОЧТЫ").text
+    response = ivan.post("/chats/search", q="ПОЧТЫ")
+    assert not response.request.url.query and response.headers["cache-control"] == "no-store"
+    found = response.text
     assert "Сервер почты" in found and "Чат от" not in found
 
 
@@ -22,7 +26,7 @@ def test_legacy_generated_title_is_displayed_as_chat_without_renaming_saved_titl
     legacy = ivan.chat(legacy_title)
     custom = ivan.chat("Консультация от 01.10.2026 09:00")
     assert "Чат от 14.10.2026 09:00" in ivan.get(f"/chats/{legacy}").text
-    assert f'href="/chats/{legacy}"' in ivan.get("/chats", q="Чат от").text
+    assert f'href="/chats/{legacy}"' in ivan.post("/chats/search", q="Чат от").text
     assert "Консультация от 01.10.2026 09:00" in ivan.get(f"/chats/{custom}").text
     assert repo.chat(legacy).title == legacy_title
 
@@ -38,10 +42,16 @@ def test_input_is_shown_cleaned_and_downloadable(ivan):
     assert download.headers["content-disposition"].startswith("attachment")
 
 
-def test_strict_config_is_applied_to_download_refresh_and_outgoing_request(ivan, repo):
+@pytest.mark.parametrize("source", ["paste", "upload"])
+def test_strict_config_is_applied_to_download_refresh_and_outgoing_request(ivan, repo, source):
     chat_id = ivan.chat()
     base = f"/chats/{chat_id}"
-    response = ivan.post(f"{base}/input", text='X="on"\nY=1', strict_config="yes")
+    text = 'X="on"\nY=1'
+    if source == "upload":
+        response = ivan.client.post(f"{base}/upload", data={"csrf": ivan.csrf, "strict_config": "yes"},
+                                    files={"file": (".env", text.encode())})
+    else:
+        response = ivan.post(f"{base}/input", text=text, strict_config="yes")
     assert response.status_code == 303
     item_path = response.headers["location"]
     expected = 'X="<SECRET_1>"\nY=<SECRET_2>'
@@ -289,7 +299,8 @@ def test_chat_mode_filter_survives_return_and_searches_only_owned_key_names(ivan
     assert "Мой сборщик" in filtered.text and "Последний запрос:" in filtered.text
     returned = ivan.get(f"/chats/{agent}").text
     assert 'aria-current="page">Агенты</a>' in returned and f'href="/chats/{normal}"' not in returned
-    assert "Автоматический разговор" in ivan.get("/chats", q="СБОРЩИК").text
+    found = ivan.post("/chats/search?kind=agent", q="СБОРЩИК").text
+    assert "Автоматический разговор" in found and "/chats/search?kind=chat" in found
     ordinary = ivan.get("/chats", kind="chat").text
     assert f'href="/chats/{normal}"' in ordinary and f'href="/chats/{agent}"' not in ordinary
     all_chats = ivan.get("/chats", kind="all").text

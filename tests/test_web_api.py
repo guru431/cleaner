@@ -6,7 +6,7 @@ import pytest
 
 from cleaner.core.types import EntityType as T
 from cleaner.core.types import Policy
-from cleaner.storage.repo import Repository
+from cleaner.storage.repo import Item, Repository
 from cleaner.web.jobs import Jobs
 from tests.conftest import memory_repo as repo  # pytest fixture
 
@@ -31,7 +31,6 @@ def test_no_key_is_401_json(api):
 
 
 def test_stopping_an_already_finished_answer_is_idempotent(api, repo):
-    from cleaner.storage.repo import Item
     program = api()
     chat_id = chat(program)
     item = Item("finished-answer", 0, "answer", "Сохранено", None, source="api", status="done")
@@ -39,6 +38,36 @@ def test_stopping_an_already_finished_answer_is_idempotent(api, repo):
     for _ in range(2):
         assert program.post(f"/api/v1/chats/{chat_id}/answers/{item.id}/stop").status_code == 204
     assert repo.item(chat_id, item.id).original == "Сохранено"
+
+
+@pytest.mark.parametrize("source", ["text", "file"])
+def test_api_can_request_strict_env_cleanup(api, repo, source):
+    program = api()
+    chat_id = chat(program)
+    text = "COLOR=tealmint\n# private color configuration"
+    if source == "text":
+        result = clean(program, chat_id, text, strict_config=True)
+    else:
+        uploaded = program.post(f"/api/v1/chats/{chat_id}/files", data={"strict_config": "yes"},
+                                files={"file": (".env", text.encode())})
+        assert uploaded.status_code == 202
+        result = program.get(f"/api/v1/chats/{chat_id}/items/{uploaded.json()['item_id']}")
+    data = result.json()
+    assert data["deliverable"] and "COLOR=<SECRET_1>" in data["sanitized"]
+    assert "tealmint" not in data["sanitized"] and "private color configuration" not in data["sanitized"]
+    assert repo.item(chat_id, data["item_id"]).strict_config
+
+
+def test_api_reports_extraction_counts_and_only_successful_ocr_pages(api, repo):
+    program = api()
+    chat_id = chat(program)
+    details = {"pages": 7, "ocr_pages": [1, 2], "unread_pages": [2], "failed_pages": [3], "doubtful_pages": [4],
+               "hidden_sheets": 2, "images": 3, "omitted_attachments": 4}
+    item = repo.add_item(chat_id, Item("document", 0, "input", "Test", "Test", source="file",
+                                      meta=details | {"private": "irrelevant"}))
+    data = program.get(f"/api/v1/chats/{chat_id}/items/{item.id}").json()
+    assert {field: data[field] for field in details} == details | {"ocr_pages": [1]}
+    assert "private" not in data
 
 
 def test_rule_without_preview_survives_a_concurrent_text(api, repo, monkeypatch):

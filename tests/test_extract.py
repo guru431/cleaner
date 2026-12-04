@@ -139,10 +139,11 @@ def test_pdf_text_pages_go_to_the_converter_and_scanned_pages_to_recognition():
     assert (result.pages, result.ocr_pages, result.unread_pages, progress) == (2, (2,), (), [(0, 1), (1, 1)])
 
 
-def test_page_without_recognised_signs_is_reported_and_not_fatal():
-    ocr = Ocr(error=CompletionError("ocr_empty", "на странице не распознано ни одного знака"))
+@pytest.mark.parametrize("error", [None, CompletionError("ocr_empty", "на странице не распознано ни одного знака")])
+def test_page_without_recognised_signs_is_reported_and_not_fatal(error):
+    ocr = Ocr(text=" \n", error=error)
     result = Extractor(Documents(), ocr).extract("mixed.pdf", make_pdf([TEXT_PAGE, None]))
-    assert (result.ocr_pages, result.unread_pages) == ((2,), (2,))
+    assert (result.ocr_pages, result.unread_pages) == ((), (2,))
 
 
 HEADER = "Visible header for the financial report"
@@ -203,9 +204,10 @@ def test_pdf_scans_inside_nested_forms_are_not_silently_skipped(form_depth):
     assert result.text.endswith(ocr.text)
 
 
-def test_logo_on_a_text_page_is_not_recognised():
-    ocr = Ocr()
-    result = Extractor(LayerDocuments(), ocr).extract("letter.pdf", make_pdf([(HEADER, 200)]))
+@pytest.mark.parametrize("heading", [HEADER, "Invoice"])
+def test_logo_on_a_text_page_is_not_recognised(heading):
+    ocr = Ocr(error=CompletionError("connection", "synthetic OCR outage"))
+    result = Extractor(LayerDocuments(), ocr).extract("letter.pdf", make_pdf([(heading, 200)]))
     assert (ocr.calls, result.ocr_pages, result.doubtful_pages, result.text) == ([], (), (), f"## {HEADER}")
 
 

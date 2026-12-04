@@ -1,6 +1,6 @@
 """Модели слоя 4 и разбора документов в models_dir (раздел 15): единственная команда, которой нужен интернет.
 
-Порядок — как у весов на сервере (vLLM, CURRENT-STATE.md, «Жизненный цикл весов»): загрузка в <каталог>.incoming,
+Порядок — как у весов на сервере (vLLM, CURRENT-STATE.md, «Жизненный цикл весов»): загрузка в отдельный временный каталог,
 манифест sha256 каждого файла, перенос готовым каталогом; поверх существующего каталога не пишет. models verify
 сверяет файлы с манифестом. Служба читает каталог только для чтения (ProtectSystem=strict).
 """
@@ -13,8 +13,10 @@ import os
 import re
 import shutil
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory, mkdtemp
 
 MANIFEST = ".cleaner-manifest.json"
 RUBERT_DIR = "rubert-base-pii-ner"
@@ -23,6 +25,8 @@ DOCLING_DIR = "docling"
 _RUBERT = ("redmadrobot-rnd/rubert-base-pii-ner", "c802e8cd26f85d1cf920973ea6f83965a0618d63")
 _GLINER = ("knowledgator/gliner-pii-base-v1.0", "61726e0ad791dcab3e29339bbec3ad42ded65641")
 CACHE = ".hf-download"
+_DOWNLOAD_CACHES = {"HF_HOME": "", "HF_HUB_CACHE": "hub", "HUGGINGFACE_HUB_CACHE": "hub", "HF_XET_CACHE": "xet"}
+_DOWNLOAD_ENV = (*_DOWNLOAD_CACHES, "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HUB_DISABLE_TELEMETRY")
 
 
 @dataclass(frozen=True)
@@ -104,28 +108,58 @@ def prepare_download(models_dir: Path) -> Path:
     for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
         os.environ.pop(name, None)
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-    cache = models_dir / CACHE
-    cache.mkdir(parents=True, exist_ok=True)
-    os.environ["HF_HOME"] = str(cache)
+    models_dir.mkdir(parents=True, exist_ok=True)
+    cache = Path(mkdtemp(prefix=CACHE + "-", dir=models_dir))
+    os.environ.update({name: str(cache / subdir) for name, subdir in _DOWNLOAD_CACHES.items()})
     return cache
+
+
+@contextmanager
+def download_cache(models_dir: Path):
+    previous = {name: os.environ.get(name) for name in _DOWNLOAD_ENV}
+    cache = prepare_download(models_dir)
+    try:
+        yield
+    finally:
+        shutil.rmtree(cache, ignore_errors=True)
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _verified_existing(models_dir: Path, spec: ModelSpec) -> Path:
+    if problems := verify(models_dir, spec):
+        raise ValueError(f"{spec.directory}: {'; '.join(problems)}. Удалите каталог и выполните "
+                         f"models download --only {spec.directory}")
+    return models_dir / spec.directory
 
 
 def install(models_dir: Path, spec: ModelSpec, fetch: Callable[[Path], None] | None = None) -> Path:
     final = models_dir / spec.directory
     if final.exists():
-        raise ValueError(f"{final} уже есть: сверить — models verify; заменить — удалить каталог и загрузить заново")
-    incoming = models_dir / f"{spec.directory}.incoming"
-    shutil.rmtree(incoming, ignore_errors=True)          # прошлая загрузка прервана
-    incoming.mkdir(parents=True)
-    (fetch or spec.fetch)(incoming)
-    # Служебные файлы huggingface_hub — в корне и в каталоге каждой модели (Docling качает несколько в подкаталоги):
-    # это не поставка, и в манифесте их быть не должно.
-    for cache in sorted(incoming.rglob(".cache"), key=lambda path: len(path.parts), reverse=True):
-        if cache.is_dir():
-            shutil.rmtree(cache, ignore_errors=True)
-    manifest = {"source": spec.source, "revision": spec.revision(), "files": _files(incoming)}
-    (incoming / MANIFEST).write_text(json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8")
-    incoming.rename(final)
+        return _verified_existing(models_dir, spec)
+    models_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=f".{spec.directory}.incoming-", dir=models_dir) as work:
+        incoming = Path(work) / spec.directory
+        incoming.mkdir()
+        (fetch or spec.fetch)(incoming)
+        for cache in sorted(incoming.rglob(".cache"), key=lambda path: len(path.parts), reverse=True):
+            if cache.is_dir():
+                shutil.rmtree(cache, ignore_errors=True)
+        files = _files(incoming)
+        if not files or set(spec.required) - files.keys():
+            raise ValueError(f"{spec.directory}: загрузчик не подготовил все обязательные файлы")
+        manifest = {"source": spec.source, "revision": spec.revision(), "files": files}
+        (incoming / MANIFEST).write_text(json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8")
+        try:
+            incoming.rename(final)
+        except OSError:
+            # Другой процесс мог опубликовать эту поставку раньше нас.
+            if not final.exists():
+                raise
+            return _verified_existing(models_dir, spec)
     return final
 
 

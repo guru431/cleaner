@@ -24,7 +24,7 @@ from cleaner.web import auth, render
 from cleaner.web.deps import (
     ApiCaller, Upload, api_chat, api_writable_chat, bearer_token, get_api_caller, get_api_upload, repo_of, service_of,
 )
-from cleaner.web.routes_chats import input_view
+from cleaner.web.routes_chats import extraction_ocr_pages, input_view
 
 def _client_scope(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> None:
     """Ключ client (Studio) на /api/v1 только создаёт и удаляет контексты: прочие маршруты — 403 до разбора тела и до
@@ -65,6 +65,7 @@ class ChatIn(Body):
 class TextIn(Body):
     text: str
     wait: int = Field(30, ge=0, le=60)
+    strict_config: bool = False
 
 
 class AnswerIn(Body):
@@ -232,10 +233,12 @@ def prepare_local_request(request: Request, chat_id: str, body: LocalRequestIn,
 def send_local_request(request: Request, chat_id: str, body: SendRequestIn,
                        caller: ApiCaller = Depends(_request_caller)) -> Response:
     try:
-        item = IntegrationService.from_service(service_of(request)).send_local_request(chat_id, caller.user.id, caller.key, body.receipt)
+        item_id, status = IntegrationService.from_service(service_of(request)).send_local_request(
+            chat_id, caller.user.id, caller.key, body.receipt,
+        )
     except (SendRefused, EditRefused, DetectorError) as exc:
         raise HTTPException(409, str(exc)) from None
-    return JSONResponse({"item_id": item.id}, status_code=202)
+    return JSONResponse({"item_id": item_id, "status": status}, status_code=202)
 
 
 def replacements(item, state: ChatState) -> list[dict]:
@@ -256,8 +259,11 @@ def _text_result(view: InputView, state: ChatState) -> dict:
     result: dict[str, object] = {"item_id": item.id, "status": "done", "deliverable": view.deliverable}
     if view.deliverable:
         result["sanitized"] = item.sanitized
-    if count := item.meta.get("omitted_attachments"):
-        result["omitted_attachments"] = count
+    for field in ("pages", "unread_pages", "failed_pages", "doubtful_pages", "hidden_sheets", "images", "omitted_attachments"):
+        if value := item.meta.get(field):
+            result[field] = value
+    if pages := extraction_ocr_pages(item.meta):
+        result["ocr_pages"] = pages
     return result | {
         "replacements": replacements(item, state),
         "notices": [{"code": n["code"], "start": n["start"], "end": n["end"]} for n in item.notices],
@@ -327,7 +333,8 @@ async def add_text(request: Request, chat_id: str, body: TextIn, caller: ApiCall
     if not body.text.strip():
         raise HTTPException(422, "Пустой текст")
     try:
-        item = await run_in_threadpool(service_of(request).add_input, chat_id, caller.user.id, body.text, "program")
+        item = await run_in_threadpool(service_of(request).add_input, chat_id, caller.user.id, body.text, "program",
+                                       strict_config=body.strict_config)
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
     except KeyError:
@@ -351,7 +358,7 @@ def add_file(
     api_writable_chat(request, chat_id, caller)
     try:
         item = service_of(request).add_file(chat_id, caller.user.id, upload.filename, upload.data, upload.ocr_all,
-                                            reservation=upload.reservation)
+                                            strict_config=upload.strict_config, reservation=upload.reservation)
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     estimate = {"estimate": item.meta["estimate"]} if "estimate" in item.meta else {}

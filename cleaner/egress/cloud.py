@@ -179,6 +179,7 @@ def send(
     ctx: OutgoingContext, connection: Connection, state: ChatState | None, settings: Settings | None, *,
     cancel: threading.Event | None = None, transport: httpx.BaseTransport | None = None, outcome: dict | None = None,
     on_open: Callable[[Callable[[], None]], None] | None = None,
+    before_send: Callable[[], None] | None = None,
 ) -> Iterator[str]:
     """Фрагменты ответа по мере получения. state — для проверки утечек (у проверки подключения его нет).
     outcome получает {"truncated": True}, если провайдер остановился по пределу длины ответа. on_open получает
@@ -202,6 +203,10 @@ def send(
     with httpx.Client(transport=transport, trust_env=False, follow_redirects=False, timeout=_TIMEOUT,
                       verify=urlsplit(url).scheme != "http") as client:
         try:
+            if cancel is not None and cancel.is_set():
+                return
+            if before_send is not None:
+                before_send()
             with client.stream("POST", url, json=body, headers={**headers, **_headers(connection)}) as response:
                 if on_open is not None:
                     on_open(response.close)

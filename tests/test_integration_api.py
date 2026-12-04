@@ -19,6 +19,7 @@ def integration(api, repo, app):
     calls = []
 
     def cloud(context, *args, **kwargs):
+        kwargs["before_send"]()
         calls.append(context)
         yield "Ответ <EMAIL_1> и [ссылка](https://external.example/?v=<EMAIL_1>)"
 
@@ -78,6 +79,22 @@ def test_concurrent_acceptance_of_one_receipt_dispatches_once(integration, monke
     assert first.status_code == second.status_code == 202
     assert first.json()["item_id"] == second.json()["item_id"]
     assert len(integration[2]) == 1
+
+
+def test_queued_studio_request_respects_a_new_block(integration, repo, app):
+    jobs = []
+    app.state.service.send_submit = lambda fn, *args: jobs.append((fn, args))
+    _, cid, calls = integration
+    shown = preview(integration, "token=+79161234567abcdef").json()
+    assert shown["deliverable"]
+    result = send(integration, shown["receipt"])
+    assert result.status_code == 202
+    repo.set_policy(EntityType.PHONE, Policy.BLOCK)
+    fn, args = jobs.pop()
+    fn(*args)
+    answer = repo.item(cid, result.json()["item_id"])
+    assert answer.status == "failed" and "проверьте запрос" in answer.meta["error"]
+    assert calls == [] and repo.audit_events("cloud_send") == []
 
 
 def test_accepted_receipt_is_bound_to_the_original_key_and_expiry(integration, api, clock):

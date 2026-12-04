@@ -99,7 +99,7 @@ def direct(stub: StubProvider) -> float:
     return statistics.median(times)
 
 
-def report(request, times: list[float], base: float, by_median: bool = False) -> float:
+def check_and_record(request, times: list[float], base: float, limit: float, by_median: bool = False) -> None:
     """Добавка: p95 (или медиана) времени через шлюз минус прямое время; строка «gateway-speed …» — в вывод теста.
     Сравнение с прошлым замером этого теста на этой машине — до проверки абсолютного порога."""
     name = request.node.name
@@ -109,12 +109,12 @@ def report(request, times: list[float], base: float, by_median: bool = False) ->
     previous = history.get(name)
     change = f" previous={previous:.3f} ({(added / previous - 1) * 100:+.0f} %)" if previous else ""
     print(f"gateway-speed {name}: p50={p50:.3f} p95={p95:.3f} direct={base:.3f} added={added:.3f}{change}")
+    assert added <= limit
     if previous:            # выросшая добавка не становится новой точкой отсчёта сама собой
         assert not (added > previous * GROWTH and added - previous > GROWTH_ABS), (
             f"добавка выросла с {previous:.3f} до {added:.3f} с к прошлому замеру на этой машине")
     HISTORY.parent.mkdir(exist_ok=True)
     HISTORY.write_text(json.dumps(history | {name: round(added, 4)}, indent=1), encoding="utf-8")
-    return added
 
 
 def last_send(repo) -> dict:
@@ -127,7 +127,7 @@ def test_repeated_1_mib_body_adds_at_most_300_ms(keys, stub, repo, request, prot
     through_gateway(keys, protocol, [payload])          # первый запрос: тело очищается и ложится в журнал
     times = through_gateway(keys, protocol, [payload] * (WARMUP + COUNT))[WARMUP:]
     assert last_send(repo)["blocks_new"] == 0
-    assert report(request, times, direct(stub)) <= ADDED
+    check_and_record(request, times, direct(stub), ADDED)
 
 
 def test_next_turn_with_a_small_new_block_adds_at_most_300_ms(keys, stub, repo, request):
@@ -136,7 +136,7 @@ def test_next_turn_with_a_small_new_block_adds_at_most_300_ms(keys, stub, repo, 
     turns = [add_result("anthropic", payload, 100 + n, fictional_lines(3, 5_000 + 3 * n)[:200]) for n in range(WARMUP + COUNT)]
     times = through_gateway(keys, "anthropic", turns)[WARMUP:]
     assert last_send(repo)["blocks_new"] == 2                 # вызов команды и её вывод
-    assert report(request, times, direct(stub)) <= ADDED
+    check_and_record(request, times, direct(stub), ADDED)
 
 
 def test_repeated_body_on_a_chat_of_20000_entities_adds_at_most_300_ms(keys, stub, repo, request):
@@ -149,7 +149,7 @@ def test_repeated_body_on_a_chat_of_20000_entities_adds_at_most_300_ms(keys, stu
     repo.commit_chat(chat_id, state, version)
     times = through_gateway(keys, "anthropic", [payload] * COUNT)
     assert last_send(repo)["blocks_new"] == 0 and len(repo.load_state(chat_id)[0].entities) >= 20_000
-    assert report(request, times, direct(stub)) <= ADDED
+    check_and_record(request, times, direct(stub), ADDED)
 
 
 def test_new_100k_chars_are_cleaned_within_nfr_4(keys, stub, repo, request):
@@ -159,7 +159,7 @@ def test_new_100k_chars_are_cleaned_within_nfr_4(keys, stub, repo, request):
     assert {len(text) for text in texts} == {100_000}
     times = through_gateway(keys, "anthropic", [add_result("anthropic", payload, 200 + n, text) for n, text in enumerate(texts)])
     assert last_send(repo)["blocks_new"] == 2
-    assert report(request, times, direct(stub), by_median=True) <= NFR_4
+    check_and_record(request, times, direct(stub), NFR_4, by_median=True)
 
 
 def test_first_text_reaches_the_agent_before_the_model_goes_on(repo, engines, clock, stub, request):

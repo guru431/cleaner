@@ -1,5 +1,6 @@
 {% from "_ui.html" import icon, readiness with context %}
 {% set chat_kind = request.query_params.get("kind", request.cookies.get("cleaner-chat-kind", "all")) %}
+{% if chat_kind not in ("all", "chat", "agent") %}{% set chat_kind = "all" %}{% endif %}
 {% set need = request.query_params.get("need") == "1" %}
 <aside class="side">
   {# Свёрнутый список — узкая полоса с кнопкой свёртки (меню «Вид»): развернуть можно на месте. #}
@@ -15,19 +16,30 @@
     {{ fold }}
   </form>
   {% endif %}
+  <button type="submit" form="chat-search" class="sr-only" tabindex="-1">{{ _("Поиск по названию или имени ключа") }}</button>
   <nav class="chat-kinds" aria-label="{{ _("Виды чатов") }}">
     {% for value, label in [("all", _("Все")), ("chat", _("Чаты")), ("agent", _("Агенты"))] %}
-    <a href="/chats?kind={{ value }}{% if q %}&amp;q={{ q | urlencode }}{% endif %}"{% if chat_kind == value %} aria-current="page"{% endif %}>{{ label }}</a>
+    {% if q %}
+    <button type="submit" form="chat-search" formaction="/chats/search?kind={{ value }}{% if need %}&amp;need=1{% endif %}"{% if chat_kind == value %} aria-current="page"{% endif %}>{{ label }}</button>
+    {% else %}
+    <a href="/chats?kind={{ value }}{% if need %}&amp;need=1{% endif %}"{% if chat_kind == value %} aria-current="page"{% endif %}>{{ label }}</a>
+    {% endif %}
     {% endfor %}
   </nav>
-  <form method="get" action="/chats" class="search">
+  <form id="chat-search" method="post" action="/chats/search?kind={{ chat_kind }}{% if need %}&amp;need=1{% endif %}" class="search">
+    {% include "_csrf.html" %}
     {{ icon("search") }}
-    <input type="hidden" name="kind" value="{{ chat_kind }}">
-    {% if need %}<input type="hidden" name="need" value="1">{% endif %}
-    <input name="q" value="{{ q }}" placeholder="{{ _("Название или имя ключа") }}" aria-label="{{ _("Поиск по названию или имени ключа") }}">
+    <input name="q" value="{{ q | default('') }}" maxlength="200" autocomplete="off" placeholder="{{ _("Название или имя ключа") }}" aria-label="{{ _("Поиск по названию или имени ключа") }}">
   </form>
-  {% if chat_kind != "agent" %}
-  <a class="need-filter" href="/chats?kind={{ chat_kind }}{% if not need %}&amp;need=1{% endif %}{% if q %}&amp;q={{ q | urlencode }}{% endif %}"{% if need %} aria-current="page"{% endif %} title="{{ _("Чаты с непроверенным текстом или с ошибкой обработки") }}">{{ icon("warning") }}{{ _("Требует действия") }}</a>
+  {% if chat_kind != "agent" or need %}
+  {% set need_query %}kind={{ chat_kind }}{% if not need %}&amp;need=1{% endif %}{% endset %}
+  {% set need_label %}{{ icon("warning") }}{{ _("Требует действия") }}{% endset %}
+  {% set need_attrs %}class="need-filter"{% if need %} aria-current="page"{% endif %} title="{{ _("Чаты с непроверенным текстом или с ошибкой обработки") }}"{% endset %}
+  {% if q %}
+  <button type="submit" form="chat-search" formaction="/chats/search?{{ need_query }}" {{ need_attrs }}>{{ need_label }}</button>
+  {% else %}
+  <a href="/chats?{{ need_query }}" {{ need_attrs }}>{{ need_label }}</a>
+  {% endif %}
   {% endif %}
   <ul class="chat-list">
     {% for c in chats %}

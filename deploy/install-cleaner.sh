@@ -144,7 +144,8 @@ fi
 AUX_FILES=("$CHECK" /usr/local/sbin/cleaner-check-ipv6.py "$EGRESS" "$EGRESS_UNIT"
            "$EGRESS_WATCH.service" "$EGRESS_WATCH.timer")
 AUX_PREV=$(mktemp -d)
-trap 'rm -rf "$AUX_PREV"' EXIT
+AUX_KEEP=0
+trap 'if [[ $AUX_KEEP -eq 1 ]]; then log "Снимки для восстановления сохранены в $AUX_PREV"; else rm -rf "$AUX_PREV"; fi' EXIT
 for f in "${AUX_FILES[@]}"; do
     if [[ -e "$f" ]]; then cp -a "$f" "$AUX_PREV/$(basename "$f")"; fi
 done
@@ -223,17 +224,17 @@ stop_service() {
     state=$(systemctl is-active cleaner.service 2>/dev/null || true)
     if [[ $STOPPED -eq 0 && -n "$state" && "$state" != "inactive" && "$state" != "failed" ]]; then
         if [[ "$state" == "active" || "$state" == "reloading" ]]; then
+            STOPPED=1           # drain уже мог остановить службу к моменту сигнала
             if python3.12 "$SRC/deploy/drain_cleaner.py" "$DRAIN_SOCKET" "${CLEANER_DRAIN_TIMEOUT:-900}"; then
-                STOPPED=1
+                log "служба остановлена после завершения операций"
             else
                 drain_status=$?
                 if [[ $drain_status -eq 3 ]]; then
-                    STOPPED=1
                     rollback "служба не остановилась после завершения операций"
                 fi
+                STOPPED=0
                 rollback "служба не подтвердила готовность к обновлению"
             fi
-            log "служба остановлена после завершения операций"
             return
         fi
         STOPPED=1
@@ -248,32 +249,41 @@ schema_version() {  # номер схемы базы; читается от clea
         "$DATA/cleaner.db"
 }
 # Возвращает вспомогательные файлы из копии; файл, которого до прогона не было, снимается (юнит — с отключением).
-# Код возврата 0 — что-то изменилось и таблицу надо поставить прежним сценарием заново.
+# Код возврата 0 — были изменения, 1 — файлы не менялись, 2 — не удалось их восстановить.
 restore_aux() {
     local f saved changed=1
     for f in "${AUX_FILES[@]}"; do
         saved="$AUX_PREV/$(basename "$f")"
         if [[ -e "$saved" ]]; then
-            cmp -s "$saved" "$f" || { cp -a "$saved" "$f" && changed=0; }
+            cmp -s "$saved" "$f" || { cp -a "$saved" "$f" || return 2; changed=0; }
         elif [[ -e "$f" ]]; then
             case "$f" in *.service|*.timer) systemctl disable --now "$(basename "$f")" >/dev/null 2>&1 || true ;; esac
-            rm -f "$f" && changed=0
+            rm -f "$f" || return 2
+            changed=0
         fi
     done
     return $changed
 }
 rollback() {
+    trap '' INT TERM
     trap - ERR
+    AUX_KEEP=1
     log "ОТКАТ: $1"
-    local swapped=0 aux=0
+    local swapped=0 aux=0 failed=0
     if [[ -n "$PREV_CODE" && -d "$PREV_CODE" ]]; then
         rm -rf "$APP/cleaner"
         mv -T -- "$PREV_CODE" "$APP/cleaner"
         swapped=1
     fi
-    if [[ -n "$PREV_VENV" ]]; then rm -rf "$APP/.venv"; mv "$PREV_VENV" "$APP/.venv"; swapped=1; fi
-    if [[ -n "$PREV_UNIT" ]]; then cp -a "$PREV_UNIT" "$UNIT"; swapped=1; fi
-    if restore_aux; then aux=1; log "сценарии и юниты границ выхода наружу возвращены"; fi
+    if [[ -n "$PREV_VENV" && -d "$PREV_VENV" ]]; then rm -rf "$APP/.venv"; mv "$PREV_VENV" "$APP/.venv"; swapped=1; fi
+    if [[ -n "$PREV_UNIT" && -f "$PREV_UNIT" ]]; then cp -a "$PREV_UNIT" "$UNIT"; swapped=1; fi
+    if restore_aux; then
+        aux=1
+        log "сценарии и юниты границ выхода наружу возвращены"
+    elif [[ $? -eq 2 ]]; then
+        failed=1
+        log "не все вспомогательные файлы удалось восстановить"
+    fi
     rm -rf "$APP/.venv.new" "$APP/cleaner.new"
     # Новая версия могла успеть поднять схему базы при старте: прежний код такую базу не откроет.
     if [[ -n "$DB_BACKUP" && "$(schema_version 2>/dev/null || echo '?')" != "$SCHEMA_BEFORE" ]]; then
@@ -282,10 +292,10 @@ rollback() {
         install -o cleaner -g cleaner -m 0600 "$DB_BACKUP" "$DATA/cleaner.db"
         log "база возвращена из копии $DB_BACKUP: новая версия успела изменить её схему"
     fi
-    systemctl daemon-reload || true
+    systemctl daemon-reload || failed=1
     if [[ $aux -eq 1 && -e "$EGRESS_UNIT" ]]; then
-        systemctl restart cleaner-egress.service || true          # таблица — прежним сценарием, до запуска службы
-        systemctl try-restart cleaner-egress-watch.timer || true
+        systemctl restart cleaner-egress.service || failed=1      # таблица — прежним сценарием, до запуска службы
+        systemctl try-restart cleaner-egress-watch.timer || failed=1
     fi
     if [[ $FIRST_INSTALL -eq 1 ]]; then
         systemctl disable --now cleaner.service >/dev/null 2>&1 || true
@@ -296,15 +306,21 @@ rollback() {
         systemctl daemon-reload || true
         log "первая установка не удалась: служба остановлена, код и юнит сняты, ключ и база не тронуты"
     elif [[ $swapped -eq 1 || $STOPPED -eq 1 ]]; then
-        systemctl restart cleaner.service || true
-        log "прежняя версия возвращена"
+        if systemctl restart cleaner.service; then
+            log "прежняя служба запущена"
+        else
+            failed=1
+        fi
     else
         log "обновление не удалось до замены файлов: работающая служба не тронута"
     fi
     journalctl -u cleaner.service -n 30 --no-pager || true
-    exit 1
+    AUX_KEEP=$failed
+    exit "${2:-1}"
 }
 trap 'rollback "сбой в строке $LINENO"' ERR
+trap 'rollback "получен SIGINT" 130' INT
+trap 'rollback "получен SIGTERM" 143' TERM
 
 # Код готовится целиком до остановки службы, без изменения рабочего каталога пакета.
 rm -rf "$APP/cleaner.new"
@@ -326,8 +342,8 @@ if ! cmp -s "$SRC/requirements-linux.txt" "$APP/.venv/requirements-linux.txt"; t
     if [[ -d "$APP/.venv" ]]; then
         rm -rf "$APP/.venv.prev"
         stop_service
-        mv "$APP/.venv" "$APP/.venv.prev"
         PREV_VENV="$APP/.venv.prev"
+        mv "$APP/.venv" "$PREV_VENV"
     fi
     mv "$APP/.venv.new" "$APP/.venv"
     # Окружение собрано под именем .venv.new, чтобы работающая служба до замены не лишилась пакетов,
@@ -342,8 +358,8 @@ fi
 # --- код: каталог заменяется целиком, прежний уезжает в копию --------------------
 if [[ -d "$APP/cleaner" ]]; then
     stop_service
-    mv -T -- "$APP/cleaner" "$APP/cleaner.bak-$STAMP"
     PREV_CODE="$APP/cleaner.bak-$STAMP"
+    mv -T -- "$APP/cleaner" "$PREV_CODE"
 fi
 mv "$APP/cleaner.new" "$APP/cleaner"
 mapfile -t backups < <(ls -1dt "$APP"/cleaner.bak-* 2>/dev/null || true)
@@ -355,8 +371,9 @@ done
 # Профиль — для cleaner-egress.sh и check-cleaner.sh, которые живут вне каталога доставки. Секретов в нём нет.
 install -o root -g root -m 0644 "$PROFILE" "$HOST_ENV"
 if [[ -f "$UNIT" ]] && ! cmp -s "$SRC/deploy/cleaner.service" "$UNIT"; then
-    PREV_UNIT="$UNIT.bak-$STAMP"
-    cp -a "$UNIT" "$PREV_UNIT"
+    cp -a "$UNIT" "$AUX_PREV/cleaner.service"
+    PREV_UNIT="$AUX_PREV/cleaner.service"
+    cp -a "$PREV_UNIT" "$UNIT.bak-$STAMP"
     mapfile -t units < <(ls -1t "$UNIT".bak-* 2>/dev/null || true)
     for old in "${units[@]:3}"; do
         rm -f "$old"                   # хранятся три последние копии, как у кода
@@ -420,7 +437,7 @@ for _ in $(seq 1 30); do
     sleep 2
 done
 [[ "$code" == "200" ]] || rollback "служба не ответила по HTTPS (код ${code:-нет ответа})"
-trap - ERR
+trap - ERR INT TERM
 # Копия базы нужна только откату этого прогона. В ней удалённые чаты вместе с ключами, обёрнутыми тем же главным
 # ключом (FR-1.4, AC-1.10): она стирается, как и копии прежних прогонов (до 09.11.2026 их хранилось три, а после
 # отката копия остаётся до следующего удачного прогона). shred — по возможности: журнал ФС и SSD его не гарантируют.

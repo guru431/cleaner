@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -144,6 +145,10 @@ class Item:
     reviewed_at: str = ""                                # когда пользователь отметил очищенный текст проверенным; "" — нет
     excluded: bool = False                               # исключён пользователем из запросов облачной модели (10.1)
 
+    @property
+    def strict_config(self) -> bool:
+        return self.source == "config" or bool(self.meta.get("strict_config"))
+
 
 @dataclass(frozen=True)
 class DictionaryRow:
@@ -247,6 +252,7 @@ class Repository:
         self._wal_due = False                     # усечение WAL отложено до закрытия снимков
         self._audit_purged = ""                   # день последней очистки журнала (_purge_audit)
         self.settings_previews: dict[str, tuple[float, bytes]] = {}  # краткоживущие шифротексты для settings_impact
+        self._protect_manual_digests()
 
     # --- служебное ---------------------------------------------------------
 
@@ -295,6 +301,7 @@ class Repository:
                 if not self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
                     self._wal_due = False
                     return "truncated"
+                self._wal_due = True
         return "busy"
 
     @contextmanager
@@ -315,9 +322,9 @@ class Repository:
 
     def rotate_master(self, new_master: bytes) -> int:
         """Смена главного ключа (cleaner key rotate): обёртки ключей чатов и общего ключа перешифровываются новым
-        ключом одной транзакцией — не открылась прежним хоть одна, не меняется ничего; исключение отсюда — база под
-        прежним ключом. Содержимое под ключами чатов и общим ключом не трогается. После неё вызывающий выполняет
-        truncate_wal(): до контрольной точки прежние обёртки лежат в WAL и открываются прежним ключом.
+        ключом одной транзакцией — не открылась прежним хоть одна, не меняется ничего. При прерывании вызывающий
+        проверяет, какой ключ открывает обёртки. Содержимое под ключами чатов и общим ключом не трогается.
+        До truncate_wal() прежние обёртки лежат в WAL и открываются прежним ключом.
         Возвращает число чатов."""
         with self.lock:
             with transaction(self.conn):
@@ -651,6 +658,15 @@ class Repository:
                 raise KeyError(chat_id)
             raw = crypto.unseal(self._dek(chat_id), row["state_enc"], f"chats.state:{chat_id}")
             state = state_from_json(raw)
+            legacy = {key for key, types in state.surrogate_held.items() if types is None}
+            if legacy:
+                held: dict[str, set[EntityType]] = {}
+                for item in self._all("SELECT spans FROM items WHERE chat_id = ? AND kind = 'input'", chat_id):
+                    for span in json.loads(item["spans"]):
+                        key = span.get("surrogate")
+                        if key in legacy:
+                            held.setdefault(key, set()).update(map(EntityType, span.get("held", ())))
+                state.surrogate_held.update((key, tuple(sorted(types, key=str))) for key, types in held.items())
             lease_of(state)
             return state, row["version"]
 
@@ -712,15 +728,30 @@ class Repository:
         row = self._one("SELECT status FROM items WHERE id = ? AND chat_id = ?", item_id, chat_id)
         return None if row is None else row["status"]
 
-    def accepted_request(self, chat_id: str, receipt_hash: str) -> tuple[str, str] | None:
+    def accepted_request(self, chat_id: str, receipt_hash: str, *, source: str = "api") -> tuple[str, str] | None:
         row = self._one(
-            "SELECT id, status FROM items WHERE chat_id = ? AND source = 'api' AND kind = 'answer' "
-            "AND json_extract(meta, '$.receipt_hash') = ?", chat_id, receipt_hash,
+            "SELECT id, status FROM items WHERE chat_id = ? AND source = ? AND kind = 'answer' "
+            "AND json_extract(meta, '$.receipt_hash') = ?", chat_id, source, receipt_hash,
         )
         return None if row is None else (row["id"], row["status"])
 
     def manual_transfer(self, chat_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM manual_transfers WHERE chat_id = ?", chat_id)
+
+    def manual_digest(self, chat_id: str, digest: str) -> str:
+        mac = hmac.new(self.chat_secret(chat_id), b"manual-transfer\0" + digest.encode("ascii"), hashlib.sha256)
+        return "v1:" + mac.hexdigest()
+
+    def _protect_manual_digests(self) -> None:
+        sql = "SELECT chat_id, digest FROM manual_transfers WHERE digest NOT GLOB 'v1:*'"
+        if self._one(sql + " LIMIT 1") is None:
+            return
+        with self.lock, transaction(self.conn):
+            for row in self.conn.execute(sql).fetchall():
+                chat_id = row["chat_id"]
+                self.conn.execute("UPDATE manual_transfers SET digest = ? WHERE chat_id = ?",
+                                  (self.manual_digest(chat_id, row["digest"]), chat_id))
+        self.truncate_wal()
 
     def studio_manual_cleanup(self, chat_id: str) -> str | None:
         row = self._one("SELECT digest FROM studio_manual_cleanup WHERE chat_id = ?", chat_id)
@@ -731,7 +762,8 @@ class Repository:
 
     def save_manual_transfer(self, chat_id: str, transfer_id: str, digest: str, count: int, state: ChatState) -> None:
         encrypted = crypto.seal(self._dek(chat_id), state_to_json(state), f"manual-transfer:{chat_id}:{transfer_id}")
-        self._run("INSERT INTO manual_transfers VALUES (?, ?, ?, ?, ?)", chat_id, transfer_id, digest, encrypted, count)
+        self._run("INSERT INTO manual_transfers VALUES (?, ?, ?, ?, ?)",
+                  chat_id, transfer_id, self.manual_digest(chat_id, digest), encrypted, count)
 
     def manual_transfer_state(self, chat_id: str, transfer: sqlite3.Row) -> ChatState:
         return state_from_json(crypto.unseal(self._dek(chat_id), transfer["state_enc"],
@@ -1217,32 +1249,44 @@ class Repository:
             row["withheld"], json.loads(row["counts"]),
         )
 
-    def ledger_get(self, chat_id: str, conversation: str, direction: str, digests: list[str]) -> dict[str, LedgerEntry]:
-        """Записанные блоки разговора по отпечаткам; расшифровываются только найденные."""
-        key = self._dek(chat_id)
-        found: dict[str, LedgerEntry] = {}
+    def _ledger_rows(self, columns: str, conversation: str, direction: str, digests: list[str]) -> Iterator[sqlite3.Row]:
         unique = list(dict.fromkeys(digests))
         for start in range(0, len(unique), _IN_CHUNK):
             chunk = unique[start:start + _IN_CHUNK]
-            rows = self._all(
-                f"SELECT * FROM agent_ledger WHERE conversation = ? AND direction = ? AND digest IN ({', '.join('?' * len(chunk))})",
+            yield from self._all(
+                f"SELECT {columns} FROM agent_ledger WHERE conversation = ? AND direction = ? "
+                f"AND digest IN ({', '.join('?' * len(chunk))})",
                 conversation, direction, *chunk,
             )
-            for row in rows:
-                found[row["digest"]] = self._ledger_entry(row, key)
-        return found
+
+    def ledger_get(self, chat_id: str, conversation: str, direction: str, digests: list[str]) -> dict[str, LedgerEntry]:
+        """Записанные блоки разговора по отпечаткам; расшифровываются только найденные."""
+        key = self._dek(chat_id)
+        return {row["digest"]: self._ledger_entry(row, key) for row in self._ledger_rows("*", conversation, direction, digests)}
+
+    def ledger_wire(self, chat_id: str, conversation: str, direction: str, digests: list[str]) -> dict[str, str]:
+        """Для повтора у провайдера читается только уже отправленная копия блока."""
+        if not digests:
+            return {}
+        key = self._dek(chat_id)
+        return {
+            row["digest"]: self._dec(key, row["wire_enc"], self._ledger_aad("wire", conversation, direction, row["digest"]))
+            for row in self._ledger_rows("digest, wire_enc", conversation, direction, digests)
+        }
 
     def touch_ledger(self, chat_id: str, conversation: str, direction: str, digests: list[str]) -> None:
         """Повторённые блоки — время последнего повтора (для просмотра)."""
         unique = list(dict.fromkeys(digests))
+        if not unique:
+            return
         now = self._now()
         with self.lock, transaction(self.conn):
             for start in range(0, len(unique), _IN_CHUNK):
                 chunk = unique[start:start + _IN_CHUNK]
                 self.conn.execute(
-                    f"UPDATE agent_ledger SET last_seen = ? WHERE conversation = ? AND direction = ? "
+                    "UPDATE agent_ledger SET last_seen = ? WHERE conversation = ? AND direction = ? AND last_seen != ? "
                     f"AND digest IN ({', '.join('?' * len(chunk))})",
-                    (now, conversation, direction, *chunk),
+                    (now, conversation, direction, now, *chunk),
                 )
 
     def ledger_page(self, chat_id: str, offset: int, limit: int) -> list[tuple[LedgerEntry, str]]:

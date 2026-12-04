@@ -326,7 +326,12 @@ def test_cloud_send_taken_off_the_queue_ends_the_wait_and_is_not_logged_as_sent(
     provider = repo.add_provider(Provider("", "Облако", "openai", "https://llm.example/v1", "bearer", "invented", ("m-1",), 512))
     executor = Deferred()
     sends = Jobs(executor)
-    service = ChatService(repo, send_submit=sends.submit, budget=sends.budget, cloud_send=lambda *a, **kw: iter(["Ответ"]))
+
+    def cloud_send(*args, before_send, **kwargs):
+        before_send()
+        yield "Ответ"
+
+    service = ChatService(repo, send_submit=sends.submit, budget=sends.budget, cloud_send=cloud_send)
     service.add_input(chat, user, "Вопрос")
     service.set_provider(chat, provider, "m-1")
 

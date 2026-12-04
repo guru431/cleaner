@@ -17,7 +17,8 @@ from cleaner.storage.repo import Item
 from cleaner.web import render
 from cleaner.web.deps import Viewer, get_admin, get_form, get_viewer, own_chat, page, repo_of, service_of
 from cleaner.web.i18n import error_text, for_request, identity, progress_text
-from cleaner.web.routes_chats import LAYER_LABELS, LAYER_NAMES, OCR_ALL, can_retry, input_view, layers_ran, shown_digest
+from cleaner.web.routes_chats import LAYER_LABELS, LAYER_NAMES, OCR_ALL, can_retry, extraction_ocr_pages, input_view
+from cleaner.web.routes_chats import layers_ran, shown_digest
 from cleaner.web.routes_settings import DUPLICATE, POLICY_NAMES
 
 router = APIRouter()
@@ -149,9 +150,10 @@ def _extraction(item: Item, *, tr=identity) -> str:
     meta = item.meta
     if meta.get("kind") != "pdf" or not meta.get("pages"):
         return ""
-    ocr, failed = set(meta.get("ocr_pages", [])), sorted(meta.get("failed_pages", []))
+    ocr = extraction_ocr_pages(meta)
+    failed = sorted(set(meta.get("failed_pages", ())) | set(meta.get("unread_pages", ())))
     layer = [number for number in range(1, meta["pages"] + 1) if number not in ocr and number not in failed]
-    parts = [tr("распознаванием — {pages}", pages=_pages(sorted(ocr)))] if ocr else []
+    parts = [tr("распознаванием — {pages}", pages=_pages(ocr))] if ocr else []
     if layer:
         parts.append(tr("из слоя текста файла — {pages}", pages=_pages(layer)))
     if failed:
@@ -169,11 +171,11 @@ def _warnings(item: Item, *, tr=identity) -> list[str]:
     """Предупреждения экрана проверки о происхождении текста и о слоях (FR-2.5, FR-6.7). «Извлечено частично» —
     содержимое файла, которое не попало в текст или могло не попасть."""
     warnings = []
-    if item.meta.get("ocr_pages"):
+    if pages := extraction_ocr_pages(item.meta):
         warnings.append(tr(
             "Текст получен распознаванием изображения (страницы: {pages}). "
             "Распознавание ошибается в именах и числах — проверьте замены особенно внимательно.",
-            pages=_pages(item.meta["ocr_pages"]),
+            pages=_pages(pages),
         ))
     if item.meta.get("unread_pages"):
         warnings.append(tr(

@@ -53,6 +53,10 @@ def partial_extraction(meta: dict[str, object], *, tr=identity) -> str:
     return "; ".join(parts)
 
 
+def extraction_ocr_pages(meta: dict) -> list[int]:
+    return sorted(set(meta.get("ocr_pages", ())) - set(meta.get("unread_pages", ())) - set(meta.get("failed_pages", ())))
+
+
 @dataclass(frozen=True)
 class ListedChat(Chat):
     agent_key: str = ""
@@ -295,12 +299,26 @@ def _choices(request: Request) -> list[tuple[str, str]]:
     ]
 
 
-@router.get("/chats")
-def chats(request: Request, q: str = "", viewer: Viewer = Depends(get_viewer)) -> Response:
+def _chat_index(request: Request, viewer: Viewer, q: str = "") -> Response:
     response = page(request, "chats.html", viewer, chats=chat_list(request, viewer, q), q=q)
     if "kind" in request.query_params:
         response.set_cookie("cleaner-chat-kind", chat_filter(request), max_age=365 * 86400,
                             httponly=True, secure=request.url.scheme == "https", samesite="lax")
+    return response
+
+
+@router.get("/chats")
+def chats(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
+    if "q" in request.query_params:
+        clean = request.url.remove_query_params("q")
+        return RedirectResponse(clean.path + ("?" + clean.query if clean.query else ""), status_code=303)
+    return _chat_index(request, viewer)
+
+
+@router.post("/chats/search")
+def search_chats(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
+    response = _chat_index(request, viewer, form.get("q", "")[:_TITLE].strip())
+    response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -363,7 +381,7 @@ def _opened(nodes: list[object], state: ChatState, settings: Settings) -> list[b
     return found
 
 
-def _agent_chat(request: Request, chat: Chat, viewer: Viewer, q: str) -> Response:
+def _agent_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
     """Чат шлюза: журнал отправленного по LEDGER_PAGE записей, новые первыми; запись — блок у агента и у провайдера
     рядом, только для чтения (спецификация 2026-10-28, раздел 16).
     open=1 — проверка всего журнала чата (7.3): число замороженных блоков с открытым значением и только эти блоки.
@@ -405,7 +423,7 @@ def _agent_chat(request: Request, chat: Chat, viewer: Viewer, q: str) -> Respons
             "local": _ledger_html(local, tr), "wire": _ledger_html(wire, tr),
         })
     return page(
-        request, "agent_chat.html", viewer, chat=chat, chats=chat_list(request, viewer, q), q=q, rows=rows,
+        request, "agent_chat.html", viewer, chat=chat, chats=chat_list(request, viewer), rows=rows,
         opened=sum(opened), keys=", ".join(key.name for key in keys if key), conversations=len(conversations),
         receipts=receipts, selected_request=selected,
         offset=offset, more=not every and len(shown) == LEDGER_PAGE, step=LEDGER_PAGE, every=every,
@@ -419,7 +437,7 @@ REASON_NAMES = {
 }
 
 
-def _client_chat(request: Request, chat: Chat, viewer: Viewer, q: str) -> Response:
+def _client_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
     """Контекст Studio (спецификация Studio 6.2 п. 11): даты, число запросов и замены по типам — только числа, и
     удаление. Журнал отправленного и квитанции (параметры open и request страницы чата шлюза) — 404."""
     if "open" in request.query_params or "request" in request.query_params:
@@ -429,32 +447,32 @@ def _client_chat(request: Request, chat: Chat, viewer: Viewer, q: str) -> Respon
     state, _ = repo.load_state(chat.id)
     types = Counter(entity.type for entity in state.entities.values())
     return page(
-        request, "client_chat.html", viewer, chat=chat, chats=chat_list(request, viewer, q), q=q,
+        request, "client_chat.html", viewer, chat=chat, chats=chat_list(request, viewer),
         requests=sum(c.requests for c in repo.chat_conversations(chat.id)),
         types=[(_type_name(type_.value, tr=tr), count) for type_, count in sorted(types.items(), key=lambda pair: pair[0].value)],
     )
 
 
 @router.get("/chats/{chat_id}")
-def chat_page(request: Request, chat_id: str, q: str = "", viewer: Viewer = Depends(get_viewer)) -> Response:
+def chat_page(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)) -> Response:
     chat = own_chat(request, chat_id, viewer, allow_client=True)
     if chat.kind == CLIENT:
-        return _client_chat(request, chat, viewer, q)
+        return _client_chat(request, chat, viewer)
     if chat.kind == "agent":
-        return _agent_chat(request, chat, viewer, q)
+        return _agent_chat(request, chat, viewer)
     view = service_of(request).view(chat_id)
-    return page(request, "conversation.html", viewer, chat=chat, chats=chat_list(request, viewer, q), q=q,
+    return page(request, "conversation.html", viewer, chat=chat, chats=chat_list(request, viewer),
                 entries=_entries(view, tr=for_request(request)), transfer=repo_of(request).manual_transfer(chat_id))
 
 
 @router.get("/chats/{chat_id}/advanced")
-def advanced_chat(request: Request, chat_id: str, q: str = "", viewer: Viewer = Depends(get_viewer)) -> Response:
+def advanced_chat(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)) -> Response:
     chat = writable_chat(request, chat_id, viewer)
     view = service_of(request).view(chat_id)
     provider_id, model = repo_of(request).chat_provider(chat_id)
     off = _unavailable(request, provider_id, model)
     return page(
-        request, "chat.html", viewer, chat=chat, chats=chat_list(request, viewer, q), q=q,
+        request, "chat.html", viewer, chat=chat, chats=chat_list(request, viewer),
         entries=_entries(view, tr=for_request(request)),
         max_file_mb=request.app.state.max_file_bytes // (1024 * 1024), ocr_all=OCR_ALL,
         layers=service_of(request).layers(chat_id), layer_names=LAYER_NAMES, layer_labels=LAYER_LABELS,
@@ -525,7 +543,7 @@ def upload(request: Request, chat_id: str, upload: list[Upload] = Depends(get_up
     while upload:
         file = upload[0]
         items.append(service_of(request).add_file(chat_id, viewer.user.id, file.filename, file.data, file.ocr_all,
-                                                reservation=file.reservation))
+                                                strict_config=file.strict_config, reservation=file.reservation))
         upload.pop(0)                    # зависимости больше не держат копию исходных bytes уже принятого задания
     target = f"/chats/{chat_id}/items/{items[0].id}" if len(items) == 1 else f"/chats/{chat_id}/advanced"
     return RedirectResponse(target, status_code=303)
