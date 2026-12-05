@@ -33,7 +33,8 @@ URL=https://127.0.0.1:5464
 
 https() { curl --fail-with-body --silent --show-error --max-time 10 --cacert "$CERT" "$@"; }
 schema() {
-    runuser -u cleaner -- python3.12 -c +        'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version").fetchone()[0])' "$DB"
+    runuser -u cleaner -- python3.12 -c \
+        'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version").fetchone()[0])' "$DB"
 }
 installed() {
     systemctl is-active --quiet cleaner.service
@@ -58,8 +59,8 @@ cert_digest=$(sha256sum "$CERT")
 key=$(
     set -a
     . /etc/cleaner/cleaner.env
-    CLEANER_CONFIG=/etc/cleaner/cleaner.toml
     set +a
+    export CLEANER_CONFIG=/etc/cleaner/cleaner.toml
     cd /opt/cleaner
     runuser -u cleaner --preserve-environment -- .venv/bin/python -m cleaner apikey add test-admin --name vm-test
 )
