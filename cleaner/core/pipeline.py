@@ -264,12 +264,14 @@ def _passes(
     found: list[Span] = []
     originals = restore.originals(state, settings)
     for _ in range(_MAX_PASSES):
-        before = _forms(state)
         ctx = _context(state, settings)
         found = [span for detector in detectors for span in detector.detect(text, ctx)] + extra
         merged = [
             part for m in merge(text, found, ctx) for part in _outside(text, m, protected, starts, ctx, originals)
         ]
+        if not merged:
+            return [], found
+        before = _forms(state)
         resolved = Resolver(state, settings, text, ctx.builtin.generic_labels).run(text, merged)
         if _forms(state) == before:
             break

@@ -18,7 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class StubProvider:
-    def __init__(self, script: list | None = None) -> None:
+    def __init__(self, script: list | None = None, *, keep_history: bool = True) -> None:
+        self.keep_history = keep_history
         self.requests: list[dict] = []          # path, headers, body
         self.pieces: list[str] = ["Ответ"]
         self.script: list = list(script or [])
@@ -84,7 +85,11 @@ class StubProvider:
 
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))))
-                stub.requests.append({"path": self.path, "headers": dict(self.headers), "body": body})
+                recorded = {"path": self.path, "headers": dict(self.headers), "body": body}
+                if stub.keep_history:
+                    stub.requests.append(recorded)
+                else:
+                    stub.requests[:] = [recorded]
                 route = self.path.split("?")[0]
                 if route.endswith("/count_tokens"):
                     self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "Not found"}})

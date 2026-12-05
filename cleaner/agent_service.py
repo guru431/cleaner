@@ -121,9 +121,9 @@ class _Prepared:
 
     secret: bytes
     settings: Settings
+    state: ChatState                   # снимок: поток ответа и egress читают его вне замка
     repeated: dict[str, list[str]]      # направление → отпечатки повторённых блоков
     out: pipeline.AgentOutgoing | None = None
-    state: ChatState | None = None      # снимок: поток ответа и egress читают его вне замка
     new: int = 0
     withheld: Counter = field(default_factory=Counter)
     replaced: Counter = field(default_factory=Counter)
@@ -169,8 +169,7 @@ def _shape(unit: walk.Unit) -> str:
 
 
 def _snapshot(state: ChatState) -> ChatState:
-    """Состояние для потока ответа и проверки в egress: таблицы — копиями, чтобы следующий запрос того же чата под замком
-    не менял их посреди чтения."""
+    """Копирует таблицу перед очисткой новых блоков, пока ответы читают прежнюю версию чата."""
     return replace(
         state, entities={key: Entity(entity.id, entity.type, entity.number, entity.key, entity.restore_value, entity.origin,
                                      entity.forms.copy(), entity.parts.copy(), entity.words.copy(), entity.restore_rank)
@@ -316,7 +315,7 @@ class AgentService:
             self.repo.audit("agent_pruned", chats=removed)
 
     def _load(self, chat_id: str) -> tuple[ChatState, int]:
-        """Состояние из памяти, пока версия чата в базе та же, иначе — из базы. Вызывается под замком чата."""
+        """Снимок текущей версии, общий для запросов без новых блоков. Вызывается под замком чата."""
         version = self.repo.chat_version(chat_id)
         with self._guard:
             cached = self._states.get(chat_id)
@@ -744,8 +743,9 @@ class AgentService:
                     call, 503, "overloaded_error", "Cleaner: локальная модель недоступна", "layer_down", _RETRY, chat_id=chat_id,
                 ) from None
             except BaseException:
-                self._remember(chat_id, version, None)          # состояние могло измениться наполовину
+                self._remember(chat_id, version, None)
                 raise
+            state = prepared.state
             if not entries:
                 self._remember(chat_id, version, state)         # всё из журнала: состояние не менялось
                 return prepared
@@ -801,7 +801,7 @@ class AgentService:
         structural = [*proto.structural(call.body), *sorted(access.hold)]
         # Заголовок сессии провайдера (OpenCode Go) — из отпечатка разговора; присланный агентом заменяется.
         session = cloud.session_headers(access.connection.base_url, conv_id)
-        result = _Prepared(secret=secret, settings=settings, repeated={"in": [], "out": []})
+        result = _Prepared(secret=secret, settings=settings, state=state, repeated={"in": [], "out": []})
         for direction, group in groups.items():
             for unit in group:
                 digest = digests[unit.path]
@@ -814,6 +814,8 @@ class AgentService:
                     result.repeated[direction].append(digest)
                 else:
                     fresh.append((direction, unit))
+        if fresh:
+            state = result.state = _snapshot(state)
         # Блоки очищаются по одному: значение, найденное в позднем блоке (учётная запись из пути профиля в описании
         # инструмента), в раннем осталось бы открытым, и проверка отказывала бы запросу при каждом повторе агента.
         # Второй проход очищает новые блоки с уже полным состоянием чата.
@@ -869,7 +871,7 @@ class AgentService:
                 f"Cleaner: {where} найдено известное значение ({len(leaks)}), запрос не отправлен",
                 reason=reason,
             )
-        result.out, result.state = out, _snapshot(state)
+        result.out = out
         result.unfamiliar = sorted({_shape(unit) for unit in units if unit.kind == "other"} | {
             _shape(replace(unit, path=(*unit.path, *extra))) for unit in units for extra in walk.extra_paths(unit)
         })

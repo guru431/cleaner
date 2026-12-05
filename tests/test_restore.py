@@ -1736,7 +1736,13 @@ def test_restorer_setup_asks_the_suffix_list_once_per_dotted_label(settings, mon
         state.entities[entity.id] = entity
         state.surrogates[f"<ACCOUNT_{n}>"] = Surrogate(entity.id)
     assert restore(state, "ответ про <ACCOUNT_1>", settings).text == "ответ про i.ivanov1"
+    assert not asked
+    assert restore(state, "ответ про <ACCOUNT_1> https://example.net/", settings).text == (
+        "ответ про i.ivanov1 https://example.net/"
+    )
     first = len(asked)
     assert first >= 300
-    assert restore(state, "ответ про <ACCOUNT_2>", settings).text == "ответ про i.ivanov2"
+    assert restore(state, "ответ про <ACCOUNT_2> https://example.net/", settings).text == (
+        "ответ про i.ivanov2 https://example.net/"
+    )
     assert len(asked) == first

@@ -163,6 +163,28 @@ def test_reply_snapshot_does_not_change_with_the_next_request(state, settings):
     assert snapshot.entities[entity.id].words == []
 
 
+def test_replay_reuses_state_until_a_new_block_changes_it(gw, monkeypatch):
+    states = []
+    forward = gw.service.forward
+
+    def capture(out, connection, state, settings, **kwargs):
+        states.append(state)
+        return forward(out, connection, state, settings, **kwargs)
+
+    monkeypatch.setattr(gw.service, "forward", capture)
+    request = body(TASK)
+    pending = gw.call(request)
+    try:
+        gw.send(request)
+        assert states[1] is states[0]
+        gw.send(body(TASK, {"role": "user", "content": "Проверь почту second@contoso.ru"}))
+        assert states[2] is not states[0]
+        assert all(entity.restore_value != "second@contoso.ru" for entity in states[0].entities.values())
+        assert any(entity.restore_value == "second@contoso.ru" for entity in states[2].entities.values())
+    finally:
+        pending.close()
+
+
 def test_finished_reply_does_not_keep_the_snapshot_alive(gw, monkeypatch):
     import weakref
 
@@ -175,7 +197,9 @@ def test_finished_reply_does_not_keep_the_snapshot_alive(gw, monkeypatch):
         return copied
 
     monkeypatch.setattr(agent_service, "_snapshot", snapshot)
-    reply = gw.call(body(TASK))
+    request = body(TASK)
+    reply = gw.call(request)
+    gw.service.forget_chat(gw.chat_of(request))
     assert b"message_stop" in b"".join(reply.events)
     assert snapshots and all(reference() is None for reference in snapshots)
     reply.close()

@@ -506,40 +506,8 @@ class _Restorer:
         self.fake_nets: set[int] = set()
         self._open_addresses: set[str] | None = None     # открытые адреса — при первом адресе в фиктивной подсети
         self.macs = {}
-        # Имя длиннее 253 знаков чаты, сохранённые до 15.10.2026, хранят целиком; его части выданы и сами, и оно
-        # проверяется по ним (6.4) — иначе дерево ниже было бы глубиной в тысячи частей.
-        own_hosts = {
-            text.lower() for text, surrogate in state.surrogates.items()
-            if surrogate.kind in ("host", "ip", "ip6") and len(surrogate.original or "") <= hostmap.MAX_NAME
-        }
-        # Метка, выданная адресу или имени узла вместо подмены (совпадение адресов, значение не того вида),
-        # в хосте ссылки ведёт на наш же узел: «http://<IP_1>:8080/». Модель пишет её и без скобок. Метка доменного
-        # имени (labels.domain_labels: <ORG_1> из host-1.<ORG_1>, <TERM_1> из host-1.<TERM_1>) — наш домен, как
-        # domain-N.example: после восстановления это имя из текста пользователя. Те же метки доменом считает конвейер.
-        self.label_domains: set[str] = set()
-        domains = labels.domain_labels(state)
-        for text, surrogate in state.surrogates.items():
-            if surrogate.kind != "label":
-                continue
-            entity = state.entities[surrogate.entity_id]
-            domain = text in domains
-            if domain or entity.type in _HOST_TYPES:
-                bare = text.strip("<>[]").lower()
-                variants = {bare, f"<{bare}>", f"&lt;{bare}&gt;"}
-                own_hosts |= variants
-                if domain:
-                    self.label_domains |= variants
-        # Наши хосты — деревом частей, как в поиске замен (surrogates.Finder); None — хост кончается здесь. Цепочка
-        # частей хоста ссылки проходится, пока она — начало нашего: перебор всех цепочек до числа частей самого
-        # длинного занимал на хосте из тысяч частей секунды.
-        self.own_hosts: dict[str | None, dict] = {}
-        for host in own_hosts:
-            node = self.own_hosts
-            for part in host.split("."):
-                node = node.setdefault(part, {})
-            node[None] = {}
-        self.domains = {fake.lower() for slot, fake in state.issued.items() if slot.endswith("|dns")}
         self.generic = load_builtin().generic_labels
+        self._suffixes = hostmap.active_suffixes()
         for text, surrogate in state.surrogates.items():
             if surrogate.kind == "ip":
                 self.fake_nets.add(int(ipaddress.IPv4Address(text.split("/")[0])) >> 8)
@@ -553,6 +521,46 @@ class _Restorer:
         self.allow_code_arguments = allow_code_arguments
         self.hold: frozenset[EntityType] = frozenset()      # типы, которые сейчас остаются заменами (SecretGuard)
         self.held = 0
+
+    @functools.cached_property
+    def _link_hosts(self) -> tuple[dict[str | None, dict], set[str], set[str]]:
+        """Индекс выданных имён и доменов собирается при первой проверке хоста ссылки."""
+        state = self.state
+        # Имя длиннее 253 знаков чаты, сохранённые до 15.10.2026, хранят целиком; его части выданы и сами, и оно
+        # проверяется по ним (6.4) — иначе дерево ниже было бы глубиной в тысячи частей.
+        own_hosts = {
+            text.lower() for text, surrogate in state.surrogates.items()
+            if surrogate.kind in ("host", "ip", "ip6") and len(surrogate.original or "") <= hostmap.MAX_NAME
+        }
+        # Метка, выданная адресу или имени узла вместо подмены (совпадение адресов, значение не того вида),
+        # в хосте ссылки ведёт на наш же узел: «http://<IP_1>:8080/». Модель пишет её и без скобок. Метка доменного
+        # имени (labels.domain_labels: <ORG_1> из host-1.<ORG_1>, <TERM_1> из host-1.<TERM_1>) — наш домен, как
+        # domain-N.example: после восстановления это имя из текста пользователя. Те же метки доменом считает конвейер.
+        label_domains: set[str] = set()
+        with hostmap.using_suffixes(self._suffixes):
+            domains = labels.domain_labels(state)
+        for text, surrogate in state.surrogates.items():
+            if surrogate.kind != "label":
+                continue
+            entity = state.entities[surrogate.entity_id]
+            domain = text in domains
+            if domain or entity.type in _HOST_TYPES:
+                bare = text.strip("<>[]").lower()
+                variants = {bare, f"<{bare}>", f"&lt;{bare}&gt;"}
+                own_hosts |= variants
+                if domain:
+                    label_domains |= variants
+        # Наши хосты — деревом частей, как в поиске замен (surrogates.Finder); None — хост кончается здесь. Цепочка
+        # частей хоста ссылки проходится, пока она — начало нашего: перебор всех цепочек до числа частей самого
+        # длинного занимал на хосте из тысяч частей секунды.
+        tree: dict[str | None, dict] = {}
+        for host in own_hosts:
+            node = tree
+            for part in host.split("."):
+                node = node.setdefault(part, {})
+            node[None] = {}
+        domains = {fake.lower() for slot, fake in state.issued.items() if slot.endswith("|dns")}
+        return tree, label_domains, domains
 
     def run(self, pieces: list[Piece], links: bool, tolerant: bool = True) -> list[Piece]:
         """tolerant — восстанавливать и искажённые записи меток (FR-7.3); без него — только точные."""
@@ -820,7 +828,8 @@ class _Restorer:
 
     def _reaches_end(self, labels_: list[str]) -> bool:
         reachable = {0}
-        domain = 2 if ".".join(labels_[-2:]) in self.domains else 1 if labels_[-1] in self.label_domains else 0
+        hosts, label_domains, domains = self._link_hosts
+        domain = 2 if ".".join(labels_[-2:]) in domains else 1 if labels_[-1] in label_domains else 0
         if domain:
             for position, label in enumerate(labels_[:-domain]):
                 if label not in self.generic:
@@ -829,7 +838,7 @@ class _Restorer:
         for first in range(len(labels_)):
             if first not in reachable:
                 continue
-            node, last = self.own_hosts, first
+            node, last = hosts, first
             while last < len(labels_) and (node := node.get(labels_[last])) is not None:
                 last += 1
                 if None in node:

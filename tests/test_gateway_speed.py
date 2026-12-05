@@ -14,6 +14,7 @@
 
   pytest tests/test_gateway_speed.py -m integration -rP      # строки «gateway-speed …» — в выводе прошедших тестов
 """
+import gc
 import json
 import math
 import statistics
@@ -46,7 +47,10 @@ ENDS = {"anthropic": "message_stop", "responses": "response.completed"}
 
 @pytest.fixture
 def stub():
-    with StubProvider() as provider:        # без сценария — короткий поток
+    # Циклы закрытого приложения и заглушки предыдущего сценария удерживают разобранные тела.
+    # Собираем их до запуска новой заглушки, чтобы замер включал сборку мусора только текущего сценария.
+    gc.collect()
+    with StubProvider(keep_history=False) as provider:     # для прямого замера нужно только последнее тело
         yield provider
 
 

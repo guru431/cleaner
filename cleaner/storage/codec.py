@@ -26,7 +26,7 @@ def state_to_json(state: ChatState) -> bytes:
             }
             for e in state.entities.values()
         ],
-        "surrogates": {text: [s.entity_id, s.original, s.kind] for text, s in state.surrogates.items()},
+        "surrogates": {text: (s.entity_id, s.original, s.kind) for text, s in state.surrogates.items()},
         "issued": state.issued,
         "rules": [[r.action, r.value, r.type.value if r.type else None, r.bounds] for r in state.rules],
         "key_alias": state.key_alias,
@@ -34,10 +34,7 @@ def state_to_json(state: ChatState) -> bytes:
         "counters": state.counters,
         "net6": state.net6,
         "written": state.written,
-        "surrogate_held": {
-            key: None if types is None else [type_.value for type_ in types]
-            for key, types in state.surrogate_held.items()
-        },
+        "surrogate_held": state.surrogate_held,
     }
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
