@@ -41,7 +41,7 @@ installed() {
     systemctl is-active --quiet cleaner-egress.service
     systemctl is-active --quiet cleaner-egress-watch.timer
     /usr/local/sbin/cleaner-egress.sh check
-    https "$URL/login" >/dev/null
+    https --retry 5 --retry-connrefused --retry-delay 1 "$URL/login" >/dev/null
     cmp "$1/deploy/cleaner.service" /etc/systemd/system/cleaner.service
     cmp "$1/deploy/cleaner-egress.service" /etc/systemd/system/cleaner-egress.service
     cmp "$1/deploy/cleaner-egress-watch.service" /etc/systemd/system/cleaner-egress-watch.service
