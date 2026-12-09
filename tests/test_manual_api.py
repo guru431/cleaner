@@ -1,7 +1,9 @@
 import uuid
 
+import pytest
+
 from cleaner.core.types import EntityType, Policy
-from cleaner.storage.repo import Repository
+from cleaner.storage.repo import Item, Repository
 
 
 def create(client):
@@ -11,6 +13,36 @@ def create(client):
         result = client.client.put("/api/v1/manual/chats", headers=client._headers(None), json={"id": chat_id})
         assert result.status_code == 204
     return url, chat_id
+
+
+def test_manual_api_uses_saved_exclusions_and_unknown_count(api, repo):
+    client = api()
+    chat_id = client.post("/api/v1/chats", {"title": "Состав запроса"}).json()["id"]
+    url = f"/api/v1/manual/chats/{chat_id}"
+    first = client.post(url + "/texts", {"text": "Исключённый вопрос.", "previous": None}).json()["item_id"]
+    preview = client.get(url).json()["preview"]
+    transfer = client.post(url + "/copy", {"digest": preview["digest"]}).json()["transfer"]
+    restored = client.post(url + "/restore", {"text": "Исключённый ответ <TERM_4242>", "transfer": transfer}).json()
+    assert restored["unknown"] == client.get(f"/api/v1/manual/history/{chat_id}").json()["items"][-1]["unknown"] == 1
+    assert client.post(url + "/texts", {"text": "Следующий вопрос.", "previous": transfer}).status_code == 202
+    for item in (first, transfer):
+        assert repo.set_item_excluded(chat_id, item, True)
+    shown = client.get(url).json()["preview"]
+    copied = client.post(url + "/copy", {"digest": shown["digest"]}).json()
+    assert copied["text"] == shown["text"]
+    assert "Следующий вопрос." in copied["text"] and "Исключённый" not in copied["text"]
+
+
+@pytest.mark.parametrize("status", ["failed", "partial"])
+def test_manual_api_continues_after_terminal_answer(api, repo, status):
+    client = api()
+    url, chat = create(client)
+    assert client.post(url + "/texts", {"text": "Первый вопрос.", "previous": None}).status_code == 202
+    answer = uuid.uuid4().hex
+    repo.add_item(chat, Item(answer, 0, "answer", "Часть ответа." if status == "partial" else "", None,
+                             source="api", status=status, meta={"aborted": True}))
+    assert client.post(url + "/refresh", {}).status_code == 204
+    assert client.post(url + "/texts", {"text": "Следующий вопрос.", "previous": answer}).status_code == 202
 
 
 def test_manual_transfer_uses_the_copied_snapshot_and_preserves_the_dialogue(api, repo, app, ivan):

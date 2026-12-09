@@ -52,6 +52,8 @@ def bio_to_spans(
     """Токены с метками BIO -> (текст, [(начало, конец, метка)]). Без текста он собирается через пробел. I-метка
     продолжает только фрагмент предыдущего токена; после O или другой метки она начинает новый, как в conlleval: иначе
     «Иванов/I-PER и/O Петров/I-PER» было бы одним человеком вместе с «и» (ревью 24.10.2026)."""
+    if len(tokens) != len(tags):
+        return None
     offsets: list[tuple[int, int]] = []
     if text is None:
         position = 0
@@ -60,13 +62,13 @@ def bio_to_spans(
             position += len(token) + 1
         text = " ".join(tokens)
     else:
-        lowered, position = text.lower(), 0
+        position = 0
         for token in tokens:
-            found = lowered.find(token.lower(), position)
-            if found < 0:
+            found = re.compile(re.escape(token), re.IGNORECASE).search(text, position)
+            if found is None:
                 return None
-            offsets.append((found, found + len(token)))
-            position = found + len(token)
+            offsets.append(found.span())
+            position = found.end()
     spans: list[list] = []
     inside = None                   # метка фрагмента, которым кончился предыдущий токен
     for (start, end), tag in zip(offsets, tags):

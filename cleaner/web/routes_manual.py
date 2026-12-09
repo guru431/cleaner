@@ -82,13 +82,7 @@ def history_view(request: Request, chat_id: str, caller: ManualCaller = Depends(
             if isinstance(entry, InputView):
                 entries.append(_input_output(entry, dialogue.state))
                 continue
-            item = entry.item
-            answer = {"id": item.id, "role": "assistant", "text": entry.result.text, "status": item.status,
-                      "unknown": sum(segment.kind == "unknown" for segment in entry.result.segments),
-                      "error": item.meta.get("error", "")}
-            if item.source != "local":
-                answer["raw"] = item.original
-            entries.append(answer)
+            entries.append(_answer_output(entry.item, entry))
     return {"title": chat.title, "items": entries}
 
 
@@ -156,7 +150,7 @@ def _preview(request: Request, chat_id: str, items) -> dict:
     repo = repo_of(request)
     service = service_of(request)
     try:
-        preview = service.manual(chat_id)
+        preview = service.manual(chat_id, repo.excluded_seqs(chat_id))
     except (EditRefused, SendRefused) as exc:
         return {"error": str(exc)}
     outgoing = preview.outgoing
@@ -216,7 +210,9 @@ def _input_output(entry: InputView, state) -> dict:
 
 def _answer_output(item, entry=None) -> dict:
     result = {"id": item.id, "role": "assistant", "text": entry.result.text if entry else item.sanitized,
-              "status": item.status, "unknown": item.meta.get("unknown", 0), "error": item.meta.get("error", "")}
+              "status": item.status,
+              "unknown": item.meta.get("unknown", entry.result.counters.get("unknown", 0) if entry else 0),
+              "error": item.meta.get("error", "")}
     if item.source != "local":
         result["raw"] = item.original
     return result
@@ -245,7 +241,8 @@ def add_text(request: Request, chat_id: str, body: Prompt, caller: ManualCaller 
             if repo.manual_transfer(chat_id) is not None:
                 raise HTTPException(409, _PENDING)
             last = items[-1] if items else None
-            if (last.id if last else None) != body.previous or (last and last.status != "done"):
+            ready = not last or last.status == "done" or (last.kind == "answer" and last.status in ("failed", "partial"))
+            if (last.id if last else None) != body.previous or not ready:
                 raise HTTPException(409, _CHANGE)
             service = service_of(request)
             if sum(len(item.original) for item in items) + len(body.text) > service.max_text_chars:
@@ -269,7 +266,7 @@ def refresh(request: Request, chat_id: str, caller: ManualCaller = Depends(_owne
     service = service_of(request)
     try:
         items = repo.items(chat_id)
-        if items and items[-1].status == "failed":
+        if items and items[-1].kind == "input" and items[-1].status == "failed":
             service.retry(chat_id, caller.user_id, items[-1].id)
         else:
             service.refresh(chat_id, caller.user_id)
@@ -297,6 +294,7 @@ def copy(request: Request, chat_id: str, body: ConfirmCopy, caller: ManualCaller
             _, count = service_of(request).manual_snapshot(chat_id, preview["receipt"])
             state, _ = repo.load_state(chat_id)
             repo.save_manual_transfer(chat_id, transfer, body.digest, count, state)
+            service_of(request).remember_manual_request(chat_id, preview["receipt"])
         except KeyError:
             raise HTTPException(404, "Чат не найден") from None
     return {"transfer": transfer, "text": preview["text"]}

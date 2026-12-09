@@ -247,6 +247,24 @@ def test_done_without_finish_reason_ends_the_stream(gw, stub):
     assert gw.repo.audit_events("agent_send")[0].details["finished"] is True
 
 
+def test_done_without_finish_reason_restores_tool_arguments(gw, stub):
+    stub.script.append(call_chunks(0, "call_a", "read", '{"address":"<EMAIL_1>"}'))
+    parts = received(gw.send(opencode({"role": "user", "content": "Проверь a@example.test"})))
+    args = [call["function"]["arguments"] for call in calls_of(parts[:-1]) if call["function"]["arguments"]]
+    assert parts[-1] == "[DONE]" and [json.loads(value) for value in args] == [{"address": "a@example.test"}]
+    assert gw.repo.audit_events("agent_send")[0].details["finished"]
+
+
+def test_interrupted_second_choice_is_not_success(gw, stub):
+    body = chunk({"tool_calls": [{"index": 0, "id": "call_b", "function": {"name": "read", "arguments": '{"path":'}}]},
+                 index=1)
+    stub.script.append({"events": [chunk(finish="stop"), body], "cut": True})
+    parts = received(gw.send(dict(opencode({"role": "user", "content": "Проверь a@example.test"}), n=2)))
+    assert "[DONE]" not in parts and parts[-1].get("error")
+    assert any(call["function"]["arguments"] == '{"path":' for call in calls_of(parts[:-1]))
+    assert not gw.repo.audit_events("agent_send")[0].details["finished"]
+
+
 def test_usage_only_chunk_reaches_the_agent(chat):
     """Провайдер шлёт usage частью с пустой дельтой: дельты агенту нет, а usage уходит — частью без choices."""
     state, settings = chat

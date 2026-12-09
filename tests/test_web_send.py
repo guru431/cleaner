@@ -321,8 +321,10 @@ def test_manual_answer_keeps_the_replacement_count_of_the_transferred_dialogue(i
     assert f'data-manual-csrf="{ivan.csrf}"' in manual
     assert ivan.post(f"{base}/manual/copied", receipt="invalid").status_code == 409
     assert ivan.post(f"{base}/manual/copied", receipt=receipt).status_code == 204
+    assert list(repo.last_request(chat_id)) == [1]
     # Отметки в другой вкладке изменились после переноса, но ответ относится к показанному раньше запросу.
     ivan.post(f"{base}/request", shown="1,2", **{"in-1": "yes", "in-2": "yes"})
+    assert "Элемент 2 · добавлен" in ivan.get(f"{base}/manual").text
     pasted = ivan.post(f"{base}/answer", answer="Ответ <EMAIL_1>")
     assert pasted.status_code == 303
     assert "Замен в запросе: 1" in ivan.get(f"{base}/advanced").text

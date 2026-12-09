@@ -34,5 +34,6 @@
   "все модели выбранного доступа": "all models available through the selected connection",
   "выбирает Studio у провайдера из запроса": "selected by Studio from the provider in the request",
   "обработка текста": "text processing",
-  "проверка остаточного риска": "residual risk check"
+  "проверка остаточного риска": "residual risk check",
+  "{index} из {count} (переходы по первым совпадениям каждой панели) · {panes}": "{index} of {count} (navigation covers the first matches in each pane) · {panes}"
 }

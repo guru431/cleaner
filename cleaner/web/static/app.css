@@ -449,7 +449,10 @@ mark:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 mark.opened { background: none; border-radius: 0; border-bottom: 2px dashed var(--opened); }
 pre.text.only mark:not(.pick) { background: none; outline: 0; border-bottom: 0; }
 ::highlight(review-find) { background-color: color-mix(in srgb, var(--accent) 30%, transparent); text-decoration: underline 2px var(--accent); }
-::highlight(review-find-current) { background-color: var(--accent); color: #fff; }
+::highlight(review-find-current) { background-color: #1452a3; color: #fff; text-decoration: underline solid #fff 2px; }
+.review-pane-switch, .review-controls > summary { display: none; }
+.pdf-pages ol { display: flex; flex-wrap: wrap; gap: 6px 16px; padding-left: 24px; }
+.keys-table-scroll { max-width: 100%; overflow-x: auto; }
 
 /* --- настройки ------------------------------------------------------------------ */
 
@@ -524,7 +527,8 @@ html:not(.js) .key-mode, html:not(.js) .key-summary { display: none; }
 .upload-preview li { overflow-wrap: anywhere; }
 .top summary.btn { background: transparent; color: var(--top-fg); border-color: var(--top-on); }
 .top summary.btn:hover, .top details[open] > summary.btn { background: var(--top-on); }
-.view-menu > .pop { min-width: 290px; gap: 4px; color: var(--fg); }
+.view-menu > .pop { min-width: 290px; gap: 4px; color: var(--fg); max-height: calc(100dvh - 5rem); overflow-y: auto; }
+.view-menu > .pop > * { flex-shrink: 0; }
 .top .pop button { justify-content: flex-start; width: 100%; background: var(--bg-sub); color: var(--fg); border-color: var(--line); }
 .top .pop button:hover { background: var(--line-soft); }
 .top .pop .segmented { margin-bottom: 6px; }
@@ -584,6 +588,14 @@ html:not(.js) .key-mode, html:not(.js) .key-summary { display: none; }
   .side-nav { width: auto; }
   main.page, .content { padding: 12px; }
   .work.conversation { padding: 12px; }
+  .chat-head, .route ol, .send-row form, .composer .tab-list { flex-wrap: wrap; }
+  .chat .feed .panel-head, .chat .feed .panel-head .actions { flex-wrap: wrap; min-width: 0; }
+  .chat-head .pop { min-width: 0; }
+  .chat-head details.menu { position: static; }
+  .chat-head details.menu > .pop, .chat-head details.inline > .pop { left: 8px; right: 8px; }
+  .send-row select, .compose textarea, .composer input, .composer select { min-width: 0; max-width: 100%; }
+  .compose { grid-template-columns: minmax(0, 1fr); justify-items: start; }
+  .composer textarea { width: 100%; }
   .conversation-columns { gap: 6px; }
   .conversation-head, .conversation-compose, .conversation-feed { padding: 6px; }
   .conversation-cell .panel-head, .conversation-cell > pre.text, .conversation-state { padding: 6px; }
@@ -591,6 +603,11 @@ html:not(.js) .key-mode, html:not(.js) .key-summary { display: none; }
   .field { grid-template-columns: minmax(0, 1fr); }
   .buttons { padding-left: 0; }
   .review-page .compare { grid-template-columns: minmax(0, 1fr); }
+  .js .review-pane-switch { display: flex; margin: 8px 0; }
+  .js .review-controls > summary { display: list-item; cursor: pointer; margin: 6px 0; }
+  .js [data-visible-pane="original"] > [data-review-version="sanitized"],
+  .js [data-visible-pane="sanitized"] > [data-review-version="original"] { display: none; }
+  .js .review-page [data-sync-scroll] { display: none; }
   :root.view-reading .review-page .compare { grid-auto-rows: minmax(0, 1fr); }
   .review-page .compare .panel-head, .review-page .compare .actions,
   .review-page .tab-list { flex-wrap: wrap; }

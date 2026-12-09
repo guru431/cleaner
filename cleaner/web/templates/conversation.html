@@ -33,9 +33,10 @@
         <header class="panel-head">
           <span class="title">{{ _("Локальный ответ") if e.source == "local" else _("Восстановленный ответ") }}</span>
           {% if not pending and e.status != "failed" %}
-          <button type="button" data-copy="local-{{ e.id }}">{{ icon("copy") }}<span>{{ _("Скопировать") }}</span></button>
+          <button type="button" data-copy="local-{{ e.id }}" aria-label="{{ _("Копировать локальный ответ") if e.source == "local" else _("Копировать восстановленный ответ") }}" data-copy-done="{{ _("Локальный ответ скопирован") if e.source == "local" else _("Восстановленный ответ скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать ответ") }}</span></button>
           {% endif %}
         </header>
+        {% if e.status == "partial" %}<p class="conversation-state">{{ _("Ответ неполный") }}{% if e.error %} — {{ e.error }}{% endif %}</p>{% endif %}
         {% if not pending and e.status != "failed" %}<pre class="text" id="local-{{ e.id }}">
 {{ e.html }}</pre>{% endif %}
         {% endif %}
@@ -50,7 +51,7 @@
           <a class="btn" href="{{ url }}/items/{{ e.id }}">{{ _("Проверка") }}</a>
           {% endif %}
           {% if input and e.deliverable %}
-          <button type="button" data-copy="clean-{{ e.id }}">{{ icon("copy") }}<span>{{ _("Скопировать") }}</span></button>
+          <button type="button" data-copy="clean-{{ e.id }}" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенное") }}</span></button>
           {% endif %}
         </header>
         {% if input and e.partial %}
@@ -68,7 +69,6 @@
         {% elif e.source == "local" %}
         <p class="conversation-state muted">{{ _("Локальная модель работала с оригиналами.") }}</p>
         {% else %}
-        {% if e.status == "partial" %}<p class="conversation-state">{{ _("Ответ неполный") }}{% if e.error %} — {{ e.error }}{% endif %}</p>{% endif %}
         <pre class="text">
 {{ e.raw }}</pre>
         {% endif %}

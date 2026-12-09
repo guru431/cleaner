@@ -19,6 +19,7 @@
 </div>
 {# Фильтр — код типа в адресе (GET), не значение; страницы — на сервере: DOM таблицы ограничен ENTITIES_PAGE строками. #}
 <form method="get" action="/chats/{{ chat.id }}/entities" class="inline-form table-bar">
+  {% if search_token %}<input type="hidden" name="search" value="{{ search_token }}">{% endif %}
   <select name="type" aria-label="{{ _("Тип") }}">
     <option value="">{{ _("Все типы ({total})", total=total) }}</option>
     {% for code, name, count in present %}<option value="{{ code.value }}"{% if code == shown_type %} selected{% endif %}>{{ _(name) }} ({{ count }})</option>{% endfor %}
@@ -33,12 +34,13 @@
   </nav>
   {% endif %}
 </form>
-{# Поиск по замене и оригиналу — на странице (app.js), как поиск на проверке: значение не уходит в адрес. Ищет среди
-   строк этой страницы; поле — без имени и вне форм, поэтому не отправляется. #}
-<div class="table-bar inline-form entities-find">
-  <span class="search">{{ icon("search") }}<input type="search" id="entities-find" autocomplete="off" placeholder="{{ _("Найти замену или оригинал") }}" aria-label="{{ _("Найти замену или оригинал в таблице на этой странице") }}"></span>
-  <span class="muted" data-entities-found aria-live="polite"{% if pages > 1 %} data-pages="{{ pages }}"{% endif %}></span>
-</div>
+<form method="post" action="/chats/{{ chat.id }}/entities/search" class="table-bar inline-form entities-find">
+  {% include "_csrf.html" %}
+  <input type="hidden" name="type" value="{{ shown_type.value if shown_type else '' }}">
+  <span class="search">{{ icon("search") }}<input type="search" name="search" value="{{ search }}" maxlength="200" autocomplete="off" placeholder="{{ _("Найти замену или оригинал") }}" aria-label="{{ _("Найти замену, оригинал или вариант во всём чате") }}"></span>
+  <button>{{ _("Найти") }}</button>
+  {% if search %}<a href="/chats/{{ chat.id }}/entities{% if shown_type %}?type={{ shown_type.value }}{% endif %}">{{ _("Сбросить поиск") }}</a>{% endif %}
+</form>
 {% if chat.kind == "agent" %}
 <p class="sub">{{ _("Чат шлюза агентов: правки действуют на следующие запросы агента, уже отправленные блоки идущих разговоров не меняются. Разные написания одного значения — разные замены: присоединить замену и задать значение при восстановлении здесь нельзя.") }}</p>
 {% endif %}

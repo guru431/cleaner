@@ -257,6 +257,7 @@ def _apply(text: str, spans: list[ResolvedSpan]) -> str:
 def _passes(
     state: ChatState, text: str, settings: Settings,
     protected: list[tuple[int, int]], starts: list[int], extra: list[Span], detectors: tuple[ModuleType, ...],
+    people: dict[str, str] | None = None,
 ) -> tuple[list[ResolvedSpan], list[Span]]:
     """Шаги 5.2–5.8 до трёх раз (раздел 5.10); находки слоёв 4–5 добавляются к каждому проходу. Возвращает и находки
     последнего прохода — по ним _held."""
@@ -272,7 +273,7 @@ def _passes(
         if not merged:
             return [], found
         before = _forms(state)
-        resolved = Resolver(state, settings, text, ctx.builtin.generic_labels).run(text, merged)
+        resolved = Resolver(state, settings, text, ctx.builtin.generic_labels).run(text, merged, people)
         if _forms(state) == before:
             break
     return resolved, found
@@ -393,13 +394,16 @@ def _check_config_coverage(values: list[Span], resolved: list[ResolvedSpan]) -> 
 
 def sanitize(
     state: ChatState, text: str, settings: Settings, layers: Layers = Layers(),
-    detectors: tuple[ModuleType, ...] = DETECTORS, *, strict_config: bool = False,
+    detectors: tuple[ModuleType, ...] = DETECTORS, *, strict_config: bool = False, item_id: str = "",
 ) -> SanitizeResult:
     """Заменяет чувствительные фрагменты и обновляет state. Исключения слоёв не перехватываются (FR-3.7).
     detectors — слои 1–3; у ответа модели в исходящем запросе — только известные значения (FR-8.11)."""
     if strict_config and settings.policies.get(EntityType.SECRET) is Policy.OFF:
         raise DetectorError("Для строгой очистки .env включите скрытие секретов")
     config_spans = secrets.detect_config(text) if strict_config else []
+    people = state.person_splits.get(item_id)
+    split_spans = [Span(int(start), int(end), EntityType.PERSON, "dict", 1.0)
+                   for start, end in (key.split(":") for key in people or ())]
     hits = [] if strict_config else surrogates.Finder(state, loose=True).finditer(text)
     protected = [hit.span() for hit in hits]
     notices = pasted_notices(state, settings, hits)
@@ -418,14 +422,17 @@ def sanitize(
         # Слой 5 видит похожие на пароли находки NER для уточнения типа.
         # При итоговой очистке исходные находки участвуют в выборе замены и политик.
         visible = [span for span in extra if not ner.identifier(text, span)]
-        resolved, found = _passes(state, text, settings, protected, starts, visible + config_spans, detectors)
+        resolved, found = _passes(state, text, settings, protected, starts, visible + config_spans + split_spans,
+                                 detectors, people)
         _check_config_coverage(config_spans, resolved)
         second = layers.llm.find(text, _apply(text, resolved), state)
         if second or len(visible) != len(extra):
             extra = extra + second
-            resolved, found = _passes(state, text, settings, protected, starts, extra + config_spans, detectors)
+            resolved, found = _passes(state, text, settings, protected, starts, extra + config_spans + split_spans,
+                                     detectors, people)
     else:
-        resolved, found = _passes(state, text, settings, protected, starts, extra + config_spans, detectors)
+        resolved, found = _passes(state, text, settings, protected, starts, extra + config_spans + split_spans,
+                                 detectors, people)
     _check_config_coverage(config_spans, resolved)
     resolved = _held(text, resolved, found, state, settings)
     for span in resolved:
@@ -457,6 +464,7 @@ class Turn:
     text: str
     cached: tuple[Span, ...] = ()
     strict_config: bool = False
+    item_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -503,6 +511,7 @@ class Outgoing:
     leaks: list[tuple[int, Leak]]       # номер сообщения и находка; -1 — системная часть
     blocked: int                        # фрагменты типов с политикой «блокировать»
     skipped: list[int]                  # номера ходов, не вошедших в запрос
+    elements: dict[int, str] = field(default_factory=dict)
 
     @property
     def sendable(self) -> bool:
@@ -542,6 +551,7 @@ def build_outgoing(
     messages: list[list[str]] = []
     blocked = 0
     skipped = []
+    elements = {}
     for number, turn in enumerate(turns):
         if turn.role == "assistant":
             if not messages:
@@ -549,13 +559,15 @@ def build_outgoing(
                 continue
             result = sanitize(state, turn.text, settings, detectors=(dictionary,))
         else:
-            result = sanitize(state, turn.text, settings, Layers(cached=turn.cached), strict_config=turn.strict_config)
+            result = sanitize(state, turn.text, settings, Layers(cached=turn.cached), strict_config=turn.strict_config,
+                              item_id=turn.item_id)
             # Замена заблокированной сущности, вставленная пользователем, держит отправку, как оригинал (FR-4.2). В ответе
             # модели — нет, последовательно с тем, что в нём ищется (FR-8.11): только оригиналы, в том числе скрытые внутри
             # другой метки (_held). Замена в ответе — эхо того, что облаку уже отправили; сущность замены пришла из
             # входного текста этого чата, и он, пока значение в нём не открыто, блокирует отправку сам.
             blocked += len(result.blocked_surrogates)
         blocked += len(result.blocked)
+        elements[number] = result.sanitized
         if turn.role == "system":
             system.append(result.sanitized)
         elif messages and messages[-1][0] == turn.role:
@@ -572,7 +584,7 @@ def build_outgoing(
         (number, leak) for number, message in enumerate(context.messages)
         for leak in leakcheck.check(message.text, state, settings)
     ]
-    return Outgoing(context, leaks, blocked, skipped)
+    return Outgoing(context, leaks, blocked, skipped, elements)
 
 
 @dataclass(frozen=True)

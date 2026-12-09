@@ -22,13 +22,15 @@ class ProviderError(Exception):
     не записывается ни в базу открыто, ни в журнал, а показывается только при проверке подключения.
     """
 
-    def __init__(self, reason: str = "", *, status: int | None = None, kind: str = "", detail: str = ""):
+    def __init__(self, reason: str = "", *, status: int | None = None, kind: str = "", detail: str = "",
+                 delivery: str = "not_sent"):
         if not reason:
             reason = _STATUS_TEXT.get(status or 0, "сбой на стороне провайдера" if (status or 0) >= 500 else "провайдер прервал ответ ошибкой")
         kind = kind if kind in _KINDS else ""
         extra = ", ".join(part for part in (f"код {status}" if status else "", kind) if part)
         super().__init__(f"{reason} ({extra})" if extra else reason)
         self.status, self.kind, self.detail = status, kind, detail
+        self.delivery = delivery
 
 
 class StreamEnd(Exception):

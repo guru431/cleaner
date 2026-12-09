@@ -145,5 +145,15 @@
   "текст ещё не очищен": "The text is still awaiting cleanup",
   "текст ещё обрабатывается": "The text is still being processed",
   "текст файла не был извлечён, а сам файл не хранится: загрузите его ещё раз": "The file could not be read. Upload it again",
-  "← Предыдущая": "← Previous"
+  "← Предыдущая": "← Previous",
+  "Вид рабочего места: тема, размер текста и плотность строк": "Workspace appearance: theme, text size, row density",
+  "Вернуть стандартный вид": "Reset appearance",
+  "Копировать очищенный текст": "Copy cleaned text",
+  "Копировать очищенное": "Copy cleaned text",
+  "Копировать восстановленный ответ": "Copy restored reply",
+  "Копировать локальный ответ": "Copy local reply",
+  "Копировать ответ": "Copy reply",
+  "Очищенный текст скопирован": "Cleaned text copied",
+  "Восстановленный ответ скопирован": "Restored reply copied",
+  "Локальный ответ скопирован": "Local reply copied"
 }

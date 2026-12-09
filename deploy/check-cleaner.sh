@@ -72,7 +72,20 @@ echo "2. Файлы"
 expect_mode "$ETC/cleaner.env" "600 root:root"
 expect_mode "$ETC/tls/key.pem" "640 root:cleaner"
 expect_mode "$DATA" "700 cleaner:cleaner"
-expect_mode "$DATA/cleaner.db" "600 cleaner:cleaner"
+if DB=$(python3.12 - "$APP" "$ETC/cleaner.toml" <<'PY'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from cleaner.config import load
+
+print((Path(sys.argv[1]) / load(Path(sys.argv[2])).db_path).resolve())
+PY
+); then
+    expect_mode "$DB" "600 cleaner:cleaner"
+else
+    miss "не удалось определить рабочий путь базы из cleaner.toml"
+fi
 if runuser -u cleaner -- test -r "$ETC/cleaner.env"; then
     bad "учётная запись cleaner читает файл с главным ключом"
 else
@@ -281,21 +294,22 @@ fi
 echo "7. Канарейка в базе и журнале (AC-1.8)"
 if [[ -z "$CANARY" ]]; then
     skip "канарейка не задана: sudo bash $0 <строка, вставленная в чат>"
+elif [[ -z "$DB" ]]; then
+    miss "не удалось определить путь базы для проверки канарейки"
 else
-    CLEANER_CHECK_CANARY="$CANARY" python3 - "$DATA" <<'PY'
+    CLEANER_CHECK_CANARY="$CANARY" python3 - "$DB" <<'PY'
 import os
 import sys
 from pathlib import Path
 
-canary, directory = os.environ["CLEANER_CHECK_CANARY"], Path(sys.argv[1])
-database = directory / "cleaner.db"
+canary, database = os.environ["CLEANER_CHECK_CANARY"], Path(sys.argv[1])
 patterns = canary.encode("utf-8"), canary.encode("utf-16-le")
 overlap = max(map(len, patterns)) - 1
 
 try:
-    paths = [database, *(path for path in directory.iterdir()
-                         if path != database and path.name.startswith("cleaner.db")
-                         and path.name != "cleaner.db.lock")]
+    paths = [database, *(path for path in database.parent.iterdir()
+                         if path != database and path.name.startswith(database.name)
+                         and path.name != database.name + ".lock")]
 except OSError:
     sys.exit(2)
 
@@ -332,17 +346,36 @@ PY
 fi
 
 echo "8. Этапы 2 и 4: ключ шлюза и модели"
-# Значение ключа не выводится: проверяется только, что строка есть и не пустая — в файле и в окружении работающего
-# процесса. systemd читает cleaner.env только при старте службы: ключ, дописанный без перезапуска, не действует.
-if ! grep -q '^CLEANER_GATEWAY_KEY=..*' "$ETC/cleaner.env"; then
-    bad "в $ETC/cleaner.env нет CLEANER_GATEWAY_KEY"
-elif [[ -z "$pid" || "$pid" == "0" || ! -r "/proc/$pid/environ" ]]; then
-    skip "ключ шлюза есть в $ETC/cleaner.env; служба не работает — её окружение не проверено"
-elif grep -qz '^CLEANER_GATEWAY_KEY=.' "/proc/$pid/environ"; then    # без конвейера: tr ловил SIGPIPE под pipefail
-    ok "ключ шлюза задан и действует в работающей службе"
-else
-    bad "ключ шлюза есть в $ETC/cleaner.env, но служба запущена без него — перезапустите службу: systemctl restart $UNIT"
-fi
+# Сравниваются только локальные значения, без вывода и без передачи ключа в аргументах процессов.
+python3 - "$ETC/cleaner.env" "${pid:-0}" <<'PY'
+from pathlib import Path
+import sys
+
+prefix = b"CLEANER_GATEWAY_KEY="
+expected = b""
+try:
+    for line in Path(sys.argv[1]).read_bytes().splitlines():
+        line = line.lstrip()
+        if line.startswith(prefix):
+            expected = line[len(prefix):].strip()
+except OSError:
+    sys.exit(1)
+if expected[:1] in (b"'", b'"') and expected[-1:] == expected[:1]:
+    expected = expected[1:-1]
+if not expected:
+    sys.exit(1)
+try:
+    entries = Path(f"/proc/{sys.argv[2]}/environ").read_bytes().split(b"\0")
+except OSError:
+    sys.exit(2)
+sys.exit(0 if prefix + expected in entries else 3)
+PY
+case $? in
+    0) ok "ключ шлюза совпадает с ключом работающей службы" ;;
+    1) bad "в $ETC/cleaner.env нет CLEANER_GATEWAY_KEY" ;;
+    2) skip "ключ шлюза настроен; окружение работающей службы недоступно" ;;
+    *) bad "ключ шлюза в файле и в работе различается — перезапустите службу: systemctl restart $UNIT" ;;
+esac
 if (cd "$APP" && runuser -u cleaner -- env HOME="$DATA" "$APP/.venv/bin/python" -m cleaner --config "$ETC/cleaner.toml" models verify) >"$WORK/models.txt" 2>&1; then
     ok "модели совпадают с манифестом"
 else

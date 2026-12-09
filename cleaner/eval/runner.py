@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,7 +19,7 @@ from cleaner import models
 from cleaner.core.entities import hostmap
 from cleaner.core.pipeline import Layers, sanitize
 from cleaner.core.types import ChatState, EntityType, Settings
-from cleaner.engines import local_settings
+from cleaner.eval import controls
 from cleaner.eval.datasets import snapshot_metadata
 from cleaner.eval.metrics import CLASSES, Example, GoldSpan, Predict, Report, evaluate, interval, recall_by_class
 from cleaner.storage.db import transaction
@@ -46,8 +47,9 @@ def example_from(text: str, spans: Sequence[dict], metadata: dict | None = None)
     ), metadata.get("scenario", ""), metadata.get("source", ""))
 
 
-def gold_examples(repo, purpose: str = "") -> list[Example]:
-    rows = repo.gold()
+def gold_examples(repo, purpose: str = "", *, rows=None) -> list[Example]:
+    if rows is None:
+        rows = repo.gold()
     assignments = {}
     for row in rows:
         source, part = row.metadata.get("source"), row.metadata.get("purpose")
@@ -75,6 +77,10 @@ def jsonl_examples(path: Path, *, data: bytes | None = None) -> list[Example]:
                    for start, end in bounds):
                 raise ValueError(f"строка JSONL {number}: недопустимые границы интервала разметки")
             try:
+                for span in spans:
+                    entity = span["entity"]
+                    if type(entity) is not int and not (isinstance(entity, str) and re.fullmatch(r"[+-]?[0-9]+", entity)):
+                        raise ValueError
                 examples.append(example_from(text, spans))
             except (TypeError, KeyError, ValueError, OverflowError):
                 raise ValueError(f"строка JSONL {number}: неверный тип или номер сущности") from None
@@ -101,7 +107,7 @@ def predictor(settings: Settings, layers: Layers) -> Predict:
 
 def run(
     examples: Sequence[Example], settings: Settings, layer_sets: Sequence[str], engines: Any,
-    *, transitions: list[dict] | None = None,
+    *, transitions: list[dict] | None = None, versions: dict | None = None,
 ) -> dict[str, Report]:
     results = {}
     previous: list[bool] = []
@@ -120,7 +126,14 @@ def run(
                         totals["lost"] += was_hidden and not hidden
                 current.append(hidden)
 
-            results[name] = evaluate(examples, predictor(settings, layers_for(name, engines)),
+            layers = layers_for(name, engines)
+            if versions is not None and name == "1-5" and (layer := layers.llm) is not None:
+                client = getattr(layer, "completer", None)
+                config = getattr(client, "config", None)
+                if config is not None:
+                    versions["local_model"] = config.model
+                    versions["local_schema"] = "response_format" if layer.send_schema else "prompt"
+            results[name] = evaluate(examples, predictor(settings, layers),
                                      observe if transitions is not None else None)
             if transitions is not None and preceding is not None:
                 transitions.append({"from": preceding, "to": name, "classes": changes})
@@ -398,6 +411,7 @@ class Measurement:
     fingerprint: str
     examples: int
     transitions: list[dict] = field(default_factory=list)
+    controls: dict = field(default_factory=dict)
 
 
 def json_report(
@@ -411,6 +425,7 @@ def json_report(
         "fingerprint": done.fingerprint if done is not None else None,
         "layers": {name: summary(report) for name, report in done.results.items()} if done is not None else {},
         "transitions": done.transitions if done is not None else [],
+        "controls": done.controls if done is not None else {},
         "qa3": {"status": ("failed" if failures else "passed") if targets else "unchecked", "failures": failures},
         "qa6": {"status": qa6, "drops": comparison.drops, "unchecked": comparison.unchecked,
                 "warnings": comparison.warnings, "baseline_saved": saved},
@@ -433,23 +448,23 @@ def measure(
     """Замер, сравнение с базовым и запись в паспорт как последнего замера этого набора."""
     settings = repo.settings(apply_suffixes=False)
     transitions: list[dict] = []
-    results = run(examples, settings, layer_sets, engines, transitions=transitions)
     fp = fingerprint(examples, repo.global_key)
     versions = {
         "code": code_fingerprint(), "settings": settings_fingerprint(settings, repo.global_key),
         "models": model_revisions(models_dir) if any(name != "1-3" for name in layer_sets) else {},
     }
-    if "1-5" in layer_sets:
-        versions["local_model"] = local_settings(repo).model
+    results = run(examples, settings, layer_sets, engines, transitions=transitions, versions=versions)
+    synthetic = controls.measure(settings) if dataset == GOLD else {}
     entry = {
         "measured_at": repo.clock.now().isoformat(timespec="seconds"), "examples": len(examples), "fingerprint": fp,
         "unit": unit, "versions": versions, "source": snapshot_metadata(source or {}),
         "layers": {name: summary(report) for name, report in results.items()},
         "transitions": transitions,
+        "controls": synthetic,
     }
     with repo.lock, transaction(repo.conn):
         comparison = compare(results, baselines(repo).get(dataset, {}), fp, len(examples))
         stored = passport(repo)
         stored[dataset] = entry | {"drops": comparison.drops, "unchecked": comparison.unchecked, "warnings": comparison.warnings}
         repo.set_setting(PASSPORT_KEY, json.dumps(stored, ensure_ascii=False))
-    return Measurement(results, comparison, fp, len(examples), transitions)
+    return Measurement(results, comparison, fp, len(examples), transitions, synthetic)

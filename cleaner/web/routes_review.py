@@ -1,4 +1,5 @@
 """Экран проверки, правки пользователя и таблица замен чата (FR-6, FR-1.6)."""
+import base64
 import re
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -13,12 +14,13 @@ from cleaner.core.match import find_forms
 from cleaner.core.risk import KINDS
 from cleaner.core.types import ChatState, EntityType, Policy
 from cleaner.service import UNDOABLE, ChatService, EditPreview, EditRefused
+from cleaner.storage import crypto
 from cleaner.storage.repo import Item
 from cleaner.web import render
 from cleaner.web.deps import Viewer, get_admin, get_form, get_viewer, own_chat, page, repo_of, service_of
 from cleaner.web.i18n import error_text, for_request, identity, progress_text
 from cleaner.web.routes_chats import LAYER_LABELS, LAYER_NAMES, OCR_ALL, can_retry, extraction_ocr_pages, input_view
-from cleaner.web.routes_chats import layers_ran, shown_digest
+from cleaner.web.routes_chats import _unavailable, layers_ran, shown_digest
 from cleaner.web.routes_settings import DUPLICATE, POLICY_NAMES
 
 router = APIRouter()
@@ -48,9 +50,10 @@ def _type(form: dict[str, str]) -> EntityType:
         raise HTTPException(400, "Неизвестный тип") from None
 
 
-def _entities_query(type_: str, number: int) -> str:
+def _entities_query(type_: str, number: int, search: str = "") -> str:
     """Фильтр и страница таблицы замен в адресе — только код типа и номер, значений в адресе нет."""
-    query = urlencode({key: value for key, value in (("type", type_), ("page", number if number > 1 else "")) if value})
+    query = urlencode({key: value for key, value in (("type", type_), ("page", number if number > 1 else ""),
+                                                       ("search", search)) if value})
     return f"?{query}" if query else ""
 
 
@@ -66,8 +69,10 @@ def _back(chat_id: str, form: dict[str, str]) -> str:
     back = parse_qs(form.get("back", ""))
     type_ = back.get("type", [""])[0]
     number = back.get("page", [""])[0]
+    search = back.get("search", [""])[0]
     query = _entities_query(
-        type_ if type_ in EntityType.__members__ else "", int(number) if number.isdigit() and len(number) < 7 else 1
+        type_ if type_ in EntityType.__members__ else "", int(number) if number.isascii() and number.isdigit()
+        and len(number) < 7 else 1, search if re.fullmatch(r"[A-Za-z0-9_=-]{1,1200}", search) else "",
     )
     return f"/chats/{chat_id}/entities{query}"
 
@@ -94,21 +99,16 @@ def _advice(type_name: str, policy: Policy, sources: list[str], *, tr=identity) 
 
 
 def _why(item: Item, state: ChatState, policies: Mapping[EntityType, Policy], *, tr=identity) -> dict[str, dict]:
-    """Карточка «Почему скрыто» по каждой сущности текста (FR-6.1): тип, кто нашёл, подтверждён ли формат, политика.
+    """Карточка «Почему скрыто» по каждому вхождению (FR-6.1): тип, источник, подтверждение формата, политика.
     Только коды и слова интерфейса — значений и оригиналов в ней нет (сущность — по замене)."""
-    found: dict[str, dict] = {}
-    for span in sorted(item.spans, key=lambda s: s["start"]):
+    why = {}
+    for span in item.spans:
         entity = state.entities.get(span["entity_id"])
         if entity is None:
             continue
-        entry = found.setdefault(
-            entity.id, {"surrogate": span["surrogate"], "type": entity.type, "codes": set(), "validated": False, "held": set()},
-        )
-        entry["codes"].update(span.get("sources", ()))
-        entry["validated"] |= bool(span.get("validated"))
-        entry["held"].update(EntityType(type_) for type_ in span.get("held", ()))
-    why = {}
-    for entity_id, entry in found.items():
+        key = f"{span['start']}:{span['end']}"
+        entry = {"surrogate": span["surrogate"], "type": entity.type, "codes": span.get("sources", ()),
+                 "validated": bool(span.get("validated")), "held": tuple(map(EntityType, span.get("held", ())))}
         codes = [code for code in render.SOURCE_NAMES if code in entry["codes"]]
         policy = policies.get(entry["type"], Policy.MASK)
         name = tr(render.TYPE_NAMES[entry["type"]])
@@ -124,7 +124,7 @@ def _why(item: Item, state: ChatState, policies: Mapping[EntityType, Policy], *,
         short: dict[str, list[str]] = {}            # слой 3 — два источника под одной меткой: подсказка называет оба
         for code in codes:
             short.setdefault(tr(SOURCE_SHORT.get(code, render.SOURCE_NAMES[code])), []).append(tr(render.SOURCE_NAMES[code]))
-        why[entity_id] = {
+        why[key] = {
             "surrogate": entry["surrogate"], "type": name, "code": entry["type"].value, "sources": codes,
             "names": [tr(render.SOURCE_NAMES[code]) for code in codes], "validated": entry["validated"],
             "short": [(label, "; ".join(names)) for label, names in short.items()],
@@ -289,11 +289,15 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
     for span in sorted(item.spans, key=lambda s: s["start"]):
         value = item.original[span["start"]:span["end"]]
         entity = state.entities.get(span["entity_id"])
-        if entity is None or value.lower() in seen:
+        if entity is None:
             continue
-        seen.add(value.lower())
+        detail = why[f"{span['start']}:{span['end']}"]
+        occurrence = (value, span["surrogate"], tuple(detail["sources"]), detail["validated"])
+        if occurrence in seen:
+            continue
+        seen.add(occurrence)
         fragments.append({
-            "value": value, "surrogate": span["surrogate"], "type": tr(render.TYPE_NAMES[entity.type]), "why": why[entity.id],
+            "value": value, "surrogate": span["surrogate"], "type": tr(render.TYPE_NAMES[entity.type]), "why": detail,
         })
     blocked = render.blocked_at(entry.blocked)
     notices = Counter(notice["code"] for notice in item.notices)
@@ -315,9 +319,31 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
         legend.append(("opened", tr(render.OPENED).lower(), 0))
     sources = [(code, tr(label)) for code, label in render.SOURCE_NAMES.items()
                if any(code in w["sources"] for w in why.values())]
-    next_review = next((other.id for other in repo_of(request).items(chat_id)
-                        if other.kind == "input" and other.seq > item.seq and other.status == "done"), "")
-    provider_id, _ = repo_of(request).chat_provider(chat_id)
+    repo = repo_of(request)
+    next_review = repo.next_ready_input(chat_id, item.seq)
+    provider_id, model = repo.chat_provider(chat_id)
+    unavailable = _unavailable(request, provider_id, model)
+    bounds = item.meta.get("page_bounds", ())
+    pdf_pages, gaps = [], []
+    if bounds:
+        offsets = {}
+        previous = position = 0
+        for number, start, _ in bounds:
+            position += len(item.original[previous:start].encode("utf-16-le")) // 2
+            offsets[number] = position
+            previous = start
+        incomplete = set(item.meta.get("unread_pages", ())) | set(item.meta.get("failed_pages", ())) | set(
+            item.meta.get("doubtful_pages", ())
+        )
+        ocr = set(extraction_ocr_pages(item.meta))
+        following = len(item.original.encode("utf-16-le")) // 2 - 1
+        for number in range(item.meta["pages"], 0, -1):
+            offset = offsets.get(number)
+            if offset is not None:
+                following = offset
+            if number in incomplete:
+                gaps.append(following)
+            pdf_pages.append({"number": number, "offset": offset, "gap": number in incomplete, "ocr": number in ocr})
     return page(
         request, "review.html", viewer, chat=chat, item=item, deliverable=entry.deliverable,
         leaks=len(entry.leaks), blocked=len(entry.blocked), opened=_opened(sanitized, state),
@@ -333,7 +359,13 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
         extraction=_extraction(item, tr=tr),
         risk=repo_of(request).item_risk(chat_id, item_id) if item.risk_status == "done" else None, risk_kinds=KINDS,
         undo=repo_of(request).undo_action(chat_id), undo_names=UNDOABLE, next_review=next_review,
-        transfer="send" if provider_id else "manual",
+        transfer="send" if provider_id and not unavailable else "manual", transfer_note=unavailable,
+        pdf_pages=pdf_pages[::-1], gap_offsets=list(dict.fromkeys(reversed(gaps))),
+        person_occurrences=[
+            (f"{span['start']}:{span['end']}", span["surrogate"], item.original[span["start"]:span["end"]], span["start"] + 1)
+            for span in item.spans if not state.written and span["entity_id"] in state.entities
+            and state.entities[span["entity_id"]].type is EntityType.PERSON
+        ],
         gold_secrets=[(entity.id, names.get(entity.id, [tr("Секрет")])[0]) for entity in state.entities.values()
                       if entity.type is EntityType.SECRET and any(s["entity_id"] == entity.id for s in item.spans)],
     )
@@ -368,6 +400,17 @@ def save_gold(request: Request, chat_id: str, item_id: str, form: dict[str, str]
     except KeyError:
         raise HTTPException(404, "Текст не найден") from None
     return RedirectResponse(f"/chats/{chat_id}/items/{item_id}", status_code=303)
+
+
+@router.post("/chats/{chat_id}/entities/split/preview")
+@router.post("/chats/{chat_id}/entities/split")
+def split_person(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form),
+                 viewer: Viewer = Depends(get_viewer)) -> Response:
+    selected = {key.removeprefix("at:") for key in form if key.startswith("at:")}
+    value = form.get("value", "").strip()
+    return _edit(request, chat_id, viewer, form, lambda service, **options: service.split_person(
+        chat_id, viewer.user.id, form.get("item_id", ""), selected, value, **options,
+    ), lambda: for_request(request)("Отдельная замена человека: {name}", name=value))
 
 
 @router.post("/chats/{chat_id}/mask")
@@ -405,6 +448,21 @@ def refresh(request: Request, chat_id: str, form: dict[str, str] = Depends(get_f
     return _edit(request, chat_id, viewer, form, lambda service, **_: service.refresh(chat_id, viewer.user.id))
 
 
+@router.post("/chats/{chat_id}/entities/search")
+def search_entities(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form),
+                    viewer: Viewer = Depends(get_viewer)) -> Response:
+    own_chat(request, chat_id, viewer)
+    type_ = _type(form).value if form.get("type") else ""
+    value = form.get("search", "").strip()
+    if len(value) > 200:
+        raise HTTPException(422, "Поиск ограничен 200 знаками")
+    token = ""
+    if value:
+        secret = repo_of(request).chat_secret(chat_id)
+        token = base64.urlsafe_b64encode(crypto.seal(secret, value.encode(), f"entities-search:{chat_id}")).decode()
+    return RedirectResponse(f"/chats/{chat_id}/entities" + _entities_query(type_, 1, token), status_code=303)
+
+
 @router.get("/chats/{chat_id}/entities")
 def entities(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)) -> Response:
     chat = own_chat(request, chat_id, viewer)
@@ -412,21 +470,47 @@ def entities(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer
     repo = repo_of(request)
     state, _ = repo.load_state(chat_id)
     names = render.surrogates_by_entity(state)
-    counts = Counter(span["entity_id"] for item in repo.items(chat_id) if item.kind == "input" for span in item.spans)
+    items = repo.items(chat_id)
+    counts = Counter(span["entity_id"] for item in items if item.kind == "input" for span in item.spans)
+    split_forms: dict[str, list[str]] = {}
+    for item in items:
+        selected = state.person_splits.get(item.id)
+        if selected:
+            for span in item.spans:
+                if f"{span['start']}:{span['end']}" in selected:
+                    value = item.original[span["start"]:span["end"]]
+                    variants = split_forms.setdefault(span["entity_id"], [])
+                    if value not in variants:
+                        variants.append(value)
     ordered = sorted(state.entities.values(), key=lambda e: (e.type.value, e.number))
     by_type = Counter(e.type for e in ordered)
     # Фильтр по типу и страница — в адресе (коды и номер, не значения); неизвестный тип — отказ, номер — в пределах.
     code = request.query_params.get("type", "")
     shown_type = _type({"type": code}) if code else None
     chosen = [e for e in ordered if shown_type is None or e.type is shown_type]
+    token = request.query_params.get("search", "")
+    search = ""
+    if token:
+        if not re.fullmatch(r"[A-Za-z0-9_=-]{1,1200}", token):
+            raise HTTPException(422, "Неверный фильтр поиска")
+        try:
+            blob = base64.b64decode(token, altchars=b"-_", validate=True)
+            search = crypto.unseal(repo.chat_secret(chat_id), blob, f"entities-search:{chat_id}").decode()
+        except (ValueError, crypto.CryptoError):
+            raise HTTPException(422, "Неверный фильтр поиска") from None
+        needle = search.casefold()
+        chosen = [e for e in chosen if any(needle in value.casefold()
+                                           for value in (e.restore_value, *e.forms, *split_forms.get(e.id, ()),
+                                                         *names.get(e.id, ())))]
     pages = max(1, -(-len(chosen) // ENTITIES_PAGE))
     raw = request.query_params.get("page", "1")
-    number = min(pages, max(1, int(raw))) if raw.isdigit() and len(raw) < 7 else 1
+    number = min(pages, max(1, int(raw))) if raw.isascii() and raw.isdigit() and len(raw) < 7 else 1
     shown = chosen[(number - 1) * ENTITIES_PAGE:number * ENTITIES_PAGE]
     rows = [
         {
             "id": e.id, "type": e.type, "type_name": render.TYPE_NAMES[e.type], "surrogates": names.get(e.id, []),
-            "restore_value": e.restore_value, "forms": e.forms, "count": counts[e.id], "peers": by_type[e.type] > 1,
+            "restore_value": e.restore_value, "forms": [*e.forms, *split_forms.get(e.id, ())],
+            "count": counts[e.id], "peers": by_type[e.type] > 1,
         }
         for e in shown
     ]
@@ -440,7 +524,8 @@ def entities(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer
         request, "entities.html", viewer, chat=chat, rows=rows, types=render.TYPE_NAMES, peers=peers,
         present=[(type_, render.TYPE_NAMES[type_], by_type[type_]) for type_ in by_type], shown_type=shown_type,
         total=len(ordered), chosen=len(chosen), first=(number - 1) * ENTITIES_PAGE + 1, number=number, pages=pages,
-        query=lambda target: _entities_query(code, target), back=_entities_query(code, number).lstrip("?"),
+        query=lambda target: _entities_query(code, target, token), back=_entities_query(code, number, token).lstrip("?"),
+        search=search, search_token=token,
         undo=repo.undo_action(chat_id), undo_names=UNDOABLE,
     )
 

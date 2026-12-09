@@ -67,7 +67,7 @@ def decode(data: bytes) -> str:
     return _single_byte(data)[1]
 
 
-def _single_byte(data: bytes) -> tuple[str, str]:
+def _single_byte(data: bytes, preferred: str = "cp1251") -> tuple[str, str]:
     """Однобайтовые кодировки декодируют любой файл: выбирает доля русских букв среди не-ASCII знаков."""
     candidates = []
     for codec in ("cp1251", "cp866"):
@@ -75,7 +75,7 @@ def _single_byte(data: bytes) -> tuple[str, str]:
             text = data.decode(codec)
         except UnicodeDecodeError:
             continue
-        candidates.append((_russian_share(text), codec == "cp1251", codec, text))
+        candidates.append((_russian_share(text), codec == preferred, codec, text))
     if not candidates:
         raise NotText("кодировку определить не удалось")
     _, _, codec, text = max(candidates)
@@ -101,4 +101,4 @@ def _utf8_with_foreign_lines(data: bytes) -> str | None:
     if not utf8_seen:
         return None
     codec, _ = _single_byte(b"".join(line for line, text in zip(lines, decoded) if text is None))
-    return "".join(text if text is not None else line.decode(codec, "replace") for line, text in zip(lines, decoded))
+    return "".join(text if text is not None else _single_byte(line, codec)[1] for line, text in zip(lines, decoded))

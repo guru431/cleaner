@@ -32,6 +32,27 @@
   {% endfor %}
   </tbody>
 </table>
+{% if p.controls %}
+<div class="table-scroll">
+  <table class="grid">
+    <caption>{{ _("Лишние замены в синтетических текстах без чувствительных значений (слои 1–3)") }}</caption>
+    <thead><tr><th>{{ _("Сценарий") }}</th><th>{{ _("Изменённые документы") }}</th><th>{{ _("Лишне скрытые знаки") }}</th></tr></thead>
+    <tbody>{% for scenario, control in p.controls.negatives.items() %}
+      <tr><td>{{ _(scenario_names[scenario]) }}</td>
+          <td>{{ control.changed }} / {{ control.documents }} ({{ (100 * control.changed / control.documents) | int }}%)</td>
+          <td>{{ control.chars }}</td></tr>
+    {% endfor %}</tbody>
+  </table>
+  <table class="grid">
+    <caption>{{ _("Синтетический контроль цикла очистки и восстановления") }}</caption>
+    <thead><tr><th>{{ _("Сценарий") }}</th><th>{{ _("Политика") }}</th><th>{{ _("Примеров") }}</th><th>{{ _("Точные восстановления") }}</th><th>{{ _("Сохранено по политике") }}</th><th>{{ _("Неизвестные метки") }}</th><th>{{ _("Ошибки") }}</th></tr></thead>
+    <tbody>{% for control in p.controls.restoration %}
+      <tr><td>{{ _(scenario_names[control.scenario]) }}</td><td>{{ _("Скрывать без восстановления") if control.policy == "nested_hide" else _("Скрывать") }}</td>
+          <td>{{ control.cases }}</td><td>{{ control.restored }}</td><td>{{ control.kept }}</td><td>{{ control.unknown }}</td><td>{{ control.errors }}</td></tr>
+    {% endfor %}</tbody>
+  </table>
+</div>
+{% endif %}
 {% for pair in p.transitions %}
 <div class="table-scroll"><table class="grid">
   <caption>{{ _("Изменение защиты при переходе {previous} → {current}", previous=pair["from"], current=pair["to"]) }}</caption>

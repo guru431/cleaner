@@ -319,7 +319,13 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
         raise HTTPException(413, too_large)
     count = MAX_BATCH_FILES if multiple else 1
     # Предел на весь пакет. На разборе одновременно живут буфер multipart и извлечённые bytes, плюс текст очистки.
-    reserve = request.app.state.jobs.budget.reserve(user_id, limit * 2 + count * request.app.state.service.max_text_chars * 8, count)
+    text_memory = request.app.state.service.max_text_chars * 8
+    budget = request.app.state.jobs.budget
+    initial = int(length) * 2 + count * text_memory
+    capacity = min(budget.user_bytes, budget.max_bytes)
+    if initial > capacity:
+        raise HTTPException(413, translate("Размер загрузки превышает бюджет памяти обработки"))
+    reserve = budget.reserve(user_id, initial, count)
     parser = None
     form = None
     uploads = []
@@ -332,6 +338,10 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
                 received += len(chunk)
                 if received > limit + _UPLOAD_OVERHEAD:
                     raise HTTPException(413, too_large)
+                size = received * 2 + count * text_memory
+                if size > capacity:
+                    raise HTTPException(413, translate("Размер загрузки превышает бюджет памяти обработки"))
+                reserve.grow(size)
                 yield chunk
 
         if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
@@ -354,7 +364,7 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
                 raise HTTPException(413, too_large)
             uploads.append(Upload(upload.filename, data, form.get("ocr") == "all",
                                   strict_config=form.get("strict_config") == "yes"))
-        reservations = reserve.split([len(upload.data) * 2 + request.app.state.service.max_text_chars * 8 for upload in uploads])
+        reservations = reserve.split([len(upload.data) * 2 + text_memory for upload in uploads])
         return [Upload(upload.filename, upload.data, upload.ocr_all, ticket, upload.strict_config)
                 for upload, ticket in zip(uploads, reservations)]
     except MultiPartException:

@@ -58,6 +58,16 @@ def test_every_spelling_restores_exactly(text):
     assert hidden and not [value for value in hidden if value in sanitized.lower()]
 
 
+def test_mac_spelling_preserves_case_with_the_same_separator():
+    forms = ("00:1A:2b:3C:4d:5E", "00:1a:2B:3c:4D:5e", "00:1a:2b:3c:4d:5e")
+    for order in (forms, forms[::-1]):
+        state, settings = written_state(), masked()
+        text = " и ".join(order)
+        cleaned = sanitize(state, text, settings)
+        assert len({span.surrogate for span in cleaned.spans}) == len(forms)
+        assert originals(state, settings, exact=True)(cleaned.sanitized) == text
+
+
 def _cased(rnd: random.Random, value: str) -> str:
     return rnd.choice((value, value.lower(), value.upper(), value.title()))
 

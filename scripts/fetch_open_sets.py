@@ -69,9 +69,15 @@ def main(out: Path) -> None:
     ]
     written.append(write_snapshot(out, "hivetrace", hivetrace, "hivetrace/pii-bench", hivetrace_revision, False))
     jayguard_revision = revision("just-ai/jayguard-ner-benchmark")
-    jayguard = [convert(*bio_to_spans(row["tokens"], row["ner_tags"]), unmapped) for row in rows("just-ai/jayguard-ner-benchmark", "train")]
+    jayguard, jayguard_skipped = [], 0
+    for row in rows("just-ai/jayguard-ner-benchmark", "train"):
+        parsed = bio_to_spans(row["tokens"], row["ner_tags"])
+        if parsed is None:
+            jayguard_skipped += 1
+        else:
+            jayguard.append(convert(*parsed, unmapped))
     written.append(write_snapshot(out, "jayguard", jayguard, "just-ai/jayguard-ner-benchmark", jayguard_revision, False))
-    print(f"pii_benchmark: {len(benchmark)} примеров (пропущено {skipped}), hivetrace: {len(hivetrace)}, jayguard: {len(jayguard)}")
+    print(f"pii_benchmark: {len(benchmark)} примеров (пропущено {skipped}), hivetrace: {len(hivetrace)}, jayguard: {len(jayguard)} (пропущено {jayguard_skipped})")
     print("Записано:", ", ".join(path.name for path in written))
     print("Метки, не вошедшие в измерение:", ", ".join(f"{label} ({count})" for label, count in unmapped.most_common()) or "нет")
 

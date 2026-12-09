@@ -108,6 +108,7 @@ class Extracted:
     doubtful_pages: tuple[int, ...] = ()   # крупное изображение не распознано: взят только слой текста страницы
     images: int = 0                        # встроенные изображения DOCX, XLSX и PPTX: их текст не распознаётся
     omitted_attachments: int = 0          # вложения письма: имена и содержимое не хранятся
+    page_bounds: tuple[tuple[int, int, int], ...] = ()
 
 
 class Documents(Protocol):
@@ -573,30 +574,47 @@ def _alnum(text: str) -> str:
 
 
 def _merge(recognised: str, layer: str) -> str:
-    """При единственном совпадении букв и цифр в строке с числом берём её из цифрового слоя: OCR ошибается в разделителях."""
+    """Сопоставить строки по вхождениям. Цифровой слой уточняет разделители чисел при однозначном совпадении."""
     if not layer.strip():
         return recognised.strip()
     ocr_lines = recognised.splitlines()
     ocr_keys = [_key(line) for line in ocr_lines]
-    seen, seen_text = set(ocr_keys), " ".join(filter(None, ocr_keys))
     layer_lines = [(line, _key(line)) for line in layer.splitlines()]
-    numeric = {key: _alnum(key) for _, key in layer_lines if any(ch.isdecimal() for ch in key)}
-    counts = Counter(numeric[key] for _, key in layer_lines if key in numeric)
+    ocr_counts = Counter(ocr_keys)
+    available = ocr_counts.copy()
+    digital = Counter(key for _, key in layer_lines)
+    numeric = {key: _alnum(key) for key in digital if any(ch.isdecimal() for ch in key)}
+    variants = Counter(numeric.values())
     by_alnum: dict[str, list[int]] = {}
+    seen_text = " ".join(filter(None, ocr_keys))
+    reserved = digital.copy()
     for index, key in enumerate(ocr_keys):
-        by_alnum.setdefault(_alnum(key), []).append(index)
+        if reserved[key]:
+            reserved[key] -= 1
+        else:
+            by_alnum.setdefault(_alnum(key), []).append(index)
+    matches = {plain: indexes[::-1] for plain, indexes in by_alnum.items()
+               if variants[plain] == 1 and len({ocr_keys[index] for index in indexes}) == 1}
     extra = []
+    wrapped: dict[str, int] = {}
     for line, key in layer_lines:
-        if not _WORDS.search(key) or key in seen:
+        if not _WORDS.search(key):
+            continue
+        if available[key]:
+            available[key] -= 1
             continue
         if key in numeric:
-            plain = numeric[key]
-            matching = by_alnum.get(plain, [])
-            if len(matching) == 1 and counts[plain] == 1:
-                ocr_lines[matching[0]] = line
+            matching = matches.get(numeric[key], [])
+            if matching:
+                ocr_lines[matching.pop()] = line
                 continue
-        elif re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", seen_text):
-            continue
+        else:
+            if key not in wrapped:
+                wrapped[key] = sum(1 for _ in re.finditer(r"(?<!\w)" + re.escape(key) + r"(?!\w)", seen_text))
+                wrapped[key] = max(0, wrapped[key] - ocr_counts[key])
+            if wrapped[key]:
+                wrapped[key] -= 1
+                continue
         extra.append(line)
     return "\n\n".join(part for lines in (ocr_lines, extra) if (part := "\n".join(lines).strip()))
 
@@ -791,11 +809,18 @@ class Extractor:
                 self._too_long(texts)
         if ocr_pages:
             progress(len(ocr_pages), len(ocr_pages))
-        pages = [texts.get(number, "").strip() for number in range(1, len(kinds) + 1)]
+        pages = [texts.get(number, "").replace("\r\n", "\n").replace("\r", "\n").strip()
+                 for number in range(1, len(kinds) + 1)]
         text = "\n\n".join(page for page in pages if page)
+        bounds = []
+        offset = 0
+        for number, page in enumerate(pages, 1):
+            if page:
+                bounds.append((number, offset, offset + len(page)))
+                offset += len(page) + 2
         if refused is not None and not text:
             raise ExtractError(str(refused))        # причина отказа полезнее, чем «в файле не найден текст»
         return Extracted(
             text, "pdf", len(kinds), tuple(number for number in ocr_pages if number not in blank), tuple(unread),
-            doubtful_pages=tuple(doubtful), failed_pages=tuple(failed),
+            doubtful_pages=tuple(doubtful), failed_pages=tuple(failed), page_bounds=tuple(bounds),
         )

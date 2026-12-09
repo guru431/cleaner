@@ -133,7 +133,7 @@ def prepare_request(request: Request, chat_id: str, body: RequestIn,
     try:
         result = IntegrationService.from_service(service_of(request)).prepare_request(
             chat_id, caller.user.id, caller.key, body.model, [m.model_dump() for m in body.messages],
-            [rule.model_dump() for rule in body.rules],
+            [rule.model_dump() for rule in body.rules], receipt_limit=_RECEIPT_LIMIT,
         )
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
@@ -189,7 +189,7 @@ def answer_events(request: Request, chat_id: str, item_id: str,
             if live is None or live.finished:
                 final = await run_in_threadpool(repo.item, chat_id, item_id)
                 if final is None:
-                    yield event("done", {"status": "failed", "error": "Ответ удалён"})
+                    yield event("done", {"status": "failed", "text": "", "raw": "", "counters": {}, "error": "Ответ удалён"})
                     return
                 if final.status not in _WORKING:
                     result = None if item.source == "local" else await run_in_threadpool(restore_text, state, final.original, settings)

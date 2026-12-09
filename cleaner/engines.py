@@ -20,6 +20,7 @@ from cleaner.core.detect.ner_models import NerModels
 from cleaner.ingest.documents import Docling
 from cleaner.ingest.extract import Extractor
 from cleaner.local_llm import LocalLLM, LocalLLMConfig, check_address
+from cleaner.storage.db import transaction
 from cleaner.storage.repo import Repository
 
 GATEWAY_KEY_ENV = "CLEANER_GATEWAY_KEY"
@@ -36,24 +37,26 @@ class LocalSettings:
 
 def local_settings(repo: Repository) -> LocalSettings:
     defaults = LocalSettings()
-    trusted = repo.setting("local_llm.trusted")
-    return LocalSettings(
-        url=repo.setting("local_llm.url") or defaults.url,
-        model=repo.setting("local_llm.model") or defaults.model,
-        trusted=frozenset(json.loads(trusted)) if trusted else frozenset(),
-        schema=(repo.setting("local_llm.schema") or "response_format") == "response_format",
-        ocr_model=repo.setting("local_llm.ocr_model") or defaults.ocr_model,
-    )
+    with repo.lock:
+        trusted = repo.setting("local_llm.trusted")
+        return LocalSettings(
+            url=repo.setting("local_llm.url") or defaults.url,
+            model=repo.setting("local_llm.model") or defaults.model,
+            trusted=frozenset(json.loads(trusted)) if trusted else frozenset(),
+            schema=(repo.setting("local_llm.schema") or "response_format") == "response_format",
+            ocr_model=repo.setting("local_llm.ocr_model") or defaults.ocr_model,
+        )
 
 
 def save_local_settings(repo: Repository, settings: LocalSettings) -> None:
     """ValueError, если адрес не петлевой, не частный и не доверенный (SEC-12): тогда ничего не записано."""
     check_address(settings.url, settings.trusted)
-    repo.set_setting("local_llm.url", settings.url)
-    repo.set_setting("local_llm.model", settings.model)
-    repo.set_setting("local_llm.trusted", json.dumps(sorted(settings.trusted)))
-    repo.set_setting("local_llm.schema", "response_format" if settings.schema else "prompt")
-    repo.set_setting("local_llm.ocr_model", settings.ocr_model)
+    with repo.lock, transaction(repo.conn):
+        repo.set_setting("local_llm.url", settings.url)
+        repo.set_setting("local_llm.model", settings.model)
+        repo.set_setting("local_llm.trusted", json.dumps(sorted(settings.trusted)))
+        repo.set_setting("local_llm.schema", "response_format" if settings.schema else "prompt")
+        repo.set_setting("local_llm.ocr_model", settings.ocr_model)
 
 
 class Engines:
@@ -78,8 +81,9 @@ class Engines:
             "models": {spec.directory: (self.models_dir / spec.directory).is_dir() for spec in models.SPECS},
         }
 
-    def client(self) -> LocalLLM:
-        settings = local_settings(self.repo)
+    def client(self, settings: LocalSettings | None = None) -> LocalLLM:
+        if settings is None:
+            settings = local_settings(self.repo)
         if not self.key:
             raise DetectorError(f"Локальная модель недоступна: в окружении службы не задан ключ шлюза {GATEWAY_KEY_ENV}")
         try:
@@ -102,8 +106,10 @@ class Engines:
 
     def llm(self) -> LlmLayer:
         """Слой 5 через шлюз; схема ответа — параметром или текстом запроса, по настройке (проверка E задачи 3)."""
-        return LlmLayer(self.client(), send_schema=local_settings(self.repo).schema)
+        settings = local_settings(self.repo)
+        return LlmLayer(self.client(settings), send_schema=settings.schema)
 
     def risk(self) -> Callable[[str], list[risk.Guess]]:
-        client, schema = self.client(), local_settings(self.repo).schema
-        return lambda sanitized: risk.check(client, sanitized, schema)
+        settings = local_settings(self.repo)
+        client = self.client(settings)
+        return lambda sanitized: risk.check(client, sanitized, settings.schema)

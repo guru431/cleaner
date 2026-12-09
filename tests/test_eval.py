@@ -251,6 +251,7 @@ def test_migration_removes_legacy_untrusted_passport_fields(repo):
         "warnings": ["private-warning"],
     }}}
     repo.set_setting(runner.PASSPORT_KEY, json.dumps(legacy))
+    repo.conn.execute("ALTER TABLE chats DROP COLUMN last_request_enc")
     repo.conn.execute("PRAGMA user_version=18")
     db.migrate(repo.conn)
     saved = repo.setting(runner.PASSPORT_KEY)

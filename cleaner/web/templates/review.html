@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_ui.html" import icon, readiness as readiness_badge with context %}
+{% from "_ui.html" import icon, readiness as readiness_badge, view_toggle with context %}
 {% block title %}{{ _("Проверка — {title} — Cleaner", title=chat.title) }}{% endblock %}
 {% block main_class %}page review-page{% endblock %}
 {% block main %}
@@ -54,7 +54,8 @@
   </form>
   {% endif %}
   {% if next_review %}<a class="btn" href="/chats/{{ chat.id }}/items/{{ next_review }}">{{ _("Следующий текст") }}</a>{% endif %}
-  <a class="btn" href="/chats/{{ chat.id }}/{{ transfer }}">{{ _("Передача…") }}</a>
+  <a class="btn" href="/chats/{{ chat.id }}/{{ transfer }}">{{ _("Подтвердить отправку…") if transfer == "send" else _("Копировать очищенное…") }}</a>
+  {% if transfer_note %}<p class="hint">{{ _(transfer_note) }}</p>{% endif %}
 </section>
 {% if offer_gold %}
 <section class="panel gold-offer" aria-label="{{ _("Сохранить как эталон") }}">
@@ -89,7 +90,9 @@
 
 {# Типы этого текста с числом замен — они же кнопки легенды (app.js): нажатые оставляют выделенными только свои
    метки, N / P ходят по ним. Без JS — просто значки с числами. #}
-<div class="badges review-legend" role="group" aria-label="{{ _("Замены по типам — показать только выбранные") }}" data-review-tools>
+<details class="review-controls" open data-review-tools>
+<summary>{{ _("Поиск и фильтры") }}</summary>
+<div class="badges review-legend" role="group" aria-label="{{ _("Замены по типам — показать только выбранные") }}">
   {% for class_, name, count in legend %}<button type="button" class="chip" data-legend="{{ class_ }}" aria-pressed="false" title="{{ _("Показать только: {name}", name=name) }}"><span class="swatch {{ class_ }}"></span>{{ name }}{% if count %} — {{ count }}{% endif %}</button>{% endfor %}
   {% if not fragments %}<span class="muted">{{ _("Замен нет") }}</span>{% endif %}
 </div>
@@ -105,21 +108,56 @@
   <button type="button" class="arrow" data-step="-1" title="{{ _("Предыдущая замена (клавиша P в панели текста)") }}" aria-label="{{ _("Предыдущая замена") }}">←</button>
   <button type="button" class="arrow" data-step="1" title="{{ _("Следующая замена (клавиша N в панели текста)") }}" aria-label="{{ _("Следующая замена") }}">→</button>
   <button type="button" class="toggle" data-sync-scroll aria-pressed="false" title="{{ _("Панели прокручиваются вместе — по доле высоты") }}"><span class="switch"></span>{{ _("Синхронная прокрутка") }}</button>
+  {{ view_toggle("contrast", _("Контрастные замены"), _("Подчёркивание и рамка дополняют цвет; выбранный тип назван над панелями")) }}
+  {{ view_toggle("reading", _("Режим чтения на проверке"), _("Панели «Оригинал» и «Очищенный» — на высоту окна, короткая сводка с действиями остаётся сверху")) }}
 </div>
 <p class="hint review-keys" id="review-keys">{{ _("В панели текста: N / P — следующая / предыдущая замена, Enter — её пара в соседней панели, Esc — снять выбор. Типы над строкой поиска — фильтры замен.") }}</p>
+</details>
 
-<div class="compare">
-  <section class="panel">
+<div class="review-pane-switch segmented" role="group" aria-label="{{ _("Версия текста") }}" data-review-tools>
+  <button type="button" data-review-pane="original" aria-pressed="true" aria-controls="original">{{ _("Оригинал") }}</button>
+  <button type="button" data-review-pane="sanitized" aria-pressed="false" aria-controls="sanitized">{{ _("Очищенный") }}</button>
+</div>
+{% if pdf_pages %}
+<details class="pdf-pages" data-review-tools>
+  <summary>{{ _("Страницы PDF") }}</summary>
+  {% if gap_offsets %}<button type="button" data-pdf-offset="{{ gap_offsets[0] }}" data-pdf-gaps="{{ gap_offsets | join(',') }}">{{ _("К следующему пропуску") }}</button>{% endif %}
+  <ol>
+  {% for p in pdf_pages %}
+    <li>{% if p.offset is not none %}<button type="button" data-pdf-offset="{{ p.offset }}">{{ _("Страница {number}", number=p.number) }}</button>{% else %}{{ _("Страница {number}", number=p.number) }}{% endif %}
+      {% if p.gap %}<span class="badge warn">{{ _("неполное извлечение") }}</span>{% endif %}
+      {% if p.ocr %}<span class="badge">{{ _("OCR") }}</span>{% endif %}</li>
+  {% endfor %}
+  </ol>
+</details>
+{% endif %}
+<div class="compare" data-review-compare data-visible-pane="original">
+  <section class="panel" data-review-version="original">
     <header class="panel-head"><h2 class="title">{{ _("Оригинал") }}</h2><span class="state">{{ _("выделите фрагмент, чтобы скрыть его") }}</span></header>
     <pre class="text" id="original" tabindex="0" role="region" aria-label="{{ _("Оригинал") }}" aria-describedby="review-keys">
 {{ original }}</pre>
+    {% if person_occurrences %}
+    <details class="person-split" data-review-tools>
+      <summary>{{ _("Разделить человека по вхождениям") }}</summary>
+      <form method="post" action="/chats/{{ chat.id }}/entities/split/preview">
+        {% include "_csrf.html" %}
+        <input type="hidden" name="item_id" value="{{ item.id }}">
+        <ul>{% for occurrence, surrogate, value, position in person_occurrences %}
+          <li><label><input type="checkbox" name="at:{{ occurrence }}" value="1"> <span class="mono">{{ surrogate }}</span>
+            {{ _("«{value}», позиция {position}", value=value, position=position) }}</label></li>
+        {% endfor %}</ul>
+        <label>{{ _("Имя для новой замены") }} <input name="value" maxlength="200" required></label>
+        <button>{{ _("Проверить изменения…") }}</button>
+      </form>
+    </details>
+    {% endif %}
   </section>
-  <section class="panel">
+  <section class="panel" data-review-version="sanitized">
     <header class="panel-head">
       <h2 class="title">{{ _("Очищенный") }}</h2>
       {% if deliverable %}
       <span class="actions">
-        <button type="button" data-copy="sanitized">{{ icon("copy") }}<span>{{ _("Скопировать") }}</span></button>
+        <button type="button" data-copy="sanitized" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенное") }}</span></button>
         <a class="btn" href="/chats/{{ chat.id }}/items/{{ item.id }}/download" download>{{ icon("download") }}{{ _("Скачать .txt") }}</a>
       </span>
       {% endif %}
@@ -136,8 +174,8 @@
   <div class="panel-body" data-why-body><p class="muted">{{ _("Выберите замену в тексте — щелчком или клавишами N / P в панели.") }}</p></div>
 </section>
 <template id="why-data">
-  {% for entity_id, w in why.items() %}
-  <div data-why="{{ entity_id }}" data-type-name="{{ w.type }}">
+  {% for occurrence, w in why.items() %}
+  <div data-why="{{ occurrence }}" data-type-name="{{ w.type }}">
     <p><span class="mono">{{ w.surrogate }}</span> — {{ w.type }}</p>
     <dl class="why-list">
       <dt>{{ _("Нашли") }}</dt><dd>{{ w.names | join("; ") or "—" }}</dd>
@@ -218,9 +256,11 @@
     {% elif item.risk_status == "interrupted" %}
     <p class="flash bad">{{ _("Проверка прервана перезапуском службы: запустите её ещё раз.") }}</p>
     {% elif risk is not none %}
+    {% if risk.partial %}<p class="flash warn">{{ _("Модель вернула неполный результат проверки. Ниже показаны пригодные догадки.") }}</p>{% endif %}
     <ul>
       {% for guess in risk.guesses %}
-      <li>{{ _(risk_kinds[guess.kind]) }}: «{{ guess.guess }}»{% if guess.clue %} {{ _("— по фрагменту «{clue}»", clue=guess.clue) }}{% endif %}</li>
+      <li>{{ _(risk_kinds[guess.kind]) }}: «{{ guess.guess }}»{% if guess.clue %} {{ _("— по фрагменту «{clue}»", clue=guess.clue) }}
+        <button type="button" data-risk-clue="{{ guess.clue }}">{{ _("Показать фрагмент") }}</button>{% endif %}</li>
       {% else %}
       <li>{{ _("Модель не смогла определить ни организацию, ни людей, ни место.") }}</li>
       {% endfor %}

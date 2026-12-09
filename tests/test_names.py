@@ -47,6 +47,17 @@ def test_initials_must_agree(state, settings):
     assert result == "<PERSON_1> и <PERSON_1>, но не <PERSON_2>"
 
 
+def test_stored_initials_constrain_later_full_names(settings):
+    for first, second in (
+        ("И. П. Иванов", "Иванов Пётр Ильич"),
+        ("Иванов Пётр Ильич", "И. П. Иванов"),
+        ("А. Иванов", "Иванов Пётр"),
+    ):
+        state = ChatState(chat_id="initials", net_key=bytes(32))
+        assert masked(state, settings, first, first) == "<PERSON_1>"
+        assert masked(state, settings, second, second) == "<PERSON_2>"
+
+
 def test_restore_value_is_the_fullest_nominative_form(state, settings):
     text = "Письмо от Петрова Сергея Николаевича. Петров Сергей Николаевич ответит."
     result = masked(state, settings, text, "Петрова Сергея Николаевича", "Петров Сергей Николаевич")

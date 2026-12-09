@@ -387,6 +387,7 @@ def test_chat_route_completes_and_restores(web, client_headers, engines):
     ("busy", 429, "agent_busy", "5"),
     ("layer", 503, "layer_down", "10"),
     ("timeout", 504, "provider_timeout", None),
+    ("redirect", 502, "provider_unavailable", None),
     ("read_timeout", 504, "provider_timeout", None),
 ])
 def test_client_http_failures(web, client_headers, app, engines, monkeypatch, case, status, code, retry):
@@ -410,6 +411,8 @@ def test_client_http_failures(web, client_headers, app, engines, monkeypatch, ca
         engines.unavailable = "локальная модель недоступна"
     elif case == "read_timeout":
         web.replies["/v1/chat/completions"] = lambda: httpx.Response(200, stream=InterruptedBody())
+    elif case == "redirect":
+        web.replies["/v1/chat/completions"] = lambda: httpx.Response(307, headers={"location": "https://elsewhere.test/v1"})
     else:
         web.replies["/v1/chat/completions"] = timeout
     response = web.post(CHAT_ROUTE, headers=client_headers,
@@ -418,9 +421,25 @@ def test_client_http_failures(web, client_headers, app, engines, monkeypatch, ca
     assert response.json()["error"]["code"] == code
     assert response.json()["error"]["message"].startswith("Cleaner:")
     assert response.headers.get("retry-after") == retry
-    reached_provider = case in ("timeout", "read_timeout")
+    reached_provider = case in ("timeout", "read_timeout", "redirect")
     assert len(web.seen) == int(reached_provider)
     assert ("x-cleaner-request" in response.headers) == reached_provider
+    if reached_provider:
+        chat, request_id = client_headers["x-cleaner-chat"], response.headers["x-cleaner-request"]
+        report = web.get(f"/agent/openai/v1/cleaner/chats/{chat}/requests/{request_id}", headers=client_headers)
+        assert report.status_code == 200 and report.json()["messages"]
+        assert report.json()["delivery"] == ("unknown" if case == "timeout" else "responded")
+
+
+def test_nonstream_size_limit_is_distinct_from_json_and_preserves_allowed_headers(web, client_headers, monkeypatch):
+    body = b'{"choices":[{"message":{"role":"assistant","content":"ok"}}]}'
+    request = {"model": "m", "messages": [{"role": "user", "content": TASK}]}
+    web.replies["/v1/chat/completions"] = lambda: httpx.Response(200, content=body, headers={"x-request-id": "probe-id"})
+    monkeypatch.setattr("cleaner.agent_service._BODY_BYTES", len(body))
+    result = web.post(CHAT_ROUTE, headers=client_headers, json=request)
+    assert result.status_code == 200 and result.headers["x-request-id"] == "probe-id"
+    monkeypatch.setattr("cleaner.agent_service._BODY_BYTES", len(body) - 1)
+    assert web.post(CHAT_ROUTE, headers=client_headers, json=request).json()["error"]["code"] == "response_limit"
 
 
 def test_hold_tools_name_is_checked_for_leaks(web, client_headers, repo, engines):

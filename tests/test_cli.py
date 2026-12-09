@@ -173,7 +173,7 @@ def test_backup_failure_leaves_no_final_name_or_staging_files(home, monkeypatch)
         raise OSError("simulated backup write failure")
 
     with monkeypatch.context() as patch:
-        patch.setattr(Repository, "backup", interrupted)
+        patch.setattr(db, "backup", interrupted)
         assert main(["backup", str(target)]) == 1
     assert not target.exists() and not list(home.glob(".cleaner-backup-*"))
     assert main(["backup", str(target)]) == 0
@@ -182,13 +182,13 @@ def test_backup_failure_leaves_no_final_name_or_staging_files(home, monkeypatch)
 def test_backup_publishes_without_replacing_a_concurrent_target(home, monkeypatch):
     monkeypatch.setenv(crypto.MASTER_KEY_ENV, init(home))
     target = home / "backup.db"
-    backup = Repository.backup
+    backup = db.backup
 
     def race(self, staged):
         backup(self, staged)
         target.write_bytes(b"another owner")
 
-    monkeypatch.setattr(Repository, "backup", race)
+    monkeypatch.setattr(db, "backup", race)
     assert main(["backup", str(target)]) == 1
     assert target.read_bytes() == b"another owner" and not list(home.glob(".cleaner-backup-*"))
 
@@ -204,17 +204,86 @@ def test_backup_refuses_a_destination_with_an_existing_sqlite_sidecar(home, monk
 
 
 def test_backup_checks_staged_snapshot_against_the_callers_key(home, monkeypatch, capsys):
-    monkeypatch.setenv(crypto.MASTER_KEY_ENV, init(home))
-    backup = Repository.backup
+    key = init(home)
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, key)
+    backup = db.backup
 
-    def rotate_then_snapshot(self, staged):
-        self.rotate_master(crypto.new_key())
-        backup(self, staged)
+    def rotate_then_snapshot(source, staged):
+        conn = db.connect(home / "data" / "cleaner.db")
+        try:
+            from cleaner.clock import SystemClock
 
-    monkeypatch.setattr(Repository, "backup", rotate_then_snapshot)
+            repo = Repository(conn, crypto.master_key_from_env({crypto.MASTER_KEY_ENV: key}), SystemClock())
+            repo.rotate_master(crypto.new_key())
+            backup(source, staged)
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(db, "backup", rotate_then_snapshot)
     target = home / "backup.db"
     assert main(["backup", str(target)]) == 1
     assert "ключ копии изменился" in capsys.readouterr().err and not target.exists()
+
+
+@pytest.mark.integration
+def test_rehearse_recovery_from_separate_database_and_key(home, monkeypatch, clock, offline_env):
+    from fastapi.testclient import TestClient
+
+    from cleaner.service import ChatService
+
+    key = init(home)
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, key)
+    original = "Письмо на probe@example.test"
+    source = home / "data" / "cleaner.db"
+    repo = open_repo(source, key, clock)
+    try:
+        user = repo.user_by_login("boss")
+        chat = repo.create_chat(user.id, "Synthetic recovery chat")
+        item = ChatService(repo).add_input(chat, user.id, original)
+        assert "<EMAIL_1>" in repo.item(chat, item.id).sanitized
+        api_key = auth.new_api_key()
+        repo.add_api_key(user.id, "Recovery rehearsal", auth.token_hash(api_key), api_key[-4:])
+        legacy = db.SCHEMA_VERSION - 1
+        repo.conn.execute("ALTER TABLE chats DROP COLUMN last_request_enc")
+        repo.conn.execute(f"PRAGMA user_version = {legacy}")
+
+        data_copy, key_copy, recovered = (home / component for component in ("data-copy", "key-copy", "recovered"))
+        for directory in (data_copy, key_copy, recovered):
+            directory.mkdir()
+        snapshot, wrapped_key = data_copy / "cleaner.db", key_copy / "key.bin"
+        passphrase = ["--passphrase-file", str(home / "secret.txt")]
+        assert main(["key", "export", str(wrapped_key), *passphrase]) == 0, "key export"
+        assert main(["backup", str(snapshot)]) == 0, "live snapshot"
+        assert repo.conn.execute("PRAGMA user_version").fetchone()[0] == legacy, "source schema"
+        assert repo.item(chat, item.id).original == original, "source data in WAL"
+        assert main(["backup-verify", str(snapshot), "--key-file", str(wrapped_key), *passphrase, "--full"]) == 0, "verify"
+    finally:
+        repo.conn.close()
+
+    monkeypatch.delenv(crypto.MASTER_KEY_ENV)
+    env_file = recovered / "cleaner.env"
+    assert main(["key", "import", str(wrapped_key), "--env-file", str(env_file), *passphrase]) == 0, "key import"
+    _, recovered_key = env_file.read_text(encoding="ascii").strip().split("=", 1)
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, recovered_key)
+    database = recovered / "cleaner.db"
+    database.write_bytes(snapshot.read_bytes())
+    config = recovered / "cleaner.toml"
+    config.write_text(f'[paths]\ndata_dir = "{recovered.as_posix()}"\n', encoding="utf-8")
+    checked = []
+
+    def serve(app, **kwargs):
+        with TestClient(app) as client:
+            headers = {"X-Cleaner-Key": api_key}
+            response = client.get("/api/v1/chats", headers=headers)
+            assert response.status_code == 200 and any(row["id"] == chat for row in response.json()), "chat"
+            response = client.post(f"/api/v1/chats/{chat}/restore", headers=headers, json={"text": "<EMAIL_1>"})
+            assert response.status_code == 200 and response.json()["restored"] == "probe@example.test", "restoration"
+            checked.append(True)
+
+    monkeypatch.setattr(uvicorn, "run", serve)
+    assert main(["--config", str(config), "serve"]) == 0 and checked, "service startup"
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION, "migration"
 
 
 def test_backup_verify_full_authenticates_the_encrypted_contents(home, monkeypatch, clock, capsys):
@@ -222,7 +291,8 @@ def test_backup_verify_full_authenticates_the_encrypted_contents(home, monkeypat
     monkeypatch.setenv(crypto.MASTER_KEY_ENV, key)
     repo = open_repo(home / "data" / "cleaner.db", key, clock)
     chat_id = repo.create_chat(repo.user_by_login("boss").id, "invented title")
-    repo.add_item(chat_id, Item("invented-item", 0, "input", "invented original", None))
+    for i in range(3):
+        repo.add_item(chat_id, Item(f"invented-item-{i}", 0, "input", "invented original", None))
     repo.conn.close()
     target, keyfile = home / "copy.db", home / "key.bin"
     passphrase = ["--passphrase-file", str(home / "secret.txt")]
@@ -232,7 +302,8 @@ def test_backup_verify_full_authenticates_the_encrypted_contents(home, monkeypat
     original = target.read_bytes()
     assert main([*verify, "--full"]) == 0 and target.read_bytes() == original
     output = capsys.readouterr().out
-    assert "items.original: 1" in output and "invented original" not in output
+    assert "items.original: 3" in output and "invented original" not in output
+    assert "обёрток ключей чатов 1." in output
     conn = sqlite3.connect(target)
     with conn:
         conn.execute("UPDATE items SET original_enc = ?", (b"\x00" * 30,))

@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from cleaner.storage.repo import Session, User
+from cleaner.storage.repo import ApiKey, Session, User
 from cleaner.web import auth
 from cleaner.web.deps import (
     IDLE, MAX_AGE, SESSION_COOKIE, WORKSPACE_COOKIE, Viewer, get_form, get_viewer, is_workspace, page, repo_of, session_form,
@@ -159,9 +159,9 @@ def sessions(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response
                 max_age_hours=MAX_AGE // timedelta(hours=1), active_keys=_active_keys(request, viewer))
 
 
-def _active_keys(request: Request, viewer: Viewer) -> int:
+def _active_keys(request: Request, viewer: Viewer) -> list[ApiKey]:
     """Действующие ключи доступа: «Выйти везде» и смена пароля их не отзывают (спецификация 2026-10-28, 6.1)."""
-    return sum(not key.disabled for key in repo_of(request).api_keys(viewer.user.id))
+    return [key for key in repo_of(request).api_keys(viewer.user.id) if not key.disabled]
 
 
 @router.post("/account/sessions/logout-all")

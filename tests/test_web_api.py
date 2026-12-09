@@ -327,6 +327,15 @@ def test_file_is_queued_and_its_result_polled(api):
     assert result["status"] == "done" and "doc@x.example" not in result["sanitized"]
 
 
+def test_small_upload_with_large_configured_maximum(api, app):
+    app.state.max_file_bytes = 128 * 1024 * 1024
+    program = api()
+    chat_id = chat(program)
+    result = program.post(f"/api/v1/chats/{chat_id}/files", files={"file": ("note.txt", b"a")})
+    assert result.status_code == 202
+    assert program.get(f"/api/v1/chats/{chat_id}/items/{result.json()['item_id']}").json()["sanitized"] == "a"
+
+
 def test_email_attachment_count_is_visible_without_names(api, ivan, repo):
     program = api("ivan")
     chat_id = chat(program)

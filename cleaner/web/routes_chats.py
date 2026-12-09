@@ -50,6 +50,8 @@ def partial_extraction(meta: dict[str, object], *, tr=identity) -> str:
         parts.append(tr("скрытых листов — {count}", count=meta["hidden_sheets"]))
     if meta.get("omitted_attachments"):
         parts.append(tr("вложений — {count}", count=meta["omitted_attachments"]))
+    if meta.get("images"):
+        parts.append(tr("рисунков без распознавания — {count}", count=meta["images"]))
     return "; ".join(parts)
 
 
@@ -80,14 +82,14 @@ def list_state(items: list[tuple[str, str, bool]]) -> str:
     заблокированный тоже: блокировку и «проверено» решают проверка утечек и нынешние политики, их знает только страница
     чата, поэтому в списке ни «проверено», ни «блокировка» не утверждаются."""
     inputs = [(status, reviewed) for kind, status, reviewed in items if kind == "input"]
+    if any(status == "failed" for status, _ in inputs):
+        return "failed"
     if any(status in ("queued", "running") for status, _ in inputs):
         return "processing"
     if any(kind == "answer" and status in ("queued", "running") for kind, status, _ in items):
         return "answering"
     if any(status == "done" and not reviewed for status, reviewed in inputs):
         return "review"
-    if inputs and not any(reviewed for _, reviewed in inputs):
-        return "failed"
     return ""
 
 

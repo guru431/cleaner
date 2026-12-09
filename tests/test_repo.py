@@ -196,6 +196,18 @@ def test_session_opens_only_for_the_checked_password_of_an_enabled_account(repo)
     assert [repo.session(token) is not None for token in ("t0", "t1", "t2")] == [False, False, True]
 
 
+def test_audit_export_pages_ignore_concurrent_insertions(repo):
+    for number in range(600):
+        repo.audit("probe", number=number)
+    count, pages = repo.audit_export("probe", None, None, None)
+    first = next(pages)
+    repo.audit("probe", number=600)
+    remainder = list(pages)
+    assert count == 600 and len(first) == 256 and all(len(page) <= 256 for page in remainder)
+    rows = [*first, *(row for page in remainder for row in page)]
+    assert [row.details["number"] for row in rows] == list(reversed(range(600)))
+
+
 def test_audit_older_than_a_year_is_purged_once_a_day(repo, clock):
     """Решение владельца 12.11.2026: журнал хранится AUDIT_DAYS дней. Очистка — с первым событием после запуска и
     после смены дня, одним DELETE; сколько удалено — событием audit_purged."""

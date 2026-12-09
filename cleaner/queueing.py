@@ -21,6 +21,10 @@ class Budget:
 
     def reserve(self, user: str | None, size: int = 0, count: int = 1, user_bytes: int | None = None) -> Reservation:
         """user_bytes — свой личный предел объёма вместо общего для пользователей (у адреса клиента он меньше)."""
+        self._acquire(user, size, count, user_bytes)
+        return Reservation(self, user, size, count)
+
+    def _acquire(self, user: str | None, size: int, count: int, user_bytes: int | None = None) -> None:
         with self._lock:
             jobs, bytes_ = self._used.get(user, (0, 0))
             personal = self.user_bytes if user_bytes is None else user_bytes
@@ -29,7 +33,6 @@ class Budget:
             if sum(v[0] for v in self._used.values()) + count > self.max_jobs or sum(v[1] for v in self._used.values()) + size > self.max_bytes:
                 raise QueueFull()
             self._used[user] = jobs + count, bytes_ + size
-        return Reservation(self, user, size, count)
 
     def _release(self, user: str | None, size: int, count: int) -> None:
         with self._lock:
@@ -61,6 +64,14 @@ class Reservation:
     def release_unused(self) -> None:
         if not self.attached:
             self.release()
+
+    def grow(self, size: int) -> None:
+        with self._lock:
+            if self._released:
+                raise ValueError("резерв уже освобождён")
+            if size > self.size:
+                self.budget._acquire(self.user, size - self.size, 0)
+                self.size = size
 
     def split(self, sizes: list[int]) -> list[Reservation]:
         """Уже зарезервированный пакет становится независимыми заданиями без нового допуска."""

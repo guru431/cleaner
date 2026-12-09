@@ -89,7 +89,8 @@ def test_every_view_mark_has_its_switch_its_style_and_survives_a_reload(boss):
     и пропадала после; отметка без правила в app.css ничего бы не меняла."""
     page = boss.get("/chats").text
     menu = re.search(r'<details class="menu view-menu">(.*?)</details>', page, re.S).group(1)
-    assert re.findall(r'data-view-toggle="([a-z-]+)" aria-pressed="false"', menu) == view_marks()
+    assert re.findall(r'data-view-toggle="([a-z-]+)" aria-pressed="false"', menu) == ["text-large", "ui-large", "rows-loose"]
+    assert "data-view-reset" in menu
     css = (WEB / "static" / "app.css").read_text(encoding="utf-8")
     assert all(f":root.view-{mark}" in css for mark in view_marks())
     assert "html:not(.js) .view-menu" in css                    # без JS переключать нечем — меню не показывается

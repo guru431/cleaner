@@ -23,7 +23,7 @@ from cleaner.core.agent import ledger
 from cleaner.core.detect import dictionary
 from cleaner.core.entities import hostmap
 from cleaner.core.types import ChatState, CustomPattern, EntityType, Policy, Settings, default_policies
-from cleaner.storage import crypto
+from cleaner.storage import crypto, db
 from cleaner.storage.codec import state_from_json, state_to_json
 from cleaner.storage.db import transaction
 
@@ -250,6 +250,7 @@ class Repository:
         self._chat_delete_hooks: list[weakref.WeakMethod] = []
         self._readers = 0                         # открытые снимки reading()
         self._wal_due = False                     # усечение WAL отложено до закрытия снимков
+        self._gold_overview: tuple[int, int, dict] | None = None
         self._audit_purged = ""                   # день последней очистки журнала (_purge_audit)
         self.settings_previews: dict[str, tuple[float, bytes]] = {}  # краткоживущие шифротексты для settings_impact
         self._protect_manual_digests()
@@ -630,7 +631,8 @@ class Repository:
         """Под одним замком SQLite учитывает примеры, а при gold=True удаляет их вместе с чатом."""
         with self.lock, transaction(self.conn):
             examples = self.chat_gold(chat_id) if gold is not None else []
-            if gold:
+            if gold and examples:
+                self._gold_overview = None
                 self.conn.executemany("DELETE FROM gold WHERE id = ?", ((example,) for example in examples))
             self.conn.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
         self._forget_chat(chat_id)
@@ -725,6 +727,13 @@ class Repository:
         row = self._one("SELECT * FROM items WHERE id = ? AND chat_id = ?", item_id, chat_id)
         return None if row is None else self._item(row, self._dek(chat_id))
 
+    def next_ready_input(self, chat_id: str, seq: int) -> str:
+        row = self._one(
+            "SELECT id FROM items WHERE chat_id = ? AND seq > ? AND kind = 'input' AND status = 'done' "
+            "ORDER BY seq LIMIT 1", chat_id, seq,
+        )
+        return row[0] if row else ""
+
     def item_status(self, chat_id: str, item_id: str) -> str | None:
         """Опрос задания без чтения и расшифровки оригинала и результата."""
         row = self._one("SELECT status FROM items WHERE id = ? AND chat_id = ?", item_id, chat_id)
@@ -739,6 +748,20 @@ class Repository:
 
     def manual_transfer(self, chat_id: str) -> sqlite3.Row | None:
         return self._one("SELECT * FROM manual_transfers WHERE chat_id = ?", chat_id)
+
+    def last_request(self, chat_id: str) -> dict[int, str] | None:
+        with self.lock:
+            row = self._one("SELECT last_request_enc FROM chats WHERE id = ?", chat_id)
+            if row is None or row[0] is None:
+                return None
+            data = self._dec(self._dek(chat_id), row[0], f"chats.last_request:{chat_id}")
+            return {int(seq): text for seq, text in json.loads(data).items()}
+
+    def remember_request(self, chat_id: str, elements: dict[int, str]) -> None:
+        with self.lock:
+            if self._one("SELECT 1 FROM chats WHERE id = ?", chat_id) is not None:
+                blob = self._enc(self._dek(chat_id), json.dumps(elements, ensure_ascii=False), f"chats.last_request:{chat_id}")
+                self._run("UPDATE chats SET last_request_enc = ? WHERE id = ?", blob, chat_id)
 
     def manual_digest(self, chat_id: str, digest: str) -> str:
         mac = hmac.new(self.chat_secret(chat_id), b"manual-transfer\0" + digest.encode("ascii"), hashlib.sha256)
@@ -1408,6 +1431,7 @@ class Repository:
             existing = existing if existing is not None else legacy
             gold_id = existing["id"] if existing is not None else uuid.uuid4().hex
             spans_json, metadata_json = json.dumps(spans), json.dumps(metadata)
+            self._gold_overview = None
             if existing is not None:
                 if (spans_json, metadata_json) != (
                     self._dec(key, existing["spans_enc"], f"gold.spans:{gold_id}"),
@@ -1439,8 +1463,27 @@ class Repository:
             for row in self._all("SELECT * FROM gold ORDER BY created_at, id")
         ]
 
+    def gold_overview(self) -> tuple[int, dict]:
+        from cleaner.eval.coverage import matrix
+
+        with self.lock:
+            version = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            if self._gold_overview is None or self._gold_overview[0] != version:
+                rows = self._all("SELECT id, spans_enc, metadata_enc FROM gold")
+                key = self.global_key
+                examples = [
+                    GoldRow(row["id"], "", "", json.loads(self._dec(key, row["spans_enc"], f"gold.spans:{row['id']}")), "",
+                            json.loads(self._dec(key, row["metadata_enc"], f"gold.metadata:{row['id']}"))
+                            if row["metadata_enc"] else {})
+                    for row in rows
+                ]
+                self._gold_overview = version, len(examples), matrix(examples)
+            return self._gold_overview[1:]
+
     def delete_gold(self, gold_id: str) -> bool:
-        return self._run("DELETE FROM gold WHERE id = ?", gold_id) == 1
+        with self.lock:
+            self._gold_overview = None
+            return self._run("DELETE FROM gold WHERE id = ?", gold_id) == 1
 
     def chat_gold(self, chat_id: str) -> list[str]:
         """Примеры эталона, сохранённые из чата: отметка chat в метаданных (ChatService.save_gold) или источник по
@@ -1628,7 +1671,7 @@ class Repository:
         kind: str | None = None, offset: int = 0,
     ) -> list[AuditRow]:
         """Свежие первыми. since и before — начало строки ISO: «2026-10-14» отбирает с начала суток (UTC).
-        limit None — без предела (выгрузка CSV); kind — поле kind в подробностях (вид ошибки);
+        limit None — без предела; kind — поле kind в подробностях (вид ошибки);
         offset — сколько свежих пропустить (страницы журнала). Порядок — по времени, затем по номеру: его дают сами
         индексы audit_by_event и audit_by_ts (номер строки — их последний столбец); «ORDER BY id» при отборе по событию
         сортировал бы все его строки во временном B-дереве."""
@@ -1642,11 +1685,32 @@ class Repository:
             for row in self._all(sql, *args)
         ]
 
+    def audit_export(self, event, user_id, since, before):
+        """Freeze the set of inserted rows and yield keyset-ordered batches without holding the repository lock."""
+        where, args = self._audit_where(event, user_id, since, before, None)
+        with self.lock:
+            now = self.clock.now()
+            if self._audit_purged != now.date().isoformat():
+                self._purge_audit(now)
+            maximum = self._one("SELECT COALESCE(MAX(id), 0) FROM audit")[0]
+            count = self._one("SELECT COUNT(*) FROM audit" + where + " AND id <= ?", *args, maximum)[0]
+
+        def batches():
+            boundary = ()
+            while True:
+                sql = "SELECT * FROM audit" + where + " AND id <= ?"
+                if boundary:
+                    sql += " AND (ts, id) < (?, ?)"
+                rows = self._all(sql + " ORDER BY ts DESC, id DESC LIMIT 256", *args, maximum, *boundary)
+                if not rows:
+                    return
+                yield [AuditRow(row["id"], row["ts"], row["user_id"], row["chat_id"], row["event"], json.loads(row["details"]))
+                       for row in rows]
+                boundary = rows[-1]["ts"], rows[-1]["id"]
+
+        return count, batches()
+
     def backup(self, target: Path) -> None:
         """Копия базы средствами SQLite, без остановки службы. Ключ в копию не входит."""
         with self.lock:
-            copy = sqlite3.connect(str(target))
-            try:
-                self.conn.backup(copy)
-            finally:
-                copy.close()
+            db.backup(self.conn, target)

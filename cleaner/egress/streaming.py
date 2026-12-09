@@ -1,16 +1,25 @@
 """Decompressed response limits shared by application and agent SSE transports."""
+import json
 import re
 
 from cleaner.egress import ProviderError
 
 RESPONSE_BYTES = 32 * 1024 * 1024
 EVENT_BYTES = 2 * 1024 * 1024
+DONE: dict = {}
 _LINEBREAK = re.compile(rb"\r\n|\r|\n")
 
 
 class ResponseLimit(ProviderError):
     def __init__(self):
         super().__init__("превышен предел размера ответа или события провайдера")
+
+
+def _decode(line: bytes) -> str:
+    try:
+        return line.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ProviderError("неверная кодировка события потока ответа") from None
 
 
 def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BYTES, max_lines=None):
@@ -27,7 +36,7 @@ def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BY
             count += 1
             if boundary.start() - start > event_bytes or max_lines is not None and count > max_lines:
                 raise ResponseLimit()
-            yield pending[start:boundary.start()].decode("utf-8", errors="replace")
+            yield _decode(pending[start:boundary.start()])
             start = boundary.end()
         pending = pending[start:]
         if len(pending) - pending.endswith(b"\r") > event_bytes:
@@ -35,4 +44,36 @@ def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BY
     if pending:
         if max_lines is not None and count >= max_lines:
             raise ResponseLimit()
-        yield pending.rstrip(b"\r").decode("utf-8", errors="replace")
+        yield _decode(pending.rstrip(b"\r"))
+
+def events(lines, *, event_bytes=EVENT_BYTES):
+    """Assemble data fields at SSE event boundaries and reject damaged payloads."""
+    data = []
+    size = 0
+    for number, line in enumerate(lines):
+        if number == 0:
+            line = line.removeprefix("\ufeff")
+        if line == "data" or line.startswith("data:"):
+            value = line[5:].removeprefix(" ")
+            size += len(value.encode("utf-8")) + 1
+            if size > event_bytes + 1:
+                raise ResponseLimit()
+            data.append(value)
+        elif not line and data:
+            payload = "\n".join(data).strip()
+            data.clear()
+            size = 0
+            if not payload:
+                continue
+            if payload == "[DONE]":
+                yield DONE
+                return
+            try:
+                event = json.loads(payload)
+            except ValueError:
+                raise ProviderError("повреждённое событие потока ответа") from None
+            if not isinstance(event, dict):
+                raise ProviderError("неверный формат события потока ответа")
+            yield event
+    if data:
+        raise ProviderError("поток оборвался внутри события")

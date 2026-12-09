@@ -2,14 +2,14 @@
 {% block title %}{{ _("Мои задания — Cleaner") }}{% endblock %}
 {% block main %}
 <h1>{{ _("Мои задания") }}</h1>
-<p class="hint">{{ _("Только ваши ожидающие и выполняющиеся задания. Позиция — среди ваших ожидающих заданий;\nразные виды обработки используют отдельные пулы. Ожидание ограничено пятью минутами.") }}</p>
+<p class="hint">{{ _("Только ваши ожидающие и выполняющиеся задания. Позиция — среди ваших ожидающих заданий;\nразные виды обработки используют отдельные пулы.") }}</p>
 <p><a href="/jobs">{{ _("Обновить") }}</a></p>
 {% if jobs %}
 <div class="table-scroll"><table><thead><tr><th>{{ _("Операция / чат") }}</th><th>{{ _("Поставлено") }}</th><th>{{ _("Состояние") }}</th><th>{{ _("Действие") }}</th></tr></thead>
 <tbody>{% for job in jobs %}<tr>
 <td>{{ job.name }} · <a href="/chats/{{ job.chat_id }}#item-{{ job.item_id }}">{{ job.chat_title }}</a></td>
 <td>{{ job.created_at|local(tz) }}</td>
-<td>{% if job.status == 'queued' %}{{ _("В очереди · {position} среди моих", position=job.position) }}{% else %}{{ _("В работе") }}{% endif %}{% if job.progress %} · {{ job.progress }}{% endif %}</td>
+<td>{% if job.status == 'queued' %}{{ _("В очереди · {position} среди моих", position=job.position) }}<div class="sub">{{ _("Без срока, можно отменить до начала") if job.kind == 'file' else _("Ожидание до пяти минут") }}</div>{% else %}{{ _("В работе") }}{% endif %}{% if job.progress %} · {{ job.progress }}{% endif %}</td>
 <td>{% if job.cancellable %}<form method="post" action="/jobs/{{ job.id }}/cancel"><input type="hidden" name="csrf" value="{{ csrf }}"><button>{{ _("Отменить ожидающее") }}</button></form>{% else %}{{ _("Отмена после начала недоступна") }}{% endif %}</td>
 </tr>{% endfor %}</tbody></table></div>
 {% else %}<p>{{ _("Сейчас заданий нет.") }}</p>{% endif %}

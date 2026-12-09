@@ -49,7 +49,7 @@
   </div>
 </section>
 {% endif %}
-<section class="panel">
+<section class="panel keys-table-scroll" tabindex="0" aria-label="{{ _("Ключи") }}">
   <table class="grid keys-table">
     <thead><tr><th>{{ _("Имя") }}</th>{% if viewer.is_admin %}<th>{{ _("Владелец") }}</th>{% endif %}<th>{{ _("Ключ") }}</th><th>{{ _("Доступ") }}</th><th>{{ _("Создан") }}</th><th>{{ _("Последний запрос") }}</th><th>{{ _("Состояние") }}</th><th></th></tr></thead>
     <tbody>

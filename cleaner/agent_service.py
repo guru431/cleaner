@@ -22,13 +22,14 @@ from weakref import WeakValueDictionary
 
 from cleaner.clock import Clock
 from cleaner.core import pipeline
-from cleaner.core.agent import ledger, walk
+from cleaner.core.agent import chat, ledger, walk
 from cleaner.core.agent.protocol import PROTOCOLS, GatewayProtocol, ProtocolStream
 from cleaner.core.detect import dictionary
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.restore import RestoreLimit, SecretGuard
 from cleaner.core.types import ChatState, Entity, Policy, Settings
 from cleaner.egress import ProviderError, cloud, forward as egress, pinned, watch
+from cleaner.egress.streaming import DONE, ResponseLimit, events as sse_events
 from cleaner.storage.repo import ApiKey, CheckpointBusy, LedgerEntry, Repository, StaleState, User
 
 AGENT_CHAT_DAYS = 30            # текущий чат ключа сменяется новым (6.3); постоянные, а не настройки: менять их некому
@@ -134,7 +135,7 @@ class _Prepared:
     model_blocks: int = 0               # блоков модели в истории запроса
     model_fresh: int = 0                # из них не найдено в журнале out
     sent: dict | None = None            # ключ client: «что ушло» — роли и номера блоков квитанции (_outline)
-    delivered: bool = False             # запрос ушёл провайдеру (forward вернул ответ)
+    delivery: str = "not_sent"
 
 
 # Роли, текст которых дали пользователь и оператор агента (сообщения и системные инструкции): узлы в нём известны
@@ -707,7 +708,10 @@ class AgentService:
         """Whole-request boundary, under the chat key; credential values and arbitrary header/query values are absent.
         Ключу client — и sent (_outline), только если запрос ушёл провайдеру: для маршрута «что ушло модели»."""
         out = prepared.out if prepared else None
-        extra = {"sent": prepared.sent} if access.id == CLIENT and prepared and prepared.delivered else {}
+        delivery = prepared.delivery if prepared else "not_sent"
+        extra = {"delivery": delivery}
+        if access.id == CLIENT and prepared and delivery != "not_sent":
+            extra["sent"] = prepared.sent
         self.repo.add_agent_receipt(chat_id, conv_id, extra | {
             "protocol": proto.name, "access": access.id, "model": str(call.body.get("model", ""))[:100],
             "status": status, "reason": reason, "ms_total": _ms(started),
@@ -962,13 +966,13 @@ class AgentService:
             pinned_to = {"target": access.target} if access.target is not None else {}     # ключ client
             upstream = self.forward(prepared.out, connection, prepared.state, prepared.settings, passed=proto.passed_back,
                                     **pinned_to)
-            prepared.delivered = True
+            prepared.delivery = "responded"
             audit["ms_upstream"] = _ms(sent)
             passthrough = upstream.status >= 300 or call.path.endswith("/count_tokens")
             raw = None
             if passthrough or not call.body.get("stream"):
                 try:
-                    raw = upstream.read(_BODY_BYTES)
+                    raw = upstream.read(_BODY_BYTES, strict=upstream.status < 300)
                 finally:
                     upstream.close()
         except cloud.LeakDetected as exc:
@@ -978,11 +982,18 @@ class AgentService:
                 f"Cleaner: в исходящем тексте найдено известное значение ({exc.count}), запрос не отправлен",
                 reason="leak_egress",
             ) from None
-        except egress.ProviderTimeout:
+        except egress.ProviderLimit:
+            raise self._refuse(call, 502, "api_error", "Cleaner: превышен предел размера ответа провайдера",
+                               "response_limit", chat_id=chat_id) from None
+        except egress.ProviderTimeout as exc:
+            if prepared.delivery == "not_sent":
+                prepared.delivery = exc.delivery
             audit["ms_upstream"] = _ms(sent)
             self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=504)
             raise AgentRefused(504, "api_error", "Cleaner: провайдер не ответил вовремя", reason="provider_timeout") from None
-        except (ProviderError, ValueError):
+        except (ProviderError, ValueError) as exc:
+            if isinstance(exc, ProviderError) and prepared.delivery == "not_sent":
+                prepared.delivery = exc.delivery
             audit["ms_upstream"] = _ms(sent)
             self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=502)
             raise AgentRefused(502, "api_error", "Cleaner: провайдер недоступен", reason="provider_unavailable") from None
@@ -990,6 +1001,10 @@ class AgentService:
             self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=upstream.status)
             return AgentReply(upstream.status, dict(upstream.headers), body=raw)
         stream = proto.stream(prepared.state, prepared.settings)
+        if isinstance(stream, chat.ChatStream):
+            n = call.body.get("n")
+            if type(n) is int and n > 0:
+                stream.expected_choices = n
         if access.id == CLIENT:
             # Studio (спецификация Studio 6.2 п. 5–6): веб-инструменты получают аргументы с заменами, текст — браузеру.
             stream.hold, stream.links = access.hold, True
@@ -1009,7 +1024,8 @@ class AgentService:
             self._record(proto, chat_id, conv_id, prepared, stream)
             self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=upstream.status, usage=proto.usage(reply))
             self._restored(call, chat_id, audit["model"], access, prepared, stream)
-            return AgentReply(upstream.status, {"content-type": "application/json"}, body=_json(message).encode("utf-8"))
+            headers = dict(upstream.headers, **{"content-type": "application/json"})
+            return AgentReply(upstream.status, headers, body=_json(message).encode("utf-8"))
         headers = {"content-type": "text/event-stream", "cache-control": "no-cache"}
         headers.update((name, value) for name, value in upstream.headers.items() if name not in ("content-type", "retry-after"))
         once = threading.Lock()         # не отпускается: конец ответа — один раз, из какого бы потока его ни позвали
@@ -1103,18 +1119,10 @@ class AgentService:
         usage: dict[str, int] = {}
         try:
             try:
-                for line in upstream.lines():
-                    if not line.startswith("data:"):
-                        continue
-                    if line[5:].strip() == "[DONE]":        # конец ответа OpenAI-совместимого провайдера
+                for event in sse_events(upstream.lines()):
+                    if event is DONE:
                         done = True
-                        continue
-                    try:
-                        event = json.loads(line[5:])
-                    except ValueError:
-                        continue
-                    if not isinstance(event, dict):
-                        continue
+                        break
                     if event.get("type") in ("error", "response.failed") or "error" in event:
                         failed = True
                         stream.failure_reason = "provider_stream_error"
@@ -1122,13 +1130,15 @@ class AgentService:
                     for out in stream.feed(event):
                         yield proto.sse(out)
                     finished = finished or stream.finished(event)
-            except egress.ProviderLimit:
+            except (ResponseLimit, egress.ProviderLimit):
                 raise
             except ProviderError:
-                pass
-            if not finished:
-                tail = stream.cut()       # budget also covers the unfinished label flushed at [DONE] or disconnect
-        except (RestoreLimit, egress.ProviderLimit):
+                finished = False
+            if done and not failed and isinstance(stream, chat.ChatStream):
+                tail = stream.finish()
+            elif not finished or failed:
+                tail = stream.cut()
+        except (RestoreLimit, ResponseLimit, egress.ProviderLimit):
             limited = True
             finished = done = False
             stream.failure_reason = "response_limit"
@@ -1139,7 +1149,7 @@ class AgentService:
             return
         for out in tail:
             yield proto.sse(out)
-        if finished or done:
+        if (finished or done) and not failed:
             if end := proto.end():
                 yield end
             return

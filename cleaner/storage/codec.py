@@ -9,7 +9,7 @@ from cleaner.core.types import ChatRule, ChatState, Entity, EntityType, Surrogat
 # Список сверяется с полями ChatState тестом: новое поле без сериализации — красный тест.
 FIELDS = (
     "chat_id", "net_key", "label_style", "entities", "surrogates", "issued", "rules",
-    "key_alias", "foreign_labels", "counters", "net6", "written", "surrogate_held",
+    "key_alias", "foreign_labels", "counters", "net6", "written", "surrogate_held", "person_splits",
 )
 
 
@@ -35,6 +35,7 @@ def state_to_json(state: ChatState) -> bytes:
         "net6": state.net6,
         "written": state.written,
         "surrogate_held": state.surrogate_held,
+        "person_splits": state.person_splits,
     }
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
@@ -83,4 +84,5 @@ def _state_from_json(raw: bytes) -> ChatState:
             key: None if types is None else tuple(map(EntityType, types))
             for key, types in held.items()
         },
+        person_splits={item: dict(spans) for item, spans in data.get("person_splits", {}).items()},
     )

@@ -140,10 +140,37 @@ def _ensure(entity: Entity) -> None:
             _add(entity, parse(form))
 
 
+def _initials(mention: tuple[Word, ...]) -> dict[str, str]:
+    full_roles = {word.options[0][0] for word in mention if word.options}
+    roles = (role for role in ("first", "middle") if role not in full_roles)
+    return dict(zip(roles, (word.initial for word in mention if word.initial)))
+
+
 def compatible(mention: tuple[Word, ...], entity: Entity) -> bool:
     _ensure(entity)
-    outcomes = [_outcome(word, entity) for word in mention]
-    return "conflict" not in outcomes and "match" in outcomes
+    outcomes = [_outcome(word, entity) for word in mention if not word.initial]
+    if "conflict" in outcomes:
+        return False
+
+    incoming = _initials(mention)
+    stored: dict[str, set[str]] = {}
+    for form in entity.forms:
+        if "." in form:
+            for role, initial in _initials(parse(form)).items():
+                stored.setdefault(role, set()).add(initial)
+    known = {role: value[0] for role, value in entity.parts.items() if role in ("first", "middle") and value}
+    for role, initial in incoming.items():
+        if role in known and known[role] != initial or role in stored and initial not in stored[role]:
+            return False
+    for word in mention:
+        if word.options:
+            role = word.options[0][0]
+            if role in stored and role not in known and all(
+                value[0] not in stored[role] for candidate, value in word.options if candidate == role
+            ):
+                return False
+    return "match" in outcomes or any(known.get(role) == initial or initial in stored.get(role, ())
+                                      for role, initial in incoming.items())
 
 
 def entity_keys(entity: Entity) -> set[str]:
@@ -163,7 +190,7 @@ def word_keys(word: Word) -> set[str]:
     """Ключи сущностей, которым слово упоминания не противоречит (_outcome — match или new): сущность, совместимая с
     упоминанием, есть среди сущностей с ключами каждого его слова."""
     if word.initial:
-        return {"", "." + word.initial, "-."}
+        return {"", "." + word.initial, "-first", "-middle"}
     return {"", *("=" + value for _, value in word.options), *("-" + role for role, _ in word.options if role != "word")}
 
 

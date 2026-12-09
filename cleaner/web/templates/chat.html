@@ -84,7 +84,7 @@
         <span class="actions">
           <a class="btn" href="/chats/{{ chat.id }}/items/{{ e.id }}">{{ _("Проверка") }}</a>
           {% if e.deliverable %}
-          <button type="button" data-copy="text-{{ e.id }}">{{ icon("copy") }}<span>{{ _("Скопировать") }}</span></button>
+          <button type="button" data-copy="text-{{ e.id }}" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенное") }}</span></button>
           <a class="btn" href="/chats/{{ chat.id }}/items/{{ e.id }}/download" download>{{ icon("download") }}{{ _("Скачать .txt") }}</a>
           {% endif %}
           {% include "_request_mark.html" %}
@@ -124,7 +124,7 @@
           {% if streaming %}
           <form method="post" action="/chats/{{ chat.id }}/items/{{ e.id }}/stop">{% include "_csrf.html" %}<button>{{ icon("x") }}{{ _("Остановить") }}</button></form>
           {% elif not polling and e.status != "failed" %}
-          <button type="button" data-copy="text-{{ e.id }}">{{ icon("copy") }}<span>{{ _("Скопировать") }}</span></button>
+          <button type="button" data-copy="text-{{ e.id }}" aria-label="{{ _("Копировать локальный ответ") if e.source == "local" else _("Копировать восстановленный ответ") }}" data-copy-done="{{ _("Локальный ответ скопирован") if e.source == "local" else _("Восстановленный ответ скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать ответ") }}</span></button>
           {% endif %}
           {% include "_request_mark.html" %}
         </span>

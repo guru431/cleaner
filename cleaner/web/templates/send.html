@@ -7,6 +7,7 @@
 <h1>{{ provider.name }}{% if model %} — {{ model }}{% endif %}</h1>
 <p class="lead">{{ _("Ниже ровно то, что уйдёт провайдеру. Оригиналов в нём быть не должно: проверьте замены. Ответ придёт в чат восстановленным.") }}</p>
 {% include "_request_pick.html" %}
+{% include "_request_changes.html" %}
 {% if skipped %}
 <p class="flash warn">{{ _("Не войдут в запрос:") }} {% for seq, reason in skipped %}{{ _("элемент {seq} — {reason}", seq=seq, reason=reason) }}{% if not loop.last %}; {% endif %}{% endfor %}.</p>
 {% endif %}

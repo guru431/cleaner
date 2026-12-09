@@ -214,17 +214,38 @@ def test_review_shows_each_count_once_with_types_as_legend_and_short_sources(iva
     assert page.count("найдено оригиналов — 1") == 1 and "известных скрываемых оригиналов не найдено" not in page
 
 
-def test_entity_table_searches_on_the_page_and_puts_the_danger_last(ivan, repo):
-    """Идея «таблица замен — поиск и порядок действий»: поле поиска без имени и вне форм — значение не уходит в адрес;
-    «Изменить…» первым, «Снять замену…» — последним."""
+def test_entity_table_searches_all_pages_and_puts_the_danger_last(ivan, repo):
     chat_id = ivan.chat()
-    ivan.post(f"/chats/{chat_id}/input", text="a@x.example")
-    table = ivan.get(f"/chats/{chat_id}/entities").text
-    field = re.search(r'<input type="search" id="entities-find"[^>]*>', table).group(0)
-    assert "name=" not in field
-    assert not any(field in form for form in re.findall(r"<form.*?</form>", table, re.S))
+    ivan.post(f"/chats/{chat_id}/input", text=" ".join(f"u{i}@x.example" for i in range(110)))
+    url = f"/chats/{chat_id}/entities"
+    table_body = lambda page: page.split('<table class="grid" id="entities-table">', 1)[1].split("</table>", 1)[0]
+    assert "u109@x.example" not in table_body(ivan.get(url).text)
+    result = ivan.post(f"{url}/search", search="u109@x.example")
+    assert result.status_code == 303 and "u109" not in result.headers["location"]
+    table = ivan.get(result.headers["location"]).text
+    assert "u109@x.example" in table_body(table) and "u108@x.example" not in table_body(table)
     actions = re.search(r'<td class="actions">(.*?)</td>', table, re.S).group(1)
     assert actions.index("Изменить…") < actions.index("Снять замену…")
+
+
+def test_person_split_stays_on_selected_occurrence_and_old_label_survives(ivan, repo):
+    chat_id = ivan.chat()
+    url = f"/chats/{chat_id}"
+    ivan.post(f"{url}/input", text="Иванов передал Иванову документ.")
+    item = repo.items(chat_id)[0]
+    ivan.post(f"{url}/mask", item_id=item.id, value="Иванов", type="PERSON")
+    ivan.post(f"{url}/mask", item_id=item.id, value="Иванову", type="PERSON")
+    first, second = repo.item(chat_id, item.id).spans
+    assert first["entity_id"] == second["entity_id"]
+    fields = {"item_id": item.id, "value": "Пётр Иванов", f"at:{second['start']}:{second['end']}": "1"}
+    preview = ivan.post(f"{url}/entities/split/preview", **fields)
+    assert preview.status_code == 200 and "Пётр Иванов" in preview.text
+    assert ivan.post(f"{url}/entities/split", version=str(repo.chat_version(chat_id)), **fields).status_code == 303
+    ivan.post(f"{url}/refresh")
+    one, two = repo.item(chat_id, item.id).spans
+    assert one["surrogate"] == first["surrogate"] and two["surrogate"] != one["surrogate"]
+    state, _ = repo.load_state(chat_id)
+    assert state.entities[two["entity_id"]].restore_value == "Пётр Иванов"
 
 
 def test_residual_risk_guesses_are_shown_and_stored_encrypted(ivan, repo, engines, tmp_path):
@@ -298,7 +319,8 @@ def test_partial_extraction_is_shown_in_the_feed_and_on_the_review(ivan, repo):
                 meta={"kind": "pptx", "images": 3, "layers": layers})
     repo.commit_chat(chat_id, state, version, [scan, deck])
     feed = ivan.get(f"/chats/{chat_id}").text
-    assert feed.count("извлечено частично") == 1 and "извлечено частично: страницы 2, 5, 7" in feed
+    assert "извлечено частично: страницы 2, 5, 7" in feed
+    assert "рисунков без распознавания — 3" in feed
     review = ivan.get(f"/chats/{chat_id}/items/{scan.id}").text
     assert "PDF, страниц — 7: распознаванием — 1, 3, 4; из слоя текста файла — 5, 6; не распознаны — 2, 7." in review
     assert "Извлечено частично. На страницах 2 распознавание не нашло текста" in review

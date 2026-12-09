@@ -1,6 +1,7 @@
 """Проверка зашифрованных полей закрытой резервной копии без вывода расшифрованных данных."""
 from __future__ import annotations
 
+import base64
 import sqlite3
 from collections import Counter
 
@@ -8,7 +9,7 @@ from cleaner.storage import crypto
 
 # Имя таблицы, ключ строки, ключ шифрования и версии появления зашифрованных полей.
 _TABLES = (
-    ("chats", "id", "id", {"title": 1, "state": 1, "undo": 5}),
+    ("chats", "id", "id", {"title": 1, "state": 1, "undo": 5, "last_request": 20}),
     ("items", "id", "chat_id", {"original": 1, "sanitized": 1, "risk": 2}),
     ("dictionary", "id", None, {"value": 1, "aliases": 1, "comment": 1}),
     ("gold", "id", None, {"text": 2, "spans": 2, "metadata": 9}),
@@ -59,4 +60,12 @@ def verify_content(
     if version >= 16:
         for chat_id, record_id, blob in conn.execute("SELECT chat_id, id, state_enc FROM manual_transfers"):
             verify("manual_transfers.state", chat_keys[chat_id], blob, f"manual-transfer:{chat_id}:{record_id}")
+    undo = conn.execute("SELECT value FROM settings WHERE key = 'settings.impact.undo'").fetchone()
+    if undo and undo[0]:
+        kind = "settings.impact.undo"
+        try:
+            blob = base64.b64decode(undo[0], validate=True)
+        except (ValueError, TypeError):
+            raise ValueError(f"не удалось декодировать поле {kind}") from None
+        verify(kind, global_key, blob, kind)
     return checked

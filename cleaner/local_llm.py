@@ -151,6 +151,7 @@ class LocalLLM:
         from cleaner.egress import cloud
         from cleaner.egress import ProviderError
         from cleaner.egress.protocols import openai
+        from cleaner.egress.streaming import DONE, events
         if cancel.is_set():
             return
         body = {"model": self.config.model, "messages": messages, "temperature": 0,
@@ -161,14 +162,14 @@ class LocalLLM:
                 if response.status_code >= 300:
                     raise LocalLLMError("http", f"локальная модель ответила {response.status_code}")
                 ended = False
-                for event in cloud._events(cloud._lines(response.iter_bytes())):
+                for event in events(cloud._lines(response.iter_bytes())):
                     if cancel.is_set():
                         return
-                    if event is cloud._DONE or openai.finished(event):
+                    if event is DONE or openai.finished(event):
                         ended = True
                     if openai.stopped_by_length(event):
                         outcome["truncated"] = True
-                    if event is not cloud._DONE:
+                    if event is not DONE:
                         piece = openai.text(event)
                         if piece:
                             yield piece

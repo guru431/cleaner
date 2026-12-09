@@ -46,6 +46,7 @@ def test_preview_has_no_cloud_side_effect_and_send_restores_browser_safely(integ
     assert shown.status_code == 200, shown.text
     body = shown.json()
     assert body["deliverable"] and body["counts"]["EMAIL"] == 1 and calls == []
+    assert body["expires_at"].endswith("+00:00")
     assert "ivan@contoso.ru" not in json.dumps(body)
     assert "<EMAIL_1>" in body["messages"][-1]["content"]
     sent = send(integration, body["receipt"])
@@ -95,6 +96,35 @@ def test_queued_studio_request_respects_a_new_block(integration, repo, app):
     answer = repo.item(cid, result.json()["item_id"])
     assert answer.status == "failed" and "проверьте запрос" in answer.meta["error"]
     assert calls == [] and repo.audit_events("cloud_send") == []
+
+
+@pytest.mark.parametrize("change", ["disabled", "chat_layer", "default_layer"])
+def test_queued_studio_request_rechecks_access_and_layers(integration, repo, app, change):
+    client, cid, calls = integration
+    jobs = []
+    app.state.service.send_submit = lambda fn, *args: jobs.append((fn, args))
+    receipt = preview(integration).json()["receipt"]
+    sent = send(integration, receipt)
+    assert sent.status_code == 202
+    if change == "disabled":
+        assert repo.set_disabled(repo.api_key(client.key_id).user_id, True)
+    elif change == "chat_layer":
+        repo.set_chat_layer(cid, "llm", True)
+    else:
+        repo.set_layer_defaults(repo.layer_defaults() | {"llm": True})
+    fn, args = jobs.pop()
+    fn(*args)
+    assert repo.item(cid, sent.json()["item_id"]).status == "failed"
+    assert calls == [] and not repo.audit_events("cloud_send")
+
+
+def test_oversize_cloud_receipt_does_not_commit_preview(integration, repo, monkeypatch):
+    _, cid, _ = integration
+    version = repo.chat_version(cid)
+    monkeypatch.setattr("cleaner.web.routes_api._RECEIPT_LIMIT", 240)
+    assert preview(integration, "Почта ivan@example.test " + "x" * 300).status_code == 413
+    assert repo.chat_version(cid) == version
+    assert not repo.load_state(cid)[0].entities
 
 
 def test_accepted_receipt_is_bound_to_the_original_key_and_expiry(integration, api, clock):

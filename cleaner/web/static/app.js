@@ -78,7 +78,7 @@ document.addEventListener("click", (event) => {
     if (!navigator.clipboard) { failed(); return; }
     navigator.clipboard.writeText(source.textContent).then(() => {
       rememberManualRequest(button).then(
-        () => copyState(button, uiText("Скопировано"), "done", 2000),
+        () => copyState(button, button.dataset.copyDone || uiText("Скопировано"), "done", 2000),
         () => showManualCopyError(button),
       );
     }, failed);
@@ -531,6 +531,19 @@ function setView(name, on) {
   } catch (error) { /* выбор — до перезагрузки */ }
 }
 document.addEventListener("click", (event) => {
+  if (event.target.closest("[data-view-reset]")) {
+    [...root.classList].filter((name) => name.startsWith("view-")).forEach((name) => root.classList.remove(name));
+    delete root.dataset.theme;
+    syncView();
+    syncTheme();
+    try {
+      localStorage.removeItem("cleaner-view");
+      localStorage.removeItem("cleaner-theme");
+    } catch (error) { /* выбор — до перезагрузки */ }
+    return;
+  }
+  const close = event.target.closest("[data-close-details]")?.closest("details");
+  if (close) { close.open = false; close.querySelector("summary").focus(); return; }
   const button = event.target.closest("[data-view-toggle], [data-view-fold]");
   const name = button && (button.dataset.viewToggle || button.dataset.viewFold);
   if (name) { setView(name, !root.classList.contains(`view-${name}`)); return; }
@@ -647,7 +660,7 @@ function marksOf(pane) {
 function showWhy(mark) {
   if (!whyBody) return;
   const place = document.querySelector("#why [data-why-place]");
-  const key = mark && (mark.dataset.entity || ["leak", "opened"].find((name) => mark.classList.contains(name)));
+  const key = mark && (mark.dataset.occurrence || ["leak", "opened"].find((name) => mark.classList.contains(name)));
   const entry = key && document.getElementById("why-data").content.querySelector(`[data-why="${CSS.escape(key)}"]`);
   const pane = mark && paneOf(mark);
   const typeLabel = document.querySelector("[data-selected-type]");
@@ -678,6 +691,7 @@ function select(mark, focus = false) {
   } else if (picked) picked.classList.add("active");
   showWhy(picked);
   if (picked && focus) {
+    showReviewPane(paneOf(picked));
     picked.tabIndex = -1;
     picked.focus({ preventScroll: true });
     reveal(paneOf(picked), picked.getBoundingClientRect());
@@ -704,10 +718,43 @@ function pair() {
   const pane = picked && picked.dataset.entity && paneOf(picked);
   const other = pane && reviewPanes.find((candidate) => candidate !== pane);
   if (!other) return;
-  const selector = `mark[data-entity="${CSS.escape(picked.dataset.entity)}"]`;
-  const twins = [...other.querySelectorAll(selector)];
-  if (twins.length) select(twins[Math.min([...pane.querySelectorAll(selector)].indexOf(picked), twins.length - 1)], true);
+  const twin = other.querySelector(`mark[data-occurrence="${CSS.escape(picked.dataset.occurrence)}"]`);
+  if (twin) select(twin, true);
 }
+
+const reviewCompare = document.querySelector("[data-review-compare]");
+const reviewSwitches = [...document.querySelectorAll("[data-review-pane]")];
+const reviewControls = document.querySelector(".review-controls");
+if (reviewControls) {
+  const narrow = matchMedia("(max-width: 640px)");
+  const sizeControls = () => { reviewControls.open = !narrow.matches; };
+  sizeControls();
+  narrow.addEventListener("change", sizeControls);
+}
+function showReviewPane(pane) {
+  if (!reviewCompare || !pane) return;
+  reviewCompare.dataset.visiblePane = pane.id;
+  lastPane = pane;
+  reviewSwitches.forEach((button) => {
+    button.setAttribute("aria-pressed", String(button.dataset.reviewPane === pane.id));
+  });
+}
+reviewSwitches.forEach((button) => button.addEventListener("click", () => {
+  const pane = document.getElementById(button.dataset.reviewPane);
+  const previous = document.getElementById(reviewCompare.dataset.visiblePane);
+  if (pane === previous) return;
+  const ratio = previous.scrollTop / Math.max(1, previous.scrollHeight - previous.clientHeight);
+  showReviewPane(pane);
+  if (picked && paneOf(picked) !== pane && picked.dataset.occurrence) {
+    const twin = pane.querySelector(`mark[data-occurrence="${CSS.escape(picked.dataset.occurrence)}"]`);
+    if (twin) {
+      select(twin);
+      reveal(pane, twin.getBoundingClientRect());
+      return;
+    }
+  }
+  pane.scrollTop = ratio * (pane.scrollHeight - pane.clientHeight);
+}));
 
 reviewPanes.forEach((pane) => {
   pane.addEventListener("focusin", () => { lastPane = pane; });
@@ -795,38 +842,47 @@ document.querySelectorAll("#review-find").forEach((field) => {
     return [nodes[low], offset - starts[low]];
   };
   let hits = [];
+  const counts = new Map();
   let current = -1;
   const paint = () => {
     if (highlights) {
       highlights.set("review-find", new Highlight(...hits.map((hit) => hit.range)));
       highlights.set("review-find-current", new Highlight(...(current >= 0 ? [hits[current].range] : [])));
     }
-    const counts = reviewPanes.map((pane) => `${pane.getAttribute("aria-label").toLowerCase()} ${hits.filter((hit) => hit.pane === pane).length}`);
-    const message = hits.length >= FIND_LIMIT
-      ? "{index} из {count} (показаны первые — уточните запрос) · {panes}" : "{index} из {count} · {panes}";
+    const totals = reviewPanes.map((pane) => `${pane.getAttribute("aria-label").toLowerCase()} ${counts.get(pane) || 0}`);
+    const message = [...counts.values()].some((count) => count > FIND_LIMIT)
+      ? "{index} из {count} (переходы по первым совпадениям каждой панели) · {panes}" : "{index} из {count} · {panes}";
     found.textContent = !field.value ? "" : hits.length
-      ? uiText(message, { index: current + 1, count: hits.length, panes: counts.join(", ") }) : uiText("Не найдено");
-    if (current >= 0) reveal(hits[current].pane, hits[current].range.getBoundingClientRect());
+      ? uiText(message, { index: current + 1, count: hits.length, panes: totals.join(", ") }) : uiText("Не найдено");
+    if (current >= 0) {
+      showReviewPane(hits[current].pane);
+      reveal(hits[current].pane, hits[current].range.getBoundingClientRect());
+    }
   };
   let timer = null;
   let searched = "";                    // запрос, по которому собраны hits
-  const search = () => {
+  const search = (only = null) => {
     clearTimeout(timer);
     searched = field.value;
     hits = [];
-    for (const pane of reviewPanes) {
+    counts.clear();
+    for (const pane of only ? [only] : reviewPanes) {
       const index = indexes.get(pane);
       if (!field.value || !index.nodes.length) continue;
       const lower = index.text.toLowerCase();
       const fold = lower.length === index.text.length;
       const text = fold ? lower : index.text;
       const needle = fold ? field.value.toLowerCase() : field.value;
-      for (let at = text.indexOf(needle); at >= 0 && hits.length < FIND_LIMIT; at = text.indexOf(needle, at + needle.length)) {
+      let count = 0;
+      for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + needle.length)) {
+        count += 1;
+        if (count > FIND_LIMIT) continue;
         const range = document.createRange();
         range.setStart(...point(index, at, false));
         range.setEnd(...point(index, at + needle.length, true));
         hits.push({ pane, range });
       }
+      counts.set(pane, count);
     }
     current = hits.length ? 0 : -1;
     paint();
@@ -845,6 +901,31 @@ document.querySelectorAll("#review-find").forEach((field) => {
     go(event.shiftKey ? -1 : 1);
   });
   document.querySelectorAll("[data-find]").forEach((button) => button.addEventListener("click", () => go(Number(button.dataset.find))));
+  document.querySelectorAll("[data-risk-clue]").forEach((button) => button.addEventListener("click", () => {
+    const pane = document.getElementById("sanitized");
+    field.value = button.dataset.riskClue;
+    field.closest("details")?.setAttribute("open", "");
+    search(pane);
+    pane.focus();
+    pane.scrollIntoView({ block: "nearest" });
+  }));
+  document.querySelectorAll("[data-pdf-offset]").forEach((button) => button.addEventListener("click", () => {
+    const pane = document.getElementById("original");
+    const index = indexes.get(pane);
+    const offset = Number(button.dataset.pdfOffset);
+    if (button.dataset.pdfGaps) {
+      const gaps = button.dataset.pdfGaps.split(",");
+      button.dataset.pdfOffset = gaps[(gaps.indexOf(String(offset)) + 1) % gaps.length];
+    }
+    if (offset >= index.text.length) return;
+    const range = document.createRange();
+    range.setStart(...point(index, offset, false));
+    range.setEnd(...point(index, offset + 1, true));
+    showReviewPane(pane);
+    pane.focus();
+    reveal(pane, range.getBoundingClientRect());
+    pane.scrollIntoView({ block: "nearest" });
+  }));
 });
 
 // Фильтры таблицы по кодам в data-атрибутах строк (тип, кто нашёл); строки только скрываются.
@@ -862,24 +943,4 @@ document.querySelectorAll("[data-filter-table]").forEach((bar) => {
   };
   bar.addEventListener("change", apply);
   apply();
-});
-
-// Поиск в таблице замен (entities.html) — по замене и оригиналу строк этой страницы, без запросов: значение не уходит
-// в адрес. Строки только скрываются; без учёта регистра.
-document.querySelectorAll("#entities-find").forEach((field) => {
-  const rows = [...document.querySelectorAll("#entities-table tbody tr")].filter((row) => row.cells.length > 2);
-  const texts = rows.map((row) => `${row.cells[0].textContent} ${row.cells[2].textContent}`.toLowerCase());
-  const found = document.querySelector("[data-entities-found]");
-  field.addEventListener("input", () => {
-    const needle = field.value.trim().toLowerCase();
-    let shown = 0;
-    rows.forEach((row, index) => {
-      row.hidden = Boolean(needle) && !texts[index].includes(needle);
-      if (!row.hidden) shown += 1;
-    });
-    const message = found.dataset.pages
-      ? "Найдено на этой странице: {shown} из {count}; другие страницы (всего {pages}) — отбором по типу или листанием"
-      : "Найдено на этой странице: {shown} из {count}";
-    found.textContent = needle ? uiText(message, { shown, count: rows.length, pages: found.dataset.pages }) : "";
-  });
 });

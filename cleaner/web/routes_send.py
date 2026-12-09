@@ -127,7 +127,7 @@ def confirm(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)
     return page(
         request, "send.html", viewer, chat=chat, provider=preview.provider,
         model=outgoing.context.model if outgoing else "", digest=outgoing.context.digest() if outgoing else "",
-        back="send", **shown,
+        back="send", request_changes=service_of(request).request_changes(chat_id, preview), **shown,
     )
 
 
@@ -151,7 +151,7 @@ def manual(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer))
         text = render.dialogue(context.system, [(m.role, m.text) for m in context.messages], outgoing.leaks, tr=tr)
     return page(
         request, "manual.html", viewer, chat=chat, text=text, stale=preview.stale, back="manual",
-        manual_receipt=preview.manual_receipt, **shown,
+        manual_receipt=preview.manual_receipt, request_changes=service_of(request).request_changes(chat_id, preview), **shown,
     )
 
 
@@ -161,7 +161,7 @@ def manual_copied(request: Request, chat_id: str, form: dict[str, str] = Depends
     writable_chat(request, chat_id, viewer)
     receipt = form.get("receipt", "")
     try:
-        service_of(request).manual_snapshot(chat_id, receipt)
+        service_of(request).remember_manual_request(chat_id, receipt)
     except EditRefused as exc:
         raise HTTPException(409, str(exc)) from None
     request.app.state.manual_copies.remember(viewer.session.token_hash, chat_id, receipt)

@@ -54,7 +54,7 @@ All captures show the English interface in dark mode with fictional data. Open a
 
 ## Getting started
 
-Install Python 3.12 or newer. The dependency lock files include hashes and are separate for Windows and Linux. The local named-entity and document models take about 2 GB of disk space.
+Use CPython 3.12 on Linux x86_64. The Windows lock supports Python 3.12 or newer. The dependency lock files include hashes and are separate for Windows and Linux. The local named-entity and document models take about 2 GB of disk space.
 
 <details open>
 <summary>Windows · PowerShell</summary>
@@ -80,7 +80,7 @@ $name, $value = (Get-Content -LiteralPath data/cleaner.env -TotalCount 1) -split
 <summary>Linux · Bash</summary>
 
 ```bash
-python3 -m venv .venv
+python3.12 -m venv .venv
 .venv/bin/python -m pip install --require-hashes -r requirements-linux.txt -r requirements-dev-linux.txt
 .venv/bin/python -m cleaner init --admin dev --env-file data/cleaner.env
 .venv/bin/python -m cleaner models download

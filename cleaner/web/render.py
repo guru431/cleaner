@@ -74,7 +74,10 @@ def _entity_mark(start: int, end: int, span: dict, state: ChatState, blocked: Bl
     code = entity.type.value if entity else "X"
     name = tr(TYPE_NAMES[entity.type]) if entity else "?"
     classes = f"t-{code}" + (" blocked" if (span["start"], span["end"]) in blocked else "")
-    return start, end, {"class": classes, "data-entity": span["entity_id"], "title": f"{name}: {span['surrogate']}"}
+    return start, end, {
+        "class": classes, "data-entity": span["entity_id"], "data-occurrence": f"{span['start']}:{span['end']}",
+        "title": f"{name}: {span['surrogate']}",
+    }
 
 
 def original_marks(item: Item, state: ChatState, *, tr=identity) -> list[Mark]:

@@ -53,13 +53,13 @@ def test_ocr_check_missing_key_is_actionable(monkeypatch):
         ocr_check.main()
 
 
-def test_settings_home_reads_the_gold_set_once(boss, repo, monkeypatch):
-    calls, gold = [], repo.gold
-
-    def counted():
-        calls.append(None)
-        return gold()
-
-    monkeypatch.setattr(repo, "gold", counted)
-    assert boss.get("/settings").status_code == 200
-    assert len(calls) == 1
+def test_settings_home_does_not_read_originals_on_each_poll(boss, repo):
+    queries = []
+    repo.conn.set_trace_callback(queries.append)
+    try:
+        assert boss.get("/settings").status_code == 200
+        assert boss.get("/settings").status_code == 200
+    finally:
+        repo.conn.set_trace_callback(None)
+    gold = [query for query in queries if "FROM gold" in query]
+    assert len(gold) == 1 and "text_enc" not in gold[0]

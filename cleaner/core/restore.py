@@ -166,14 +166,9 @@ def _charref(ref: str, reader: str) -> str:
             # html.unescape на 4300 цифрах и больше падает с ValueError.
             return "\N{REPLACEMENT CHARACTER}"
         return html.unescape(f"&#{'x' if hexadecimal else ''}{digits or '0'};")
-    return _named_charref(ref, reader)
-
-
-@functools.lru_cache(maxsize=4096)
-def _named_charref(ref: str, reader: str) -> str:
-    """Именованная ссылка — не длиннее 34 знаков (_CHARREF), поэтому её раскрытие кэшируется: в длинном ответе одни и
-    те же «&colon;» и «&sol;» встречаются тысячи раз, и каждое слово читается в нескольких прочтениях."""
     name = ref[1:]
+    if name.endswith(";") and name in _ENTITIES:
+        return _ENTITIES[name]
     end = next((end for end in range(len(name), 1, -1) if name[:end] in _ENTITIES), 0)
     if not end:
         return ref
@@ -987,13 +982,20 @@ class _Restorer:
             return self.state.entities[surrogate.entity_id].restore_value       # метка
         return self._fixed(surrogate) or surrogate.original
 
+    def _kept(self, key: str, surrogate: Surrogate) -> bool:
+        if self._hidden(self.state.entities[surrogate.entity_id].type):
+            return True
+        return any(map(self._hidden, self.state.surrogate_held.get(key) or ()))
+
     def _exact(self, m: surrogates.Hit) -> Replaced:
         text = m.group()
         surrogate = self.state.surrogates[m.key]
         # Политика каждой части составного имени: часть, которую не восстанавливают, оставляет заменой всё имя —
         # как отдельная метка остаётся меткой (FR-7.7).
-        owners = [surrogate, *(part for part, _ in self._parts(m.key, surrogate) if part)]
-        if any(self._hidden(self.state.entities[owner.entity_id].type) for owner in owners):
+        parts = self._parts(m.key, surrogate)
+        owners = [surrogate, *(part for part, _ in parts if part)]
+        if self._kept(m.key, surrogate) or any(self._hidden(self.state.entities[part.entity_id].type)
+                                               for part, _ in parts if part):
             self.counters["kept"] += 1
             return text, "kept_by_policy"
         if self.hold and any(self.state.entities[owner.entity_id].type in self.hold for owner in owners):
@@ -1021,7 +1023,10 @@ class _Restorer:
         if m.group() in self.state.foreign_labels:
             return None
         type_ = EntityType(m.group("type").replace("\\", "").upper())
-        canonical = labels.format_label(self.state.label_style, type_, int(m.group("num")))
+        digits = m.group("num")
+        if not digits.isascii():
+            digits = "".join(str(unicodedata.decimal(c)) for c in digits)
+        canonical = labels.format_label(self.state.label_style, type_, digits.lstrip("0") or "0")
         surrogate = self.state.surrogates.get(canonical)
         if surrogate is None:
             if not (m.group("open") or m.group("close")):
@@ -1029,7 +1034,7 @@ class _Restorer:
             self.counters["unknown"] += 1
             return m.group(), "unknown"
         entity = self.state.entities[surrogate.entity_id]
-        if self._hidden(entity.type):
+        if self._kept(canonical, surrogate):
             self.counters["kept"] += 1
             return canonical, "kept_by_policy"
         self.counters["altered"] += 1

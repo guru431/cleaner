@@ -53,7 +53,7 @@ Cleaner заменяет чувствительные данные меткам�
 
 ## Быстрый старт
 
-Нужен Python 3.12 или новее. Файлы зависимостей с хешами разделены для Windows и Linux. Локальные модели распознавания имён и разбора документов занимают около 2 ГБ.
+Для Linux x86_64 используйте CPython 3.12. Для Windows нужен Python 3.12 или новее. Файлы зависимостей с хешами разделены для Windows и Linux. Локальные модели распознавания имён и разбора документов занимают около 2 ГБ.
 
 <details open>
 <summary>Windows · PowerShell</summary>
@@ -79,7 +79,7 @@ $name, $value = (Get-Content -LiteralPath data/cleaner.env -TotalCount 1) -split
 <summary>Linux · Bash</summary>
 
 ```bash
-python3 -m venv .venv
+python3.12 -m venv .venv
 .venv/bin/python -m pip install --require-hashes -r requirements-linux.txt -r requirements-dev-linux.txt
 .venv/bin/python -m cleaner init --admin dev --env-file data/cleaner.env
 .venv/bin/python -m cleaner models download

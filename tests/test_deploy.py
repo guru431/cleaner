@@ -258,7 +258,7 @@ def test_installer_refuses_a_profile_address_the_config_and_certificate_do_not_c
     """Находка 12.11.2026: адрес в cleaner.toml и SAN сертификата ставятся один раз. После смены HOST_IP проверка
     HTTPS по новому адресу откатывала код, а новый host.env оставался. Сверка — до любых изменений, с подсказкой."""
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
-    checks = text.index('config_socket=$(python3.12')
+    checks = text.index('config_values=$(python3.12')
     assert text.index('FIRST_INSTALL=1') < checks < text.index("useradd --system")
     write_profile = text.index('install -o root -g root -m 0644 "$PROFILE" "$HOST_ENV"')
     assert checks < write_profile < text.index("\nsystemctl restart cleaner-egress.service\n")
@@ -406,8 +406,8 @@ def test_installer_copies_the_database_before_the_new_version_and_rollback_resto
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
     rollback = text[text.index("rollback() {"):text.index("trap 'rollback")]
     assert 'install -o cleaner -g cleaner -m 0600 "$DB_BACKUP" "$restored"' in rollback
-    assert 'mv -T -- "$restored" "$DATA/cleaner.db"' in rollback
-    assert text.index('DB_BACKUP="$DATA/cleaner.db.bak-$STAMP"') < text.index("systemctl restart cleaner.service\ncode=")
+    assert 'mv -T -- "$restored" "$DB"' in rollback
+    assert text.index('DB_BACKUP="$DB.bak-$STAMP"') < text.index("systemctl restart cleaner.service\ncode=")
 
 
 def test_check_compares_the_code_on_disk_with_the_code_the_service_started_with():
@@ -436,9 +436,8 @@ def test_check_looks_for_the_gateway_key_in_the_running_service_not_only_in_the_
     службу. Проверка смотрит окружение процесса, не печатая значения; установщик и инструкция велят перезапустить."""
     text = (DEPLOY / "check-cleaner.sh").read_text(encoding="utf-8")
     section = text[text.index('echo "8. '):text.index("models verify")]
-    # Ревью 12.11.2026: «tr … | grep -q» под pipefail ложно проваливался на окружении больше 64 КБ (SIGPIPE у tr).
-    assert 'grep -qz \'^CLEANER_GATEWAY_KEY=.\' "/proc/$pid/environ"' in section
-    assert "| grep" not in section[section.index("/proc/$pid/environ"):section.index("перезапустите службу")]
+    assert 'prefix + expected in entries' in section
+    assert 'environ").read_bytes()' in section
     assert "перезапустите службу" in section
     assert not re.search(r"echo[^\n]*environ|cat [^\n]*environ", section)
     hint = next(line for line in (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8").splitlines()
@@ -464,7 +463,7 @@ def test_installer_removes_database_copies_once_the_service_answers():
     AC-1.10). Копия нужна только откату этого прогона: после ответа службы она и копии прежних прогонов стираются."""
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
     answered = text.index('[[ "$code" == "200" ]] || rollback')
-    removal = text.index('shred -u -- "$DATA"/cleaner.db.bak-*')
+    removal = text.index('shred -u -- "${db_copies[@]}"')
     assert answered < removal < text.index('log "служба отвечает:')
     # Копий прежних прогонов больше не накапливается: нет «трёх последних» у базы.
     copy = text[text.index("# --- копия базы"):text.index("# --- самопроверка")]
@@ -539,7 +538,7 @@ def test_rollback_preserves_database_and_code_until_shutdown_is_confirmed(tmp_pa
         target.write_text(path, encoding="utf-8")
     result = _run_bash(r'''
 set -euo pipefail
-APP="$TEST_DIR/app" DATA="$TEST_DIR"
+APP="$TEST_DIR/app" DATA="$TEST_DIR" DB="$TEST_DIR/cleaner.db"
 PREV_CODE="$TEST_DIR/prev" PREV_VENV="" PREV_UNIT="" EGRESS_UNIT=""
 DB_BACKUP="$TEST_DIR/backup.db" SCHEMA_BEFORE=1 START_ATTEMPTED=1 STOPPED=1 FIRST_INSTALL=0
 log() { printf '%s\n' "$*"; }
@@ -565,7 +564,7 @@ def test_installer_rejects_an_unsupported_port_before_changing_files(tmp_path):
     (tmp_path / "cleaner.toml").write_text('[server]\nhost = "127.0.0.1"\nport = 6543\n', encoding="utf-8")
     result = _run_bash(r'''
 set -euo pipefail
-CONF="$TEST_DIR/cleaner.toml" HOST_IP=127.0.0.1 PORT=5464
+CONF="$TEST_DIR/cleaner.toml" HOST_IP=127.0.0.1 PORT=5464 DATA="$TEST_DIR" APP="$TEST_DIR"
 python3.12() { "$PYTHON_EXEC" "$@"; }
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 ''' + preflight, tmp_path)
@@ -734,7 +733,7 @@ def test_canary_check_distinguishes_a_hit_from_unreadable_sources(tmp_path, data
     result = _run_bash(
         r'''
 set -uo pipefail
-WORK="$TEST_DIR" DATA="$TEST_DIR" UNIT=cleaner.service BAD=0 INCOMPLETE=0
+WORK="$TEST_DIR" DB="$TEST_DIR/cleaner.db" UNIT=cleaner.service BAD=0 INCOMPLETE=0
 ok() { :; }
 bad() { BAD=1; }
 miss() { INCOMPLETE=2; }

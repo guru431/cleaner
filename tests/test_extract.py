@@ -10,6 +10,15 @@ from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError
 from cleaner.ingest.extract import ExtractError, Extractor, _merge, detect_kind, estimate_pdf
 
+
+@pytest.mark.parametrize(("ocr", "digital", "expected"), [
+    ("Строка", "Строка\nСтрока", "Строка\n\nСтрока"),
+    ("Итого 100", "Итого 100\nИтого 100", "Итого 100\n\nИтого 100"),
+    ("Итого 100,25\nИтого 100,25", "Итого 100.25\nИтого 100.25", "Итого 100.25\nИтого 100.25"),
+])
+def test_merge_counts_repeated_digital_lines(ocr, digital, expected):
+    assert _merge(ocr, digital) == expected
+
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 16
 OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 16

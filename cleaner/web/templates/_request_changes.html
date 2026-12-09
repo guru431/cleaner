@@ -1,0 +1,20 @@
+<details class="panel request-changes">
+  <summary class="panel-head">{{ _("Что изменилось с прошлой передачи") }}</summary>
+  <div class="panel-body">
+    {% if request_changes is none %}
+    <p>{{ _("У этого чата ещё нет сохранённой передачи.") if sendable and not stale else _("Сравнение доступно для готового очищенного запроса.") }}</p>
+    {% elif not request_changes %}
+    <p>{{ _("Состав и очищенный текст совпадают с прошлой передачей.") }}</p>
+    {% else %}
+    <ul>
+      {% for seq, action, before, after in request_changes %}
+      <li><details>
+        <summary>{{ _("Элемент {seq}", seq=seq) }} · {{ _({"added": "добавлен", "removed": "исключён", "changed": "изменился"}[action]) }}</summary>
+        {% if action != "added" %}<p>{{ _("Было") }}</p><pre class="text">{{ before }}</pre>{% endif %}
+        {% if action != "removed" %}<p>{{ _("Стало") }}</p><pre class="text">{{ after }}</pre>{% endif %}
+      </details></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </div>
+</details>

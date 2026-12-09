@@ -97,16 +97,6 @@ permanent.source.readyState = 2;
 permanent.source.onerror();
 assert.equal(permanent.source.closed, true);
 
-page.find.value = "needle";
-page.find.dispatchEvent({ type: "input" });
-assert.equal(page.rows[1].hidden, false);
-assert.match(page.found.textContent, /1 из 1/);
-
-const english = load({ messages: require("../cleaner/web/locales/client.json") });
-english.find.value = "needle";
-english.find.dispatchEvent({ type: "input" });
-assert.equal(english.found.textContent, "Matches on this page: 1 of 1");
-
 const manualCopy = new Element();
 manualCopy.dataset = { copy: "manual-text", manualCopied: "/chats/chat/manual/copied", manualCsrf: "csrf", manualReceipt: "sealed" };
 const manualSource = new Element();

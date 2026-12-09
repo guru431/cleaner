@@ -475,8 +475,11 @@ def cmd_backup(args: argparse.Namespace) -> int:
     with TemporaryDirectory(prefix=".cleaner-backup-", dir=target.parent) as directory:
         staged = Path(directory) / "backup.db"
         _write_private(staged, b"")         # права 0600 — до того, как в файл попадут данные
-        with _repository(_config(args), key) as repo:
-            repo.backup(staged)
+        source = _config(args).db_path.resolve()
+        if not source.is_file():
+            raise ValueError(f"базы нет: {source}; сначала выполните init")
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as origin:
+            db.backup(origin, staged)
         try:
             with _open_backup(staged) as conn:
                 _check_database_key(conn, key)
@@ -514,8 +517,8 @@ def cmd_backup_verify(args: argparse.Namespace) -> int:
         else:
             count = sum(1 for _ in chat_keys)
     if checked is not None:
-        for field, count in sorted(checked.items()):
-            print(f"{field}: {count}")
+        for field, field_count in sorted(checked.items()):
+            print(f"{field}: {field_count}")
         print(f"Проверено зашифрованных полей: {checked.total()}.")
     print(f"Копия проверена: версия схемы {version}, обёрток ключей чатов {count}.")
     return 0

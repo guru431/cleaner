@@ -10,7 +10,7 @@ from urllib.parse import urlencode, urlsplit
 
 import regex
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 
 from cleaner.core.detect.base import DetectorError, load_builtin
 from cleaner import settings_impact
@@ -167,14 +167,14 @@ def _gold_state(request: Request) -> dict:
     какие классы QA-3 пусты — напоминание администратору (warn), пока набор не полон. Без текстов примеров."""
     _ = for_request(request)
     repo = repo_of(request)
-    examples = repo.gold()
-    empty = [_(row["title"]) for row in coverage.matrix(examples)["rows"] if not sum(row["cells"])]
+    count, matrix = repo.gold_overview()
+    empty = [_(row["title"]) for row in matrix["rows"] if not sum(row["cells"])]
     stored = runner.passport(repo).get(runner.GOLD)
     measured = (_("последний замер — {date}", date=local_time(stored["measured_at"], request.app.state.tz)) if stored
                 else _("замера не было"))
     detail = _("пустых классов — {count}: {names}", count=len(empty), names=", ".join(empty)) if empty else measured
-    state = "good" if len(examples) >= GOLD_TARGET and not empty else "warn"
-    return {"count": len(examples), "target": GOLD_TARGET, "state": state, "detail": detail, "measured": measured}
+    state = "good" if count >= GOLD_TARGET and not empty else "warn"
+    return {"count": count, "target": GOLD_TARGET, "state": state, "detail": detail, "measured": measured}
 
 
 # Пулы app.state.job_pools по порядку (app.create_app) — подписи для панели «Служба».
@@ -903,21 +903,30 @@ def export_audit(
     """Журнал с отбором страницы, без её предела в 500 строк, — файлом CSV (UTF-8 с BOM: его открывает Excel).
     Время — UTC, как хранится. Сама выгрузка — событие журнала с отбором и числом строк."""
     repo = repo_of(request)
-    rows = repo.audit_events(event or None, user or None, _day_start(request, since), _day_start(request, until, 1), limit=None)
+    count, batches = repo.audit_export(event or None, user or None, _day_start(request, since),
+                                       _day_start(request, until, 1))
     logins = {u.id: u.login for u in repo.users()}
-    out = io.StringIO()
-    writer = csv.writer(out, lineterminator="\r\n")
-    writer.writerow(["time_utc", "login", "user_id", "chat_id", "event", "details"])
-    for row in rows:
-        writer.writerow([_cell(value) for value in (
-            row.ts, logins.get(row.user_id, ""), row.user_id, row.chat_id, row.event,
-            json.dumps(row.details, ensure_ascii=False),
-        )])
     repo.audit(
-        "audit_export", viewer.user.id, rows=len(rows), filter={"event": event, "user": user, "since": since, "until": until},
+        "audit_export", viewer.user.id, rows=count, filter={"event": event, "user": user, "since": since, "until": until},
     )
-    return Response(
-        "﻿" + out.getvalue(), media_type="text/csv; charset=utf-8",
+
+    def stream():
+        out = io.StringIO()
+        writer = csv.writer(out, lineterminator="\r\n")
+        writer.writerow(["time_utc", "login", "user_id", "chat_id", "event", "details"])
+        yield "﻿" + out.getvalue()
+        for rows in batches:
+            out.seek(0)
+            out.truncate()
+            for row in rows:
+                writer.writerow([_cell(value) for value in (
+                    row.ts, logins.get(row.user_id, ""), row.user_id, row.chat_id, row.event,
+                    json.dumps(row.details, ensure_ascii=False),
+                )])
+            yield out.getvalue()
+
+    return StreamingResponse(
+        stream(), media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="cleaner-audit.csv"'},
     )
 
@@ -1100,6 +1109,8 @@ def _passport_view(request: Request, dataset: str, entry: dict, current: str | N
               for directory, revision in versions.get("models", {}).items()]
     if "local_model" in versions:
         shown.append(("Локальная модель слоя 5", versions["local_model"]))
+        if versions.get("local_schema"):
+            shown.append(("Схема ответа слоя 5", versions["local_schema"]))
     source = entry.get("source") or {}
     manifest_status = source.get("manifest_status")
     source_digest = source.get("sha256", "") if manifest_status else ""
@@ -1121,6 +1132,7 @@ def _passport_view(request: Request, dataset: str, entry: dict, current: str | N
         "fingerprint": entry["fingerprint"][:12], "changed": current is not None and current != entry["fingerprint"],
         "versions": shown, "layers": names, "classes": classes, "quality": quality, "types": by_type,
         "transitions": entry.get("transitions", []),
+        "controls": entry.get("controls", {}),
         "own": own, "source_digest": source_digest, "source_warnings": source_warnings,
         "manifest_checked": manifest_status == "match",
         "drops": [_comparison_note(_, note) for note in entry["drops"]],
@@ -1180,17 +1192,17 @@ def gold(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
         for row in examples
     ]
     stored = runner.passport(repo)
-    current = runner.fingerprint(runner.gold_examples(repo), repo.global_key)
+    current = runner.fingerprint(runner.gold_examples(repo, rows=examples), repo.global_key)
     own = _passport_view(request, runner.GOLD, stored[runner.GOLD], current) if runner.GOLD in stored else None
     opened = [_passport_view(request, name, entry, None) for name, entry in sorted(stored.items())
               if name.startswith(runner.OPEN_PREFIX)]
     partitions = [_passport_view(request, f"gold:{purpose}", stored[f"gold:{purpose}"],
-                                runner.fingerprint(runner.gold_examples(repo, purpose), repo.global_key))
+                                runner.fingerprint(runner.gold_examples(repo, purpose, rows=examples), repo.global_key))
                   for purpose in runner.PARTITIONS if f"gold:{purpose}" in stored]
     return page(
         request, "gold.html", viewer, rows=rows, target=GOLD_TARGET, own=own, opened=opened,
         measure=request.app.state.measure, measure_layers=_measure_layers(repo), engines=request.app.state.engines is not None,
-        coverage=coverage.matrix(examples),
+        coverage=coverage.matrix(examples), scenario_names=dict(coverage.SCENARIOS),
         partitions=partitions,
     )
 

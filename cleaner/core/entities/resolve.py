@@ -171,6 +171,7 @@ class Resolver:
         self.real_ips: set[str] = set()
         self._text_addresses: set[str] | None = None
         self._open_addresses: set[str] | None = None
+        self._sids: set[str] | None = None
         self._macs: set[str] | None = None          # ключи открытых MAC и MAC текста (_mac_taken)
         self._text_names: set[str] | None = None
         self._text_labels: set[str] | None = None
@@ -190,7 +191,7 @@ class Resolver:
                 return value.lower()
         return canonical_key(type_, value)
 
-    def run(self, text: str, spans: list[MergedSpan]) -> list[ResolvedSpan]:
+    def run(self, text: str, spans: list[MergedSpan], people: dict[str, str] | None = None) -> list[ResolvedSpan]:
         for span in spans:
             if span.type is T.IP:
                 try:
@@ -198,10 +199,16 @@ class Resolver:
                 except ValueError:
                     pass
         return [
-            self._resolve(span, text[span.start:span.end] if span.value is None else span.value) for span in spans
+            self._resolve(span, text[span.start:span.end] if span.value is None else span.value, people) for span in spans
         ]
 
-    def _resolve(self, span: MergedSpan, value: str) -> ResolvedSpan:
+    def _resolve(self, span: MergedSpan, value: str, people: dict[str, str] | None = None) -> ResolvedSpan:
+        if people and span.type is T.PERSON:
+            target = people.get(f"{span.start}:{span.end}")
+            if target:
+                entity = self.state.entities[target]
+                entity = self._known(T.PERSON, entity.key) or entity
+                return ResolvedSpan(span.start, span.end, entity.id, self._label(entity), span.sources, span.validated)
         origin = "manual" if "manual" in span.sources else "dictionary" if "dict" in span.sources else "detector"
         name = partial(self._name, follows=span.follows, precedes=span.precedes)
         special = {T.IP: self._ip, T.MAC: self._mac, T.SID: self._sid, T.HOST: name, T.DOMAIN: name}.get(span.type)
@@ -476,7 +483,7 @@ class Resolver:
         key = macsid.mac_key(value)
         if len(key) != 12:
             return None
-        entity = self._entity(T.MAC, key, value, origin)
+        entity = self._entity(T.MAC, f"written:{value}" if self.written else key, value, origin)
         style = macsid.style_of(value)
 
         def make() -> str:
@@ -486,6 +493,8 @@ class Resolver:
                 entity.number = self._next(entity.type)
             fake = macsid.fake_mac(entity.number, style)
             self.state.surrogates[fake] = Surrogate(entity.id, value, "mac")
+            if self.written:
+                self._macs.add(macsid.mac_key(fake))
             return fake
 
         return entity, self._issue(entity, f"mac{style}", make)
@@ -496,6 +505,9 @@ class Resolver:
         if self._macs is None:
             self._macs = {macsid.mac_key(value) for value in self.open_values}
             self._macs |= {macsid.mac_key(m.group()) for m in _MAC_TOKEN.finditer(self.text)}
+            if self.written:
+                self._macs.update(macsid.mac_key(fake) for fake, entry in self.state.surrogates.items() if entry.kind == "mac")
+                self._macs.update(macsid.mac_key(e.restore_value) for e in self.state.entities.values() if e.type is T.MAC)
         return key in self._macs or (T.MAC, key) in self.index
 
     def _sid(self, value: str, type_: EntityType, origin: str) -> tuple[Entity, str] | None:
@@ -507,7 +519,14 @@ class Resolver:
         entity = self._entity(T.SID, domain_id, original, origin)
 
         def make() -> str:
+            if self._sids is None:
+                self._sids = {f"S-1-5-21-{hit.group(1)}" for hit in macsid.SID.finditer(self.text)}
+                self._sids.update(f"S-1-5-21-{hit.group(1)}" for text in self.open_values
+                                  for hit in macsid.SID.finditer(text.upper()))
             fake = macsid.fake_sid_prefix(entity.number)
+            while fake in self._sids or fake in self.state.surrogates or (T.SID, fake[9:]) in self.index:
+                entity.number = self._next(T.SID)
+                fake = macsid.fake_sid_prefix(entity.number)
             self.state.surrogates[fake] = Surrogate(entity.id, original, "sid")
             return fake
 

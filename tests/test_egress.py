@@ -72,6 +72,17 @@ def test_openai_request_and_stream(ctx, state, settings):
     assert body["messages"][1]["content"] == "Вопрос про <EMAIL_1>"
 
 
+def test_sse_combines_data_lines_and_does_not_skip_damaged_events(ctx):
+    part = b': ping\n\ndata: {"choices":\ndata: [{"delta":{"content":"prefix"}}]}\n\n'
+    assert run(ctx, connection(), Recorder(part + b"data: [DONE]\n\n")) == "prefix"
+    stream = send(ctx, connection(), None, None, transport=httpx.MockTransport(
+        Recorder(part + b"data: {broken}\n\ndata: [DONE]\n\n"),
+    ))
+    assert next(stream) == "prefix"
+    with pytest.raises(ProviderError, match="повреждённое событие"):
+        next(stream)
+
+
 @pytest.mark.parametrize("limit", ["EVENT_BYTES", "RESPONSE_BYTES"])
 def test_nontext_stream_is_bounded_before_json_parse(ctx, monkeypatch, limit):
     from cleaner.egress import cloud

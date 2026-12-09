@@ -7,6 +7,7 @@
 </div>
 <p class="lead">{{ _("Очищенный диалог одним текстом — как запрос облачной модели по API: служебная инструкция о метках, инструкции, вопросы и ответы модели с подписями ролей. Вставьте его в интерфейс облачной модели, а её ответ — в правое поле ввода в чате. Проверьте замены перед копированием.") }}</p>
 {% include "_request_pick.html" %}
+{% include "_request_changes.html" %}
 {% if skipped %}
 <p class="flash warn">{{ _("Не войдут в текст:") }} {% for seq, reason in skipped %}{{ _("элемент {seq} — {reason}", seq=seq, reason=reason) }}{% if not loop.last %}; {% endif %}{% endfor %}.</p>
 {% endif %}
@@ -27,7 +28,7 @@
     <h2 class="title">{{ _("Очищенный диалог") }}</h2>
     {% if sendable %}
     <span class="actions"><button type="button" data-copy="manual-text" data-manual-receipt="{{ manual_receipt }}"
-      data-manual-copied="/chats/{{ chat.id }}/manual/copied" data-manual-csrf="{{ csrf }}">{{ icon("copy") }}<span>{{ _("Скопировать диалог") }}</span></button></span>
+      data-manual-copied="/chats/{{ chat.id }}/manual/copied" data-manual-csrf="{{ csrf }}" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенное") }}</span></button></span>
     {% endif %}
   </header>
   <pre class="text" id="manual-text">

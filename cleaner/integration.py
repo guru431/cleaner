@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import uuid
+from datetime import datetime, timezone
 from collections import Counter
 from dataclasses import asdict
 
@@ -22,6 +23,10 @@ from cleaner.storage import crypto
 from cleaner.storage.repo import Item, StaleState
 
 RECEIPT_SECONDS = 600
+
+
+def _expires_at(payload: dict) -> str:
+    return datetime.fromtimestamp(payload["expires"], timezone.utc).isoformat()
 
 
 def provider_for(repo, key, model: str | None = None):
@@ -79,7 +84,7 @@ class IntegrationService(ChatService):
 
         self._apply(chat_id, lambda state, items, settings: ([], []), validate=validate)
         self.repo.audit("request_prepared", user_id, chat_id, route="local", messages=len(messages))
-        return {"receipt": receipt, "deliverable": True, "messages": messages, "counts": {}, "replacements": [],
+        return {"receipt": receipt, "expires_at": _expires_at(payload), "deliverable": True, "messages": messages, "counts": {}, "replacements": [],
                 "blocked": 0, "leaks": 0, "destination": {"url": client.config.base_url, "model": client.config.model},
                 "route": "local", "originals": True}
 
@@ -106,6 +111,13 @@ class IntegrationService(ChatService):
             return accepted
         return item.id, self.repo.item_status(chat_id, item.id) or item.status
 
+    def _require_active_key(self, key_id: str, user_id: str):
+        key = self.repo.api_key(key_id)
+        user = self.repo.user(user_id)
+        if key is None or key.disabled or key.user_id != user_id or user is None or user.disabled:
+            raise SendRefused("Ключ отключён: проверьте запрос ещё раз")
+        return key
+
     @admitted("local")
     def _send_local_prepared(self, chat_id, user_id, payload, fingerprint):
         client = self._local_client()
@@ -116,10 +128,7 @@ class IntegrationService(ChatService):
         item_id = uuid.uuid4().hex
 
         def current_client():
-            active_key = self.repo.api_key(payload["key"])
-            user = self.repo.user(user_id)
-            if active_key is None or active_key.disabled or active_key.user_id != user_id or user is None or user.disabled:
-                raise SendRefused("Ключ отключён: проверьте запрос ещё раз")
+            self._require_active_key(payload["key"], user_id)
             try:
                 active_client = self._local_client()
             except DetectorError:
@@ -166,7 +175,8 @@ class IntegrationService(ChatService):
         return outgoing, models, replacements
 
     @admitted("text")
-    def prepare_request(self, chat_id: str, user_id: str, key, model: str, messages: list[dict], rules=()):
+    def prepare_request(self, chat_id: str, user_id: str, key, model: str, messages: list[dict], rules=(), *,
+                        receipt_limit: int | None = None):
         self._check_length("".join(message["content"] for message in messages))
         provider, _ = provider_for(self.repo, key, model)
         layers, ran = self._live_layers(chat_id)
@@ -194,21 +204,30 @@ class IntegrationService(ChatService):
             prepared.update(outgoing=outgoing, cached=cached, replacements=replacements)
             return [], []
 
-        version = []
-        self._apply(chat_id, work, after=version.append)
+        receipt = ""
+        payload = {}
+
+        def validate() -> None:
+            nonlocal receipt
+            outgoing = prepared["outgoing"]
+            payload.update(key=key.id, version=self.repo.chat_version(chat_id) + 1,
+                           expires=self.repo.clock.now().timestamp() + RECEIPT_SECONDS,
+                           provider=_binding(provider), model=model, messages=messages,
+                           cached=prepared["cached"], digest=outgoing.context.digest(),
+                           layer_snapshot={name: name in ran for name in LAYERS})
+            receipt = base64.urlsafe_b64encode(crypto.seal(
+                self.repo.chat_secret(chat_id),
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(),
+                f"request:{chat_id}",
+            )).decode("ascii")
+            if receipt_limit is not None and len(receipt) > receipt_limit:
+                raise TextTooLong("Облачная квитанция превышает предел отправки: сократите историю запроса")
+
+        self._apply(chat_id, work, validate=validate)
         outgoing = prepared["outgoing"]
-        payload = {
-            "key": key.id, "version": version[0], "expires": self.repo.clock.now().timestamp() + RECEIPT_SECONDS,
-            "provider": _binding(provider), "model": model, "messages": messages,
-            "cached": prepared["cached"], "digest": outgoing.context.digest(),
-            "layer_snapshot": {name: name in ran for name in LAYERS},
-        }
-        receipt = base64.urlsafe_b64encode(crypto.seal(
-            self.repo.chat_secret(chat_id), json.dumps(payload, ensure_ascii=False).encode(), f"request:{chat_id}",
-        )).decode()
         self.repo.audit("request_prepared", user_id, chat_id, messages=len(messages), layers=ran)
         return {
-            "receipt": receipt, "deliverable": outgoing.sendable, "digest": outgoing.context.digest(),
+            "receipt": receipt, "expires_at": _expires_at(payload), "deliverable": outgoing.sendable, "digest": outgoing.context.digest(),
             "messages": ([{"role": "system", "content": outgoing.context.system}] + [
                 {"role": message.role, "content": message.text} for message in outgoing.context.messages
             ]) if outgoing.sendable else [],
@@ -252,9 +271,7 @@ class IntegrationService(ChatService):
         item_id = uuid.uuid4().hex
 
         def current_provider():
-            active_key = self.repo.api_key(key.id)
-            if active_key is None or active_key.disabled:
-                raise SendRefused("Ключ отключён")
+            active_key = self._require_active_key(key.id, user_id)
             return provider_for(self.repo, active_key, payload["model"])[0], payload["model"]
 
         def validate_layers() -> None:
@@ -262,6 +279,10 @@ class IntegrationService(ChatService):
                 raise SendRefused("Подключение или слои изменились: проверьте запрос ещё раз")
 
         validate_layers()
+
+        def before_send() -> None:
+            validate_layers()
+            built["guard"]()
 
         def work(state, items, settings):
             if any(item.kind == "answer" and item.status in ("running", "queued") for item in items):
@@ -272,7 +293,7 @@ class IntegrationService(ChatService):
             if outgoing.context.digest() != payload["digest"] or not outgoing.sendable:
                 raise SendRefused("Запрос изменился или заблокирован: проверьте его ещё раз")
             built.update(context=outgoing.context, count=len(replacements),
-                         validate=self._queued_cloud_guard(provider, payload["model"], settings, current_provider))
+                         guard=self._queued_cloud_guard(provider, payload["model"], settings, current_provider))
             return [Item(item_id, 0, "answer", "", None, source="api", status="running",
                          meta={"provider": provider.name, "model": payload["model"], "in_request": len(replacements),
                                "receipt_hash": fingerprint})], []
@@ -286,5 +307,5 @@ class IntegrationService(ChatService):
             raise
         sent = {"provider": provider.id, "model": payload["model"], "messages": len(built["context"].messages)}
         self._submit(self.send_submit, self.run_send, chat_id, item.id, user_id,
-                     built["context"], link(provider), built["count"], None, sent, built["validate"])
+                     built["context"], link(provider), built["count"], None, sent, before_send)
         return item

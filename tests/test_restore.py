@@ -10,6 +10,17 @@ from cleaner.core.types import ChatRule, ChatState, Entity, Policy, Settings, Su
 from cleaner.core.types import EntityType as T
 
 
+def test_nested_hide_keeps_exact_and_changed_labels_but_resumes_other_restoration(state, settings):
+    text = "Звонок +7 900 000-00-01 добавочный 5"
+    ops.mask(state, "+7 900 000-00-01 добавочный 5", T.TERM)
+    settings = replace(settings, policies={**settings.policies, T.PHONE: Policy.HIDE})
+    assert sanitize(state, text + " или probe@example.test", settings).sanitized == "Звонок <TERM_1> или <EMAIL_1>"
+    unknown = "<TERM_" + "9" * 5000 + ">"
+    result = restore(state, f"<TERM_1> / [[term _ 01]] / {unknown} / <EMAIL_1>", settings)
+    assert result.text == f"<TERM_1> / <TERM_1> / {unknown} / probe@example.test"
+    assert (result.counters["kept"], result.counters["unknown"], result.counters["restored"]) == (2, 1, 1)
+
+
 def person_state(style: str = "angle") -> ChatState:
     state = ChatState(chat_id="people", net_key=bytes(range(32)), label_style=style)
     left, right = ("<", ">") if style == "angle" else ("[[", "]]")

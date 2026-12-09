@@ -1,6 +1,8 @@
 """Правки пользователя над состоянием чата. Действуют при следующей очистке."""
 from __future__ import annotations
 
+from uuid import uuid4
+
 from cleaner.core.entities.names import FIXED_RANK
 from cleaner.core.types import STRICT_TYPES, ChatRule, ChatState, Entity, EntityType, Settings
 
@@ -35,6 +37,17 @@ def set_restore_value(state: ChatState, entity_id: str, value: str) -> None:
     entity = state.entities[entity_id]
     entity.restore_value = value
     entity.restore_rank = FIXED_RANK        # разбор имён больше не меняет значение, заданное пользователем
+
+
+def split_person(state: ChatState, item_id: str, occurrences: set[str], value: str) -> None:
+    """Assign selected occurrences to their own person without modifying earlier labels."""
+    identifier = uuid4().hex
+    type_ = EntityType.PERSON
+    number = state.counters.get(type_.value, 0) + 1
+    state.counters[type_.value] = number
+    state.entities[identifier] = Entity(identifier, type_, number, f"occurrence:{identifier}", value, "manual",
+                                        restore_rank=FIXED_RANK)
+    state.person_splits.setdefault(item_id, {}).update(dict.fromkeys(occurrences, identifier))
 
 
 def _original(state: ChatState, entity: Entity) -> str:
@@ -105,6 +118,7 @@ def revert(state: ChatState, before: ChatState) -> None:
     state.surrogates = state.surrogates | before.surrogates
     state.issued = state.issued | before.issued
     state.rules = before.rules
+    state.person_splits = before.person_splits
     state.key_alias = before.key_alias
     state.foreign_labels = state.foreign_labels | before.foreign_labels
     state.counters = {

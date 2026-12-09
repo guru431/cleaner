@@ -244,7 +244,13 @@ def revoke_all_keys(request: Request, form: dict[str, str] = Depends(get_form), 
     не отзывают (раздел 6.1), а выпустить ключ мог и тот, кто завладел открытой сессией. Ключи других — нет и
     у администратора."""
     repo = repo_of(request)
-    repo.audit("api_keys_revoked_all", viewer.user.id, keys=repo.disable_api_keys(viewer.user.id))
+    with repo.lock, transaction(repo.conn):
+        if "key_set" in form:
+            shown = set(form["key_set"].split(","))
+            active = {key.id for key in repo.api_keys(viewer.user.id) if not key.disabled}
+            if shown != active:
+                raise HTTPException(409, "Список ключей изменился: откройте подтверждение заново")
+        repo.audit("api_keys_revoked_all", viewer.user.id, keys=repo.disable_api_keys(viewer.user.id))
     return RedirectResponse("/keys", status_code=303)
 
 

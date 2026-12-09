@@ -24,7 +24,7 @@ from cleaner.core.pipeline import OutgoingContext
 from cleaner.core.types import ChatState, Settings
 from cleaner.egress import ProviderError, StreamEnd
 from cleaner.egress.protocols import anthropic, openai, provider_error, responses
-from cleaner.egress.streaming import EVENT_BYTES, RESPONSE_BYTES, bounded_lines
+from cleaner.egress.streaming import DONE, EVENT_BYTES, RESPONSE_BYTES, bounded_lines, events
 
 PROTOCOLS = {"openai": openai, "anthropic": anthropic, "responses": responses}
 # passthrough — доступ шлюза по подписке: ключа подключения нет, вход агента уже в заголовках запроса (раздел 9.4).
@@ -136,9 +136,6 @@ def _error(response: httpx.Response, key: str) -> ProviderError:
     return _scrub(provider_error(body, response.status_code), key)
 
 
-_DONE: dict = {}          # «data: [DONE]» — конец ответа OpenAI-совместимого провайдера
-
-
 def _redact_piece(text: str, key: str) -> tuple[str, str]:
     if not key:
         return text, ""
@@ -159,20 +156,7 @@ def _lines(chunks: Iterator[bytes]) -> Iterator[str]:
 
 
 def _events(lines: Iterator[str]) -> Iterator[dict]:
-    """События потокового ответа: строки «data: {…}»; «data: [DONE]» отдаётся как _DONE."""
-    for line in lines:
-        if not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
-        if data == "[DONE]":
-            yield _DONE
-            return
-        try:
-            event = json.loads(data)
-        except ValueError:
-            continue
-        if isinstance(event, dict):
-            yield event
+    return events(lines, event_bytes=EVENT_BYTES)
 
 
 def send(
@@ -217,12 +201,12 @@ def send(
                 for event in _events(_lines(response.iter_bytes())):
                     if cancel is not None and cancel.is_set():
                         return
-                    if event is _DONE or protocol.finished(event):
+                    if event is DONE or protocol.finished(event):
                         ended = True
                     if outcome is not None and protocol.stopped_by_length(event):
                         outcome["truncated"] = True
                     try:
-                        piece = protocol.text(event) if event is not _DONE else None
+                        piece = protocol.text(event) if event is not DONE else None
                     except StreamEnd:
                         if pending:
                             yield pending

@@ -189,5 +189,7 @@
   "требуется проверка": "review required",
   "у доступа Studio (client) модели не задаются": "Studio client keys do not take a model list",
   "шлюз для агентов не работает с протоколом этого подключения": "the agent gateway does not support this connection's protocol",
-  "эта": "current"
+  "эта": "current",
+  "Отозвать {count} ключей": "Revoke {count} keys",
+  "Список ключей изменился: откройте подтверждение заново": "The key list changed. Reopen confirmation."
 }

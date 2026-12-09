@@ -121,18 +121,29 @@ FIRST_INSTALL=1
 REISSUE_HINT="sudo ${CLEANER_HOST:+CLEANER_HOST=$HOST_NAME }CLEANER_REISSUE_CERT=1 bash $SRC/deploy/install-cleaner.sh $SRC (переменные — после sudo: sudo сбрасывает окружение)"
 port_config=$CONF
 [[ -f "$CONF" ]] || port_config="$SRC/deploy/cleaner.toml"
-config_socket=$(python3.12 - "$port_config" "$PORT" <<'PY'
+config_values=$(python3.12 - "$port_config" "$PORT" "$DATA" "$APP" <<'PY'
+from pathlib import Path
 import sys
 import tomllib
 
 with open(sys.argv[1], "rb") as config:
-    server = tomllib.load(config).get("server", {})
+    settings = tomllib.load(config)
+server = settings.get("server", {})
 print(str(server.get("host", "127.0.0.1")))
 print(int(server.get("port", sys.argv[2])))
+data = (Path(sys.argv[4]) / settings.get("paths", {}).get("data_dir", "data")).resolve()
+if not data.is_relative_to(Path(sys.argv[3]).resolve()):
+    sys.exit("data_dir должен находиться внутри " + sys.argv[3])
+db = data / "cleaner.db"
+if db.is_symlink() or any(ord(char) < 32 for char in str(db)):
+    sys.exit("неподдерживаемый путь к рабочей базе")
+print(db)
 PY
-) || fail "не удалось прочитать [server] в $port_config"
-conf_host=${config_socket%$'\n'*}
-conf_port=${config_socket##*$'\n'}
+) || fail "не удалось прочитать [server] и [paths] в $port_config"
+mapfile -t config_fields <<< "$config_values"
+conf_host=${config_fields[0]}
+conf_port=${config_fields[1]}
+DB=${config_fields[2]}
 [[ "$conf_port" == "$PORT" ]] || fail "в $port_config порт ${conf_port}, профиль Linux поддерживает только порт ${PORT}"
 if [[ -f "$CONF" ]]; then
     [[ "$conf_host" == "$HOST_IP" ]] || fail "в $CONF host = \"${conf_host}\", а в профиле HOST_IP=${HOST_IP}. \
@@ -266,7 +277,7 @@ stop_service() {
 schema_version() {  # номер схемы базы; читается от cleaner, чтобы файлы журнала WAL не стали чужими
     runuser -u cleaner -- python3 -c \
         'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version").fetchone()[0])' \
-        "$DATA/cleaner.db"
+        "$DB"
 }
 # Возвращает вспомогательные файлы из копии; файл, которого до прогона не было, снимается (юнит — с отключением).
 # Код возврата 0 — были изменения, 1 — файлы не менялись, 2 — не удалось их восстановить.
@@ -317,13 +328,13 @@ rollback() {
     # Новая версия могла успеть поднять схему базы при старте: прежний код такую базу не откроет.
     if [[ ${START_ATTEMPTED:-0} -eq 1 && -n "$DB_BACKUP" && "$(schema_version 2>/dev/null || echo '?')" != "$SCHEMA_BEFORE" ]]; then
         local restored
-        if ! restored=$(mktemp "$DATA/.cleaner-restore.XXXXXX") ||
+        if ! restored=$(mktemp "${DB%/*}/.cleaner-restore.XXXXXX") ||
            ! install -o cleaner -g cleaner -m 0600 "$DB_BACKUP" "$restored"; then
             log "не удалось подготовить копию для восстановления базы; служба оставлена остановленной"
             exit "${2:-1}"
         fi
-        rm -f "$DATA/cleaner.db-wal" "$DATA/cleaner.db-shm"
-        mv -T -- "$restored" "$DATA/cleaner.db"
+        rm -f "$DB-wal" "$DB-shm" "$DB-journal"
+        mv -T -- "$restored" "$DB"
         log "база возвращена из копии $DB_BACKUP: новая версия успела изменить её схему"
     fi
     systemctl daemon-reload || failed=1
@@ -396,10 +407,6 @@ if [[ -d "$APP/cleaner" ]]; then
     mv -T -- "$APP/cleaner" "$PREV_CODE"
 fi
 mv "$APP/cleaner.new" "$APP/cleaner"
-mapfile -t backups < <(ls -1dt "$APP"/cleaner.bak-* 2>/dev/null || true)
-for old in "${backups[@]:3}"; do
-    rm -rf "$old"                  # хранятся три последние копии
-done
 
 # --- юнит и проверка ---------------------------------------------------------------
 # Профиль — для cleaner-egress.sh и check-cleaner.sh, которые живут вне каталога доставки. Секретов в нём нет.
@@ -430,13 +437,13 @@ systemctl enable cleaner-egress-watch.timer >/dev/null 2>&1
 systemctl restart cleaner-egress-watch.timer
 
 # --- первая установка: база, главный ключ, первый администратор -------------------
-if [[ ! -f "$ENVF" && ! -f "$DATA/cleaner.db" ]]; then
+if [[ ! -f "$ENVF" && ! -f "$DB" ]]; then
     [[ -n "$ADMIN" ]] || rollback "первая установка: укажите логин администратора вторым аргументом"
     ( cd "$APP" && CLEANER_CONFIG="$CONF" "$APP/.venv/bin/python" -m cleaner init --admin "$ADMIN" --env-file "$ENVF" )
-    chown cleaner:cleaner "$DATA"/cleaner.db*
-    chmod 0600 "$DATA"/cleaner.db*
-elif [[ ! -f "$ENVF" || ! -f "$DATA/cleaner.db" ]]; then
-    rollback "есть только одно из двух — $ENVF или $DATA/cleaner.db; верните второе (key import или копия базы)"
+    chown cleaner:cleaner "$DB"
+    chmod 0600 "$DB"
+elif [[ ! -f "$ENVF" || ! -f "$DB" ]]; then
+    rollback "есть только одно из двух — $ENVF или $DB; верните второе (key import или копия базы)"
 fi
 if ! grep -q '^CLEANER_GATEWAY_KEY=..*' "$ENVF"; then
     log "Ключа шлюза нет: ${GATEWAY_KEY_HINT:-выпустите его в шлюзе сервера}; допишите строку CLEANER_GATEWAY_KEY=… в $ENVF через sudoedit и перезапустите службу: sudo systemctl restart cleaner.service"
@@ -445,8 +452,8 @@ fi
 # --- копия базы: новая версия мигрирует схему при старте, а прежний код базу новой версии не откроет ----
 if [[ $FIRST_INSTALL -eq 0 ]]; then
     SCHEMA_BEFORE=$(schema_version)
-    DB_BACKUP="$DATA/cleaner.db.bak-$STAMP"
-    runuser -u cleaner -- python3 - "$DATA/cleaner.db" "$DB_BACKUP" <<'PY'
+    DB_BACKUP="$DB.bak-$STAMP"
+    runuser -u cleaner -- python3 - "$DB" "$DB_BACKUP" <<'PY'
 import sqlite3
 import sys
 
@@ -474,11 +481,18 @@ for _ in $(seq 1 30); do
 done
 [[ "$code" == "200" ]] || rollback "служба не ответила по HTTPS (код ${code:-нет ответа})"
 trap - ERR INT TERM
+# Имя копии содержит время сохранения, mtime каталога принадлежит старому релизу.
+mapfile -t backups < <(compgen -G "$APP/cleaner.bak-*" | LC_ALL=C sort -r)
+for old in "${backups[@]:3}"; do
+    rm -rf -- "$old"
+done
 # Копия базы нужна только откату этого прогона. В ней удалённые чаты вместе с ключами, обёрнутыми тем же главным
 # ключом (FR-1.4, AC-1.10): она стирается, как и копии прежних прогонов (до 09.11.2026 их хранилось три, а после
 # отката копия остаётся до следующего удачного прогона). shred — по возможности: журнал ФС и SSD его не гарантируют.
-if compgen -G "$DATA/cleaner.db.bak-*" >/dev/null; then
-    shred -u -- "$DATA"/cleaner.db.bak-* || rm -f -- "$DATA"/cleaner.db.bak-*
+shopt -s nullglob
+db_copies=("$DB".bak-*)
+if (( ${#db_copies[@]} )); then
+    shred -u -- "${db_copies[@]}" || rm -f -- "${db_copies[@]}"
     log "копии базы стёрты: служба ответила, откат больше не нужен"
 fi
 log "служба отвечает: https://${HOST_IP}:${PORT}/login"

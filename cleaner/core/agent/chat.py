@@ -236,6 +236,8 @@ class ChatStream:
         self.hold: frozenset[str] = frozenset()
         self.links = False
         self.choices: dict[int, _Choice] = {}
+        self.expected_choices = 1
+        self._finished_choices: set[int] = set()
         self.pairs: list[tuple[dict, dict]] = []
         self.budget = RestorationBudget()
         self._head: dict = {}
@@ -253,9 +255,8 @@ class ChatStream:
             self._exact = self.budget.original(self.state, self.settings, exact=True)
         return map_strings(value, self._exact)
 
-    @staticmethod
-    def finished(event: dict) -> bool:
-        return any(isinstance(choice, dict) and choice.get("finish_reason") for choice in event.get("choices") or ())
+    def finished(self, event: dict) -> bool:
+        return len(self._finished_choices) == self.expected_choices
 
     def _slot(self, index: int) -> _Choice:
         if index not in self.choices:
@@ -338,6 +339,8 @@ class ChatStream:
                 kept.append(choice)
                 continue
             index = choice.get("index", 0)
+            if type(index) is not int or index < 0:
+                continue
             slot = self._slot(index)
             delta = dict(choice.get("delta") or {})
             text = delta.pop("content", None)
@@ -347,6 +350,8 @@ class ChatStream:
                 slot.parts.append(text)
                 shown = slot.restorer.feed(text)
             if choice.get("finish_reason"):
+                if index < self.expected_choices:
+                    self._finished_choices.add(index)
                 # Перед частью с finish_reason: новые вызовы, остаток текста, аргументы всех вызовов одной частью.
                 if heads:
                     before.append(self._part(index, {"tool_calls": heads}))
@@ -371,6 +376,19 @@ class ChatStream:
         # Отдавать из choices нечего, но поля сверх шапки есть (usage с пустой дельтой) — часть уходит без choices.
         # «usage: null» (include_usage, в каждой части) — не usage: иначе каждая удержанная дельта дала бы пустую часть.
         return before + ([dict(event, choices=[])] if event.get("usage") else [])
+
+    def finish(self) -> list[dict]:
+        out = []
+        for index, slot in self.choices.items():
+            rest = slot.restorer.finish()
+            if rest:
+                slot.shown.append(rest)
+                out.append(self._part(index, {"content": rest}))
+            calls = self._close(slot)
+            if calls:
+                out.append(self._part(index, {"tool_calls": calls}))
+        self.choices.clear()
+        return out
 
     def cut(self) -> list[dict]:
         """Поток оборвался: несколько знаков текста и незаконченные аргументы — как пришли; пар у них нет."""

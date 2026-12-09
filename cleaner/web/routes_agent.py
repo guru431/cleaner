@@ -274,8 +274,9 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
     if receipt is None:
         raise _client_refused(404, "journal_gone", "журнал Cleaner удалён за давностью")
     outline = receipt.get("sent")
+    delivery = receipt.get("delivery", "responded" if isinstance(outline, dict) else "not_sent")
     if not isinstance(outline, dict):
-        return JSONResponse({"messages": [], "tools": 0, "counts": {}}, headers={"cache-control": "no-store"})
+        return JSONResponse({"messages": [], "tools": 0, "counts": {}, "delivery": delivery}, headers={"cache-control": "no-store"})
     blocks = receipt.get("blocks", [])
     wanted = {"in": [block["digest"] for block in blocks if block["direction"] == "in"],
               "out": [blocks[number]["digest"] for message in outline["messages"]
@@ -309,7 +310,7 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
     for digest in wanted["in"]:
         for type_, count in entries["in"][digest].counts.items() if digest in entries["in"] else ():
             counts[type_] = counts.get(type_, 0) + count
-    return JSONResponse({"messages": messages, "tools": outline.get("tools", 0), "counts": counts},
+    return JSONResponse({"messages": messages, "tools": outline.get("tools", 0), "counts": counts, "delivery": delivery},
                         headers={"cache-control": "no-store"})
 
 

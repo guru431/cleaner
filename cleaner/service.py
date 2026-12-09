@@ -52,6 +52,7 @@ _UNDO_STALE = (
 )
 # Правки, после которых сохраняется снимок для отмены (вид — в журнал и на кнопку, без значений).
 UNDOABLE = {
+    "split": "разделение человека по вхождениям",
     "mask": "скрыть значение во всём чате", "unmask": "снять замену во всём чате", "retype": "сменить тип",
     "merge": "присоединить сущность", "restore_value": "значение при восстановлении",
 }
@@ -273,6 +274,7 @@ class Preview:
     # копировать нечего, пока тексты чата не очищены заново (ChatService.manual).
     stale: bool = False
     manual_receipt: str = ""
+    elements: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -633,6 +635,8 @@ class ChatService:
             meta["estimate"] = item.meta["estimate"]        # оценка при загрузке (add_file): её видит и программа
         if extracted.pages:
             meta["pages"] = extracted.pages
+        if extracted.page_bounds:
+            meta["page_bounds"] = extracted.page_bounds
         if extracted.ocr_pages:
             meta["ocr_pages"] = list(extracted.ocr_pages)
         if extracted.unread_pages:
@@ -661,7 +665,7 @@ class ChatService:
             # Модели — один раз: при повторе на свежем состоянии (StaleState) их находки берутся из первого прогона.
             result = sanitize(
                 state, item.original, settings, layers if cache is None else Layers(cached=cache),
-                strict_config=item.strict_config,
+                strict_config=item.strict_config, item_id=item.id,
             )
             cache = tuple(result.model_spans)
             report.clear()
@@ -769,15 +773,33 @@ class ChatService:
 
     # --- ответы модели и вид чата ----------------------------------------------------
 
-    def manual_snapshot(self, chat_id: str, receipt: str) -> tuple[str, int]:
+    def _manual_snapshot(self, chat_id: str, receipt: str) -> list:
         try:
-            if not receipt or len(receipt) > 192:
+            if not receipt or len(receipt) > 384:
                 raise ValueError
             blob = base64.b64decode(receipt, altchars=b"-_", validate=True)
-            turn, count = json.loads(crypto.unseal(self.repo.chat_secret(chat_id), blob, f"manual:{chat_id}"))
-            return turn, count
+            data = json.loads(crypto.unseal(self.repo.chat_secret(chat_id), blob, f"manual:{chat_id}"))
+            if len(data) not in (2, 3):
+                raise ValueError
+            return data
         except (ValueError, crypto.CryptoError):
             raise EditRefused("Не удалось определить состав ручного запроса: откройте перенос заново") from None
+
+    def manual_snapshot(self, chat_id: str, receipt: str) -> tuple[str, int]:
+        turn, count, *_ = self._manual_snapshot(chat_id, receipt)
+        return turn, count
+
+    def remember_manual_request(self, chat_id: str, receipt: str) -> None:
+        with self.repo.lock:
+            _, _, *digest = self._manual_snapshot(chat_id, receipt)
+            if not digest:
+                return
+            try:
+                preview = self.manual(chat_id, self.repo.excluded_seqs(chat_id))
+            except EditRefused:
+                return
+            if preview.manual_receipt and preview.outgoing.context.digest() == digest[0]:
+                self.repo.remember_request(chat_id, preview.elements)
 
     @admitted("restore")
     def add_answer(self, chat_id: str, user_id: str, text: str, manual_receipt: str = "", *,
@@ -877,7 +899,14 @@ class ChatService:
         inputs = hashlib.sha256(state_to_json(state)).digest() + hashlib.sha256(pickle.dumps(settings)).digest()
         views: list[InputView | AnswerView] = []
         restore_answer = None
-        items = self.repo.items(chat_id)
+        if item_id is None:
+            items = self.repo.items(chat_id)
+        else:
+            item = self.repo.item(chat_id, item_id)
+            if item is not None and item.kind == "answer" and "in_request" not in item.meta:
+                items = [previous for previous in self.repo.items(chat_id) if previous.seq <= item.seq]
+            else:
+                items = [item] if item is not None else []
         for item, in_request in zip(items, _in_request(items)):
             if item_id is not None and item.id != item_id:
                 continue
@@ -903,7 +932,7 @@ class ChatService:
                 views.append(InputView(item, leaks, blocked))
             elif item.source == STUDIO_MANUAL:
                 # The pasted answer was restored against the snapshot of the copied request.
-                counters = {"in_request": item.meta.get("in_request", in_request)}
+                counters = {"in_request": item.meta.get("in_request", in_request), "unknown": item.meta.get("unknown", 0)}
                 views.append(AnswerView(item, RestoreResult(item.sanitized or "", [], counters)))
             elif item.source == "local":
                 # Локальная модель видела оригиналы: в её ответе нет замен, и «восстанавливать» в нём нечего —
@@ -954,7 +983,8 @@ class ChatService:
                     continue
                 layers, _ = _cached_layers(item, on)
                 role = "system" if item.source == "instruction" else "user"
-                turns.append(Turn(role, item.original, layers.cached or (), strict_config=item.strict_config))
+                turns.append(Turn(role, item.original, layers.cached or (), strict_config=item.strict_config,
+                                  item_id=item.id))
             elif item.source == "local":
                 skipped.append((item.seq, "ответ локальной модели: в нём оригиналы"))
                 continue
@@ -995,7 +1025,8 @@ class ChatService:
         if provider is not None:
             outgoing.context = replace(outgoing.context, connection_binding=provider.binding())
         skipped += [(seqs[number], "ответ до первого вопроса") for number in outgoing.skipped]
-        return Preview(outgoing, provider, sorted(skipped), candidates, excluded)
+        return Preview(outgoing, provider, sorted(skipped), candidates, excluded,
+                       elements={seqs[number]: text for number, text in outgoing.elements.items()})
 
     def outgoing(self, chat_id: str, exclude: frozenset[int] = frozenset()) -> Preview:
         """Экран подтверждения: запрос, как он уйдёт сейчас. Состояние чата не записывается."""
@@ -1019,10 +1050,27 @@ class ChatService:
         if preview.outgoing and preview.outgoing.sendable and not preview.stale:
             included = frozenset(seq for seq, _, _ in preview.candidates) - set(preview.excluded)
             omitted = frozenset(item.seq for item in items if item.seq not in included)
-            payload = json.dumps([manual_turn(items), _in_request(items, omitted)[-1]]).encode()
+            payload = json.dumps([manual_turn(items), _in_request(items, omitted)[-1], preview.outgoing.context.digest()]).encode()
             blob = crypto.seal(self.repo.chat_secret(chat_id), payload, f"manual:{chat_id}")
             preview.manual_receipt = base64.urlsafe_b64encode(blob).decode("ascii")
         return preview
+
+    def request_changes(self, chat_id: str, preview: Preview) -> list[tuple[int, str, str, str]] | None:
+        if preview.outgoing is None or not preview.outgoing.sendable or preview.stale:
+            return None
+        previous = self.repo.last_request(chat_id)
+        if previous is None:
+            return None
+        current = preview.elements
+        result = []
+        for seq in sorted(previous.keys() | current.keys()):
+            if seq not in previous:
+                result.append((seq, "added", "", current[seq]))
+            elif seq not in current:
+                result.append((seq, "removed", previous[seq], ""))
+            elif previous[seq] != current[seq]:
+                result.append((seq, "changed", *_example(previous[seq], current[seq])))
+        return result
 
     def _queued_cloud_guard(self, provider: Provider, model: str, settings: Settings,
                             current: Callable[[], tuple[Provider, str]]) -> Callable[[], None]:
@@ -1061,6 +1109,7 @@ class ChatService:
             if not outgoing.sendable:
                 raise SendRefused("В запросе найден оригинал или фрагмент запрещённого типа: отправка заблокирована")
             built["context"] = outgoing.context
+            built["elements"] = preview.elements
             built["validate"] = self._queued_cloud_guard(provider, model, settings, lambda: self._connection(chat_id))
             in_request, excluded = _in_request(items, exclude)[-1], len(preview.excluded)
             # Число — то, что ушло: вид чата пересчитать его не может, исключённые элементы запрос не хранит (FR-7.5).
@@ -1075,7 +1124,7 @@ class ChatService:
         }
         self.live.start(item.id)
         self._submit(self.send_submit, self.run_send, chat_id, item.id, user_id, context, link(provider), in_request,
-                     None, sent, built["validate"])
+                     None, sent, built["validate"], built["elements"])
         return item
 
     def run_send(
@@ -1083,6 +1132,7 @@ class ChatService:
         in_request: int,
         get_local_client: Callable[[], Any] | None = None, sent: dict | None = None,
         validate_cloud: Callable[[], None] | None = None,
+        elements: dict[int, str] | None = None,
     ) -> None:
         """Задание: поток ответа — в память для страницы, по окончании — в элемент чата. Обрыв сохраняет полученное.
         in_request — «замен в запросе» (FR-7.5) на момент отправки: для журнала, вместе со счётчиками восстановления.
@@ -1102,12 +1152,17 @@ class ChatService:
                 if sent is not None:
                     self.repo.audit("cloud_send", user_id, chat_id, **sent)
 
+        def on_open(close) -> None:
+            live.on_open(close)
+            if elements is not None:
+                self.repo.remember_request(chat_id, elements)
+
         try:
             state, _ = self.repo.load_state(chat_id)
             settings = self.repo.settings()
             if get_local_client is None:
                 stream = self.cloud_send(
-                    context, connection, state, settings, cancel=live.cancel, outcome=outcome, on_open=live.on_open,
+                    context, connection, state, settings, cancel=live.cancel, outcome=outcome, on_open=on_open,
                     before_send=before_send,
                 )
             else:
@@ -1317,7 +1372,8 @@ class ChatService:
                     continue
                 layers, ran = _cached_layers(item, on)
                 try:
-                    result = sanitize(state, item.original, settings, layers, strict_config=item.strict_config)
+                    result = sanitize(state, item.original, settings, layers, strict_config=item.strict_config,
+                                      item_id=item.id)
                 except DetectorError as exc:
                     raise EditRefused(str(exc)) from None
                 leaks["count"] += len(result.leaks)
@@ -1453,6 +1509,28 @@ class ChatService:
         self, chat_id: str, user_id: str, entity_id: str, type_: EntityType, version: int | None = None, dry: bool = False,
     ) -> EditPreview | None:
         return self._edit(chat_id, user_id, "retype", lambda state, items: ops.retype(state, entity_id, type_), version, dry)
+
+    @admitted("rule")
+    def split_person(self, chat_id: str, user_id: str, item_id: str, selected: set[str], value: str,
+                     version: int | None = None, dry: bool = False) -> EditPreview | None:
+        def change(state: ChatState, items: list[Item]) -> None:
+            if state.written:
+                raise EditRefused(_WRITTEN)
+            item = next((i for i in items if i.id == item_id and i.kind == "input" and i.status == "done"), None)
+            if item is None:
+                raise KeyError(item_id)
+            spans = {f"{span['start']}:{span['end']}": span["entity_id"] for span in item.spans}
+            if not selected or not selected <= spans.keys() or not 1 <= len(value) <= 200:
+                raise EditRefused("Выберите вхождения и укажите имя для восстановления")
+            owners = {spans[key] for key in selected}
+            if len(owners) != 1 or state.entities[next(iter(owners))].type is not EntityType.PERSON:
+                raise EditRefused("Выберите вхождения одной замены человека")
+            count = sum(span["entity_id"] in owners for i in items if i.kind == "input" for span in i.spans)
+            if len(selected) >= count:
+                raise EditRefused("Оставьте хотя бы одно вхождение под прежней заменой")
+            ops.split_person(state, item_id, selected, value)
+
+        return self._edit(chat_id, user_id, "split", change, version, dry)
 
     def merge(
         self, chat_id: str, user_id: str, keep_id: str, drop_id: str, version: int | None = None, dry: bool = False,

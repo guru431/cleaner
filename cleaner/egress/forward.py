@@ -124,8 +124,8 @@ def close_clients() -> None:
 class ProviderTimeout(ProviderError):
     """Провайдер не ответил вовремя (агенту — 504, а не 502)."""
 
-    def __init__(self) -> None:
-        super().__init__("провайдер не ответил вовремя")
+    def __init__(self, *, delivery: str = "not_sent") -> None:
+        super().__init__("провайдер не ответил вовремя", delivery=delivery)
 
 
 class ProviderLimit(ProviderError):
@@ -199,22 +199,24 @@ class Upstream:
         except (httpx.HTTPError, httpx.StreamError):
             raise ProviderError("соединение с провайдером оборвалось") from None
 
-    def read(self, limit: int) -> bytes:
+    def read(self, limit: int, *, strict: bool = False) -> bytes:
         """Тело до limit байт — ответ без потока или ошибка провайдера; ключ подключения и вход агента по подписке, если
         провайдер их повторил, — прочь."""
-        raw = b""
-        read_limit = limit + max(map(len, self._secrets), default=0)
+        raw = bytearray()
+        read_limit = limit + (1 if strict else max(map(len, self._secrets), default=0))
         try:
             for chunk in self._response.iter_bytes():
-                raw += chunk[:max(0, read_limit - len(raw))]
+                raw.extend(chunk[:read_limit - len(raw)])
                 if len(raw) >= read_limit:
                     break
         except httpx.TimeoutException:
             raise ProviderTimeout() from None
         except (httpx.HTTPError, httpx.StreamError):
             raise ProviderError("соединение с провайдером оборвалось") from None
+        if strict and len(raw) > limit:
+            raise ProviderLimit()
         if not self._secrets:
-            return raw[:limit]
+            return bytes(raw[:limit])
         # Запас нужен только для распознавания секрета, пересекающего исходную границу.
         # После сокращения заменой он не должен подтянуть в вывод хвост следующего секрета.
         parts, copied = [], 0
@@ -359,14 +361,16 @@ def forward(
     try:
         request = client.build_request("POST", pinned, content=out.body, headers=headers, extensions=extensions)
         response = client.send(request, stream=True)
-    except httpx.TimeoutException:
+    except httpx.TimeoutException as exc:
         if release is not None:
             release()
-        raise ProviderTimeout() from None
-    except httpx.HTTPError:
+        delivery = "unknown" if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout)) else "not_sent"
+        raise ProviderTimeout(delivery=delivery) from None
+    except httpx.HTTPError as exc:
         if release is not None:
             release()
-        raise ProviderError("соединение с провайдером не удалось") from None
+        delivery = "unknown" if isinstance(exc, (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)) else "not_sent"
+        raise ProviderError("соединение с провайдером не удалось", delivery=delivery) from None
     except BaseException:
         if release is not None:
             release()
@@ -375,7 +379,8 @@ def forward(
         response.close()
         if release is not None:
             release()
-        raise ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code)
+        raise ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code,
+                            delivery="responded")
     agent = dict(out.headers).get("authorization", "")        # вход агента по подписке
     return Upstream(client, response, (connection.api_key, agent, agent.partition(" ")[2]), passed, owns_client=False,
                     release=release)
