@@ -22,7 +22,7 @@ from weakref import WeakValueDictionary
 
 from cleaner.clock import Clock
 from cleaner.core import pipeline
-from cleaner.core.agent import chat, ledger, walk
+from cleaner.core.agent import chat, ledger, responses, walk
 from cleaner.core.agent.protocol import PROTOCOLS, GatewayProtocol, ProtocolStream
 from cleaner.core.detect import dictionary
 from cleaner.core.detect.base import DetectorError
@@ -304,7 +304,7 @@ class AgentService:
                 return
             self._pruning = True
         try:
-            removed = self.repo.prune_agent((now - timedelta(days=LEDGER_DAYS)).isoformat(timespec="seconds"))
+            self.repo.prune_agent((now - timedelta(days=LEDGER_DAYS)).isoformat(timespec="seconds"))
             with self._guard:
                 self._pruned = now
         except CheckpointBusy:
@@ -312,8 +312,6 @@ class AgentService:
         finally:
             with self._guard:
                 self._pruning = False
-        if removed:
-            self.repo.audit("agent_pruned", chats=removed)
 
     def _load(self, chat_id: str) -> tuple[ChatState, int]:
         """Снимок текущей версии, общий для запросов без новых блоков. Вызывается под замком чата."""
@@ -849,11 +847,14 @@ class AgentService:
                 result.trusted = _trusted_text(proto, body)
             frozen = [coverage.identity(unit) for unit in proto.units(body) if unit.path in repeated]
             instruction = pipeline.system_prompt(state.label_style)
+            string_input_repeated = proto.name == "responses" and ("input",) in repeated and isinstance(body.get("input"), str)
             body = proto.add_instruction(body, instruction)
             for unit in proto.units(body):
                 if unit.kind == "text" and isinstance(unit.node, dict) and unit.node.get("text") == instruction:
                     frozen.append(coverage.identity(unit))
                 elif proto.name == "anthropic" and unit.path == ("system",) and unit.path in repeated:
+                    frozen.append(coverage.identity(unit))
+                elif string_input_repeated and unit.path == responses.WRAPPED_INPUT:
                     frozen.append(coverage.identity(unit))
             try:
                 out, leaks = pipeline.build_agent_outgoing(
@@ -1123,7 +1124,7 @@ class AgentService:
                     if event is DONE:
                         done = True
                         break
-                    if event.get("type") in ("error", "response.failed") or "error" in event:
+                    if event.get("type") in ("error", "response.failed") or event.get("error") is not None:
                         failed = True
                         stream.failure_reason = "provider_stream_error"
                     usage.update(proto.usage(event))

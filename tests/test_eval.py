@@ -80,6 +80,20 @@ def test_layer_transitions_show_a_gain_and_loss_with_the_same_recall(repo, monke
     expected = [{"from": "1-3", "to": "1-4", "classes": {"ФИО": {"gained": 1, "lost": 1}}}]
     assert done.transitions == runner.passport(repo)[runner.GOLD]["transitions"] == expected
     assert "ФИО | 1 | 1" in runner.format_results(done.results, 1, transitions=done.transitions)
+    assert done.controls["negative_layers"] == runner.passport(repo)[runner.GOLD]["controls"]["negative_layers"]
+    assert done.controls["negative_layers"]["1-3"]["log"]["chars"] == 6
+    assert done.controls["negative_layers"]["1-4"]["log"]["chars"] == 6
+
+
+def test_regression_gate_detects_a_lost_class_without_an_explicit_target():
+    from cleaner.eval.metrics import entity_classes
+
+    assert all(entity_classes([(type_, "", "")]) for type_ in T)
+    ex = example("Номер", (0, 5, T.PHONE, 0, ""))
+    saved = runner.summary(evaluate([ex], lambda _: [(0, 5, T.PHONE)]))
+    baseline = {"1-3": {"fingerprint": "same", "examples": 1, **saved}}
+    comparison = runner.compare({"1-3": evaluate([ex], lambda _: [])}, baseline, "same", 1)
+    assert not comparison.unchecked and len(comparison.drops) == 1 and "PHONE" in comparison.drops[0]
 
 
 def test_one_replacement_over_the_whole_text_is_caught_by_the_new_measures():
@@ -187,6 +201,16 @@ def test_saving_some_layers_keeps_the_baseline_of_the_others(repo):
     assert "полнота упала" in worse.verdict()
     same = runner.compare({name: classes(fio=(1, 1)) for name in runner.LAYER_SETS}, stored, "fp", 1)
     assert (same.drops, same.unchecked) == ([], []) and "ни один класс не упал" in same.verdict()
+
+
+def test_replacing_a_changed_dataset_drops_stale_unmeasured_layers(repo):
+    before = {name: classes(fio=(1, 1)) for name in runner.LAYER_SETS}
+    runner.save_baseline(repo, runner.GOLD, before, "old", 1)
+    after = {"1-3": classes(fio=(2, 2))}
+    runner.save_baseline(repo, runner.GOLD, after, "new", 2, replace=True)
+    stored = runner.baselines(repo)[runner.GOLD]
+    assert list(stored) == ["1-3"]
+    assert not runner.compare(after, stored, "new", 2).unchecked
 
 
 def test_another_set_a_vanished_class_or_no_baseline_is_not_a_pass(repo):

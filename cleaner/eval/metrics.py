@@ -49,8 +49,12 @@ CLASSES: tuple[tuple[str, Callable[[EntityType, str, str], bool], float | None],
     ("ФИО", lambda t, o, c: t is T.PERSON, 0.90),
     ("Организации и почтовые адреса", lambda t, o, c: t in {T.ORG, T.ADDRESS}, 0.80),
     ("Хосты и учётные записи", lambda t, o, c: t in {T.HOST, T.ACCOUNT} and o != "dictionary", None),
+    ("TERM", lambda t, o, c: t is T.TERM and o != "dictionary", None),
+    *((type_.value, lambda t, o, c, expected=type_: t is expected, None) for type_ in
+      (T.PHONE, T.PASSPORT, T.BANK_ACCOUNT, T.KPP, T.OMS, T.BIRTHDATE, T.DOMAIN, T.SID, T.DN)),
 )
 _HOST_CLASS = "Хосты и учётные записи"
+_EXCLUDE_DICTIONARY = frozenset({_HOST_CLASS, "TERM"})
 
 
 def entity_classes(mentions: Iterable[tuple[EntityType, str, str]]) -> tuple[str, ...]:
@@ -58,7 +62,7 @@ def entity_classes(mentions: Iterable[tuple[EntityType, str, str]]) -> tuple[str
     from_dictionary = any(origin == "dictionary" for _, origin, _ in evidence)
     return tuple(
         title for title, belongs, _ in CLASSES
-        if (title != _HOST_CLASS or not from_dictionary) and any(belongs(*mention) for mention in evidence)
+        if (title not in _EXCLUDE_DICTIONARY or not from_dictionary) and any(belongs(*mention) for mention in evidence)
     )
 
 

@@ -29,14 +29,16 @@ def migrations(directory: Path | None = None) -> list[tuple[int, Path]]:
 SCHEMA_VERSION = max((number for number, _ in migrations()), default=1)
 
 
-def connect(path: Path | str) -> sqlite3.Connection:
+def connect(path: Path | str, *, read_only: bool = False) -> sqlite3.Connection:
     """Соединение без неявных транзакций: границы задаёт transaction()."""
-    conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
+    target = Path(path).absolute().as_uri() + "?mode=ro" if read_only else str(path)
+    conn = sqlite3.connect(target, uri=read_only, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA secure_delete = ON")     # удалённое перезаписывается на диске
     conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA journal_mode = WAL")
+    if not read_only:
+        conn.execute("PRAGMA secure_delete = ON")     # удалённое перезаписывается на диске
+        conn.execute("PRAGMA journal_mode = WAL")
     return conn
 
 
@@ -48,11 +50,15 @@ def backup(source: sqlite3.Connection, target: Path) -> None:
 def _statements(script: str) -> Iterator[str]:
     """Скрипт по одному оператору: executescript сам фиксирует открытую транзакцию."""
     statement = ""
-    for piece in script.split(";"):
+    pieces = script.split(";")
+    for piece in pieces[:-1]:
         statement += piece + ";"
         if sqlite3.complete_statement(statement):
             yield statement
             statement = ""
+    statement += pieces[-1]
+    if statement.strip():
+        yield statement
 
 
 def _apply(conn: sqlite3.Connection, script: str, version: int) -> None:

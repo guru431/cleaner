@@ -122,10 +122,11 @@ def test_error_body_comes_back_as_is_without_the_key(state, settings):
 
 
 def test_stream_redacts_connection_and_subscription_credentials(state, settings):
-    agent = "Bearer subscription-token-0123456789"
+    token = "subscription-token-0123456789"
+    agent = f"Bearer  {token}"
     out, _ = outgoing(state, settings)
     out = replace(out, headers=(*out.headers, ("authorization", agent)))
-    error = {"type": "error", "message": f"{KEY} / {agent} / {agent.partition(' ')[2]}"}
+    error = {"type": "error", "message": f"{KEY} / {agent} / {token}"}
     raw = ("data: " + json.dumps(error) + "\n\n").encode()
     transport = httpx.MockTransport(lambda request: httpx.Response(
         200, content=raw, headers={"request-id": f"id {KEY} / {agent}"},

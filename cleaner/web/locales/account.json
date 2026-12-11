@@ -140,7 +140,9 @@
   "Скопируйте ключ сейчас: после ухода со страницы его не показать — Cleaner хранит только отпечаток.": "Copy the key now. Cleaner stores only its fingerprint and cannot show the key again after you leave.",
   "Слишком много ключей ожидают показа. Покажите выпущенные ключи или повторите позже.": "Too many issued keys are waiting to be displayed. View them or try again later.",
   "Слишком много попыток. Повторите через {seconds} с": "Too many attempts. Try again in {seconds} seconds.",
+  "Слишком много попыток. Повторите через {seconds} секунду": "Too many attempts. Try again in {seconds} second.",
   "Слои по настройкам чата": "Layers follow chat settings",
+  "Слои {layers}{guard} · автоматическая отправка": "Layers {layers}{guard} · sends automatically",
   "Слои шлюза": "Gateway layers",
   "Смена пароля": "Change password",
   "Смена пароля — Cleaner": "Change password — Cleaner",
@@ -190,6 +192,9 @@
   "у доступа Studio (client) модели не задаются": "Studio client keys do not take a model list",
   "шлюз для агентов не работает с протоколом этого подключения": "the agent gateway does not support this connection's protocol",
   "эта": "current",
-  "Отозвать {count} ключей": "Revoke {count} keys",
+  "Отозвать {count} {keys}": "Revoke {count} {keys}",
+  "ключ": "key",
+  "ключа": "keys",
+  "ключей": "keys",
   "Список ключей изменился: откройте подтверждение заново": "The key list changed. Reopen confirmation."
 }

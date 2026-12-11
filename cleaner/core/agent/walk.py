@@ -380,7 +380,9 @@ def rebuild(body: dict, replaced: dict[Path, object], keep: tuple[str, ...] = ("
     содержимое остаётся строкой. Присланное тело не меняется: копируются только контейнеры на путях замен."""
     out = dict(body)
     copied = {id(out)}
-    for path, node in replaced.items():
+    # У узла Responses reasoning может быть отдельная замена summary: она применяется после замены всего узла.
+    for path in sorted(replaced, key=len):
+        node = replaced[path]
         parent: dict | list = out
         for step in path[:-1]:
             child = parent[step]

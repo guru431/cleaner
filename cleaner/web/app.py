@@ -22,7 +22,7 @@ from cleaner.clock import Clock
 from cleaner.egress import cloud, forward
 from cleaner.egress.studio_oidc import StudioOIDC
 from cleaner.queueing import QueueFull
-from cleaner.service import ChatService
+from cleaner.service import ChatService, ManualTransferPending
 from cleaner.storage.repo import Repository
 from cleaner.web import (
     auth, i18n, routes_agent, routes_api, routes_auth, routes_chats, routes_keys, routes_manual, routes_review, routes_send,
@@ -252,7 +252,7 @@ def _signed_in(request: Request) -> Viewer | None:
 
 
 # Разделы настроек со своей страницей: ошибка формы раздела возвращает к нему.
-_SETTINGS_PAGES = frozenset({"providers", "local-llm", "policies", "dictionary", "patterns", "builtin", "gold", "users", "audit"})
+_SETTINGS_PAGES = frozenset({"providers", "local-llm", "policies", "labels", "dictionary", "patterns", "builtin", "gold", "users", "audit"})
 
 
 def _back(request: Request, viewer: Viewer | None) -> tuple[str, str] | None:
@@ -306,6 +306,16 @@ def _queue_error(request: Request, exc: QueueFull) -> Response:
     return response
 
 
+def _secure_response(request: Request, response: Response, secure: bool) -> None:
+    response.headers.update(SECURITY_HEADERS)
+    if is_workspace(request):
+        response.headers["Content-Security-Policy"] = SECURITY_HEADERS["Content-Security-Policy"].replace(
+            "frame-ancestors 'none'", f"frame-ancestors {request.app.state.studio_oidc.issuer}",
+        )
+    if secure:
+        response.headers["Strict-Transport-Security"] = HSTS
+
+
 class UpdateAdmission:
     """Считает весь HTTP-запрос до отдачи последней части ответа, включая SSE."""
 
@@ -327,10 +337,8 @@ class UpdateAdmission:
                 response = _json_error(503, message)
             else:
                 response = page(request, "error.html", None, status_code=503, code=503, message=message, back=None)
-            response.headers.update(SECURITY_HEADERS)
+            _secure_response(request, response, self.secure)
             response.headers["Retry-After"] = "5"
-            if self.secure:
-                response.headers["Strict-Transport-Security"] = HSTS
             await response(scope, receive, send)
             return
         self.drain.requests += 1
@@ -449,7 +457,12 @@ def create_app(
         файле."""
         if not app.state.cert_file:
             raise StarletteHTTPException(404)
-        blocks = _CERT_BLOCK.findall(Path(app.state.cert_file).read_bytes())
+        try:
+            blocks = _CERT_BLOCK.findall(Path(app.state.cert_file).read_bytes())
+        except FileNotFoundError:
+            raise StarletteHTTPException(404) from None
+        except OSError:
+            raise StarletteHTTPException(503) from None
         if not blocks:
             raise StarletteHTTPException(404)
         return Response(
@@ -469,6 +482,12 @@ def create_app(
     @app.exception_handler(QueueFull)
     async def queue_full(request: Request, exc: QueueFull) -> Response:
         return _queue_error(request, exc)
+
+    @app.exception_handler(ManualTransferPending)
+    async def transfer_pending(request: Request, exc: ManualTransferPending) -> Response:
+        if _for_program(request):
+            return _json_error(409, str(exc))
+        return _error_page(request, 409, str(exc))
 
     @app.exception_handler(AgentRefused)
     async def agent_refused(request: Request, exc: AgentRefused) -> Response:
@@ -516,7 +535,10 @@ def create_app(
         except Exception as exc:
             # Только вид ошибки и путь: в тексте исключения может оказаться текст пользователя (SEC-11).
             log.error("ошибка %s при %s %s", type(exc).__name__, request.method, request.url.path)
-            repo.audit("error", kind=type(exc).__name__, path=request.url.path)
+            try:
+                await asyncio.to_thread(repo.audit, "error", kind=type(exc).__name__, path=request.url.path)
+            except Exception as audit_error:
+                log.error("не удалось записать ошибку в журнал: %s", type(audit_error).__name__)
             if _for_openai_agent(request):
                 response = _openai_error(500, "внутренняя ошибка, запрос не отправлен")
             elif _for_agent(request):
@@ -525,13 +547,7 @@ def create_app(
                 response = _json_error(500, _INTERNAL)
             else:
                 response = _error_page(request, 500, _INTERNAL)
-        response.headers.update(SECURITY_HEADERS)
-        if is_workspace(request):
-            response.headers["Content-Security-Policy"] = SECURITY_HEADERS["Content-Security-Policy"].replace(
-                "frame-ancestors 'none'", f"frame-ancestors {request.app.state.studio_oidc.issuer}",
-            )
-        if secure_cookies:
-            response.headers["Strict-Transport-Security"] = HSTS
+        _secure_response(request, response, secure_cookies)
         return response
 
     app.add_middleware(UpdateAdmission, drain=update, secure=secure_cookies)

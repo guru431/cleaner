@@ -30,6 +30,19 @@ def test_no_key_is_401_json(api):
     assert response.json() == {"error": {"code": 401, "message": "Нужен действующий ключ доступа"}}
 
 
+def test_manual_handoff_prevents_other_writes_until_cancelled(api, repo):
+    program = api()
+    chat_id = chat(program)
+    state, _ = repo.load_state(chat_id)
+    repo.save_manual_transfer(chat_id, "handoff", "digest", 0, state)
+    assert clean(program, chat_id).status_code == 409
+    files = {"file": ("text.txt", b"sample")}
+    assert program.post(f"/api/v1/chats/{chat_id}/files", files=files).status_code == 409
+    assert not repo.items(chat_id)
+    assert repo.consume_manual_transfer(chat_id, "handoff")
+    assert clean(program, chat_id).status_code == 200
+
+
 def test_stopping_an_already_finished_answer_is_idempotent(api, repo):
     program = api()
     chat_id = chat(program)

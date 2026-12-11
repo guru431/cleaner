@@ -1,4 +1,6 @@
+import json
 import re
+from dataclasses import replace
 
 import pytest
 
@@ -27,6 +29,24 @@ def test_end_to_end(state, settings):
 def test_short_host_name_in_the_same_text_is_linked(state, settings):
     result = sanitize(state, "srv-dc01.corp.contoso.ru упал; Server=SRV-DC01;", settings)
     assert "Server=HOST-1;" in result.sanitized
+
+
+def test_url_and_email_remain_separate_in_compact_json(state, settings):
+    result = sanitize(state, '{"url":"https://office-db01:8080","mail":"contact@example.test"}', settings)
+    parsed = json.loads(result.sanitized)
+    assert parsed == {"url": "https://host-1:8080", "mail": "<EMAIL_1>"}
+    assert result.deliverable
+
+
+def test_nested_type_on_an_uppercase_host_is_kept_under_its_canonical_surrogate(state, settings):
+    host = "SRV-DB01"
+    ops.mask(state, host, T.HOST)
+    settings = replace(settings, policies=settings.policies | {T.ACCOUNT: Policy.BLOCK})
+    result = sanitize(state, f"Server={host}", settings, Layers(cached=(Span(11, 15, T.ACCOUNT, "ner"),)))
+    [span] = result.spans
+    assert span.surrogate == "HOST-1"
+    assert state.surrogate_held["host-1"] == (T.ACCOUNT,)
+    assert not sanitize(state, result.sanitized, settings).deliverable
 
 
 @pytest.mark.parametrize("command", [

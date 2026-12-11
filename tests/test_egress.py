@@ -61,7 +61,10 @@ def ctx(state, settings):
 
 
 def test_openai_request_and_stream(ctx, state, settings):
-    recorder = Recorder(openai_chunks("Отв", "ет: <EMAIL_1>"))
+    recorder = Recorder(sse(
+        {"choices": [{"delta": {"content": "Отв"}}], "error": None},
+        {"choices": [{"delta": {"content": "ет: <EMAIL_1>"}}]},
+    ))
     assert run(ctx, connection(), recorder, state, settings) == "Ответ: <EMAIL_1>"
     request = recorder.requests[0]
     assert str(request.url) == "https://llm.example/v1/chat/completions"

@@ -2,10 +2,11 @@
 from collections import defaultdict
 from dataclasses import dataclass
 
-from cleaner.core.entities import hostmap, ops
+from cleaner.core.entities import ops
 from cleaner.core.pipeline import sanitize
 from cleaner.core.restore import restore
 from cleaner.core.types import ChatState, EntityType, Policy, Settings
+from cleaner.eval.metrics import Predict
 
 
 _NEGATIVES = {
@@ -40,17 +41,19 @@ _RESTORES = (
 )
 
 
-def measure(settings: Settings) -> dict:
-    negatives = {}
-    with hostmap.using_suffixes(settings.internal_suffixes):
-        for scenario, texts in _NEGATIVES.items():
-            changed, chars = 0, 0
-            for text in texts:
-                result = sanitize(ChatState("control", bytes(32)), text, settings)
-                changed += result.sanitized != text
-                chars += sum(span.end - span.start for span in result.spans)
-            negatives[scenario] = {"documents": len(texts), "changed": changed, "chars": chars}
+def negatives(predict: Predict) -> dict[str, dict[str, int]]:
+    result = {}
+    for scenario, texts in _NEGATIVES.items():
+        changed, chars = 0, 0
+        for text in texts:
+            spans = predict(text)
+            changed += bool(spans)
+            chars += sum(end - start for start, end, _ in spans)
+        result[scenario] = {"documents": len(texts), "changed": changed, "chars": chars}
+    return result
 
+
+def restoration() -> list[dict]:
     cycle = defaultdict(lambda: {"cases": 0, "restored": 0, "kept": 0, "unknown": 0, "errors": 0})
     for case in _RESTORES:
         state = ChatState("control", bytes(32))
@@ -67,6 +70,6 @@ def measure(settings: Settings) -> dict:
         else:
             counter = {"kept_by_policy": "kept", "unknown": "unknown"}.get(case.kind, "restored")
             group[counter] += 1
-    return {"negatives": negatives, "restoration": [
+    return [
         {"scenario": scenario, "policy": policy, **counts} for (scenario, policy), counts in cycle.items()
-    ]}
+    ]

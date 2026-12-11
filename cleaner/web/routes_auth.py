@@ -13,10 +13,18 @@ from cleaner.web.deps import (
     IDLE, MAX_AGE, SESSION_COOKIE, WORKSPACE_COOKIE, Viewer, get_form, get_viewer, is_workspace, page, repo_of, session_form,
     session_hash,
 )
-from cleaner.web.i18n import for_request
+from cleaner.web.i18n import for_request, requested_language
 
 router = APIRouter()
 LOGIN_COOKIE = "cleaner_login"      # токен формы входа: сессии ещё нет, проверяем двойной отправкой
+
+
+def _retry_error(request: Request, wait: float) -> str:
+    seconds = math.ceil(wait)
+    message = "Слишком много попыток. Повторите через {seconds} секунду" if seconds == 1 else (
+        "Слишком много попыток. Повторите через {seconds} с"
+    )
+    return for_request(request)(message, seconds=seconds)
 
 
 def _login_page(request: Request, token: str, status_code: int = 200, error: str = "") -> Response:
@@ -49,7 +57,7 @@ async def login(request: Request, form: dict[str, str] = Depends(_login_fields))
     name = str(form.get("login", "")).strip()
     wait, user = await run_in_threadpool(_account, request, name)
     if wait:
-        error = for_request(request)("Слишком много попыток. Повторите через {seconds} с", seconds=math.ceil(wait))
+        error = _retry_error(request, wait)
         return _login_page(request, expected, 429, error)
     try:
         password_ok = await auth.check_password(user.password_hash if user else None, str(form.get("password", "")))
@@ -115,15 +123,15 @@ def logout(request: Request, session: Session | None = Depends(_logout_session))
 
 
 @router.get("/")
-def home(viewer: Viewer = Depends(get_viewer)) -> Response:
-    return RedirectResponse("/chats", status_code=303)
+def home(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
+    language = requested_language(request)
+    return RedirectResponse(f"/chats?lang={language}" if language else "/chats", status_code=303)
 
 
 def _signed_out(request: Request) -> Response:
     if is_workspace(request):
         response = RedirectResponse("/chats", status_code=303)
-        response.delete_cookie(WORKSPACE_COOKIE, path="/", secure=True, httponly=True, samesite="none")
-        response.headers["Set-Cookie"] += "; Partitioned"
+        auth.set_workspace_cookie(response, WORKSPACE_COOKIE, "", max_age=0)
         return response
     response = RedirectResponse("/login", status_code=303)
     response.delete_cookie(SESSION_COOKIE, path="/")
@@ -203,7 +211,7 @@ async def change_own_password(
         return await run_in_threadpool(_password_page, request, viewer, 400, error)
     wait = await run_in_threadpool(throttle.attempt, login)          # в счёт паузы до проверки, как у входа
     if wait:
-        error = for_request(request)("Слишком много попыток. Повторите через {seconds} с", seconds=math.ceil(wait))
+        error = _retry_error(request, wait)
         return await run_in_threadpool(_password_page, request, viewer, 429, error)
     try:
         password_ok = await auth.check_password(viewer.user.password_hash, str(form.get("current", "")))

@@ -2,7 +2,9 @@
 import csv
 import io
 import json
+import sqlite3
 import threading
+import unicodedata
 from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -23,6 +25,7 @@ from cleaner.egress import ProviderError, cloud
 from cleaner.engines import GATEWAY_KEY_ENV, LocalSettings, local_settings, save_local_settings
 from cleaner.eval import coverage, runner
 from cleaner.eval.metrics import CLASSES
+from cleaner.storage.db import transaction
 from cleaner.storage.repo import SUFFIXES_KEY, CheckpointBusy, Provider, User
 from cleaner.web import auth, render
 from cleaner.web.deps import Viewer, get_admin, get_form, page, repo_of, service_of
@@ -342,7 +345,7 @@ def _dictionary_page(request: Request, viewer: Viewer, list_: str, type_: str, r
         and (not needle or any(needle in _folded(value) for value in (r.value, *r.aliases)))
     ]
     pages = max(1, -(-len(chosen) // DICTIONARY_PAGE))
-    number = min(pages, max(1, int(raw_page))) if raw_page.isdigit() and len(raw_page) < 7 else 1
+    number = min(pages, max(1, int(raw_page))) if raw_page.isascii() and raw_page.isdigit() and len(raw_page) < 7 else 1
     return page(
         request, "dictionary.html", viewer, types=render.TYPE_NAMES, lists=LIST_NAMES,
         rows=chosen[(number - 1) * DICTIONARY_PAGE:number * DICTIONARY_PAGE], total=len(rows), chosen=len(chosen),
@@ -369,7 +372,7 @@ def search_dictionary(request: Request, form: dict[str, str] = Depends(get_form)
             _list(list_)
         if type_:
             _type(type_)
-        page_number = int(number) if number.isdigit() and len(number) < 7 else 1
+        page_number = int(number) if number.isascii() and number.isdigit() and len(number) < 7 else 1
         return _redirect("/settings/dictionary" + _dictionary_query(list_, type_, page_number))
     return _dictionary_page(request, viewer, list_, type_, number, form["q"])
 
@@ -669,7 +672,7 @@ def _provider_form(request: Request, form: dict[str, str], provider_id: str = ""
         cloud.check_extra_body(extra)
     except ValueError as exc:
         _ = for_request(request)
-        raise HTTPException(400, _("Подключение не сохранено: {detail}", detail=_(str(exc)))) from None
+        raise HTTPException(400, _("Подключение не сохранено: {detail}", detail=error_text(_, str(exc)))) from None
     if not 1 <= max_tokens <= 1_000_000:
         raise HTTPException(400, "Предел длины ответа — от 1 до 1 000 000 токенов")
     enabled = form.get("enabled") == "yes"
@@ -730,9 +733,10 @@ def check_provider(request: Request, provider_id: str, form: dict[str, str] = De
     try:
         answer = service_of(request).check_provider(provider, model)
     except ProviderError as exc:
-        return _providers_page(request, viewer, f"«{provider.name}», {model}: {_(str(exc))}", failed=True, detail=exc.detail)
+        return _providers_page(request, viewer, f"«{provider.name}», {model}: {error_text(_, str(exc))}",
+                               failed=True, detail=exc.detail)
     except ValueError as exc:
-        return _providers_page(request, viewer, f"«{provider.name}»: {_(str(exc))}", failed=True)
+        return _providers_page(request, viewer, f"«{provider.name}»: {error_text(_, str(exc))}", failed=True)
     return _providers_page(request, viewer, _("«{provider}», {model} ответил: {answer}", provider=provider.name,
                                              model=model, answer=answer or _("(пустой ответ)")))
 
@@ -765,14 +769,21 @@ def users(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
 
 @router.post("/users")
 def create_user(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    login, role = form.get("login", "").strip(), form.get("role", "")
+    raw, role = form.get("login", ""), form.get("role", "")
+    login = raw.strip()
     if not login or role not in ("admin", "user"):
         raise HTTPException(400, "Укажите логин и роль")
+    if len(login) > 100 or any(unicodedata.category(char) == "Cc" for char in raw):
+        raise HTTPException(400, "Логин — не более 100 знаков без управляющих символов")
     password_hash = _hash(form)
     repo = repo_of(request)
-    if repo.user_by_login(login) is not None:
-        raise HTTPException(400, "Такой логин уже есть")
-    user_id = repo.create_user(login, password_hash, role)
+    try:
+        with repo.lock, transaction(repo.conn):
+            if any(user.login.lower() == login.lower() for user in repo.users()):
+                raise HTTPException(400, "Такой логин уже есть")
+            user_id = repo.create_user(login, password_hash, role)
+    except sqlite3.IntegrityError:
+        raise HTTPException(400, "Такой логин уже есть") from None
     repo.audit("user_created", viewer.user.id, target=user_id, role=role)
     return _redirect("/settings/users")
 
@@ -850,10 +861,10 @@ def _day_start(request: Request, value: str, shift: int = 0) -> str | None:
         return None
     try:
         day = date.fromisoformat(value) + timedelta(days=shift)
-    except ValueError:
+        start = datetime.combine(day, time(), tzinfo=request.app.state.tz)
+        return start.astimezone(timezone.utc).isoformat(timespec="seconds")
+    except (ValueError, OverflowError):
         raise HTTPException(400, "Дата — в виде ГГГГ-ММ-ДД") from None
-    start = datetime.combine(day, time(), tzinfo=request.app.state.tz)
-    return start.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
 AUDIT_PAGE = 500
@@ -868,7 +879,7 @@ def audit(
     шлюз пишет события на каждый ход, и отбор за день не помещается на одну страницу."""
     repo = repo_of(request)
     raw = request.query_params.get("offset", "0")
-    offset = int(raw) if raw.isdigit() and len(raw) < 9 else 0
+    offset = int(raw) if raw.isascii() and raw.isdigit() and len(raw) < 9 else 0
     selection = (event or None, user or None, _day_start(request, since), _day_start(request, until, 1))
     rows = repo.audit_events(*selection, limit=AUDIT_PAGE, offset=offset)
     total = repo.audit_count(*selection)

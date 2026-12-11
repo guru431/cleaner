@@ -64,7 +64,7 @@
   <div class="panel-body">
     <form method="post" action="/settings/users" class="form">
       {% include "_csrf.html" %}
-      <label class="field"><span>{{ _("Логин") }}</span><input name="login" autocomplete="username" required></label>
+      <label class="field"><span>{{ _("Логин") }}</span><input name="login" autocomplete="username" maxlength="100" required></label>
       <label class="field"><span>{{ _("Пароль") }}</span><span class="control">
         <input name="password" type="password" minlength="{{ min_password }}" autocomplete="new-password" required>
         <small class="hint">{{ _("Не короче {min_password} знаков", min_password=min_password) }}</small>
@@ -86,7 +86,7 @@
         <tr>
           <td class="mono">{{ access.subject }}</td>
           <td>{{ studio_logins.get(access.user_id, _("При первом входе")) }}</td>
-          <td>{{ _("Отключён") if not access.enabled else _("Создан") if access.user_id else _("Ожидает входа") }}</td>
+          <td>{{ _("Отключён") if not access.enabled or access.user_disabled else _("Создан") if access.user_id else _("Ожидает входа") }}</td>
           <td><form method="post" action="/settings/users/studio/{{ access.subject }}">
             {% include "_csrf.html" %}
             <input type="hidden" name="enabled" value="{{ 'no' if access.enabled else 'yes' }}">

@@ -68,7 +68,8 @@ def export_key(key: bytes, passphrase: str) -> bytes:
 
 
 def import_key(blob: bytes, passphrase: str) -> bytes:
-    if not blob.startswith(_EXPORT_MAGIC):
+    offset = len(_EXPORT_MAGIC) + _SALT
+    if not blob.startswith(_EXPORT_MAGIC) or len(blob) != offset + _NONCE + 32 + 16:
         raise CryptoError("это не файл ключа Cleaner")
-    salt = blob[len(_EXPORT_MAGIC):len(_EXPORT_MAGIC) + _SALT]
-    return unseal(_from_passphrase(passphrase, salt), blob[len(_EXPORT_MAGIC) + _SALT:], "key-export")
+    salt = blob[len(_EXPORT_MAGIC):offset]
+    return unseal(_from_passphrase(passphrase, salt), blob[offset:], "key-export")

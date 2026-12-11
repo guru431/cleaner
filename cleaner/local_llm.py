@@ -10,8 +10,11 @@ from __future__ import annotations
 import base64
 import ipaddress
 import json
+import socket
+import sys
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -112,6 +115,7 @@ class LocalLLM:
     ):
         self.config = config
         self._sleep = sleep
+        self._test_transport = transport is not None
         self._client = httpx.Client(
             transport=transport, trust_env=False, follow_redirects=False,
             headers={"Authorization": f"Bearer {config.api_key}"},
@@ -156,10 +160,30 @@ class LocalLLM:
             return
         body = {"model": self.config.model, "messages": messages, "temperature": 0,
                 "max_tokens": max_tokens, "stream": True}
+        # Streaming consultation owns the connection it may have to interrupt from a different thread.
+        client_scope = nullcontext(self._client) if self._test_transport else httpx.Client(
+            trust_env=False, follow_redirects=False, headers=self._client.headers,
+        )
         try:
-            with self._client.stream("POST", f"{self._base}/chat/completions", json=body, timeout=self.config.timeout) as response:
-                on_open(response.close)
-                if response.status_code >= 300:
+            with client_scope as client, client.stream(
+                "POST", f"{self._base}/chat/completions", json=body, timeout=self.config.timeout,
+            ) as response:
+                def abort():
+                    if response.is_closed:
+                        return
+                    stream = response.extensions.get("network_stream")
+                    sock = stream.get_extra_info("socket") if stream is not None else None
+                    if sock is None or sys.platform == "win32":
+                        response.close()
+                        return
+                    try:
+                        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+                on_open(abort)
+                _raise_for_status(response)
+                if response.is_redirect:
                     raise LocalLLMError("http", f"локальная модель ответила {response.status_code}")
                 ended = False
                 for event in events(cloud._lines(response.iter_bytes())):

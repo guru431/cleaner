@@ -12,7 +12,7 @@
   <summary class="btn" title="{{ _("Учётная запись {login}", login=viewer.user.login) }}"><span class="user-login">{{ viewer.user.login }}</span></summary>
   <div class="pop" role="group" aria-label="{{ _("Учётная запись") }}">
     <a href="/keys">{{ _("Мои ключи") }}</a>
-    <a href="/account/password">{{ _("Сменить пароль") }}</a>
+    {% if viewer.user.auth_source != "studio" %}<a href="/account/password">{{ _("Сменить пароль") }}</a>{% endif %}
     <a href="/account/sessions">{{ _("Мои сессии") }}</a>
     <form method="post" action="/logout">{% include "_csrf.html" %}<button>{{ _("Выйти") }}</button></form>
   </div>

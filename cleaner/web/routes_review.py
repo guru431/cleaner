@@ -119,7 +119,8 @@ def _why(item: Item, state: ChatState, policies: Mapping[EntityType, Policy], *,
         if held and policy is not Policy.BLOCK:
             advice = tr(
                 "Внутри фрагмента найдено значение типа «{types}», который администратор велел блокировать: "
-                "текст не выдаётся, пока фрагмент в нём; политику меняет администратор.", types="», «".join(held),
+                "текст не выдаётся, пока фрагмент в нём; политику меняет администратор.",
+                types=tr("», «").join(held),
             )
         short: dict[str, list[str]] = {}            # слой 3 — два источника под одной меткой: подсказка называет оба
         for code in codes:
@@ -158,7 +159,8 @@ def _extraction(item: Item, *, tr=identity) -> str:
         parts.append(tr("из слоя текста файла — {pages}", pages=_pages(layer)))
     if failed:
         parts.append(tr("не распознаны — {pages}", pages=_pages(failed)))
-    text = tr("PDF, страниц — {count}: {parts}.", count=meta["pages"], parts="; ".join(parts))
+    label = "PDF, {count} страница: {parts}." if meta["pages"] == 1 else "PDF, страниц — {count}: {parts}."
+    text = tr(label, count=meta["pages"], parts="; ".join(parts))
     if layer and not meta.get("ocr_all"):
         text += " " + tr(
             "Если в оригинале не хватает текста с картинок или слой текста нечитаем — загрузите файл ещё раз "
@@ -235,7 +237,7 @@ def _version(form: dict[str, str]) -> int | None:
     raw = form.get("version", "")
     if not raw:
         return None
-    if not raw.isdigit() or len(raw) > 18:
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 18:
         raise HTTPException(400, "Неверная версия чата")
     return int(raw)
 
@@ -302,7 +304,7 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
     blocked = render.blocked_at(entry.blocked)
     notices = Counter(notice["code"] for notice in item.notices)
     sanitized = item.sanitized or ""
-    original_marks = render.original_marks(item, state, tr=tr)
+    original_marks = render.original_marks(item, state, blocked, tr=tr)
     sanitized_marks = render.sanitized_marks(item, state, entry.leaks, blocked, tr=tr)
     opened_marks = (render.opened_marks(item.original, state, original_marks, tr=tr),
                     render.opened_marks(sanitized, state, sanitized_marks, tr=tr))
@@ -593,5 +595,10 @@ def to_dictionary(request: Request, chat_id: str, form: dict[str, str] = Depends
     type_ = _type(form) if list_ == "always" else None
     repo.add_dictionary(list_, value, type_, inflect=form.get("inflect") == "1" and type_ in INFLECTED_TYPES)
     repo.audit("dictionary_changed", viewer.user.id, chat_id, action="add", list=list_)
-    service_of(request).refresh(chat_id, viewer.user.id)
+    try:
+        service_of(request).refresh(chat_id, viewer.user.id)
+    except EditRefused as exc:
+        raise HTTPException(409, str(exc)) from None
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
     return RedirectResponse(_back(chat_id, form), status_code=303)

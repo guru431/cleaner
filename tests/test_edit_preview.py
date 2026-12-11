@@ -127,12 +127,14 @@ def test_undo_is_refused_once_the_chat_was_written_after_the_edit(repo, chat):
     service = ChatService(repo)
     item = service.add_input(chat_id, user, "Проект Заря")
     service.mask_value(chat_id, user, item.id, "Заря", T.TERM)
+    version = repo.chat_version(chat_id)
     service.add_input(chat_id, user, "почта a@x.example")
     assert repo.undo_action(chat_id) is None
+    assert repo.undo_snapshot(chat_id) is None
     with pytest.raises(EditRefused, match="после неё в чате записано новое"):
-        service.undo(chat_id, user, dry=True)
+        service.undo(chat_id, user, version=version, dry=True)
     with pytest.raises(EditRefused, match="после неё в чате записано новое"):
-        service.undo(chat_id, user)
+        service.undo(chat_id, user, version=version)
     assert sanitized(repo, chat_id) == ["Проект <TERM_1>", "почта <EMAIL_1>"]
     with pytest.raises(EditRefused, match="Отменять нечего"):     # устаревший снимок стёрт
         service.undo(chat_id, user)

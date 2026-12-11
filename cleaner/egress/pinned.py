@@ -1,6 +1,6 @@
 """Проверенный публичный адрес провайдера, который прислал клиент (ключ client, X-Cleaner-Upstream). Адрес вводит
 пользователь Studio, поэтому — защита от SSRF: только https без логина в адресе, все адреса имени (и IP в адресе) —
-публичные (ipaddress.is_global), соединение — именно с проверенным адресом (forward: SNI и Host — имя), так что подмена
+публичные одноадресные, соединение — именно с проверенным адресом (forward: SNI и Host — имя), так что подмена
 DNS между проверкой и запросом не помогает. Проверка — перед каждым запросом, внутри watch.request_scope: DNS-запрос
 имени сторож пускает только там."""
 from __future__ import annotations
@@ -31,23 +31,26 @@ _NOT_PUBLIC = (ipaddress.ip_network("64:ff9b:1::/48"), ipaddress.ip_network("::/
 
 
 def _public(address: str) -> bool:
-    """is_global, а у IPv6 со вложенным IPv4 (::ffff:, NAT64, 6to4, Teredo) — и вложенный IPv4: is_global считает
+    """Публичный одноадресный IP. У IPv6 проверяются вложенные IPv4 (::ffff:, NAT64, 6to4, Teredo): is_global считает
     64:ff9b::7f00:1 (петля через NAT64), ::a00:5 и fec0::1 публичными."""
+    def public_unicast(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        return ip.is_global and not ip.is_multicast
+
     try:
         ip = ipaddress.ip_address(address)
     except ValueError:                  # адрес с зоной (fe80::1%eth0) и прочее нераспознанное
         return False
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped is not None:
-            return ip.ipv4_mapped.is_global
+            return public_unicast(ip.ipv4_mapped)
         if any(ip in network for network in _NOT_PUBLIC):
             return False
         inner = [ip.sixtofour, *(ip.teredo or ())]
         if any(ip in network for network in _EMBEDDED):
             inner.append(ipaddress.IPv4Address(int(ip) & 0xFFFF_FFFF))
-        if not all(embedded.is_global for embedded in inner if embedded is not None):
+        if not all(public_unicast(embedded) for embedded in inner if embedded is not None):
             return False
-    return ip.is_global
+    return public_unicast(ip)
 
 
 def host_name(url: str) -> str:

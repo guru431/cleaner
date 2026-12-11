@@ -150,7 +150,14 @@ def _name_kept(
         own = STRICTNESS.get(policies.get(EntityType.EMAIL), 0)
         if any(STRICTNESS.get(policies.get(s.type), 0) > own for s in group if s.source == "manual"):
             return None
-        start = text.rfind("@", start, end) + 1
+        at = text.rfind("@", start, end)
+        if at >= 0:
+            start = at + 1
+        else:
+            at = text.rfind("%40", start, end)
+            if at < 0:
+                return None
+            start = at + 3
     dotted = hostmap.dotted(text[start:end])        # имя через «\.» и «\\.» — как через точку
     if name is None or not _DOTTED_NAME.fullmatch(dotted):
         return None

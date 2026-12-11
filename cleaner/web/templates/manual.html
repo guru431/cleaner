@@ -36,8 +36,8 @@
 </section>
 {% if manual_receipt %}
 <details class="panel">
-  <summary>{{ _("Вставить ответ на этот запрос") }}</summary>
-  <form method="post" action="/chats/{{ chat.id }}/answer" class="compose">
+  <summary class="panel-head">{{ _("Вставить ответ на этот запрос") }}</summary>
+  <form method="post" action="/chats/{{ chat.id }}/answer" class="panel-body compose">
     {% include "_csrf.html" %}
     <input type="hidden" name="manual_receipt" value="{{ manual_receipt }}">
     <textarea name="answer" rows="4" required aria-label="{{ _("Ответ модели, полученный вручную") }}"></textarea>

@@ -34,6 +34,7 @@ PARAMS = frozenset({
     "service_tier", "stream_options", "max_output_tokens", "metadata", "previous_response_id", "truncation", "user",
 })
 KEEP = ("id", "status")         # из элемента агента при сборке: в отпечатке их нет
+WRAPPED_INPUT = ("input", 1, "content", 0)  # позиция строкового input после вставки служебной инструкции
 _ITEM_KEYS = frozenset({"type", "id", "call_id", "status"})
 _MESSAGE_KEYS = frozenset({"type", "id", "role", "content", "status"})
 _TOOLS_ITEM_KEYS = frozenset({"type", "id", "role", "tools"})
@@ -308,6 +309,7 @@ class ResponsesStream:
         self.texts: dict[tuple, _Part] = {}             # ((id, output_index без id), content_index) → часть текста
         self.items: dict[tuple, dict] = {}              # id или output_index → восстановленный элемент
         self.inputs: dict[tuple, list[str]] = {}        # id или output_index → части arguments или input
+        self.restored_inputs: dict[tuple, tuple[str, str]] = {}
         self.pairs: list[tuple[dict, dict]] = []
         self.budget = RestorationBudget()
         self._text: Callable[[str], str] | None = None
@@ -329,6 +331,16 @@ class ResponsesStream:
         except ValueError:
             return raw                                   # незаконченный JSON — как пришёл
         return json.dumps(self._restore_exact(value), ensure_ascii=False)
+
+    def _tool_input(self, key: tuple, name: str, raw: str) -> str:
+        """Итоговые события повторяют аргументы одного вызова: восстановление и расход бюджета считаются один раз."""
+        slot = (*key, name)
+        cached = self.restored_inputs.get(slot)
+        if cached is not None and cached[0] == raw:
+            return cached[1]
+        restored = self._arguments(raw) if name == "arguments" else self._restore_exact(raw)
+        self.restored_inputs[slot] = (raw, restored)
+        return restored
 
     @staticmethod
     def finished(event: dict) -> bool:
@@ -395,11 +407,11 @@ class ResponsesStream:
                     content.append(part)
             restored = dict(item, content=content)
         elif kind == "function_call" and isinstance(item.get("arguments"), str):
-            restored = dict(item, arguments=self._arguments(item["arguments"]))
+            restored = dict(item, arguments=self._tool_input(key, "arguments", item["arguments"]))
             if isinstance(parsed_arguments(item["arguments"]), (dict, list)):      # незаконченный JSON — без пары
                 self._pair(item, restored)
         elif kind == "custom_tool_call" and isinstance(item.get("input"), str):
-            restored = dict(item, input=self._restore_exact(item["input"]))
+            restored = dict(item, input=self._tool_input(key, "input", item["input"]))
             self._pair(item, restored)
         elif kind == "local_shell_call" and "action" in item:
             restored = dict(item, action=self._restore_exact(item["action"]))
@@ -430,10 +442,10 @@ class ResponsesStream:
             return []                                    # Codex их только показывает: копятся до done
         if type_ == "response.function_call_arguments.done":
             raw = event.get("arguments") if isinstance(event.get("arguments"), str) else "".join(self.inputs.get(key, ()))
-            return [dict(event, arguments=self._arguments(raw))]
+            return [dict(event, arguments=self._tool_input(key, "arguments", raw))]
         if type_ == "response.custom_tool_call_input.done":
             raw = event.get("input") if isinstance(event.get("input"), str) else "".join(self.inputs.get(key, ()))
-            restored = self._restore_exact(raw)
+            restored = self._tool_input(key, "input", raw)
             delta = {"type": "response.custom_tool_call_input.delta", "item_id": item_id,
                      "output_index": event.get("output_index"), "delta": restored}
             return [delta, dict(event, input=restored)]  # одна дельта: предпросмотр патча не пустой
@@ -463,6 +475,7 @@ class ResponsesStream:
         out = self._close()
         self.texts.clear()
         self.inputs.clear()
+        self.restored_inputs.clear()
         return out
 
     def complete(self, body: dict) -> dict:

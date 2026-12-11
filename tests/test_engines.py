@@ -75,8 +75,11 @@ def test_extractor_sends_scans_to_the_vision_model_from_the_settings(repo, tmp_p
 
 
 def test_documents_need_their_models(repo, tmp_path):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("word/document.xml", "<document/>")
     with pytest.raises(ExtractError, match="модели Docling не загружены"):
-        Engines(repo, tmp_path, environ={}).extractor().extract("a.docx", b"PK\x03\x04" + b"\x00" * 8)
+        Engines(repo, tmp_path, environ={}).extractor().extract("a.docx", buffer.getvalue())
 
 
 def test_spreadsheet_is_measured_against_the_configured_text_limit(repo, tmp_path):

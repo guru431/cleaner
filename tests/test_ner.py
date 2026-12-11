@@ -44,6 +44,16 @@ def test_gliner_address_with_a_number_that_is_no_house_is_not_hidden():
     assert spans(text, found_at(text, "1С", "location address"), found_at(text, "5А", "location address")) == []
 
 
+def test_nested_street_does_not_shorten_the_address_group():
+    text = "ул. Примерная, д. 4, Тестовск"
+    found = (
+        found_at(text, "ул. Примерная, д. 4", "location address"),
+        found_at(text, "Примерная", "STREET"),
+        found_at(text, "Тестовск", "CITY"),
+    )
+    assert spans(text, *found) == [(text, T.ADDRESS, "ner")]
+
+
 @pytest.mark.parametrize(
     "value",
     ["ул. Ленина, д. 5", "Ленина 5", "Тверская 12к1", "ул. Мира 5А", "10 Downing Street", "Baker St 1B", "4509 123456"],

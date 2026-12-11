@@ -116,10 +116,13 @@ class IntegrationService(ChatService):
         user = self.repo.user(user_id)
         if key is None or key.disabled or key.user_id != user_id or user is None or user.disabled:
             raise SendRefused("Ключ отключён: проверьте запрос ещё раз")
+        if user.auth_source == "studio" and not self.repo.studio_key_enabled(user.id):
+            raise SendRefused("Ключ отключён: проверьте запрос ещё раз")
         return key
 
     @admitted("local")
     def _send_local_prepared(self, chat_id, user_id, payload, fingerprint):
+        self.require_no_transfer(chat_id)
         client = self._local_client()
         if payload["local"] != self._local_binding(client):
             raise SendRefused("Локальное подключение или предпросмотр изменились: проверьте запрос ещё раз")
@@ -145,7 +148,8 @@ class IntegrationService(ChatService):
 
         self.live.start(item_id)
         try:
-            [item] = self._apply(chat_id, work, expected=payload["version"])
+            [item] = self._apply(chat_id, work, expected=payload["version"],
+                                 validate=lambda: self.require_no_transfer(chat_id))
         except BaseException:
             self.live.finish(item_id)
             raise
@@ -154,14 +158,18 @@ class IntegrationService(ChatService):
         return item
 
     def _build_request(self, state, settings, messages, provider, model, layers, cached=None):
-        turns, models, replacements = [], [], []
-        blocked = 0
+        models = []
         for number, message in enumerate(messages):
             found = None if cached is None else tuple(
                 Span(**(span | {"type": EntityType(span["type"])})) for span in cached[number]
             )
             result = sanitize(state, message["content"], settings, layers if found is None else Layers(cached=found))
-            models.append([asdict(span) for span in result.model_spans])
+            models.append(tuple(result.model_spans))
+        # Later messages can teach the dictionary shorter forms that also occur in earlier messages.
+        turns, replacements = [], []
+        blocked = 0
+        for number, (message, found) in enumerate(zip(messages, models)):
+            result = sanitize(state, message["content"], settings, Layers(cached=found))
             blocked += len(result.blocked) + len(result.blocked_surrogates)
             replacements.extend({
                 "message": number, "start": span.start, "end": span.end,
@@ -169,10 +177,10 @@ class IntegrationService(ChatService):
             } for span in result.spans)
             turns.append(Turn(message["role"],
                               result.sanitized if message["role"] == "assistant" else message["content"],
-                              tuple(result.model_spans)))
+                              found))
         outgoing = build_outgoing(state, turns, settings, provider.id, model)
         outgoing.blocked = max(outgoing.blocked, blocked)
-        return outgoing, models, replacements
+        return outgoing, [[asdict(span) for span in found] for found in models], replacements
 
     @admitted("text")
     def prepare_request(self, chat_id: str, user_id: str, key, model: str, messages: list[dict], rules=(), *,
@@ -264,6 +272,7 @@ class IntegrationService(ChatService):
 
     @admitted("send")
     def _send_prepared(self, chat_id: str, user_id: str, key, payload: dict, fingerprint: str) -> Item:
+        self.require_no_transfer(chat_id)
         provider, _ = provider_for(self.repo, key, payload["model"])
         if payload["provider"] != _binding(provider):
             raise SendRefused("Подключение или слои изменились: проверьте запрос ещё раз")
@@ -284,6 +293,10 @@ class IntegrationService(ChatService):
             validate_layers()
             built["guard"]()
 
+        def validate() -> None:
+            self.require_no_transfer(chat_id)
+            validate_layers()
+
         def work(state, items, settings):
             if any(item.kind == "answer" and item.status in ("running", "queued") for item in items):
                 raise SendRefused("Предыдущий ответ ещё идёт")
@@ -301,7 +314,7 @@ class IntegrationService(ChatService):
         # Как только элемент виден после COMMIT, повтор запроса уже может получить ID и остановить ответ.
         self.live.start(item_id)
         try:
-            [item] = self._apply(chat_id, work, expected=payload["version"], validate=validate_layers)
+            [item] = self._apply(chat_id, work, expected=payload["version"], validate=validate)
         except BaseException:
             self.live.finish(item_id)
             raise

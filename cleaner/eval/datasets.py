@@ -21,7 +21,8 @@ from cleaner.core.detect.ner import ADDRESS_GAP, ADDRESS_GAP_MAX
 # номер не меняют: снимки всех трёх наборов с ними совпали байт в байт. 3 — ряд частей имени длиннее NAME_WORDS слов —
 # список людей, как в слое 4 (ревью 26.10.2026): в pii_benchmark так разошёлся один пример из 2139, hivetrace и jayguard
 # совпали байт в байт.
-CONVERTER = 3
+# 4 — пересекающиеся аннотации одного имени объединяются до разбора соседних частей.
+CONVERTER = 4
 PUBLIC_SOURCES = {
     "pii_benchmark": "redmadrobot-rnd/pii_benchmark",
     "hivetrace": "hivetrace/pii-bench",
@@ -92,7 +93,15 @@ def convert(text: str, spans: Sequence[tuple[int, int, str]], unmapped: Counter)
     если скрыты все. Значение сравнивается без учёта регистра и пробелов; разные формы имени («Иванов», «Иванову»)
     остаются разными сущностями — у открытых наборов нет разметки, что это один человек."""
     unmapped.update(label for _, _, label in spans if label not in LABELS)
-    items = sorted((start, end, LABELS[label]) for start, end, label in spans if label in LABELS)
+    mapped = [(start, end, LABELS[label]) for start, end, label in spans if label in LABELS]
+    people: list[tuple[int, int, str]] = []
+    for start, end, _ in sorted(item for item in mapped if item[2] == "person"):
+        if people and start < people[-1][1]:
+            first, last, _ = people[-1]
+            people[-1] = (first, max(last, end), "person")
+        else:
+            people.append((start, end, "person"))
+    items = sorted(people + [item for item in mapped if item[2] != "person"])
     groups: list[list] = []                          # [начало, конец, вид, есть ли улица или дом]
     run: list[tuple[int, int]] = []                  # части ряда имени, которым кончается groups
     words, listed = 0, False                         # слов в ряду; ряд длиннее имени — его части в groups по отдельности

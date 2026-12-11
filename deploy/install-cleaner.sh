@@ -279,25 +279,40 @@ schema_version() {  # номер схемы базы; читается от clea
         'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version").fetchone()[0])' \
         "$DB"
 }
+login_status() {
+    local code=""
+    for _ in $(seq 1 30); do
+        code=$(curl -s -o /dev/null -w '%{http_code}' -m 3 --cacert "$TLS/cert.pem" \
+            "https://${HOST_IP}:${PORT}/login" || true)
+        [[ "$code" == "200" ]] && break
+        sleep 2
+    done
+    printf '%s' "$code"
+}
 # Возвращает вспомогательные файлы из копии; файл, которого до прогона не было, снимается (юнит — с отключением).
 # Код возврата 0 — были изменения, 1 — файлы не менялись, 2 — не удалось их восстановить.
 restore_aux() {
-    local f saved changed=1
+    local f saved changed=1 failed=0
     for f in "${AUX_FILES[@]}"; do
         saved="$AUX_PREV/$(basename "$f")"
         if [[ -e "$saved" ]]; then
-            cmp -s "$saved" "$f" || { cp -a "$saved" "$f" || return 2; changed=0; }
+            if ! cmp -s "$saved" "$f"; then
+                cp -a "$saved" "$f" || failed=1
+                changed=0
+            fi
         elif [[ -e "$f" ]]; then
-            case "$f" in *.service|*.timer) systemctl disable --now "$(basename "$f")" >/dev/null 2>&1 || true ;; esac
-            rm -f "$f" || return 2
+            case "$f" in *.service|*.timer) systemctl disable --now "$(basename "$f")" >/dev/null 2>&1 || failed=1 ;; esac
+            rm -f "$f" || failed=1
             changed=0
         fi
     done
-    return $changed
+    [[ $failed -eq 0 ]] || return 2
+    return "$changed"
 }
 rollback() {
     trap '' INT TERM
     trap - ERR
+    set +e
     AUX_KEEP=1
     log "ОТКАТ: $1"
     local swapped=0 aux=0 failed=0
@@ -311,12 +326,26 @@ rollback() {
         fi
     fi
     if [[ -n "$PREV_CODE" && -d "$PREV_CODE" ]]; then
-        rm -rf "$APP/cleaner"
-        mv -T -- "$PREV_CODE" "$APP/cleaner"
+        if ! { rm -rf "$APP/cleaner" && mv -T -- "$PREV_CODE" "$APP/cleaner"; }; then
+            failed=1
+            log "не удалось вернуть прежний код из $PREV_CODE"
+        fi
         swapped=1
     fi
-    if [[ -n "$PREV_VENV" && -d "$PREV_VENV" ]]; then rm -rf "$APP/.venv"; mv "$PREV_VENV" "$APP/.venv"; swapped=1; fi
-    if [[ -n "$PREV_UNIT" && -f "$PREV_UNIT" ]]; then cp -a "$PREV_UNIT" "$UNIT"; swapped=1; fi
+    if [[ -n "$PREV_VENV" && -d "$PREV_VENV" ]]; then
+        if ! { rm -rf "$APP/.venv" && mv "$PREV_VENV" "$APP/.venv"; }; then
+            failed=1
+            log "не удалось вернуть прежнее окружение из $PREV_VENV"
+        fi
+        swapped=1
+    fi
+    if [[ -n "$PREV_UNIT" && -f "$PREV_UNIT" ]]; then
+        if ! cp -a "$PREV_UNIT" "$UNIT"; then
+            failed=1
+            log "не удалось вернуть прежний юнит из $PREV_UNIT"
+        fi
+        swapped=1
+    fi
     if restore_aux; then
         aux=1
         log "сценарии и юниты границ выхода наружу возвращены"
@@ -324,18 +353,18 @@ rollback() {
         failed=1
         log "не все вспомогательные файлы удалось восстановить"
     fi
-    rm -rf "$APP/.venv.new" "$APP/cleaner.new"
     # Новая версия могла успеть поднять схему базы при старте: прежний код такую базу не откроет.
     if [[ ${START_ATTEMPTED:-0} -eq 1 && -n "$DB_BACKUP" && "$(schema_version 2>/dev/null || echo '?')" != "$SCHEMA_BEFORE" ]]; then
         local restored
         if ! restored=$(mktemp "${DB%/*}/.cleaner-restore.XXXXXX") ||
-           ! install -o cleaner -g cleaner -m 0600 "$DB_BACKUP" "$restored"; then
-            log "не удалось подготовить копию для восстановления базы; служба оставлена остановленной"
-            exit "${2:-1}"
+           ! install -o cleaner -g cleaner -m 0600 "$DB_BACKUP" "$restored" ||
+           ! mv -T -- "$restored" "$DB" || ! rm -f "$DB-wal" "$DB-shm" "$DB-journal"; then
+            [[ -z "$restored" ]] || rm -f -- "$restored"
+            failed=1
+            log "не удалось вернуть базу из $DB_BACKUP"
+        else
+            log "база возвращена из копии $DB_BACKUP: новая версия успела изменить её схему"
         fi
-        rm -f "$DB-wal" "$DB-shm" "$DB-journal"
-        mv -T -- "$restored" "$DB"
-        log "база возвращена из копии $DB_BACKUP: новая версия успела изменить её схему"
     fi
     systemctl daemon-reload || failed=1
     if [[ $aux -eq 1 && -e "$EGRESS_UNIT" ]]; then
@@ -343,21 +372,37 @@ rollback() {
         systemctl try-restart cleaner-egress-watch.timer || failed=1
     fi
     if [[ $FIRST_INSTALL -eq 1 ]]; then
-        systemctl disable --now cleaner.service >/dev/null 2>&1 || true
+        systemctl disable --now cleaner.service >/dev/null 2>&1 || failed=1
         # Код и юнит снимаются, чтобы следующий прогон снова был первой установкой: иначе он считался бы обновлением,
         # и его откат перезапускал бы службу, чей ExecStartPre ссылается на уже снятый сценарий таблицы.
-        rm -rf "$APP/cleaner"
-        rm -f "$UNIT"
-        systemctl daemon-reload || true
-        log "первая установка не удалась: служба остановлена, код и юнит сняты, ключ и база не тронуты"
+        rm -rf "$APP/cleaner" || failed=1
+        rm -f "$UNIT" || failed=1
+        systemctl daemon-reload || failed=1
+        log "первая установка не удалась; ключ и база сохранены"
     elif [[ $swapped -eq 1 || $STOPPED -eq 1 ]]; then
-        if systemctl restart cleaner.service; then
-            log "прежняя служба запущена"
+        if [[ $failed -ne 0 ]]; then
+            log "откат неполный: прежняя служба оставлена остановленной"
+        elif systemctl restart cleaner.service; then
+            if [[ -n "$DB_BACKUP" && -f "$DB_BACKUP" && "$(login_status)" != "200" ]]; then
+                failed=1
+                log "прежняя служба не подтвердила запуск по HTTPS"
+            else
+                log "прежняя служба запущена"
+            fi
         else
             failed=1
         fi
     else
         log "обновление не удалось до замены файлов: работающая служба не тронута"
+    fi
+    rm -rf "$APP/.venv.new" "$APP/cleaner.new" || failed=1
+    if [[ -n "$DB_BACKUP" && -f "$DB_BACKUP" ]]; then
+        if [[ $failed -eq 0 ]]; then
+            shred -u -- "$DB_BACKUP" || rm -f -- "$DB_BACKUP" || failed=1
+        fi
+        if [[ $failed -ne 0 ]]; then
+            log "копия базы для восстановления сохранена: $DB_BACKUP"
+        fi
     fi
     journalctl -u cleaner.service -n 30 --no-pager || true
     AUX_KEEP=$failed
@@ -380,10 +425,14 @@ find "$APP/cleaner.new" -type f -exec chmod 0640 {} +
 # Пакеты качает установщик от root, а не служба: её выход наружу ограничен портом 443 и записывается.
 if ! cmp -s "$SRC/requirements-linux.txt" "$APP/.venv/requirements-linux.txt"; then
     rm -rf "$APP/.venv.new"
-    python3.12 -m venv "$APP/.venv.new"
-    "$APP/.venv.new/bin/pip" install --no-input --quiet --require-hashes --only-binary=:all: \
-        -r "$SRC/requirements-linux.txt"
-    cp "$SRC/requirements-linux.txt" "$APP/.venv.new/requirements-linux.txt"
+    (
+        umask 022
+        python3.12 -m venv "$APP/.venv.new"
+        "$APP/.venv.new/bin/pip" install --no-input --quiet --require-hashes --only-binary=:all: \
+            -r "$SRC/requirements-linux.txt"
+        cp "$SRC/requirements-linux.txt" "$APP/.venv.new/requirements-linux.txt"
+    )
+    chown -hR root:cleaner "$APP/.venv.new"
     if [[ -d "$APP/.venv" ]]; then
         rm -rf "$APP/.venv.prev"
         stop_service
@@ -454,9 +503,11 @@ if [[ $FIRST_INSTALL -eq 0 ]]; then
     SCHEMA_BEFORE=$(schema_version)
     DB_BACKUP="$DB.bak-$STAMP"
     runuser -u cleaner -- python3 - "$DB" "$DB_BACKUP" <<'PY'
+import os
 import sqlite3
 import sys
 
+os.umask(0o077)
 source, target = sqlite3.connect(sys.argv[1]), sqlite3.connect(sys.argv[2])
 source.backup(target)
 target.close()
@@ -472,13 +523,7 @@ fi
 systemctl enable cleaner.service >/dev/null 2>&1
 START_ATTEMPTED=1
 systemctl restart cleaner.service
-code=""
-for _ in $(seq 1 30); do
-    code=$(curl -s -o /dev/null -w '%{http_code}' -m 3 --cacert "$TLS/cert.pem" \
-        "https://${HOST_IP}:${PORT}/login" || true)
-    [[ "$code" == "200" ]] && break
-    sleep 2
-done
+code=$(login_status)
 [[ "$code" == "200" ]] || rollback "служба не ответила по HTTPS (код ${code:-нет ответа})"
 trap - ERR INT TERM
 # Имя копии содержит время сохранения, mtime каталога принадлежит старому релизу.
@@ -487,8 +532,8 @@ for old in "${backups[@]:3}"; do
     rm -rf -- "$old"
 done
 # Копия базы нужна только откату этого прогона. В ней удалённые чаты вместе с ключами, обёрнутыми тем же главным
-# ключом (FR-1.4, AC-1.10): она стирается, как и копии прежних прогонов (до 09.11.2026 их хранилось три, а после
-# отката копия остаётся до следующего удачного прогона). shred — по возможности: журнал ФС и SSD его не гарантируют.
+# ключом (FR-1.4, AC-1.10): она стирается, как и оставленные неполными откатами копии. shred — по возможности:
+# журнал ФС и SSD его не гарантируют.
 shopt -s nullglob
 db_copies=("$DB".bak-*)
 if (( ${#db_copies[@]} )); then
@@ -500,13 +545,15 @@ log "служба отвечает: https://${HOST_IP}:${PORT}/login"
 # --- вход: порт открыт только сети клиентов -------------------------------------------
 # Имя страховки постоянное: ai-ctl boot-readiness и панель ищут ровно ufw-failsafe.timer.
 # После правки ufw — рестарт ai-egress-guard, как у install-step8-perimeter.sh.
-RULES="$(ufw status 2>/dev/null || true)"
+RULES="$(LC_ALL=C ufw status 2>/dev/null)" || fail "не удалось определить состояние ufw"
 missing=()
 for net in $CLIENTS; do
     shown=${net%/32}                    # ufw пишет адрес узла без /32: иначе правило «не находилось» на каждом прогоне
     grep -qE "^${PORT}(/tcp)? +ALLOW( IN)? +${shown//./\\.}( |$)" <<< "$RULES" || missing+=("$net")
 done
-if [[ ${#missing[@]} -eq 0 ]]; then
+if grep -qx 'Status: inactive' <<< "$RULES"; then
+    log "ufw неактивен; правила ограничены таблицей cleaner_egress, страховка ufw не нужна"
+elif [[ ${#missing[@]} -eq 0 ]]; then
     log "правила ufw для ${PORT} уже есть — страховку не взвожу"
 else
     systemctl stop ufw-failsafe.timer ufw-failsafe.service >/dev/null 2>&1 || true

@@ -341,7 +341,7 @@ def test_every_password_form_names_whose_password_it_is(boss):
     page = boss.get("/settings/users").text
     for login in ("boss", "petr"):
         assert f'<input hidden autocomplete="username" value="{login}">' in page
-    assert '<input name="login" autocomplete="username" required>' in page
+    assert '<input name="login" autocomplete="username" maxlength="100" required>' in page
 
 
 def test_audit_is_filtered_by_event_user_and_day(browser, repo, clock):

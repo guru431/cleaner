@@ -47,7 +47,32 @@ Mark = tuple[int, int, dict[str, str]]     # начало, конец, атри�
 
 
 def highlight(text: str, marks: list[Mark]) -> Markup:
-    """Текст с участками <mark>. Участок, задевший предыдущий, пропускается: текст не теряется и не дублируется."""
+    """Текст с участками <mark>. При пересечении утечка имеет приоритет над другими метками."""
+    leaks = []
+    for start, end, attrs in sorted((mark for mark in marks if mark[2].get("class") == "leak"), key=lambda mark: mark[:2]):
+        if end <= start:
+            continue
+        if leaks and start <= leaks[-1][1]:
+            previous, limit, label = leaks[-1]
+            leaks[-1] = (previous, max(limit, end), label)
+        else:
+            leaks.append((start, end, attrs))
+    if leaks:
+        fragments = leaks.copy()
+        ends = [end for _, end, _ in leaks]
+        for start, end, attrs in marks:
+            if attrs.get("class") == "leak":
+                continue
+            index = bisect.bisect_right(ends, start)
+            while index < len(leaks) and leaks[index][0] < end:
+                left, right, _ = leaks[index]
+                if start < left:
+                    fragments.append((start, left, attrs))
+                start = right
+                index += 1
+            if start < end:
+                fragments.append((start, end, attrs))
+        marks = fragments
     pieces: list[Markup] = []
     position = 0
     for start, end, attrs in sorted(marks, key=lambda mark: (mark[0], -mark[1])):
@@ -80,9 +105,14 @@ def _entity_mark(start: int, end: int, span: dict, state: ChatState, blocked: Bl
     }
 
 
-def original_marks(item: Item, state: ChatState, *, tr=identity) -> list[Mark]:
+def original_marks(item: Item, state: ChatState, blocked: Blocked = frozenset(), *, tr=identity) -> list[Mark]:
     """Заменённые фрагменты оригинала: цвет по типу, id сущности для парной подсветки (FR-6.1)."""
-    return [_entity_mark(span["start"], span["end"], span, state, tr=tr) for span in item.spans]
+    marks = [_entity_mark(span["start"], span["end"], span, state, blocked, tr=tr) for span in item.spans]
+    marks.extend(
+        (notice["start"], notice["end"], {"class": "blocked", "title": tr("Замена сущности с политикой «блокировать»")})
+        for notice in item.notices if (notice["start"], notice["end"]) in blocked
+    )
+    return marks
 
 
 def sanitized_marks(

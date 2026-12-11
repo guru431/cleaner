@@ -8,6 +8,7 @@ from pdfgen import make_pdf
 
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError
+from cleaner.ingest import extract
 from cleaner.ingest.extract import ExtractError, Extractor, _merge, detect_kind, estimate_pdf
 
 
@@ -15,6 +16,7 @@ from cleaner.ingest.extract import ExtractError, Extractor, _merge, detect_kind,
     ("Строка", "Строка\nСтрока", "Строка\n\nСтрока"),
     ("Итого 100", "Итого 100\nИтого 100", "Итого 100\n\nИтого 100"),
     ("Итого 100,25\nИтого 100,25", "Итого 100.25\nИтого 100.25", "Итого 100.25\nИтого 100.25"),
+    ("Договор от\n12.04.2026 принят", "Договор от 12.04.2026 принят", "Договор от\n12.04.2026 принят"),
 ])
 def test_merge_counts_repeated_digital_lines(ocr, digital, expected):
     assert _merge(ocr, digital) == expected
@@ -403,7 +405,7 @@ def test_file_without_text_is_refused():
     documents = Documents()
     documents.convert = lambda data, kind: "   "
     with pytest.raises(ExtractError, match="не найден текст"):
-        Extractor(documents, Ocr()).extract("empty.docx", ZIP)
+        Extractor(documents, Ocr()).extract("empty.docx", package({"word/document.xml": "<w:document/>"}))
 
 
 def test_large_image_is_refused_before_recognition():
@@ -448,14 +450,44 @@ def test_office_file_unpacking_past_the_limit_is_refused_before_docling(name):
     assert documents.calls == []
 
 
-def test_markup_is_limited_separately_from_pictures():
+def test_markup_is_limited_separately_from_pictures(monkeypatch):
     """Память Docling растёт с XML (DOCX — до 41 МБ на 1 МБ), а картинки большого документа почти не сжимаются."""
     documents = Documents()
     with pytest.raises(ExtractError, match="разметка без сжатия больше 32 МБ"):
         Extractor(documents, Ocr()).extract("big.docx", declared(package({"word/document.xml": "<w:document/>"}), 33 * 2**20))
-    pictures = declared(package({"word/media/image1.png": PNG, "word/document.xml": "<w:document/>"}), 100 * 2**20)
+    monkeypatch.setattr(extract, "_MARKUP", 20)
+    pictures = package({"word/media/image1.png": PNG, "word/document.xml": "<w:document/>"})
     assert Extractor(documents, Ocr()).extract("photos.docx", pictures).kind == "docx"
     assert documents.calls == ["docx"]
+
+
+def test_zip_members_are_read_and_verified_before_conversion():
+    documents = Documents()
+    data = package({"word/document.xml": "<w:document/>", "word/media/image.png": PNG})
+    inconsistent = declared(data, 1_000)
+    with pytest.raises(ExtractError, match="Файл повреждён"):
+        Extractor(documents, Ocr()).extract("damaged.docx", inconsistent)
+    assert documents.calls == []
+
+
+def test_document_size_is_checked_before_conversion():
+    documents = Documents()
+    with pytest.raises(ExtractError, match="Файл больше 1 МБ"):
+        Extractor(documents, Ocr(), max_file_mb=1).extract("document.html", b" " * (2**20 + 1))
+    assert documents.calls == []
+
+
+def test_mime_parts_count_an_unnamed_binary_attachment():
+    from email.message import EmailMessage
+
+    message = EmailMessage()
+    message.set_content("Body text.")
+    message.make_mixed()
+    attachment = EmailMessage()
+    attachment.set_content(b"test", maintype="application", subtype="octet-stream")
+    message.attach(attachment)
+    result = Extractor(Documents(), Ocr()).extract("mail.eml", message.as_bytes())
+    assert result.omitted_attachments == 1
 
 
 def test_markup_under_another_name_counts_too():

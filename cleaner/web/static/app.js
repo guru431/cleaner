@@ -303,8 +303,8 @@ document.querySelectorAll("[data-auto-submit]").forEach((form) => {
 // Ctrl+Enter (⌘+Enter) в поле редактора чата отправляет его форму — с проверкой обязательных полей, как кнопка.
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey) || event.isComposing) return;
-  const form = event.target.closest?.(".composer form.compose");
-  if (!form) return;
+  const form = event.target.closest?.(".composer form.compose, .conversation-compose form");
+  if (!form || form.querySelector("button:not([type='button'])")?.disabled) return;
   event.preventDefault();
   form.requestSubmit();
 });
@@ -660,7 +660,7 @@ function marksOf(pane) {
 function showWhy(mark) {
   if (!whyBody) return;
   const place = document.querySelector("#why [data-why-place]");
-  const key = mark && (mark.dataset.occurrence || ["leak", "opened"].find((name) => mark.classList.contains(name)));
+  const key = mark && (mark.dataset.occurrence || ["leak", "opened", "blocked"].find((name) => mark.classList.contains(name)));
   const entry = key && document.getElementById("why-data").content.querySelector(`[data-why="${CSS.escape(key)}"]`);
   const pane = mark && paneOf(mark);
   const typeLabel = document.querySelector("[data-selected-type]");

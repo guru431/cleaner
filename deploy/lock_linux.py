@@ -16,7 +16,8 @@ pip сам считает по машине, где запущен (Windows, Pyt
 Версия, выложенная на PyPI меньше MIN_AGE_DAYS дней назад, не принимается: скомпрометированный релиз
 замечают не в первый день (инцидент с LiteLLM, SEC-14). Файлы машины разработки отсекают такие версии уже
 при разрешении (uv --exclude-newer), кроме torch: индекс его сборок без CUDA не публикует время выкладки.
-Здесь проверка повторяется по версиям на PyPI — для torch она единственная. certifi карантина не проходит
+Здесь проверяются даты подходящих серверу колёс по хэшам PyPI. Для torch+cpu, хэшей которого нет в PyPI,
+проверяются даты серверных колёс той же версии torch на PyPI. certifi карантина не проходит
 (AGE_EXEMPT) ни здесь, ни в uv (--exclude-newer-package certifi=false). Отказ называет пакет —
 закрепите в .in предыдущую версию (`пакет<версия`) и пересоберите файлы.
 """
@@ -34,9 +35,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from packaging.requirements import Requirement
+from packaging.tags import compatible_tags, cpython_tags
+from packaging.utils import parse_wheel_filename
 
 # Ubuntu 24.04 — glibc 2.39: годятся колёса manylinux_2_17 … manylinux_2_39.
 PLATFORMS = [f"manylinux_2_{minor}_x86_64" for minor in range(39, 16, -1)] + ["manylinux2014_x86_64"]
+_SERVER_TAGS = frozenset(cpython_tags((3, 12), abis=("cp312",), platforms=PLATFORMS)) | frozenset(
+    compatible_tags((3, 12), interpreter="cp312", platforms=PLATFORMS)
+)
 SERVER = {
     "implementation_name": "cpython", "implementation_version": "3.12.3", "os_name": "posix",
     "platform_machine": "x86_64", "platform_python_implementation": "CPython", "platform_release": "",
@@ -74,8 +80,8 @@ def read_lock(path: Path) -> dict[str, tuple[str, list[str]]]:
         if pin := _PIN.match(line):
             current = canonical(pin.group(1))
             pins[current] = (pin.group(2), [])
-        elif current and (digest := _HASH.search(line)):
-            pins[current][1].append(digest.group(1))
+        if current:
+            pins[current][1].extend(_HASH.findall(line))
     return pins
 
 
@@ -125,8 +131,8 @@ def closure(wanted: list[str], metadata: dict[str, list[str]]) -> tuple[list[str
     return sorted(needed), sorted(missing)
 
 
-def pypi_published(name: str, version: str) -> datetime | None:
-    """Когда версия появилась на PyPI: самый ранний из её файлов. None — на PyPI её нет."""
+def pypi_published(name: str, version: str, hashes: list[str] | None) -> datetime | None:
+    """Дата загрузки последнего подходящего серверу колеса из разрешённых хэшей."""
     try:
         with urllib.request.urlopen(f"https://pypi.org/pypi/{name}/{version}/json", timeout=30) as response:
             files = json.load(response)["urls"]
@@ -134,21 +140,36 @@ def pypi_published(name: str, version: str) -> datetime | None:
         if exc.code == 404:
             return None
         raise
-    return min((datetime.fromisoformat(f["upload_time_iso_8601"].replace("Z", "+00:00")) for f in files), default=None)
+    uploads = []
+    for file in files:
+        filename = file["filename"]
+        if not filename.endswith(".whl"):
+            continue
+        if hashes is not None and "sha256:" + file["digests"]["sha256"] not in hashes:
+            continue
+        if _SERVER_TAGS.isdisjoint(parse_wheel_filename(filename)[3]):
+            continue
+        uploads.append(datetime.fromisoformat(file["upload_time_iso_8601"].replace("Z", "+00:00")))
+    return max(uploads, default=None)
 
 
 def too_young(
     pins: dict[str, tuple[str, list[str]]], names: list[str], now: datetime,
-    published: Callable[[str, str], datetime | None] = pypi_published,
+    published: Callable[[str, str, list[str] | None], datetime | None] = pypi_published,
 ) -> list[str]:
-    """Пакеты, версия которых выложена меньше MIN_AGE_DAYS дней назад. Сборка torch «+cpu» — по версии без «+cpu»."""
+    """Пакеты без проверяемой даты или с подходящим колесом моложе MIN_AGE_DAYS."""
     young = []
     for name in names:
         if name.lower() in AGE_EXEMPT:
             continue
-        version = pins[name][0].split("+")[0]
-        when = published(name, version)
-        if when is not None and now - when < timedelta(days=MIN_AGE_DAYS):
+        version, hashes = pins[name]
+        if name == "torch" and version.endswith("+cpu"):
+            version = version.removesuffix("+cpu")
+            hashes = None  # CPU-индекс не публикует время, проверяем ту же версию на PyPI
+        when = published(name, version, hashes)
+        if when is None:
+            young.append(f"{name}=={version} (нет проверяемой даты колеса на PyPI)")
+        elif now - when < timedelta(days=MIN_AGE_DAYS):
             young.append(f"{name}=={version} ({when:%d.%m.%Y})")
     return young
 
@@ -169,8 +190,11 @@ def main(argv: list[str], now: datetime | None = None) -> int:
     if missing:
         print(f"не собрать: {', '.join(sorted(missing))} — нет у pip для этой платформы или в файлах машины разработки")
         return 1
+    if unhashed := [name for name in names if not pins[name][1]]:
+        print(f"не собрать: {', '.join(unhashed)} — нет SHA-256 в файлах машины разработки")
+        return 1
     if young := too_young(pins, names, now or datetime.now(timezone.utc)):
-        print(f"моложе {MIN_AGE_DAYS} дней: {', '.join(young)} — закрепите в {source.name} предыдущую версию и пересоберите")
+        print(f"карантин {MIN_AGE_DAYS} дней не пройден: {', '.join(young)} — проверьте закреплённые версии в {source.name}")
         return 1
     lines = [
         f"# Сервер: Linux x86_64, CPython 3.12. Собран deploy/lock_linux.py из {source.name};",

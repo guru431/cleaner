@@ -15,6 +15,12 @@ def test_tokens_are_found_in_the_text_and_parts_join():
     ]
 
 
+def test_nested_person_annotations_are_counted_as_one_mention():
+    text = "Иван Петров"
+    record = convert(text, [(0, 4, "FIRST_NAME"), (5, len(text), "LAST_NAME"), (0, len(text), "PERSON")], Counter())
+    assert record["spans"] == [{"start": 0, "end": len(text), "type": "PERSON", "entity": 0}]
+
+
 def test_tokens_without_a_text_are_joined_and_a_city_alone_is_dropped():
     text, spans = bio_to_spans(["Живу", "в", "Москве"], ["O", "O", "B-GPE"])
     assert convert(text, spans, Counter()) == {"text": "Живу в Москве", "spans": []}

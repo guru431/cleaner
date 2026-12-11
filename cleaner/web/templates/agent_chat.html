@@ -20,6 +20,7 @@
       </div>
     </details>
   </header>
+  <div class="feed">
   <p class="sub">{{ _("Чат шлюза агентов — только для просмотра. Ключ: {keys}. Создан {created_at}. Разговоров: {conversations}.", keys=keys or "—", created_at=chat.created_at | local(tz), conversations=conversations) }}</p>
   <p class="sub">{{ _("Таблица замен общая для всех разговоров ключа;") }} <a href="/chats/{{ chat.id }}/entities">{{ _("правки распознавания") }}</a> {{ _("— правки действуют на следующие запросы агента. Уже отправленные блоки повторяются дословно, пока идёт их разговор.") }}</p>
   <section class="panel">
@@ -43,9 +44,9 @@
     <header class="panel-head"><h2 class="title">{{ _("Журнал отправленного") }}</h2></header>
     <div class="panel-body">
       {% if every %}
-      <p class="{{ 'flash warn' if opened else 'sub' }}">{{ _("Во всём журнале чата известные значения открыты в {opened} {_}", opened=opened, _=_("блоке") if opened == 1 else _("блоках")) }}{% if opened %}{{ _(": значение ушло открытым до правила, а разговор повторяет блок дословно. Ниже — только эти блоки") }}{% endif %}. <a href="/chats/{{ chat.id }}">{{ _("Показать весь журнал") }}</a></p>
+      <p class="{{ 'flash warn' if opened else 'sub' }}">{{ _("Во всём журнале чата известные значения открыты в {opened} {_}", opened=opened, _=plural(opened, "блоке", "блоках", "блоках")) }}{% if opened %}{{ _(": значение ушло открытым до правила, а разговор повторяет блок дословно. Ниже — только эти блоки") }}{% endif %}. <a href="/chats/{{ chat.id }}">{{ _("Показать весь журнал") }}</a></p>
       {% else %}
-      <p class="{{ 'flash warn' if opened else 'sub' }}">{{ _("В показанных записях известные значения открыты в {opened} {_}", opened=opened, _=_("блоке") if opened == 1 else _("блоках")) }}{% if opened %}{{ _(": значение ушло открытым до правила, а разговор повторяет блок дословно") }}{% endif %}{{ _(". Начало разговоров — на дальних страницах:") }} <a href="?open=1">{{ _("проверить весь журнал") }}</a> {{ _("(долго для большого журнала).") }}</p>
+      <p class="{{ 'flash warn' if opened else 'sub' }}">{{ _("В показанных записях известные значения открыты в {opened} {_}", opened=opened, _=plural(opened, "блоке", "блоках", "блоках")) }}{% if opened %}{{ _(": значение ушло открытым до правила, а разговор повторяет блок дословно") }}{% endif %}{{ _(". Начало разговоров — на дальних страницах:") }} <a href="?open=1">{{ _("проверить весь журнал") }}</a> {{ _("(долго для большого журнала).") }}</p>
       {% endif %}
       <table class="grid">
         <thead><tr><th>{{ _("Время") }}</th><th>{{ _("Разговор") }}</th><th>{{ _("Направление") }}</th><th>{{ _("Блок") }}</th><th>{{ _("Знаков") }}</th><th>{{ _("Замены") }}</th><th></th></tr></thead>
@@ -73,11 +74,12 @@
         {% endfor %}
         </tbody>
       </table>
-      <p class="buttons">
+      <p class="pagination">
         {% if offset %}<a class="btn" href="?offset={{ [offset - step, 0] | max }}">{{ _("Новее") }}</a>{% endif %}
         {% if more %}<a class="btn" href="?offset={{ offset + step }}">{{ _("Старше") }}</a>{% endif %}
       </p>
     </div>
   </section>
+  </div>
 </section>
 {% endblock %}

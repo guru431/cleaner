@@ -79,6 +79,8 @@ def test_saving_the_same_chat_item_updates_one_gold_example(repo, chat):
     item = service.add_input(chat_id, user, "почта synthetic@contoso.ru")
     first = service.save_gold(chat_id, user, item.id, purpose="tuning")
     assert service.save_gold(chat_id, user, item.id, purpose="tuning") == first
+    assert service.save_gold(chat_id, user, item.id) == first
+    assert repo.gold()[0].metadata["purpose"] == "tuning"
     assert service.save_gold(chat_id, user, item.id, purpose="tuning", source="synthetic source") == first
     [stored] = repo.gold()
     assert stored.id == first and stored.metadata["source"] == "synthetic source"

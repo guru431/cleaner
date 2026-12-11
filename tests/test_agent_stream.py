@@ -64,6 +64,20 @@ def run(stream: AnthropicStream, events: list[dict]) -> list[dict]:
     return [out for event in events for out in stream.feed(event)]
 
 
+def test_server_tool_keeps_the_same_arguments_on_the_wire_and_in_the_ledger(chat):
+    stream = AnthropicStream(*chat)
+    arguments = {"query": "weather"}
+    events = tool_events("web_search", json.dumps(arguments), 0, size=4)
+    block = events[0]["content_block"]
+    block["type"] = "server_tool_use"
+    assert run(stream, events) == events
+    completed = dict(block, input=arguments)
+    assert stream.pairs == [(completed, completed)]
+    interrupted = AnthropicStream(*chat)
+    assert run(interrupted, events[:-1]) == events[:-1]
+    assert interrupted.cut() == [] and interrupted.pairs == []
+
+
 def texts(events: list[dict]) -> list[str]:
     return [e["delta"]["text"] for e in events if e.get("delta", {}).get("type") == "text_delta"]
 

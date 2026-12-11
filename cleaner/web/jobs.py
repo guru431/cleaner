@@ -49,6 +49,7 @@ class Task:
         self.created = now().isoformat()
         self.lock = threading.RLock()
         self.future: Future | None = None
+        self.cancellation_done = threading.Event()
         self.timer: threading.Timer | None = None
 
     def run(self):
@@ -71,8 +72,7 @@ class Task:
             self.fn, self.args = None, ()
             if self.timer:
                 self.timer.cancel()
-            if self.future:
-                self.future.cancel()
+            future = self.future
         try:
             if self.cancelled:
                 self.cancelled(reason)
@@ -80,6 +80,9 @@ class Task:
             log.error("отмена задания: %s", type(exc).__name__)
         finally:
             self.reservation.release()
+            self.cancellation_done.set()
+            if future:
+                future.cancel()
         return True
 
 
@@ -115,20 +118,24 @@ class Jobs:
             reservation.release()
             raise
         task.future = future
-        self._pending.add(future)
+        settled = Future()
+        self._pending.add(settled)
 
         def finished(future):
-            self._pending.discard(future)
             with task.lock:
                 cancelling = task.state == "cancelled"
             if future.cancelled():
                 task.cancel(FILE_INTERRUPTED if kind == "file" else INTERRUPTED)
             elif not cancelling:
                 reservation.release()
+            if cancelling:
+                task.cancellation_done.wait()
             if task.timer:
                 task.timer.cancel()
             with self._lock:
                 self._tasks.pop(task.id, None)
+            settled.set_result(None)
+            self._pending.discard(settled)
 
         future.add_done_callback(finished)
         with task.lock:

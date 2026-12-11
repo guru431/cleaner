@@ -7,6 +7,13 @@ from cleaner.core.entities import netmap
 KEY = bytes(range(32))
 
 
+def test_existing_ipv6_allocation_outside_the_documentation_prefix_is_not_reused(state):
+    ip = ipaddress.IPv6Address("fd00:1234:5678:9abc::1")
+    state.net6[format(int(ip) >> 64, "x")] = 0x10000
+    assert netmap.fake_ip(str(ip), state) is None
+    assert "ip6_host" not in state.counters
+
+
 def mapped(address: str) -> ipaddress.IPv4Address:
     ip = ipaddress.IPv4Address(address)
     return ipaddress.IPv4Address(netmap.map_private(int(ip), netmap.private_bits(ip), KEY))

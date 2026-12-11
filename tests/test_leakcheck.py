@@ -26,6 +26,25 @@ def add(state, entity_id: str, type_: T, *forms: str) -> Entity:
     return state.entities[entity_id]
 
 
+def test_an_open_value_does_not_hide_a_longer_dictionary_or_entity_match(state):
+    add(state, "email", T.EMAIL, "team@example.test")
+    add(state, "domain", T.DOMAIN, "sub.example.test")
+    settings = Settings(
+        never=frozenset({"team", "portal.sub.example.test"}),
+        always=(DictEntry(T.TERM, "team-report"),),
+    )
+    assert leaked("team@example.test, team-report, portal.sub.example.test", state, settings) == [
+        ("team@example.test", "email"),
+        ("team-report", None),
+    ]
+
+
+def test_local_phone_spelling_matches_both_national_prefixes(state, settings):
+    add(state, "phone", T.PHONE, "(900) 000-00-13")
+    for spelling in ("79000000013", "89000000013"):
+        assert leaked(spelling, state, settings) == [(spelling, "phone")]
+
+
 def test_tables_kept_between_checks_follow_every_change_of_the_state(state, settings):
     """Задача 5a плана 5Г: таблицы проверки чата берутся из памяти, только пока всё, из чего они собраны, то же. Сущность,
     добавленная после сборки (в том числе адрес — он находится и в другой записи), новое и заменённое на месте написание

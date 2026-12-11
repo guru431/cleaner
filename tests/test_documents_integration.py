@@ -119,8 +119,7 @@ def text_estimate(data: bytes, kind: str) -> int:
 
 
 def rich_office_files() -> dict[str, bytes]:
-    """Документ и презентация с тем, что Docling выводит, и с тем, чего не выводит (колонтитул, примечание,
-    заметки, скрытый слайд и фигура, таблица на слайде)."""
+    """Разметка документа и презентации: колонтитул, примечание, заметки, скрытый слайд и фигура, таблица на слайде."""
     from docx import Document
     from pptx import Presentation
     from pptx.util import Inches
@@ -166,8 +165,10 @@ def test_text_estimate_is_below_the_docling_markdown(docling, kind, no_network):
     """Находка «Small gaps…»: оценка длины до Docling — снизу, иначе обычный файл получил бы отказ
     «текст заведомо длиннее»."""
     data = rich_office_files()[kind]
-    markdown = "".join(docling.convert(data, kind).split())
-    assert 0 < text_estimate(data, kind) <= len(markdown)
+    markdown = docling.convert(data, kind)
+    assert 0 < text_estimate(data, kind) <= len("".join(markdown.split()))
+    if kind == "docx":
+        assert f"Колонтитул {CANARY}" in markdown
 
 
 def test_spreadsheet_stays_a_table(docling, no_network):

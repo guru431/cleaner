@@ -44,6 +44,8 @@ def _local(iso: str, tz: tzinfo) -> str:
 templates.env.filters["local"] = _local
 templates.env.globals["build"] = version.current          # подвал страниц: отпечаток кода службы
 templates.env.globals["_"] = i18n.template_translation
+templates.env.globals["error_text"] = i18n.template_error_text
+templates.env.globals["plural"] = i18n.plural
 
 
 class LoginRequired(Exception):
@@ -57,7 +59,10 @@ def is_workspace(request: Request) -> bool:
     dest = request.headers.get("sec-fetch-dest")
     return dest == "iframe" or (
         dest == "empty" and request.headers.get("sec-fetch-site") == "same-origin"
-        and (request.headers.get("x-cleaner-workspace") == "1" or request.query_params.get("workspace_stream") == "1")
+        and (request.headers.get("x-cleaner-workspace") == "1"
+             or request.query_params.get("workspace_stream") == "1"
+             or (request.method == "GET" and request.url.path.endswith("/download")
+                 and request.query_params.get("workspace_download") == "1"))
     )
 
 
@@ -206,21 +211,28 @@ def _client_refused(request: Request, status: int, code: str, message: str) -> E
     return HTTPException(status, message[:1].upper() + message[1:])
 
 
+def key_attempt(request: Request) -> tuple[auth.Throttle, str]:
+    throttle: auth.Throttle = request.app.state.key_throttle
+    host = request.client.host if request.client else ""
+    wait = throttle.attempt(host)
+    if wait > 0:
+        raise HTTPException(429, "Слишком много неверных ключей", headers={"Retry-After": str(math.ceil(wait))})
+    return throttle, host
+
+
 def get_api_caller(request: Request) -> ApiCaller:
     """Ключ из X-Cleaner-Key или Authorization: Bearer; cookie сессии /api/v1 не открывает. После пяти неверных
     ключей с одного адреса — нарастающая пауза, как у входа; в паузе ключ не проверяется. Ключ отозван или его
     владелец отключён — тот же отказ, что у неизвестного (спецификация 2026-10-28, раздел 6.1)."""
-    throttle: auth.Throttle = request.app.state.key_throttle
-    host = request.client.host if request.client else ""
-    wait = throttle.wait(host)
-    if wait > 0:
-        raise HTTPException(429, "Слишком много неверных ключей", headers={"Retry-After": str(math.ceil(wait))})
+    throttle, host = key_attempt(request)
     repo = repo_of(request)
     presented = _presented_key(request)
     key = repo.api_key_by_hash(auth.token_hash(presented)) if presented.startswith(auth.API_KEY_PREFIX) else None
     user = repo.user(key.user_id) if key is not None and not key.disabled else None
-    if key is None or user is None or user.disabled:
-        throttle.failed(host)
+    studio = request.app.state.studio_oidc
+    if key is None or user is None or user.disabled or (
+        user.auth_source == "studio" and (studio is None or not repo.studio_key_enabled(user.id, studio.issuer))
+    ):
         repo.audit("api_auth_failed")          # без адреса и ключа: присланное — не для журнала (FR-11.2)
         raise HTTPException(401, "Нужен действующий ключ доступа")
     throttle.succeeded(host)

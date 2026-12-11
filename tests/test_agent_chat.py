@@ -153,8 +153,9 @@ def received(raw: bytes) -> list[dict | str]:
 def test_recorded_opencode_turn_goes_through(gw, stub):
     """Первый ход OpenCode как есть: в описании bash пример «/Users/name/My Documents» даёт учётную запись «name», а схема
     инструмента skill требует свойство «name» (required) — имена свойств схемы не очищаются и на утечки не проверяются."""
-    stub.script.append([chunk({"content": "Готово"}), chunk({}, "stop")])
-    gw.send(dict(recorded("turn1"), model="m-1"))
+    stub.script.append([dict(chunk({"content": "Готово"}), error=None), chunk({}, "stop")])
+    result = received(gw.send(dict(recorded("turn1"), model="m-1")))
+    assert result[-1] == "[DONE]" and content_of(result[:-1]) == "Готово"
     skill = stub.requests[0]["body"]["tools"][-1]["function"]
     assert skill["name"] == "skill" and skill["parameters"]["required"] == ["name"]
 

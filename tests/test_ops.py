@@ -1,3 +1,5 @@
+from copy import deepcopy
+
 import pytest
 
 from cleaner.core.entities import ops
@@ -242,6 +244,22 @@ def test_merged_entities_share_one_label(state, settings):
     keep, drop = sorted(state.entities.values(), key=lambda entity: entity.number)
     ops.merge_entities(state, keep.id, drop.id)
     assert sanitize(state, "Иванов и Ivanov", settings).sanitized == "<PERSON_1> и <PERSON_1>"
+
+
+def test_revert_restores_existing_held_types_and_retains_new_labels(state, settings):
+    for word in ("sample-one", "sample-two"):
+        ops.mask(state, word, T.TERM)
+    first = sanitize(state, "sample-one", settings).sanitized
+    state.surrogate_held[first] = (T.PHONE,)
+    before = deepcopy(state)
+
+    second = sanitize(state, "sample-two", settings).sanitized
+    state.surrogate_held[first] = (T.PHONE, T.SECRET)
+    state.surrogate_held[second] = (T.ACCOUNT,)
+    ops.revert(state, before)
+
+    assert state.surrogate_held == {first: (T.PHONE,), second: (T.ACCOUNT,)}
+    assert second in state.surrogates
 
 
 def test_chained_merges_end_in_one_label(state, settings):

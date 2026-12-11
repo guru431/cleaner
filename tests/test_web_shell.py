@@ -137,7 +137,8 @@ def test_settings_home_shows_section_states_and_the_gold_reminder(boss, repo):
     Идея «Сбор собственного эталона»: счётчик «эталон — N из 200» и пустые классы — напоминание (warn)."""
     page = boss.get("/settings").text
     assert card(page, "/settings/gold")[:2] == ("warn", "эталон — 0 из 200")
-    assert card(page, "/settings/gold")[2].startswith("пустых классов — 8: ")
+    missing = card(page, "/settings/gold")[2]
+    assert missing.startswith("пустых классов — 18: ") and "PHONE" in missing and "DOMAIN" in missing
     assert card(page, "/settings/providers")[:2] == ("warn", "включённых нет")
     assert card(page, "/settings/local-llm")[:2] == ("good", "ключ шлюза задан")
     assert card(page, "/settings/users") == ("good", "пользователей — 1", "администраторов — 1, отключено — 0")

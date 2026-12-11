@@ -1,5 +1,5 @@
 from cleaner.core import surrogates
-from cleaner.core.types import Surrogate
+from cleaner.core.types import EntityType, Surrogate
 
 
 def test_longer_surrogates_win_and_edges_are_respected(state):
@@ -68,3 +68,19 @@ def test_loose_search_knows_a_surrogate_in_another_notation(state):
 
 def test_empty_table_finds_nothing(state):
     assert surrogates.find(state, "<PERSON_1> host-1 10.7.3.5") == []
+
+
+def test_ipv6_cidr_matches_its_full_key_and_keeps_the_bare_alias(state):
+    state.surrogates.update({
+        "2001:db8:1::5/64": Surrogate("network", "fd00:1::5/64", "ip6"),
+        "2001:db8:1::5": Surrogate("network", "fd00:1::5", "ip6"),
+    })
+    finder = surrogates.Finder(state)
+    [hit] = finder.finditer("source:2001:0DB8:0001::5/64")
+    assert (hit.group(), hit.key) == ("2001:0DB8:0001::5/64", "2001:db8:1::5/64")
+
+    state.surrogate_held[hit.group()] = (EntityType.ACCOUNT,)
+    assert surrogates.held_types(state) == {
+        "2001:db8:1::5/64": (EntityType.ACCOUNT,),
+        "2001:db8:1::5": (EntityType.ACCOUNT,),
+    }

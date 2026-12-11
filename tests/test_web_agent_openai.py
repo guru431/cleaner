@@ -142,13 +142,12 @@ def test_too_deep_body_is_400_not_500(agent, stub, repo, protocol):
     assert send(routes_agent.MAX_DEPTH).status_code == 200 and len(stub.requests) == 1
 
 
-def test_depth_check_of_a_flat_array_costs_no_memory():
-    """Проверка глубины кладёт в стек только объекты и списки: плоский массив под пределом тела иначе стоил секунды цикла
-    событий и гигабайт памяти (финальное ревью 5Г, M1)."""
+def test_json_validation_uses_constant_memory_for_a_flat_array():
+    """Проверка JSON держит по одному итератору на уровень, независимо от длины массива."""
     flat = {"messages": list(range(300_000))}
     tracemalloc.start()
     try:
-        assert not routes_agent._too_deep(flat)
+        routes_agent._validate_json(flat)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()

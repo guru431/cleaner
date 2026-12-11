@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from cleaner.storage import db
+from cleaner.storage.codec import state_to_json
 
 
 def test_migrate_creates_the_schema_once(tmp_path):
@@ -130,13 +131,27 @@ def test_failed_migration_leaves_the_previous_version(tmp_path):
     migrations = tmp_path / "migrations"
     migrations.mkdir()
     (migrations / "0002_broken.sql").write_text(
-        "ALTER TABLE items ADD COLUMN extra TEXT;\nTHIS IS NOT SQL;\n", encoding="utf-8"
+        "ALTER TABLE items ADD COLUMN extra TEXT;\nTHIS IS NOT SQL\n", encoding="utf-8"
     )
     conn = db.connect(tmp_path / "cleaner.db")
     with pytest.raises(sqlite3.Error):
         db.migrate(conn, migrations)
     assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
     assert "extra" not in {row["name"] for row in conn.execute("PRAGMA table_info(items)")}
+
+
+def test_upgrade_erases_only_expired_undo_snapshots(repo):
+    user = repo.create_user("synthetic", "unused", "user")
+    valid = repo.create_chat(user, "Valid")
+    stale = repo.create_chat(user, "Stale")
+    for chat in (valid, stale):
+        state, version = repo.load_state(chat)
+        repo.save_undo(chat, state_to_json(state), version, "mask")
+    repo.conn.execute("UPDATE chats SET version = version + 1 WHERE id = ?", (stale,))
+    repo.conn.execute("PRAGMA user_version = 20")
+    db.migrate(repo.conn)
+    assert repo.undo_snapshot(valid) is not None
+    assert repo.undo_snapshot(stale) is None
 
 
 def test_two_processes_apply_a_migration_once(tmp_path, monkeypatch):

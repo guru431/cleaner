@@ -68,6 +68,8 @@ def workspace_session(request: Request, body: WorkspaceGrant) -> Response:
         if not repo.create_studio_session(oidc.issuer, identity.subject, login, session_hash(token, workspace=True), csrf,
                                           identity.access_token):
             raise HTTPException(403, "Доступ к Cleaner для этой учётной записи Studio отключён")
+        if existing:
+            repo.delete_session(token_hash)
         repo.audit("login", user_id, via="studio")
     target = "/chats"
     if len(body.chat) == 32 and all(c in "0123456789abcdef" for c in body.chat):
@@ -75,8 +77,7 @@ def workspace_session(request: Request, body: WorkspaceGrant) -> Response:
         if chat and chat.user_id == user_id and chat.kind in ("chat", "agent", STUDIO_MANUAL):
             target += f"/{chat.id}"
     response = JSONResponse({"target": target})
-    response.set_cookie(WORKSPACE_COOKIE, token, path="/", httponly=True, samesite="none", secure=True)
-    response.headers["Set-Cookie"] += "; Partitioned"
+    auth.set_workspace_cookie(response, WORKSPACE_COOKIE, token)
     return response
 
 

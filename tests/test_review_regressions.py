@@ -18,6 +18,7 @@ def test_orphan_pruning_deletes_every_chat_even_when_checkpoint_is_busy(repo, mo
     with pytest.raises(CheckpointBusy):
         repo.prune_agent("2000-01-01T00:00:00+00:00")
     assert all(repo.chat(chat) is None for chat in chats)
+    assert [event.details for event in repo.audit_events("agent_pruned")] == [{"chats": 2}]
 
 
 def test_image_ocr_configuration_failure_has_a_user_error(engines):

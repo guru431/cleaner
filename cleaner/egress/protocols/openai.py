@@ -23,7 +23,7 @@ def request(ctx: OutgoingContext, connection: Connection) -> tuple[str, dict[str
 
 def text(event: dict) -> str | None:
     """Фрагмент ответа. Рассуждения модели (reasoning_content у DeepSeek) не показываются."""
-    if "error" in event:
+    if event.get("error") is not None:
         raise provider_error(event["error"])
     choices = event.get("choices") or []
     if not choices or not isinstance(choices[0], dict):

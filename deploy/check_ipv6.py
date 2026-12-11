@@ -12,17 +12,31 @@ def ipv6_closed(document: dict) -> bool:
 
 
 def _ipv6_closed(document: dict) -> bool:
+    table = None
+    chains = {}
     rules = {"output": [], "cleaner": []}
     for item in document.get("nftables", []):
+        definition = item.get("table", {})
+        if definition.get("family") == "inet" and definition.get("name") == "cleaner_egress":
+            table = definition
+        chain = item.get("chain", {})
+        if chain.get("family") == "inet" and chain.get("table") == "cleaner_egress":
+            chains[chain["name"]] = chain
         rule = item.get("rule", {})
         if rule.get("family") == "inet" and rule.get("table") == "cleaner_egress" and rule.get("chain") in rules:
             rules[rule["chain"]].append(rule.get("expr", []))
+    if table is None or "dormant" in table.get("flags", ()):
+        return False
+    if (chains["output"].get("type"), chains["output"].get("hook")) != ("filter", "output"):
+        return False
+    if "hook" in chains["cleaner"]:
+        return False
     output = rules["output"]
     if len(output) != 1 or len(output[0]) != 2:
         return False
     match = output[0][0].get("match", {})
     if (match.get("left") != {"meta": {"key": "skuid"}} or match.get("op") != "=="
-            or not isinstance(match.get("right"), int) or output[0][1] != {"jump": {"target": "cleaner"}}):
+            or type(match.get("right")) is not int or output[0][1] != {"jump": {"target": "cleaner"}}):
         return False
     cleaner = rules["cleaner"]
     if not cleaner or len(cleaner[-1]) != 1 or "reject" not in cleaner[-1][0]:

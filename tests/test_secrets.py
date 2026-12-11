@@ -23,6 +23,10 @@ def test_key_value_forms():
     assert found("Server=sql01;User Id=app;Password=P@ssw0rd!2024;") == {"P@ssw0rd!2024"}
 
 
+def test_json_string_secret_includes_all_escaped_quotes():
+    assert found(r'{"password":"trial\"value42"}') == {r'trial\"value42'}
+
+
 def test_non_secrets_are_left_alone():
     for text in (
         "max_tokens: 4096",
@@ -153,6 +157,18 @@ def test_strict_config_rejects_multiline_values_before_creating_labels():
     with pytest.raises(DetectorError, match="Строка 2"):
         sanitize(state, 'A=simple\nB="line one\nC=line two"', Settings(), strict_config=True)
     assert state.entities == {}
+
+
+@pytest.mark.parametrize("label_style", ["angle", "square"])
+def test_strict_config_reuses_its_own_whole_value_and_comment_labels(label_style):
+    state = ChatState("config", bytes(32), label_style=label_style)
+    text = '# sample comment\nX=${CONFIG_NAME}\nY="sample text"'
+    first = sanitize(state, text, Settings(), strict_config=True)
+    second = sanitize(state, first.sanitized, Settings(), strict_config=True)
+    assert first.deliverable and second.deliverable
+    assert second.sanitized == first.sanitized
+    assert not second.spans
+    assert "CONFIG_NAME" not in first.sanitized
 
 
 def test_strict_config_refuses_open_values_from_the_exception_list():

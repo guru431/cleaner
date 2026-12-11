@@ -113,9 +113,9 @@ if [[ "$plain" != "200" ]]; then ok "без TLS не отвечает (код ${
 fingerprint=$(openssl x509 -in "$CERT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
 
 echo "4. Экран"
-rules=$(ufw status 2>/dev/null || true)
+rules=$(LC_ALL=C ufw status 2>/dev/null || true)
 # Входящие правила порта: и без протокола, и IPv6 («(v6)») — они тоже открывают порт; ALLOW OUT и FWD — не к службе.
-port_rules=$(grep -E "^${PORT}(/tcp)? " <<< "$rules" | grep -vE " ALLOW (OUT|FWD) " || true)
+port_rules=$(grep -E "^${PORT}(/tcp)? +(\(v6\) +)?ALLOW " <<< "$rules" | grep -vE " ALLOW (OUT|FWD) " || true)
 want=0
 have=0
 for net in $CLIENTS; do
@@ -139,9 +139,14 @@ procs="/sys/fs/cgroup/system.slice/${UNIT}/cgroup.procs"
 # Проба — от учётной записи cleaner внутри контрольной группы службы: таблица cleaner_egress выбирает
 # пакеты по учётной записи, и проба от root прошла бы мимо неё. setpriv, а не runuser: без PAM процесс
 # остаётся в группе службы.
+probe_as_service() {
+    bash -c 'echo "$$" > "$1" || exit 97; shift; exec setpriv --reuid=cleaner --regid=cleaner --init-groups "$@"' \
+        _ "$procs" "$@" >/dev/null 2>&1
+}
 probe() {  # $1 — адрес, $2 — порт. Код: 0 — соединение есть, 97 — не вошли в группу, иное — отказ
-    bash -c "echo \$\$ > '$procs' || exit 97; exec setpriv --reuid=cleaner --regid=cleaner --init-groups \
-        timeout 4 bash -c '</dev/tcp/$1/$2'" >/dev/null 2>&1
+    # Подстановка позиционных аргументов происходит в дочернем bash.
+    # shellcheck disable=SC2016
+    probe_as_service timeout 4 bash -c ': <"/dev/tcp/$1/$2"' _ "$1" "$2"
 }
 if [[ "$(systemctl is-active cleaner-egress.service)" == "active" ]]; then
     ok "cleaner-egress.service ставит границы выхода"
@@ -154,7 +159,7 @@ else
     bad "cleaner-egress-watch.timer не активен — таблицу, снятую перезапуском nftables, никто не вернёт"
 fi
 if bash /usr/local/sbin/cleaner-egress.sh check >"$WORK/egress-table.txt" 2>&1; then
-    ok "таблица nftables inet cleaner_egress на месте: отбор по учётной записи и отказ"
+    ok "входящие и исходящие правила таблицы cleaner_egress совпадают с профилем"
 else
     bad "$(cat "$WORK/egress-table.txt") — выход наружу не ограничен"
 fi
@@ -216,12 +221,12 @@ else
         97) miss "войти в контрольную группу не удалось" ;;
         *) ok "[${EXTERNAL6}]:443 по IPv6 недоступен" ;;
     esac
-    if bash -c "echo \$\$ > '$procs' || exit 97; exec setpriv --reuid=cleaner --regid=cleaner --init-groups \
-        timeout 5 getent hosts $PROBE_NAME" >/dev/null 2>&1; then
-        ok "имена разрешаются от учётной записи cleaner (DNS по петле)"
-    else
-        bad "имя $PROBE_NAME от учётной записи cleaner не разрешается — подключения по имени не сработают"
-    fi
+    probe_as_service timeout 5 getent hosts "$PROBE_NAME"
+    case $? in
+        0) ok "имена разрешаются от учётной записи cleaner (DNS по петле)" ;;
+        97) miss "войти в контрольную группу не удалось" ;;
+        *) bad "имя $PROBE_NAME от учётной записи cleaner не разрешается — подключения по имени не сработают" ;;
+    esac
     # Записи ограничены по частоте (30 и 6 в минуту): если служба только что исчерпала предел, повторить пробу.
     for attempt in 1 2; do
         sleep 1
@@ -247,11 +252,6 @@ else
     else
         bad "соединения на 443 нет в журнале ядра (cleaner-out:) — проба прошла мимо таблицы"
     fi
-fi
-if /usr/local/sbin/cleaner-egress.sh check; then
-    ok "входящие и исходящие правила таблицы cleaner_egress совпадают с профилем"
-else
-    bad "правила таблицы cleaner_egress расходятся с профилем"
 fi
 if [[ "$SERVER_GUARD" != "1" ]]; then
     skip "check-egress.sh сервера vLLM на этом хосте нет"

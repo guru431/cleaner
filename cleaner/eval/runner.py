@@ -107,7 +107,7 @@ def predictor(settings: Settings, layers: Layers) -> Predict:
 
 def run(
     examples: Sequence[Example], settings: Settings, layer_sets: Sequence[str], engines: Any,
-    *, transitions: list[dict] | None = None, versions: dict | None = None,
+    *, transitions: list[dict] | None = None, versions: dict | None = None, negative_controls: dict | None = None,
 ) -> dict[str, Report]:
     results = {}
     previous: list[bool] = []
@@ -133,8 +133,10 @@ def run(
                 if config is not None:
                     versions["local_model"] = config.model
                     versions["local_schema"] = "response_format" if layer.send_schema else "prompt"
-            results[name] = evaluate(examples, predictor(settings, layers),
-                                     observe if transitions is not None else None)
+            predict = predictor(settings, layers)
+            results[name] = evaluate(examples, predict, observe if transitions is not None else None)
+            if negative_controls is not None:
+                negative_controls[name] = controls.negatives(predict)
             if transitions is not None and preceding is not None:
                 transitions.append({"from": preceding, "to": name, "classes": changes})
             previous, preceding = current, name
@@ -322,7 +324,7 @@ def baselines(repo) -> dict[str, dict[str, dict]]:
 
 def save_baseline(repo, dataset: str, results: dict[str, Report], fp: str, examples: int,
                   *, replace: bool = False) -> Comparison:
-    """Заменяет базовый замер только измеренных слоёв этого набора; записи прежнего формата отбрасываются."""
+    """Сохраняет результаты измеренных слоёв и сохраняет совместимые результаты остальных."""
     update = {
         name: {"fingerprint": fp, "examples": examples, **summary(report)}
         for name, report in results.items()
@@ -332,7 +334,8 @@ def save_baseline(repo, dataset: str, results: dict[str, Report], fp: str, examp
         comparison = compare(results, stored.get(dataset, {}), fp, examples)
         if not replace and (comparison.drops or comparison.replace):
             return comparison
-        layers = {name: entry for name, entry in stored.get(dataset, {}).items() if entry}
+        layers = {name: entry for name, entry in stored.get(dataset, {}).items()
+                  if entry and (not replace or entry.get("fingerprint") == fp)}
         stored[dataset] = layers | update
         repo.set_setting(BASELINE_KEY, json.dumps({"version": 2, "datasets": stored}, ensure_ascii=False))
     return comparison
@@ -453,8 +456,13 @@ def measure(
         "code": code_fingerprint(), "settings": settings_fingerprint(settings, repo.global_key),
         "models": model_revisions(models_dir) if any(name != "1-3" for name in layer_sets) else {},
     }
-    results = run(examples, settings, layer_sets, engines, transitions=transitions, versions=versions)
-    synthetic = controls.measure(settings) if dataset == GOLD else {}
+    negative_controls = {} if dataset == GOLD else None
+    results = run(examples, settings, layer_sets, engines, transitions=transitions, versions=versions,
+                  negative_controls=negative_controls)
+    synthetic = {} if negative_controls is None else {
+        "negatives": negative_controls.get("1-3", {}),
+        "negative_layers": negative_controls, "restoration": controls.restoration(),
+    }
     entry = {
         "measured_at": repo.clock.now().isoformat(timespec="seconds"), "examples": len(examples), "fingerprint": fp,
         "unit": unit, "versions": versions, "source": snapshot_metadata(source or {}),

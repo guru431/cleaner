@@ -300,8 +300,8 @@ def get(
     повторил, — прочь. Переадресации не выполняются."""
     pinned, host, extensions = _pin(url, target)
     client, release = _pinned_client(url, target, transport)
-    logins =[value for name, value in headers.items() if name.lower() == "authorization"]
-    secrets = _wire_secrets((*logins, *(login.partition(" ")[2] for login in logins)))
+    logins = [value for name, value in headers.items() if name.lower() == "authorization"]
+    secrets = _wire_secrets((*logins, *(login.partition(" ")[2].strip() for login in logins)))
     try:
         sent = {name: value for name, value in headers.items() if name.lower() != "host"}
         request = client.build_request("GET", pinned, headers={**sent, **host}, extensions=extensions)
@@ -382,5 +382,5 @@ def forward(
         raise ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code,
                             delivery="responded")
     agent = dict(out.headers).get("authorization", "")        # вход агента по подписке
-    return Upstream(client, response, (connection.api_key, agent, agent.partition(" ")[2]), passed, owns_client=False,
+    return Upstream(client, response, (connection.api_key, agent, agent.partition(" ")[2].strip()), passed, owns_client=False,
                     release=release)

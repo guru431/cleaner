@@ -21,6 +21,7 @@
       </div>
     </details>
   </header>
+  <div class="feed">
   <p class="sub">{{ _("Чат служебного ключа Studio: содержимое в интерфейсе Cleaner не показывается — ни текст, ни таблица замен, ни журнал отправленного.") }}</p>
   <section class="panel">
     <div class="panel-body">
@@ -28,5 +29,6 @@
       <p>{{ _("Замены по типам:") }} {% for name, count in types %}{{ name }}: {{ count }}{% if not loop.last %}, {% endif %}{% else %}—{% endfor %}.</p>
     </div>
   </section>
+  </div>
 </section>
 {% endblock %}

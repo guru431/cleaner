@@ -11,11 +11,20 @@ from datetime import datetime
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
+from starlette.responses import Response
 
 from cleaner.clock import Clock
 
 MIN_PASSWORD = 12
 API_KEY_NAME = 100
+
+
+def set_workspace_cookie(response: Response, key: str, value: str, *, max_age: int | None = None) -> None:
+    """Emit Partitioned on Python 3.12 as well as newer interpreters."""
+    response.set_cookie(key, value, max_age=max_age, expires=0 if max_age == 0 else None,
+                        path="/", secure=True, httponly=True, samesite="none")
+    name, cookie = response.raw_headers[-1]
+    response.raw_headers[-1] = (name, cookie + b"; Partitioned")
 
 
 def api_key_name(value: str) -> str:
@@ -110,7 +119,7 @@ class Throttle:
         count, last = self.failures.get(key, (0, None))
         if count < self.FREE or last is None:
             return 0.0
-        delay = min(2.0 ** (count - self.FREE), self.LIMIT)
+        delay = min(2.0 ** min(count - self.FREE, 9), self.LIMIT)
         return max(0.0, delay - (self.clock.now() - last).total_seconds())
 
     def wait(self, login: str) -> float:

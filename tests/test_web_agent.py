@@ -82,8 +82,15 @@ def test_model_lists_intersect_current_provider_scope_and_hide_disabled_connecti
 
 
 def test_bodies_are_decoded_or_refused_in_anthropic_shape(agent, stub, monkeypatch):
+    decode, threads = routes_agent._decode_body, []
+
+    def counted_decode(raw, encoding):
+        threads.append(threading.current_thread().name)
+        return decode(raw, encoding)
+
+    monkeypatch.setattr(routes_agent, "_decode_body", counted_decode)
     stub.script += [model_turn("Раз"), model_turn("Два")]
-    raw = json.dumps(body(SECRET_TASK), ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(body(f"{SECRET_TASK} 🙂"), ensure_ascii=False).encode("utf-8")
     assert post(agent, content=gzip.compress(raw), headers={"content-encoding": "gzip"}).status_code == 200
     assert post(agent, content=zlib.compress(raw), headers={"content-encoding": "deflate"}).status_code == 200
     monkeypatch.setattr(routes_agent, "MAX_BODY", len(raw) - 1)
@@ -95,6 +102,7 @@ def test_bodies_are_decoded_or_refused_in_anthropic_shape(agent, stub, monkeypat
     anthropic_error(post(agent, content=b"not gzip", headers={"content-encoding": "gzip"}), 400, "invalid_request_error")
     anthropic_error(post(agent, content=b'{"model": "m-1", "messages": "\\ud800"}'), 400, "invalid_request_error")
     assert len(stub.requests) == 2
+    assert threads and all(name.startswith("cleaner-agent") for name in threads)
 
 
 def test_wrong_key_is_401_authentication_error(agent, stub, repo):
@@ -258,6 +266,21 @@ def test_agent_leaving_mid_stream_closes_the_provider_and_keeps_the_record(repo,
     assert send.details["finished"] is False
     out = [json.loads(entry.local) for entry, _ in repo.ledger_page(send.chat_id, 0, 100) if entry.direction == "out"]
     assert out == [{"type": "text", "text": "Смотрю журнал"}]
+
+
+def test_stream_still_closes_when_the_executor_has_stopped():
+    pool = ThreadPoolExecutor(1)
+    pool.shutdown()
+    closed = []
+    reply = AgentReply(200, {}, events=iter(()), close=lambda: closed.append(True))
+    stream = routes_agent._Stream(pool, reply).body_iterator
+
+    async def read():
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+    asyncio.run(read())
+    assert closed == [True]
 
 
 def _checked_out() -> int:

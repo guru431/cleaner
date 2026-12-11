@@ -46,6 +46,10 @@ def test_public_name_is_pinned():
     (f"https://{NAME}/v1", ["::808:808"]),                 # IPv4-compatible и с публичным — целиком
     (f"https://{NAME}/v1", ["::ffff:0:a00:5"]),            # IPv4-translated: 10.0.0.5
     (f"https://{NAME}/v1", ["fec0::1"]),                   # site-local
+    (f"https://{NAME}/v1", ["224.0.0.1"]),                # IPv4 multicast
+    (f"https://{NAME}/v1", ["ff02::1"]),                  # IPv6 multicast
+    (f"https://{NAME}/v1", ["::ffff:224.0.0.1"]),         # IPv4 multicast в mapped-адресе
+    (f"https://{NAME}/v1", ["64:ff9b::e000:1"]),           # IPv4 multicast внутри NAT64
     (f"https://{NAME}/v1", ["2002:7f00:1::1"]),            # 6to4: 127.0.0.1
     (f"https://{NAME}/v1", ["2001:0:4136:e378:8000:63bf:f5ff:fffa"]),       # Teredo: клиент 10.0.0.5
     ("https://10.0.0.5/v1", []), ("https://[::1]/v1", []), ("https://169.254.169.254/v1", []),
@@ -171,11 +175,11 @@ def test_get_reads_from_the_pinned_address_without_the_key():
         seen.append(request)
         return httpx.Response(200, json={"data": [{"id": "m-1"}], "echo": KEY}, headers={"request-id": f"r {KEY}"})
 
-    status, headers, body = get(f"https://{NAME}/v1/models", {"Authorization": f"Bearer {KEY}"}, TARGET,
+    status, headers, body = get(f"https://{NAME}/v1/models", {"Authorization": f"Bearer  {KEY}"}, TARGET,
                                 limit=1 << 16, transport=httpx.MockTransport(reply))
     assert str(seen[0].url) == "https://8.8.8.8/v1/models" and seen[0].method == "GET"
     assert seen[0].headers["host"] == NAME and seen[0].extensions["sni_hostname"] == NAME
-    assert seen[0].headers["authorization"] == f"Bearer {KEY}"
+    assert seen[0].headers["authorization"] == f"Bearer  {KEY}"
     assert status == 200 and headers["content-type"] == "application/json" and headers["request-id"] == "r ***"
     assert KEY not in body.decode() and b'"m-1"' in body
 

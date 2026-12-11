@@ -163,11 +163,13 @@ def _page(request: Request, viewer: Viewer, issued: str = "", issued_key: ApiKey
         enabled = key.layers or {}
         layer_text = "1–3" + (", 4" if enabled.get("ner") else "") + (", 5" if enabled.get("llm") else "")
         guard = "" if key.hold_secrets else translate(" · секреты в адресах чужих узлов восстанавливаются")
-        details[key.id] = (
-            translate("{protocol} · слои {layers}{guard} · автоматическая отправка", protocol=protocol,
-                      layers=layer_text, guard=guard)
-            if key.upstream else translate("Слои по настройкам чата")
-        )
+        if key.upstream:
+            label = "{protocol} · слои {layers}{guard} · автоматическая отправка" if protocol else (
+                "Слои {layers}{guard} · автоматическая отправка"
+            )
+            details[key.id] = translate(label, protocol=protocol, layers=layer_text, guard=guard)
+        else:
+            details[key.id] = translate("Слои по настройкам чата")
     settings = _agent_settings(request, issued, issued_key, providers) if issued and issued_key and issued_key.upstream else []
     check = ""
     if settings:
@@ -246,7 +248,7 @@ def revoke_all_keys(request: Request, form: dict[str, str] = Depends(get_form), 
     repo = repo_of(request)
     with repo.lock, transaction(repo.conn):
         if "key_set" in form:
-            shown = set(form["key_set"].split(","))
+            shown = set(form["key_set"].split(",")) if form["key_set"] else set()
             active = {key.id for key in repo.api_keys(viewer.user.id) if not key.disabled}
             if shown != active:
                 raise HTTPException(409, "Список ключей изменился: откройте подтверждение заново")

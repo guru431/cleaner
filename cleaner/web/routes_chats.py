@@ -18,9 +18,9 @@ from cleaner.core.types import ChatState, EntityType, Settings
 from cleaner.engines import local_settings
 from cleaner.service import LOCAL_PENDING, AnswerView, ChatView, EditRefused, InputView, TextTooLong, local_pending
 from cleaner.storage.repo import Chat, Item
-from cleaner.web import render
+from cleaner.web import auth, render
 from cleaner.web.deps import (
-    Upload, Viewer, display_chat, get_form, get_upload, get_viewer, own_chat, page, repo_of, service_of, templates,
+    Upload, Viewer, display_chat, get_form, get_upload, get_viewer, is_workspace, own_chat, page, repo_of, service_of, templates,
     writable_chat,
 )
 from cleaner.web.i18n import error_text, for_request, identity, progress_text
@@ -68,7 +68,8 @@ class ListedChat(Chat):
 
 
 def chat_filter(request: Request) -> str:
-    selected = request.query_params.get("kind", request.cookies.get("cleaner-chat-kind", "all"))
+    cookie = "__Host-cleaner-workspace-chat-kind" if is_workspace(request) else "cleaner-chat-kind"
+    selected = request.query_params.get("kind", request.cookies.get(cookie, "all"))
     return selected if selected in ("all", "chat", "agent") else "all"
 
 
@@ -305,8 +306,11 @@ def _choices(request: Request) -> list[tuple[str, str]]:
 def _chat_index(request: Request, viewer: Viewer, q: str = "") -> Response:
     response = page(request, "chats.html", viewer, chats=chat_list(request, viewer, q), q=q)
     if "kind" in request.query_params:
-        response.set_cookie("cleaner-chat-kind", chat_filter(request), max_age=365 * 86400,
-                            httponly=True, secure=request.url.scheme == "https", samesite="lax")
+        if is_workspace(request):
+            auth.set_workspace_cookie(response, "__Host-cleaner-workspace-chat-kind", chat_filter(request), max_age=365 * 86400)
+        else:
+            response.set_cookie("cleaner-chat-kind", chat_filter(request), max_age=365 * 86400,
+                                httponly=True, secure=request.app.state.secure_cookies, samesite="lax")
     return response
 
 
@@ -327,9 +331,9 @@ def search_chats(request: Request, form: dict[str, str] = Depends(get_form), vie
 
 @router.post("/chats")
 def create_chat(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
-    now = request.app.state.clock.now().astimezone(request.app.state.tz)
-    title = form.get("title", "").strip()[:_TITLE] or f"Чат от {now:%d.%m.%Y %H:%M}"       # FR-1.1
-    chat_id = repo_of(request).create_chat(viewer.user.id, title)
+    now = request.app.state.clock.now()
+    title = form.get("title", "").strip()[:_TITLE] or f"Чат от {now.astimezone(request.app.state.tz):%d.%m.%Y %H:%M}"
+    chat_id = repo_of(request).create_chat(viewer.user.id, title, created_at=now)
     repo_of(request).audit("chat_created", viewer.user.id, chat_id)
     return RedirectResponse(f"/chats/{chat_id}", status_code=303)
 
@@ -393,7 +397,7 @@ def _agent_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
     repo = repo_of(request)
     tr = for_request(request)
     raw = request.query_params.get("offset", "0")
-    offset = int(raw) if raw.isdigit() and len(raw) < 9 else 0
+    offset = int(raw) if raw.isascii() and raw.isdigit() and len(raw) < 9 else 0
     every = request.query_params.get("open") == "1" and not request.query_params.get("request")
     shown = repo.ledger_page(chat.id, 0, -1) if every else repo.ledger_page(chat.id, offset, LEDGER_PAGE)
     receipts = repo.agent_receipts(chat.id, offset, LEDGER_PAGE)
@@ -429,7 +433,7 @@ def _agent_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
         request, "agent_chat.html", viewer, chat=chat, chats=chat_list(request, viewer), rows=rows,
         opened=sum(opened), keys=", ".join(key.name for key in keys if key), conversations=len(conversations),
         receipts=receipts, selected_request=selected,
-        offset=offset, more=not every and len(shown) == LEDGER_PAGE, step=LEDGER_PAGE, every=every,
+        offset=offset, more=not every and not selected and len(shown) == LEDGER_PAGE, step=LEDGER_PAGE, every=every,
     )
 
 
@@ -459,11 +463,14 @@ def _client_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
 @router.get("/chats/{chat_id}")
 def chat_page(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)) -> Response:
     chat = own_chat(request, chat_id, viewer, allow_client=True)
-    if chat.kind == CLIENT:
-        return _client_chat(request, chat, viewer)
-    if chat.kind == "agent":
-        return _agent_chat(request, chat, viewer)
-    view = service_of(request).view(chat_id)
+    try:
+        if chat.kind == CLIENT:
+            return _client_chat(request, chat, viewer)
+        if chat.kind == "agent":
+            return _agent_chat(request, chat, viewer)
+        view = service_of(request).view(chat_id)
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
     return page(request, "conversation.html", viewer, chat=chat, chats=chat_list(request, viewer),
                 entries=_entries(view, tr=for_request(request)), transfer=repo_of(request).manual_transfer(chat_id))
 
@@ -471,16 +478,23 @@ def chat_page(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewe
 @router.get("/chats/{chat_id}/advanced")
 def advanced_chat(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)) -> Response:
     chat = writable_chat(request, chat_id, viewer)
-    view = service_of(request).view(chat_id)
+    try:
+        view = service_of(request).view(chat_id)
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
     provider_id, model = repo_of(request).chat_provider(chat_id)
     off = _unavailable(request, provider_id, model)
+    transfer = repo_of(request).manual_transfer(chat_id)
+    progress = route(view, chat_id, bool(provider_id) and not off, off)
+    if transfer and progress["action"] and progress["action"][1].endswith(("/manual", "/send")):
+        progress["action"] = None
     return page(
         request, "chat.html", viewer, chat=chat, chats=chat_list(request, viewer),
-        entries=_entries(view, tr=for_request(request)),
+        entries=_entries(view, tr=for_request(request)), transfer=transfer,
         max_file_mb=request.app.state.max_file_bytes // (1024 * 1024), ocr_all=OCR_ALL,
         layers=service_of(request).layers(chat_id), layer_names=LAYER_NAMES, layer_labels=LAYER_LABELS,
         choices=_choices(request), chosen=f"{provider_id}|{model}" if provider_id else "",
-        route=route(view, chat_id, bool(provider_id) and not off, off), stages=STAGES,
+        route=progress, stages=STAGES,
         local=request.app.state.engines is not None,
         local_hint=_local_hint(request) if request.app.state.engines is not None else "",
         local_pending=LOCAL_PENDING if local_pending(entry.item for entry in view.items) else "",
@@ -524,12 +538,10 @@ def add_input(request: Request, chat_id: str, form: dict[str, str] = Depends(get
     if not text.strip():
         raise HTTPException(400, "Вставьте текст")
     try:
-        repo = repo_of(request)
-        with repo.lock:
-            if repo.manual_transfer(chat_id) is not None:
-                raise HTTPException(409, "Сначала восстановите ответ или отмените перенос")
-            source = "config" if form.get("strict_config") == "yes" else form.get("source", "paste")
-            item = service_of(request).add_input(chat_id, viewer.user.id, text, source)
+        source = "config" if form.get("strict_config") == "yes" else form.get("source", "paste")
+        item = service_of(request).add_input(chat_id, viewer.user.id, text, source)
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
     except EditRefused as exc:
@@ -543,11 +555,14 @@ def add_input(request: Request, chat_id: str, form: dict[str, str] = Depends(get
 def upload(request: Request, chat_id: str, upload: list[Upload] = Depends(get_upload), viewer: Viewer = Depends(get_viewer)) -> Response:
     writable_chat(request, chat_id, viewer)
     items = []
-    while upload:
-        file = upload[0]
-        items.append(service_of(request).add_file(chat_id, viewer.user.id, file.filename, file.data, file.ocr_all,
-                                                strict_config=file.strict_config, reservation=file.reservation))
-        upload.pop(0)                    # зависимости больше не держат копию исходных bytes уже принятого задания
+    try:
+        while upload:
+            file = upload[0]
+            items.append(service_of(request).add_file(chat_id, viewer.user.id, file.filename, file.data, file.ocr_all,
+                                                    strict_config=file.strict_config, reservation=file.reservation))
+            upload.pop(0)                # зависимости больше не держат копию исходных bytes принятого задания
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
     target = f"/chats/{chat_id}/items/{items[0].id}" if len(items) == 1 else f"/chats/{chat_id}/advanced"
     return RedirectResponse(target, status_code=303)
 
@@ -606,7 +621,8 @@ def add_answer(request: Request, chat_id: str, form: dict[str, str] = Depends(ge
         raise HTTPException(400, "Вставьте ответ модели")
     try:
         service = service_of(request)
-        transfer = form.get("transfer") or (repo_of(request).manual_transfer(chat_id) or {}).get("id")
+        active = repo_of(request).manual_transfer(chat_id)
+        transfer = form.get("transfer") or (active["id"] if active else "")
         if transfer:
             item = service.restore_transfer(chat_id, viewer.user.id, transfer, answer)
         else:
@@ -614,6 +630,8 @@ def add_answer(request: Request, chat_id: str, form: dict[str, str] = Depends(ge
                 chat_id, viewer.user.id, answer, form.get("manual_receipt", ""),
                 remembered_receipt=request.app.state.manual_copies.receipt(viewer.session.token_hash, chat_id),
             )
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
     except EditRefused as exc:
@@ -627,7 +645,8 @@ def cancel_transfer(request: Request, chat_id: str, form: dict[str, str] = Depen
                     viewer: Viewer = Depends(get_viewer)) -> Response:
     writable_chat(request, chat_id, viewer)
     repo_of(request).consume_manual_transfer(chat_id, form.get("transfer", ""))
-    return RedirectResponse(f"/chats/{chat_id}", status_code=303)
+    mode = "/advanced" if form.get("back") == "advanced" else ""
+    return RedirectResponse(f"/chats/{chat_id}{mode}", status_code=303)
 
 
 @router.get("/chats/{chat_id}/items/{item_id}/status")

@@ -12,7 +12,7 @@ import uuid
 import weakref
 import zlib
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -79,6 +79,7 @@ class StudioAccess:
     subject: str
     user_id: str | None
     enabled: bool
+    user_disabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -241,19 +242,20 @@ class ApiKey:
 
 
 class Repository:
-    def __init__(self, conn: sqlite3.Connection, master_key: bytes, clock: Clock):
+    def __init__(self, conn: sqlite3.Connection, master_key: bytes, clock: Clock, *, read_only: bool = False):
         self.conn = conn
         self.master = master_key
         self.clock = clock
         self.lock = threading.RLock()            # одно соединение на процесс: доступ по очереди
-        self.global_key = self._load_global_key()
+        self.global_key = self._load_global_key(create=not read_only)
         self._chat_delete_hooks: list[weakref.WeakMethod] = []
         self._readers = 0                         # открытые снимки reading()
         self._wal_due = False                     # усечение WAL отложено до закрытия снимков
         self._gold_overview: tuple[int, int, dict] | None = None
         self._audit_purged = ""                   # день последней очистки журнала (_purge_audit)
         self.settings_previews: dict[str, tuple[float, bytes]] = {}  # краткоживущие шифротексты для settings_impact
-        self._protect_manual_digests()
+        if not read_only:
+            self._protect_manual_digests()
 
     # --- служебное ---------------------------------------------------------
 
@@ -280,11 +282,13 @@ class Repository:
     def _dec(key: bytes, blob: bytes, aad: str) -> str:
         return crypto.unseal(key, blob, aad).decode("utf-8")
 
-    def _load_global_key(self) -> bytes:
+    def _load_global_key(self, *, create: bool) -> bytes:
         """Ключ словаря организации; при первом запуске создаётся, при чужом главном ключе — ошибка."""
         row = self._one("SELECT value FROM settings WHERE key = 'global_dek'")
         if row is not None:
             return crypto.unseal(self.master, base64.b64decode(row["value"]), "global-dek")
+        if not create:
+            raise crypto.CryptoError("Ключ словаря отсутствует в снимке")
         key = crypto.new_key()
         sealed = base64.b64encode(crypto.seal(self.master, key, "global-dek")).decode("ascii")
         self._run("INSERT INTO settings(key, value) VALUES ('global_dek', ?)", sealed)
@@ -454,8 +458,13 @@ class Repository:
 
     def studio_access(self, issuer: str) -> list[StudioAccess]:
         return [StudioAccess(*row) for row in self._all(
-            "SELECT subject, user_id, enabled FROM studio_access WHERE issuer = ? ORDER BY subject", issuer,
+            "SELECT a.subject, a.user_id, a.enabled, COALESCE(u.disabled, 0) FROM studio_access a "
+            "LEFT JOIN users u ON u.id = a.user_id WHERE a.issuer = ? ORDER BY a.subject", issuer,
         )]
+
+    def studio_key_enabled(self, user_id: str, issuer: str | None = None) -> bool:
+        return self._one("SELECT 1 FROM studio_access WHERE user_id = ? AND enabled = 1 AND (? IS NULL OR issuer = ?)",
+                         user_id, issuer, issuer) is not None
 
     def set_studio_access(self, issuer: str, subject: str, enabled: bool) -> bool:
         with self.lock, transaction(self.conn):
@@ -539,14 +548,14 @@ class Repository:
         return crypto.unseal(self.master, row["dek_wrapped"], f"chat-dek:{chat_id}")
 
     def create_chat(self, user_id: str, title: str, label_style: str | None = None, kind: str = "chat",
-                    *, chat_id: str | None = None) -> str:
+                    *, chat_id: str | None = None, created_at: datetime | None = None) -> str:
         """kind="agent" — чат шлюза, kind="client" — контекст ключа Studio: состояние в режиме написаний (спецификация
         2026-10-28, 6.3, 11). Без label_style — вид метки из настройки администратора (FR-5.10); чат хранит его в состоянии."""
         chat_id = chat_id or uuid.uuid4().hex
         dek = crypto.new_key()
         state = ChatState(chat_id=chat_id, net_key=os.urandom(32), label_style=label_style or self.label_style(),
                           written=kind in ("agent", "client"))
-        now = self._now()
+        now = self._now() if created_at is None else created_at.isoformat(timespec="seconds")
         self._run(
             "INSERT INTO chats(id, user_id, title_enc, dek_wrapped, state_enc, version, created_at, updated_at, kind) "
             "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)",
@@ -782,6 +791,15 @@ class Repository:
         row = self._one("SELECT digest FROM studio_manual_cleanup WHERE chat_id = ?", chat_id)
         return row["digest"] if row else None
 
+    def studio_manual_owner(self, chat_id: str, digest: str) -> str | None:
+        row = self._one(
+            "SELECT c.user_id, m.digest FROM studio_manual_cleanup m JOIN chats c ON c.id = m.chat_id "
+            "WHERE c.id = ? AND c.kind = 'studio_manual'", chat_id,
+        )
+        if row is None or not hmac.compare_digest(row["digest"], digest):
+            return None
+        return row["user_id"]
+
     def save_studio_manual_cleanup(self, chat_id: str, digest: str) -> None:
         self._run("INSERT INTO studio_manual_cleanup (chat_id, digest) VALUES (?, ?)", chat_id, digest)
 
@@ -842,7 +860,8 @@ class Repository:
             if validate is not None:
                 validate()
             cursor = self.conn.execute(
-                "UPDATE chats SET state_enc = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?",
+                "UPDATE chats SET state_enc = ?, version = version + 1, updated_at = ?, "
+                "undo_enc = NULL, undo_action = NULL, undo_version = NULL WHERE id = ? AND version = ?",
                 (crypto.seal(key, state_to_json(state), f"chats.state:{chat_id}"), now, chat_id, version),
             )
             if cursor.rowcount != 1:
@@ -1371,6 +1390,8 @@ class Repository:
                 "AND (created_at <= ? OR NOT EXISTS (SELECT 1 FROM api_keys k WHERE k.chat_id = chats.id))", (before,),
             ).fetchall()]
             self.conn.executemany("DELETE FROM chats WHERE id = ?", ((chat_id,) for chat_id in orphans))
+            if orphans:
+                self.audit("agent_pruned", chats=len(orphans))
         for chat_id in orphans:
             self._forget_chat(chat_id)
         if expired or orphans:
@@ -1401,6 +1422,7 @@ class Repository:
         metadata = metadata or {}
         with self.lock, transaction(self.conn):
             existing = legacy = None
+            matched_purpose = legacy_purpose = ""
             if source_item is not None:
                 chat_id, item_id, version = source_item
                 item = self.conn.execute(
@@ -1412,25 +1434,28 @@ class Repository:
                 if item["version"] != version:
                     raise StaleState(chat_id)
                 metadata = metadata | {"chat": chat_id, "item": item_id}
-            if source_item is not None or metadata.get("purpose"):
+            requested = metadata.get("purpose") or ""
+            if source_item is not None or requested:
                 for row in self.conn.execute("SELECT id, text_enc, spans_enc, metadata_enc FROM gold WHERE metadata_enc IS NOT NULL"):
                     previous = json.loads(self._dec(key, row["metadata_enc"], f"gold.metadata:{row['id']}"))
                     purpose = previous.get("purpose") or ""
-                    if purpose == (metadata.get("purpose") or ""):
-                        if source_item is not None:
-                            if existing is None and previous.get("item") == item_id and previous.get("chat") == chat_id:
-                                existing = row
-                            elif legacy is None and not previous.get("item") and (
-                                previous.get("chat") == chat_id or previous.get("source") == f"chat:{chat_id}"
-                            ) and text == self._dec(key, row["text_enc"], f"gold.text:{row['id']}"):
-                                legacy = row
-                        continue
-                    if not purpose or not metadata.get("purpose"):
+                    if purpose == requested or not (purpose and requested):
+                        if source_item is not None and previous.get("chat") == chat_id and previous.get("item") == item_id:
+                            if existing is None or (purpose == requested if requested else bool(purpose)):
+                                existing, matched_purpose = row, purpose
+                        elif source_item is not None and not previous.get("item") and (
+                            previous.get("chat") == chat_id or previous.get("source") == f"chat:{chat_id}"
+                        ) and text == self._dec(key, row["text_enc"], f"gold.text:{row['id']}"):
+                            if legacy is None or (purpose == requested if requested else bool(purpose)):
+                                legacy, legacy_purpose = row, purpose
                         continue
                     same_source = metadata.get("source") == previous.get("source")
                     if same_source or text == self._dec(key, row["text_enc"], f"gold.text:{row['id']}"):
                         raise ValueError("Примеры одного источника нельзя разделять между настройкой и контролем")
-            existing = existing if existing is not None else legacy
+            if existing is None:
+                existing, matched_purpose = legacy, legacy_purpose
+            if not requested and matched_purpose:
+                metadata = metadata | {"purpose": matched_purpose}
             gold_id = existing["id"] if existing is not None else uuid.uuid4().hex
             spans_json, metadata_json = json.dumps(spans), json.dumps(metadata)
             self._gold_overview = None
@@ -1614,21 +1639,25 @@ class Repository:
     def audit(self, event: str, user_id: str | None = None, chat_id: str | None = None, **details: object) -> None:
         """Только идентификаторы и счётчики: оригиналы и тексты сюда не передаются (FR-11.2)."""
         now = self.clock.now()
+        with self.lock:
+            self._audit_row(now, event, user_id, chat_id, **details)
+            if not self.conn.in_transaction and self._audit_purged != now.date().isoformat():
+                self._purge_audit(now)
+
+    def _audit_row(self, now, event, user_id=None, chat_id=None, **details):
         self._run(
             "INSERT INTO audit(ts, user_id, chat_id, event, details) VALUES (?, ?, ?, ?, ?)",
             now.isoformat(timespec="seconds"), user_id, chat_id, event, json.dumps(details, ensure_ascii=False),
         )
-        if self._audit_purged != now.date().isoformat():
-            self._purge_audit(now)
 
     def _purge_audit(self, now: datetime) -> None:
         """Раз в сутки — с первым событием после запуска и после смены дня — удаляет события старше AUDIT_DAYS одним
-        DELETE по индексу audit_by_ts; планировщика у службы нет, а событие пишется на каждом шаге работы. Сколько
-        удалено — событием audit_purged (день отмечен заранее, и оно очистку не повторяет)."""
+        DELETE по индексу audit_by_ts, под замком вызывающего. Число удалённых записывается той же транзакцией."""
+        with transaction(self.conn):
+            removed = self._run("DELETE FROM audit WHERE ts < ?", (now - timedelta(days=AUDIT_DAYS)).isoformat(timespec="seconds"))
+            if removed:
+                self._audit_row(now, "audit_purged", count=removed, days=AUDIT_DAYS)
         self._audit_purged = now.date().isoformat()
-        removed = self._run("DELETE FROM audit WHERE ts < ?", (now - timedelta(days=AUDIT_DAYS)).isoformat(timespec="seconds"))
-        if removed:
-            self.audit("audit_purged", count=removed, days=AUDIT_DAYS)
 
     @staticmethod
     def _audit_where(
@@ -1714,5 +1743,10 @@ class Repository:
 
     def backup(self, target: Path) -> None:
         """Копия базы средствами SQLite, без остановки службы. Ключ в копию не входит."""
-        with self.lock:
-            db.backup(self.conn, target)
+        path = self._one("PRAGMA database_list")["file"]
+        if not path:
+            with self.lock:
+                db.backup(self.conn, target)
+            return
+        with self.reading(), closing(db.connect(path, read_only=True)) as source:
+            db.backup(source, target)

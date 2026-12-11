@@ -134,13 +134,19 @@ def _fake_public(state: ChatState) -> str | None:
     return _DOC_V4[(number - 1) // 254] + str((number - 1) % 254 + 1)
 
 
-def _fake_v6(ip: ipaddress.IPv6Address, state: ChatState) -> str:
+def _fake_v6(ip: ipaddress.IPv6Address, state: ChatState) -> str | None:
     host = state.counters.get("ip6_host", 0) + 1
-    state.counters["ip6_host"] = host
+    if host >= 1 << 64:
+        return None
     if ip in _LINK_LOCAL_V6:
+        state.counters["ip6_host"] = host
         return str(ipaddress.IPv6Address((0xFE80 << 112) | host))
     subnet = format(int(ip) >> 64, "x")
-    number = state.net6.setdefault(subnet, len(state.net6) + 1)
+    number = state.net6.get(subnet, len(state.net6) + 1)
+    if number > 0xFFFF:
+        return None
+    state.net6[subnet] = number
+    state.counters["ip6_host"] = host
     return str(ipaddress.IPv6Address((0x20010DB8 << 96) | (number << 80) | host))
 
 

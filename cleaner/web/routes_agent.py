@@ -7,9 +7,12 @@ import functools
 import gzip
 import io
 import json
+import logging
+import re
 import zlib
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import Executor, Future
+from itertools import chain
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -24,13 +27,8 @@ openai_router = APIRouter(prefix="/agent/openai")
 MAX_BODY = AGENT_BODY_BYTES         # и после распаковки (8.2)
 MAX_DEPTH = 64                      # обходы очистки рекурсивны: тело у предела разбора JSON уронило бы их (500)
 _END = object()
-
-
-def _close_after_read(reading: Future, close: Callable[[], None]) -> None:
-    try:
-        reading.result()
-    finally:
-        close()
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+log = logging.getLogger(__name__)
 
 
 def _refused(status: int, message: str) -> AgentRefused:
@@ -63,42 +61,45 @@ def _inflate(raw: bytes, encoding: str) -> bytes:
     raise _refused(400, "тело запроса не распаковывается")
 
 
-def _too_deep(value: object) -> bool:
-    """Объекты и списки вложены глубже MAX_DEPTH (само тело — уровень 1); обход без рекурсии. В стек — только объекты и
-    списки: плоский массив под пределом тела иначе стоил бы секунды цикла событий и гигабайт памяти."""
-    stack = [(value, 1)] if isinstance(value, (dict, list)) else []
+def _validate_json(value: object) -> None:
+    """Проверить глубину и кодируемость строк. В стеке по одному итератору на уровень, даже для широкого массива."""
+    stack = [iter((value,))]
     while stack:
-        node, depth = stack.pop()
-        if depth > MAX_DEPTH:
-            return True
-        children = node.values() if isinstance(node, dict) else node
-        stack.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
-    return False
+        node = next(stack[-1], _END)
+        if node is _END:
+            stack.pop()
+        elif isinstance(node, (dict, list)):
+            if len(stack) > MAX_DEPTH:
+                raise _refused(400, f"тело запроса вложено глубже {MAX_DEPTH} уровней")
+            stack.append(chain(node, node.values()) if isinstance(node, dict) else iter(node))
+        elif isinstance(node, str) and not node.isascii() and _SURROGATE.search(node):
+            raise _refused(400, "тело запроса — не JSON в UTF-8")
 
 
-async def _body(request: Request) -> dict:
-    try:
-        raw = await request.body()      # сжатое тело ограничивает app.BodyLimit
-    except StarletteHTTPException as exc:
-        if exc.status_code != 413:
-            raise
-        raise _refused(413, f"тело запроса больше {MAX_BODY // (1024 * 1024)} МиБ") from None     # отказ по телу (12)
-    encoding = request.headers.get("content-encoding", "").strip().lower()
+def _decode_body(raw: bytes, encoding: str) -> dict:
     if encoding in ("gzip", "deflate"):
         raw = _inflate(raw, encoding)
     elif encoding not in ("", "identity"):
         raise _refused(415, "такое сжатие тела не поддерживается — выключите его в агенте или выберите gzip")
     try:
         body = json.loads(raw)
-        if _too_deep(body):
-            raise _refused(400, f"тело запроса вложено глубже {MAX_DEPTH} уровней")
-        # Строка с «\ud800» без пары — допустимый JSON, но её не записать ни в базу, ни в запрос к провайдеру.
-        json.dumps(body, ensure_ascii=False).encode("utf-8")
-    except (ValueError, UnicodeEncodeError, RecursionError):
+    except (ValueError, RecursionError):
         raise _refused(400, "тело запроса — не JSON в UTF-8") from None
+    _validate_json(body)
     if not isinstance(body, dict):
         raise _refused(400, "тело запроса — не объект JSON")
     return body
+
+
+async def _body(request: Request) -> dict:
+    try:
+        raw = b"".join([chunk async for chunk in request.stream()])  # сжатое тело ограничивает app.BodyLimit
+    except StarletteHTTPException as exc:
+        if exc.status_code != 413:
+            raise
+        raise _refused(413, f"тело запроса больше {MAX_BODY // (1024 * 1024)} МиБ") from None     # отказ по телу (12)
+    encoding = request.headers.get("content-encoding", "").strip().lower()
+    return await asyncio.get_running_loop().run_in_executor(request.app.state.agent_pool, _decode_body, raw, encoding)
 
 
 def _agent(request: Request) -> AgentService:
@@ -120,30 +121,65 @@ class _Stream(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             if not self._taken:
-                self._pool.submit(self._close)
+                self._schedule_close()
+
+    def _close_safely(self) -> None:
+        try:
+            self._close()
+        except Exception as exc:
+            log.error("Agent stream close failed: kind=%s", type(exc).__name__)
+
+    def _close_if_cancelled(self, closing: Future) -> None:
+        if closing.cancelled():
+            self._close_safely()
+
+    def _schedule_close(self) -> None:
+        try:
+            closing = self._pool.submit(self._close_safely)
+        except RuntimeError:                     # пул уже остановлен, чтения в этот момент нет
+            self._close_safely()
+        else:
+            closing.add_done_callback(self._close_if_cancelled)
+
+    def _close_after_read(self, reading: Future) -> None:
+        if reading.cancelled():
+            # shutdown(cancel_futures=True) отменяет задания под замком пула.
+            self._close_safely()
+        else:
+            self._schedule_close()
 
     async def _in_pool(self) -> AsyncIterator[bytes]:
         """Поток ответа читается в пуле шлюза, а не в общем; агент закрыл соединение — поток закрывается там же, и журнал
         out и событие agent_send записываются.
 
         Агент ушёл, пока next ждёт провайдера: stop() рвёт соединение с провайдером, и поток пула свободен сразу, а не
-        через 300 с. Закрытие ставится в очередь того же пула после next и ждёт его окончания — одновременно
-        выполнять next и закрывать генератор нельзя. Очередь учитывает закрытие при подготовке обновления.
+        через 300 с. Закрытие ставится в очередь того же пула, когда next закончится: одновременно выполнять next
+        и закрывать генератор нельзя. Очередь учитывает закрытие при подготовке обновления.
         Ждать в finally нельзя: Starlette отменяет чтение областью anyio, и любой await там отменяется сразу."""
         self._taken = True
-        pool, events, close = self._pool, self._events, self._close
+        pool, events = self._pool, self._events
         reading: Future | None = None
+        exhausted = False
         try:
-            while (chunk := await asyncio.wrap_future(reading := pool.submit(next, events, _END))) is not _END:
+            while True:
+                try:
+                    reading = pool.submit(next, events, _END)
+                except RuntimeError:             # остановка пула, код и заголовки уже ушли
+                    return
+                chunk = await asyncio.wrap_future(reading)
+                if chunk is _END:
+                    exhausted = True
+                    return
                 yield chunk
-            reading = None                          # генератор кончился сам
         finally:
             if reading is not None and not reading.done():
-                if self._stop is not None:
-                    self._stop()
-                pool.submit(_close_after_read, reading, close)
-            elif reading is not None:
-                pool.submit(close)
+                try:
+                    if self._stop is not None:
+                        self._stop()
+                finally:
+                    reading.add_done_callback(self._close_after_read)
+            elif not exhausted:
+                self._schedule_close()
 
 
 async def _handle(request: Request, caller: ApiCaller, path: str, protocol: str = "anthropic") -> Response:

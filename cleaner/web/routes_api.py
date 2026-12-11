@@ -1,7 +1,6 @@
 """JSON-API для программ (FR-13; спецификация 2026-10-28, раздел 15): тонкий вход в ту же ChatService, что у
 веб-интерфейса. Открывается только ключом доступа; чаты API — обычные чаты владельца ключа, видимые в интерфейсе."""
 import asyncio
-import hmac
 import json
 import re
 import time
@@ -23,7 +22,7 @@ from cleaner.core.restore import StreamRestorer, restore as restore_text
 from cleaner.web import auth, render
 from cleaner.web.deps import (
     MAX_BODY_BYTES, ApiCaller, Upload, api_chat, api_writable_chat, bearer_token, get_api_caller, get_api_upload,
-    repo_of, service_of,
+    key_attempt, repo_of, service_of,
 )
 from cleaner.web.routes_chats import extraction_ocr_pages, input_view
 
@@ -141,6 +140,8 @@ def prepare_request(request: Request, chat_id: str, body: RequestIn,
         raise HTTPException(409, str(exc)) from None
     except (DetectorError, CompletionError):
         raise HTTPException(503, "Очистка не выполнена: запрос не отправлен облачной модели") from None
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
     return JSONResponse(result)
 
 
@@ -153,6 +154,8 @@ def send_request(request: Request, chat_id: str, body: SendRequestIn,
         )
     except (SendRefused, EditRefused) as exc:
         raise HTTPException(409, str(exc)) from None
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
     return JSONResponse({"item_id": item_id, "status": status}, status_code=202)
 
 
@@ -164,12 +167,21 @@ def answer_events(request: Request, chat_id: str, item_id: str,
     item = repo.item(chat_id, item_id)
     if item is None or item.kind != "answer" or item.source not in ("api", "local"):
         raise HTTPException(404, "Ответ не найден")
-    state, _ = repo.load_state(chat_id)
+    try:
+        state, _ = repo.load_state(chat_id)
+    except KeyError:
+        raise HTTPException(404, "Ответ не найден") from None
     settings = repo.settings()
     restorer = StreamRestorer(state, settings)
 
     def event(kind, data):
         return f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+    def final_result(text):
+        with repo.lock:
+            current, _ = repo.load_state(chat_id)
+            rules = repo.settings()
+        return restore_text(current, text, rules)
 
     async def events():
         seen = 0
@@ -192,14 +204,19 @@ def answer_events(request: Request, chat_id: str, item_id: str,
                     yield event("done", {"status": "failed", "text": "", "raw": "", "counters": {}, "error": "Ответ удалён"})
                     return
                 if final.status not in _WORKING:
-                    result = None if item.source == "local" else await run_in_threadpool(restore_text, state, final.original, settings)
+                    try:
+                        result = None if item.source == "local" else await run_in_threadpool(final_result, final.original)
+                    except KeyError:
+                        yield event("done", {"status": "failed", "text": "", "raw": "", "counters": {}, "error": "Ответ удалён"})
+                        return
                     yield event("done", {"status": final.status, "text": result.text if result else final.original, "raw": final.original,
                                          "counters": result.counters if result else {}, "error": final.meta.get("error", "")})
                     return
             yield ": keepalive\n\n"
             await asyncio.sleep(0.25)
 
-    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 @router.post("/chats/{chat_id}/answers/{item_id}/stop", status_code=204)
@@ -228,6 +245,8 @@ def prepare_local_request(request: Request, chat_id: str, body: LocalRequestIn,
         raise HTTPException(413, str(exc)) from None
     except (SendRefused, EditRefused, DetectorError) as exc:
         raise HTTPException(409, str(exc)) from None
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
     return JSONResponse(result)
 
 
@@ -240,6 +259,8 @@ def send_local_request(request: Request, chat_id: str, body: SendRequestIn,
         )
     except (SendRefused, EditRefused, DetectorError) as exc:
         raise HTTPException(409, str(exc)) from None
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
     return JSONResponse({"item_id": item_id, "status": status}, status_code=202)
 
 
@@ -315,15 +336,15 @@ def delete_chat(request: Request, chat_id: str) -> Response:
         chat = api_chat(request, chat_id, get_api_caller(request), allow_manual=True)
         service_of(request).delete_chat(chat_id, chat.user_id, via="api")
         return Response(status_code=204)
+    throttle, host = key_attempt(request)
     repo = repo_of(request)
     with repo.lock:
-        chat = repo.chat(chat_id)
-        if chat is None:
-            raise HTTPException(404, "Чат не найден")
-        digest = repo.studio_manual_cleanup(chat_id) if chat.kind == STUDIO_MANUAL else None
-        if digest is None or not hmac.compare_digest(auth.token_hash(token), digest):
+        owner = repo.studio_manual_owner(chat_id, auth.token_hash(token))
+        if owner is None:
+            repo.audit("api_auth_failed")
             raise HTTPException(401, "Нужен действующий ключ удаления")
-        service_of(request).delete_chat(chat_id, chat.user_id, via="api")
+        throttle.succeeded(host)
+        service_of(request).delete_chat(chat_id, owner, via="api")
     return Response(status_code=204)
 
 

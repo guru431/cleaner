@@ -328,7 +328,9 @@ def digit_keys(type_: EntityType, form: str) -> tuple[str, ...]:
             return ()
         tail = digits[-_PHONE_TAIL:]
         keys = {digits, tail}
-        if len(digits) == _PHONE_TAIL + 1 and digits[0] in "78":
+        domestic = len(digits) == _PHONE_TAIL and not form.lstrip().startswith("+")
+        with_prefix = len(digits) == _PHONE_TAIL + 1 and digits[0] in "78"
+        if domestic or with_prefix:
             keys |= {"7" + tail, "8" + tail}        # «+7 903…» и «8 903…» — один номер
         return tuple(sorted(keys))
     if type_ not in _DIGIT_KEY_TYPES or (type_ is EntityType.BANK_ACCOUNT and _LATIN.search(form)):

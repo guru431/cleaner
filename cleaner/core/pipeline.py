@@ -296,16 +296,17 @@ def _held(
     for span in found:
         if span.source == "manual" or span.end <= span.start:
             continue
-        # Как в merge: имя через «\.» — то же имя, адрес — в любой записи. Длиннее открытых значений — не открытое
-        # (написание длиной в текст не сравнивается).
+        # Как в merge: имя через «\.», «\\.» — то же имя, адрес — в любой записи.
         if span.type is EntityType.IP and opened:
             if addresses is None:
                 addresses = netmap.addresses(opened)
             if netmap.canonical_forms(text[span.start:span.end].lower()) & addresses:
                 continue
+        elif opened and span.type in (EntityType.HOST, EntityType.DOMAIN):
+            if hostmap.dotted(text[span.start:span.end]).lower() in opened:
+                continue
         elif span.end - span.start <= longest:
-            value = text[span.start:span.end].lower()
-            if (hostmap.dotted(value) if span.type in (EntityType.HOST, EntityType.DOMAIN) else value) in opened:
+            if text[span.start:span.end].lower() in opened:
                 continue
         intervals.setdefault(span.type, []).append((span.start, span.end))
     if not intervals or not resolved:
@@ -343,6 +344,7 @@ def _pasted(state: ChatState, settings: Settings, hits: list[surrogates.Hit]) ->
     opened = ops.open_values(state, settings)
     by_entity: dict[str, EntityType | None] = {}
     by_key: dict[str, tuple[EntityType, ...]] = {}
+    held_types = surrogates.held_types(state)
 
     def own(entity_id: str) -> EntityType | None:
         if entity_id not in by_entity:
@@ -356,7 +358,7 @@ def _pasted(state: ChatState, settings: Settings, hits: list[surrogates.Hit]) ->
         if hit.key not in by_key:
             types = [type_ for type_ in map(own, surrogates.owners(state, hit.key)) if type_ is not None]
             if own(state.surrogates[hit.key].entity_id) is not None:
-                nested = state.surrogate_held.get(hit.key, ())
+                nested = held_types.get(hit.key, ())
                 # Для прежней замены без истории нельзя исключить вложенный заблокированный тип.
                 types.extend(nested if nested is not None else
                              (type_ for type_, policy in settings.policies.items() if policy is Policy.BLOCK))
@@ -404,7 +406,19 @@ def sanitize(
     people = state.person_splits.get(item_id)
     split_spans = [Span(int(start), int(end), EntityType.PERSON, "dict", 1.0)
                    for start, end in (key.split(":") for key in people or ())]
-    hits = [] if strict_config else surrogates.Finder(state, loose=True).finditer(text)
+    if strict_config:
+        hits = []
+        pending = []
+        for span in config_spans:
+            value = text[span.start:span.end]
+            surrogate = state.surrogates.get(value)
+            if surrogate and surrogate.kind == "label" and state.entities[surrogate.entity_id].type is EntityType.SECRET:
+                hits.append(surrogates.Hit(span.start, span.end, value, text))
+            else:
+                pending.append(span)
+        config_spans = pending
+    else:
+        hits = surrogates.Finder(state, loose=True).finditer(text)
     protected = [hit.span() for hit in hits]
     notices = pasted_notices(state, settings, hits)
     for m in () if strict_config else labels.SHAPE.finditer(text):
@@ -435,12 +449,17 @@ def sanitize(
                                  detectors, people)
     _check_config_coverage(config_spans, resolved)
     resolved = _held(text, resolved, found, state, settings)
+    held_finder = None
     for span in resolved:
         if not span.held:
             continue
-        old = state.surrogate_held.get(span.surrogate, ())
-        if old is not None:
-            state.surrogate_held[span.surrogate] = tuple(dict.fromkeys((*old, *span.held)))
+        if held_finder is None:
+            state.surrogate_held = surrogates.held_types(state)
+            held_finder = surrogates.Finder(state, loose=True)
+        for key in surrogates.held_keys(state, span.surrogate, held_finder):
+            old = state.surrogate_held.get(key, ())
+            if old is not None:
+                state.surrogate_held[key] = tuple(dict.fromkeys((*old, *span.held)))
     sanitized = _apply(text, resolved)
     policies = settings.policies
     blocked = [

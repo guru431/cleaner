@@ -8,6 +8,7 @@
   "IP-адрес": "IP address",
   "MAC-адрес": "MAC address",
   "PDF, страниц — {count}: {parts}.": "PDF, {count} pages: {parts}.",
+  "PDF, {count} страница: {parts}.": "PDF, {count} page: {parts}.",
   "{label} — вид секрета": "{label} — secret type",
   "{role} {seq} ({chars} знаков)": "{role} {seq} ({chars} characters)",
   "{time} · {protocol} · {model} · {status} · {ms_total} мс": "{time} · {protocol} · {model} · {status} · {ms_total} ms",

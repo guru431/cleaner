@@ -116,6 +116,10 @@ class EditRefused(ValueError):
     """Правка отклонена; текст сообщения можно показать пользователю — в нём нет его данных."""
 
 
+class ManualTransferPending(ValueError):
+    """The current handoff must be finished before accepting new input or sending."""
+
+
 @dataclass
 class InputView:
     item: Item
@@ -545,14 +549,23 @@ class ChatService:
 
     # --- входные тексты: очередь и задание (раздел 14) ----------------------------
 
+    def require_no_transfer(self, chat_id: str) -> None:
+        if self.repo.manual_transfer(chat_id) is not None:
+            raise ManualTransferPending("Сначала восстановите ответ или отмените перенос")
+
     @admitted("text")
     def add_input(self, chat_id: str, user_id: str, text: str, source: str = "paste",
                   *, strict_config: bool = False, validate: Callable[[], None] | None = None) -> Item:
         self._check_length(text)
         if source not in INPUT_SOURCES:
             raise EditRefused("неизвестный вид текста")
+        def check() -> None:
+            if validate is not None:
+                validate()
+            self.require_no_transfer(chat_id)
+
         item = self.repo.add_item(chat_id, Item(uuid.uuid4().hex, 0, "input", text, None, source=source, status="queued",
-                                                meta={"strict_config": True} if strict_config else {}), validate=validate)
+                                                meta={"strict_config": True} if strict_config else {}), validate=check)
         self._submit(self.submit, self.process, chat_id, item.id, user_id)
         return self.repo.item(chat_id, item.id) or item
 
@@ -597,6 +610,7 @@ class ChatService:
         предела отклоняется сразу, а не после минут разбора."""
         from cleaner.ingest.extract import ExtractError, detect_kind, estimate_pdf
 
+        self.require_no_transfer(chat_id)
         meta: dict[str, object] = {}
         refused: ExtractError | None = None
         try:
@@ -611,6 +625,7 @@ class ChatService:
             meta["strict_config"] = True
         item = self.repo.add_item(
             chat_id, Item(uuid.uuid4().hex, 0, "input", "", None, source="file", status="queued", meta=meta),
+            validate=lambda: self.require_no_transfer(chat_id),
         )
         if refused is not None:
             self._failed(chat_id, item.id, user_id, refused)
@@ -1148,7 +1163,9 @@ class ChatService:
     def send(self, chat_id: str, user_id: str, digest: str, exclude: frozenset[int] = frozenset()) -> Item:
         """FR-8.4: запрос собирается заново и уходит, только если он совпал с показанным на экране подтверждения.
         exclude — исключённые пользователем элементы, как на экране: с другим составом отпечаток не совпадёт."""
+        self.require_no_transfer(chat_id)
         provider, model = self._connection(chat_id)
+        item_id = uuid.uuid4().hex
         built = {}
         in_request = excluded = 0
 
@@ -1171,15 +1188,19 @@ class ChatService:
             in_request, excluded = _in_request(items, exclude)[-1], len(preview.excluded)
             # Число — то, что ушло: вид чата пересчитать его не может, исключённые элементы запрос не хранит (FR-7.5).
             meta = {"provider": provider.name, "model": model, "in_request": in_request}
-            return [Item(uuid.uuid4().hex, 0, "answer", "", None, source="api", status="running", meta=meta)], []
+            return [Item(item_id, 0, "answer", "", None, source="api", status="running", meta=meta)], []
 
-        [item] = self._apply(chat_id, work)
+        self.live.start(item_id)
+        try:
+            [item] = self._apply(chat_id, work, validate=lambda: self.require_no_transfer(chat_id))
+        except BaseException:
+            self.live.finish(item_id)
+            raise
         context = built["context"]
         sent = {
             "provider": provider.id, "model": model, "messages": len(context.messages),
             "chars": sum(len(text) for text in context.texts()), "excluded": excluded,
         }
-        self.live.start(item.id)
         self._submit(self.send_submit, self.run_send, chat_id, item.id, user_id, context, link(provider), in_request,
                      None, sent, built["validate"], built["elements"])
         return item
@@ -1356,6 +1377,7 @@ class ChatService:
 
         Проверка идущего ответа и запись нового — в одной работе над состоянием (_apply), как у отправки облаку:
         вторая вкладка, записавшая свой ответ между чтением и записью, меняет версию чата, и повтор его видит."""
+        self.require_no_transfer(chat_id)
         if self.engines is None:
             raise SendRefused("Локальная модель не подключена")
         built: dict[str, list[dict[str, str]]] = {}
@@ -1367,7 +1389,7 @@ class ChatService:
             built["messages"] = self._local_messages(state, settings, items)
             return [Item(uuid.uuid4().hex, 0, "answer", "", None, source="local", status="queued")], []
 
-        [item] = self._apply(chat_id, work)
+        [item] = self._apply(chat_id, work, validate=lambda: self.require_no_transfer(chat_id))
         self._submit(self.submit, self.run_local, chat_id, item.id, user_id, built["messages"])
         return item
 
@@ -1507,9 +1529,11 @@ class ChatService:
             self.repo.audit("leak", user_id, chat_id, count=leaks["count"])
         return EditPreview(action, done["version"], _changes(done["pairs"], done["items"]), leaks["count"]) if summary else None
 
+    @admitted("rule")
     def refresh(self, chat_id: str, user_id: str) -> None:
         self._edit(chat_id, user_id, "refresh", lambda state, items: None)
 
+    @admitted("rule")
     def undo(self, chat_id: str, user_id: str, version: int | None = None, dry: bool = False) -> EditPreview | None:
         """Отменить последнюю правку из UNDOABLE: состояние — из снимка до неё (ops.revert: выданные ею замены остаются
         за своими сущностями), входные тексты очищаются заново, как при правке. Снимок действует, только пока после
@@ -1517,6 +1541,8 @@ class ChatService:
         скопированное, скачанное, отправленное облаку — отмена не возвращает."""
         snapshot = self.repo.undo_snapshot(chat_id)
         if snapshot is None:
+            if version is not None and self.repo.chat_version(chat_id) != version:
+                raise EditRefused(_UNDO_STALE)
             raise EditRefused(_NOTHING_TO_UNDO)
         before, kind, made, current = snapshot
         if made != current:
@@ -1562,6 +1588,7 @@ class ChatService:
 
         return self._edit(chat_id, user_id, "unmask", change, version, dry, summary=summary)
 
+    @admitted("rule")
     def retype(
         self, chat_id: str, user_id: str, entity_id: str, type_: EntityType, version: int | None = None, dry: bool = False,
     ) -> EditPreview | None:
@@ -1589,6 +1616,7 @@ class ChatService:
 
         return self._edit(chat_id, user_id, "split", change, version, dry)
 
+    @admitted("rule")
     def merge(
         self, chat_id: str, user_id: str, keep_id: str, drop_id: str, version: int | None = None, dry: bool = False,
     ) -> EditPreview | None:
@@ -1604,6 +1632,7 @@ class ChatService:
 
         return self._edit(chat_id, user_id, "merge", change, version, dry)
 
+    @admitted("rule")
     def set_restore_value(self, chat_id: str, user_id: str, entity_id: str, value: str) -> None:
         cleaned = value.strip()
         if not cleaned:

@@ -131,7 +131,7 @@ The first command runs the fast suite, with a 60-second budget. The second inclu
 | Guide | Contents |
 | --- | --- |
 | [Requirements](TZ.md) | Functional requirements, security boundaries and acceptance criteria |
-| [Design specification](docs/superpowers/specs/2026-10-13-cleaner-design.md) | Pipeline, mappings, restoration, storage and service architecture |
+| [Architecture](docs/architecture.md) | Components, storage and security boundaries |
 | [Agent gateway](docs/superpowers/specs/2026-10-28-cleaner-api-agents-design.md) | Protocol support, key modes, request boundaries and limitations |
 | [Studio API](docs/studio-api.md) | Preview and send, encrypted receipts, streaming and manual transfer |
 | [Deployment](docs/deployment.md) | Linux installation, TLS, network rules, Studio sign-in and key rotation |

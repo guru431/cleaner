@@ -158,7 +158,7 @@
       {% if deliverable %}
       <span class="actions">
         <button type="button" data-copy="sanitized" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенное") }}</span></button>
-        <a class="btn" href="/chats/{{ chat.id }}/items/{{ item.id }}/download" download>{{ icon("download") }}{{ _("Скачать .txt") }}</a>
+        <a class="btn" href="/chats/{{ chat.id }}/items/{{ item.id }}/download{% if workspace_origin %}?workspace_download=1{% endif %}" download>{{ icon("download") }}<span>{{ _("Скачать .txt") }}</span></a>
       </span>
       {% endif %}
     </header>
@@ -193,6 +193,9 @@
   <div data-why="opened">
     <p>{{ _("Открыто по решению пользователя") }}</p>
     <p class="muted">{{ _("С этого значения в чате снята замена, и оно уходит открытым. Вернуть замену — выделите его в оригинале и нажмите «Скрывать во всём чате».") }}</p>
+  </div>
+  <div data-why="blocked">
+    <p>{{ _("Замена сущности с политикой «блокировать»") }}</p>
   </div>
 </template>
 

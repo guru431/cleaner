@@ -558,6 +558,49 @@ schema_version() { return 1; }
 
 
 @pytest.mark.integration
+def test_rollback_attempts_other_restorations_if_the_previous_code_cannot_be_replaced(tmp_path):
+    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    rollback = text[text.index("rollback() {"):text.index("trap 'rollback")]
+    (tmp_path / "prev").mkdir()
+    (tmp_path / "backup.db").write_text("backup", encoding="utf-8")
+    result = _run_bash(r'''
+set -euo pipefail
+APP="$TEST_DIR/app" PREV_CODE="$TEST_DIR/prev" PREV_VENV="" PREV_UNIT="" STOPPED=1 FIRST_INSTALL=0
+DB_BACKUP="$TEST_DIR/backup.db" EGRESS_UNIT="$TEST_DIR/egress.service"
+log() { printf '%s\n' "$*"; }
+mv() { return 1; }
+restore_aux() { echo restored-aux; }
+systemctl() { printf '%s\n' "$*"; }
+journalctl() { :; }
+''' + rollback + 'rollback failed\n', tmp_path)
+    assert result.returncode == 1, result.stderr
+    assert "restored-aux" in result.stdout and "daemon-reload" in result.stdout
+    assert "restart cleaner.service" not in result.stdout
+    assert (tmp_path / "backup.db").read_text(encoding="utf-8") == "backup"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("http_status", ["200", "503"])
+def test_rollback_keeps_the_recovery_copy_until_the_previous_service_answers(tmp_path, http_status):
+    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    rollback = text[text.index("rollback() {"):text.index("trap 'rollback")]
+    backup = tmp_path / "backup.db"
+    backup.write_text("backup", encoding="utf-8")
+    result = _run_bash(r'''
+set -euo pipefail
+APP="$TEST_DIR/app" PREV_CODE="" PREV_VENV="" PREV_UNIT="" STOPPED=1 FIRST_INSTALL=0
+DB_BACKUP="$TEST_DIR/backup.db" EGRESS_UNIT=""
+log() { printf '%s\n' "$*"; }
+restore_aux() { return 1; }
+systemctl() { :; }
+login_status() { printf '%s' "$HTTP_STATUS"; }
+journalctl() { :; }
+''' + rollback + 'rollback failed\n', tmp_path, HTTP_STATUS=http_status)
+    assert result.returncode == 1, result.stderr
+    assert backup.exists() == (http_status != "200")
+
+
+@pytest.mark.integration
 def test_installer_rejects_an_unsupported_port_before_changing_files(tmp_path):
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
     preflight = text[text.index("port_config=$CONF"):text.index('if [[ "${CLEANER_REISSUE_CERT:-0}"')]

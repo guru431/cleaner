@@ -11,6 +11,7 @@ from functools import lru_cache
 import regex
 
 from cleaner.core.detect.base import DetectContext, DetectorError
+from cleaner.core.entities import labels
 from cleaner.core.entities.names import part_of_speech
 from cleaner.core.types import EntityType, Span
 
@@ -94,7 +95,10 @@ _BITLOCKER = re.compile(r"\d(?<![\w-]\d)\d{5}(?:-\d{6}){7}(?![\w-])")
 # это поля ADO.NET («;Persist Security Info=», «;User ID=»; _ADO_FIELD, его же видит _NEXT_FIELD).
 _ADO_FIELD = r"[A-Z][\w.-]*(?: [A-Z][\w.-]*)+="
 _BARE = rf"(?P<bare>(?:[^\s;&,\"'<>]|[;&,](?![\s;&,]|[\w.-]+=|(?<=;){_ADO_FIELD}|$))+)"
-_VALUE = rf"""(?:"(?P<dq>[^"\r\n]+)"|'(?P<sq>[^'\r\n]+)'|{_BARE})"""
+_DOUBLE_QUOTED = r'(?P<dq>(?:\\[^\r\n]|[^"\\\r\n])++)'
+_SINGLE_QUOTED = r"(?P<sq>(?:\\[^\r\n]|[^'\\\r\n])++)"
+_QUOTED_VALUE = rf"""(?:"{_DOUBLE_QUOTED}"|'{_SINGLE_QUOTED}')"""
+_VALUE = rf"(?:{_QUOTED_VALUE}|{_BARE})"
 # Имя ключа содержит слово целиком или склеенным: db_password, dbpass, userpwd, accessToken.
 # Имя берётся целиком одним проходом без возвратов («++»), а слово секрета ищется в нём кодом:
 # предел длины имени пропускал длинные ключи (spring….client-secret), а без предела выражение
@@ -116,7 +120,8 @@ _VALUE_AT = re.compile(_VALUE)
 # Строгий режим для строк .env: границы значения определяет синтаксис, включая экранирование в двойных кавычках.
 _CONFIG_LINE = re.compile(
     r"""[ \t]*+(?:(?:export[ \t]++)?[A-Za-z_][\w.-]*+[ \t]*+=[ \t]*+"""
-    r"""(?:"(?P<dq>(?:[^"\\\r]|\\[^\r])*+)"|'(?P<sq>[^'\r]*+)'|(?P<bare>[^ \t\r'"\\#;|&<>`]*+))[ \t]*+)?"""
+    r"""(?:"(?P<dq>(?:[^"\\\r]|\\[^\r])*+)"|'(?P<sq>[^'\r]*+)'"""
+    rf"""|(?P<bare>{labels.SHAPE.pattern}|[^ \t\r'"\\#;|&<>`]*+))[ \t]*+)?"""
     r"""(?:#(?P<comment>[^\r]*))?"""
 )
 # Имена ключей, которые содержат те же слова, но хранят не секрет: счётчики токенов,
@@ -149,7 +154,9 @@ _XML = re.compile(
 # Логина может не быть: «redis://:пароль@хост» — стандартная запись Redis.
 # Выражение начинается с «://», а схема — проверка назад переменной длины (её умеет regex, но не re): начатое со схемы,
 # оно пробовалось с каждой буквы текста — 17 мс на 160 КБ текста с точками, теперь 0,1 мс; находки те же.
-_URL = regex.compile(r"(?<=\b[a-z][a-z0-9+.-]{0,31})://[^\s:/@]*:(?P<bare>[^\s@/]+)@", regex.IGNORECASE)
+_URL = regex.compile(
+    r"""(?<=\b[a-z][a-z0-9+.-]{0,31})://[^\s:/@?#"'<>]*:(?P<bare>[^\s/@?#"'<>]+)@""", regex.IGNORECASE
+)
 # Слово после пробела, начатое с «-», — следующий параметр («--password --verbose»), а «/p:имя=значение» —
 # свойство MSBuild («/p:Configuration=Release»; пароль в нём находит правило ключа). Пароль из base64
 # с «=» на конце («/p:dGVzdDE=») свойством не считается: после «=» у свойства есть значение.
@@ -167,7 +174,7 @@ _CLI = re.compile(
 _CURL = re.compile(
     r"c(?<![\w-]c)url(?:\.exe)?(?:[ \t]+(?!-[uU]|--(?:proxy-)?user)[^\s|;&]++){0,20}?"
     r"[ \t]+(?:-[uU][ \t]*+|--(?:proxy-)?user(?:[ \t]++|=))"
-    rf"""(?:"(?P<dlogin>[^":\r\n]*+):(?P<dq>[^"\r\n]+)"|'(?P<slogin>[^':\r\n]*+):(?P<sq>[^'\r\n]+)'"""
+    rf"""(?:"(?P<dlogin>[^":\r\n]*+):{_DOUBLE_QUOTED}"|'(?P<slogin>[^':\r\n]*+):{_SINGLE_QUOTED}'"""
     rf"""|(?P<blogin>[^\s:"']*+):{_BARE})"""
 )
 _COMMANDS = (
@@ -214,11 +221,11 @@ _NET_USER = re.compile(
 _DOCKER_AUTH = re.compile(r'"auth"[ \t]*:[ \t]*"(?P<dq>[A-Za-z0-9+/]{4,}={0,2})"')
 _ADD_KEY = re.compile(
     r"""<add\s+key\s*=\s*(?P<q>["'])(?P<key>[^"'<>\r\n]+)(?P=q)\s+value\s*=\s*"""
-    r"""(?:"(?P<dq>[^"\r\n]+)"|'(?P<sq>[^'\r\n]+)')""",
+    + _QUOTED_VALUE,
     re.IGNORECASE,
 )
 _SECURE = re.compile(
-    r"""ConvertTo-SecureString\s+(?:-String\s+)?(?:"(?P<dq>[^"\r\n]+)"|'(?P<sq>[^'\r\n]+)')""",
+    r"ConvertTo-SecureString\s+(?:-String\s+)?" + _QUOTED_VALUE,
     re.IGNORECASE,
 )
 # После тире или дефиса в прозе часто идёт не пароль («Пароль — это строка…»). Такое значение

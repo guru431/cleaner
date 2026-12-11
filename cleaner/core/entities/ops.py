@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+from cleaner.core import surrogates
 from cleaner.core.entities.names import FIXED_RANK
 from cleaner.core.types import STRICT_TYPES, ChatRule, ChatState, Entity, EntityType, Settings
 
@@ -95,6 +96,8 @@ def merge_entities(state: ChatState, keep_id: str, drop_id: str) -> None:
         return
     keep.forms += [form for form in drop.forms if form not in keep.forms]
     drop.forms = []
+    for role, value in drop.parts.items():
+        keep.parts.setdefault(role, value)
     for value in [*drop.parts.values(), *drop.words]:
         if value not in keep.words and value not in keep.parts.values():
             keep.words.append(value)        # упоминания обоих написаний находят оставленную сущность (5.9)
@@ -114,6 +117,9 @@ def revert(state: ChatState, before: ChatState) -> None:
     created = {key: entity for key, entity in state.entities.items() if key not in before.entities}
     for entity in created.values():
         entity.forms = []
+    state.surrogate_held = {
+        key: types for key, types in surrogates.held_types(state).items() if key not in before.surrogates
+    } | surrogates.held_types(before)
     state.entities = before.entities | created
     state.surrogates = state.surrogates | before.surrogates
     state.issued = state.issued | before.issued

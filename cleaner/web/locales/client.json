@@ -1,4 +1,5 @@
 {
+  "Не удалось скачать текст": "Could not download the text",
   "{index} из {count} (показаны первые — уточните запрос) · {panes}": "{index} of {count} (showing the first matches, refine your search) · {panes}",
   "{index} из {count} · {panes}": "{index} of {count} · {panes}",
   "{name} · {size} · готов к загрузке": "{name} · {size} · ready to upload",

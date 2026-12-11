@@ -9,7 +9,8 @@
     <form method="post" action="/keys/revoke-all">
       {% include "_csrf.html" %}
       <input type="hidden" name="key_set" value="{{ active_keys | map(attribute='id') | join(',') }}">
-      <button class="danger">{{ _("Отозвать {count} ключей", count=active_keys | length) }}</button>
+      {% set count = active_keys | length %}
+      <button class="danger">{{ _("Отозвать {count} {keys}", count=count, keys=plural(count, "ключ", "ключа", "ключей")) }}</button>
       <button type="button" data-close-details>{{ _("Отмена") }}</button>
       <small class="hint">{{ _("Программы и агенты с этими ключами перестанут работать; новые ключи выпускаются на странице «Ключи».") }}</small>
     </form>

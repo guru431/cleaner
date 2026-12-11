@@ -219,6 +219,22 @@ def test_unexpected_error_shows_a_page_without_details(browser, repo, monkeypatc
     assert repo.audit_events("error")[0].details == {"kind": "RuntimeError", "path": "/"}
 
 
+def test_error_response_survives_an_unavailable_audit_sink(browser, repo, monkeypatch):
+    b = browser()
+    b.user("ivan")
+    b.login("ivan")
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(repo, "touch_session", unavailable)
+    monkeypatch.setattr(repo, "audit", unavailable)
+    response = b.get("/")
+    assert response.status_code == 500
+    for name, value in SECURITY_HEADERS.items():
+        assert response.headers[name] == value
+
+
 def test_password_check_runs_outside_the_event_loop(browser, monkeypatch):
     """Обзор 1Б, P3: Argon2 в цикле событий останавливал все остальные запросы на время проверки."""
     places = []

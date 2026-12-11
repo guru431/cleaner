@@ -5,12 +5,18 @@ import uuid
 from cleaner.core.types import EntityType as T
 from cleaner.core.types import Policy
 from cleaner.storage.repo import Item
+from cleaner.web import render
 from cleaner.web.app import create_app
 from cleaner.web.routes_review import _back
 
 
 def first_item(repo, chat_id: str) -> str:
     return repo.items(chat_id)[0].id
+
+
+def test_leak_highlight_cannot_be_hidden_by_an_overlapping_replacement():
+    html = render.highlight("safe value", [(0, 6, {"class": "t-TERM"}), (4, 10, {"class": "leak"})])
+    assert html == '<mark class="t-TERM">safe</mark><mark class="leak"> value</mark>'
 
 
 def test_new_text_opens_the_review_with_paired_fragments(ivan, repo):
@@ -55,9 +61,10 @@ def test_review_marks_a_hidden_blocked_finding_and_a_pasted_blocked_surrogate(iv
     item = repo.items(chat_id)[1]
     page = ivan.get(f"/chats/{chat_id}/items/{item.id}").text
     assert "Фрагментов типа с политикой «блокировать» — 3." in page
-    assert page.count('class="t-SECRET blocked"') == 2
+    assert page.count('class="t-SECRET blocked"') == 4
     assert "Внутри фрагмента найдено значение типа «Телефон»" in page        # карточка «Почему скрыто»
-    assert '<mark class="blocked" title="Замена сущности с политикой «блокировать»">domain-1.example</mark>' in page
+    assert page.count('<mark class="blocked" title="Замена сущности с политикой «блокировать»">domain-1.example</mark>') == 2
+    assert 'data-why="blocked"' in page
     repo.set_policy(T.DOMAIN, Policy.MASK)
     assert "Фрагментов типа с политикой «блокировать» — 2." in ivan.get(f"/chats/{chat_id}/items/{item.id}").text
 

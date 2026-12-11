@@ -84,13 +84,14 @@ class UpdateDrain:
                 if not pending:
                     # До остановки приём закрыт. При выходе установщика сокет
                     # закрывается и допуск возобновляется без действий оператора.
-                    await reader.read(1)
-                    return
+                    if not await reader.read(1):
+                        return
+                    continue
                 try:
-                    await asyncio.wait_for(reader.read(1), timeout=0.25)
+                    if not await asyncio.wait_for(reader.read(1), timeout=0.25):
+                        return
                 except TimeoutError:
                     continue
-                return
         except OSError:
             pass
         finally:

@@ -14,6 +14,7 @@ import zlib
 from collections import Counter
 from collections.abc import Callable, Sequence
 from contextlib import closing, contextmanager
+from copy import copy
 from dataclasses import dataclass
 from email import message_from_bytes
 from email.message import Message
@@ -21,6 +22,7 @@ from pathlib import PurePath
 from typing import Protocol
 from xml.parsers import expat
 
+from cleaner.config import Config
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError
 from cleaner.ingest import textfiles
@@ -40,8 +42,7 @@ _PDF_FORM_DEPTH = 8                 # при достижении предела
 _LAYER_AREA = 1500
 # Распознавание одной страницы в ocr-ru (замер аудита 09.11.2026 — около 72 с) — только для оценки при загрузке.
 OCR_PAGE_SECONDS = 72
-# Непробельные знаки слоя — оценка текста снизу: Markdown Docling добавляет пробелы и разметку, а колонтитулы
-# (их Docling не выводит) занимают меньше, чем пробелы основного текста.
+# Непробельные знаки слоя — оценка текста снизу: Markdown Docling добавляет пробелы и разметку.
 _PDF_TOO_LONG = "Документ слишком большой: его текст заведомо длиннее {} знаков. Разделите его на части"
 _WORDS = re.compile(r"\w+")
 _MARKDOWN_PREFIX = re.compile(r"^\s*(?:#{1,6}\s+|>\s*|[-+*]\s+)")
@@ -51,7 +52,7 @@ _OCR_LIMIT = 20 * 1024 * 1024       # предел ocr-ru на одно изоб
 _OCR_SIDE = 12_000                  # предел ocr-ru по стороне изображения, точек
 _OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"      # контейнер OLE: MSG, старый Office и зашифрованный OOXML
 _ENCRYPTED = "EncryptedPackage".encode("utf-16-le")   # поток зашифрованного OOXML в каталоге OLE
-_RTF = b"{\\rtf"
+_RTF = re.compile(rb"\s*\{\\rtf")
 _ZIP = b"PK\x03\x04"
 _PNG = b"\x89PNG\r\n\x1a\n"
 _JPEG = b"\xff\xd8\xff"
@@ -69,7 +70,7 @@ _LEGACY_REFUSED = "Старые форматы Office (.doc, .xls, .ppt) не п
 # только при разметке больше 64 байт на знак, а оформление каждого слова отдельно даёт 30. Оценка текста DOCX
 # и PPTX (_Text) отказывает такому документу за сотые доли секунды; 31 МБ XML с оформлением каждого знака
 # (текст в пределе) она читает целиком за 1,8 с.
-_UNPACKED = 512 * 1024 * 1024       # все части документа Office без сжатия, по каталогу ZIP: ZIP-бомба
+_UNPACKED = 512 * 1024 * 1024       # все части документа Office без сжатия
 _MARKUP = 32 * 1024 * 1024          # части XML без сжатия: их разбор и даёт рост памяти
 _CELL_CHARS = 3                     # ячейка со значением — не меньше стольких знаков Markdown (замер: от 5,25)
 _SHEET_AREA = 1_000_000             # клеток в областях листов вместе с пустыми: до 0,4 ГБ
@@ -140,7 +141,7 @@ def detect_kind(filename: str, data: bytes) -> str:
         raise ExtractError("Файл пустой")
     if ext in _LEGACY:
         raise ExtractError(_LEGACY_REFUSED)
-    if ext == "rtf" or data.lstrip()[:5] == _RTF:
+    if ext == "rtf" or _RTF.match(data):
         # Русские буквы RTF записывает кодами \'cf\'e5…: как текст его не прочитать ни человеку, ни слоям.
         raise ExtractError("Формат файла не поддерживается: RTF сохраните как .docx или .txt")
     pdf = _pdf_signature(data, ext)
@@ -193,7 +194,9 @@ def _parse(package: zipfile.ZipFile, part: zipfile.ZipInfo, parser, enough: Call
 def _point(ref: str, end: bool) -> tuple[int, int]:
     """«B12» -> (12, 2). У ссылки на столбец или строку целиком («A», «5») недостающее — начало или край листа."""
     match = _COORD.fullmatch(ref)
-    letters, digits = match.groups() if match else ("", "")
+    if match is None or not any(match.groups()):
+        raise ExtractError(_MISMATCH)
+    letters, digits = match.groups()
     column = 0
     for letter in letters.upper():
         column = column * 26 + ord(letter) - 64
@@ -335,17 +338,42 @@ class _Text:
             self.chars += len("".join(data.split()))
 
 
-def _is_markup(package: zipfile.ZipFile, part: zipfile.ZipInfo) -> bool:
-    """Разметка — по содержимому, а не по имени: python-docx находит основную часть по связям, и переименованная
-    (`word/document.bin`) обошла бы предел по расширению `.xml`. Часть, которую не прочесть, считается разметкой."""
-    if part.is_dir() or part.file_size == 0:
-        return False
-    try:
-        with package.open(part) as handle:
-            head = handle.read(64)
-    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError):
-        return True
-    return head.replace(b"\x00", b"").lstrip(b"\xef\xbb\xbf\xff\xfe \t\r\n").startswith(b"<")
+def _check_parts(package: zipfile.ZipFile, parts: Sequence[zipfile.ZipInfo]) -> set[str]:
+    """Проверяет каждый ZIP-поток до запуска внешних парсеров; возвращает имена XML-частей."""
+    markup = set()
+    markup_size = 0
+    for part in parts:
+        # В OOXML допустимы Store и Deflate. ZipExtFile обрезает результат по file_size до CRC; разрешаем один
+        # байт сверх каталога, чтобы обнаружить расхождение, не распаковывая весь повреждённый поток.
+        if part.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ExtractError(_MISMATCH)
+        bounded = copy(part)
+        bounded.file_size += 1
+        size = 0
+        is_markup = None
+        try:
+            with package.open(bounded) as stream:
+                while chunk := stream.read(1 << 20):
+                    if is_markup is None:
+                        head = chunk.lstrip(b"\x00\xef\xbb\xbf\xff\xfe \t\r\n")
+                        if head:
+                            is_markup = head.startswith(b"<")
+                            if is_markup:
+                                markup.add(part.filename)
+                                markup_size += part.file_size
+                                if markup_size > _MARKUP:
+                                    raise ExtractError(
+                                        f"Документ слишком большой для разбора: его разметка без сжатия больше "
+                                        f"{_MARKUP // 2**20} МБ. Разделите его на части"
+                                    )
+                    size += len(chunk)
+                    if size > part.file_size:
+                        raise ExtractError(_MISMATCH)
+        except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError, zlib.error, ValueError):
+            raise ExtractError(_MISMATCH) from None
+        if size != part.file_size:
+            raise ExtractError(_MISMATCH)
+    return markup
 
 
 def _hidden_worksheets(package: zipfile.ZipFile) -> set[str]:
@@ -385,25 +413,26 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int]:
     """Отказ до Docling, когда разбор не уместится в память службы (MemoryMax) или его текст всё равно будет
     отклонён: ZIP-бомба, слишком много XML, таблица с заведомо длинным текстом или огромной областью листов,
     документ или презентация с заведомо длинным текстом.
-    ZIP, который не читается, остаётся Docling: он откажет с причиной «повреждён». Ответ — число скрытых
-    листов книги (у DOCX и PPTX — 0) и число рисунков пакета, текст которых не распознаётся."""
+    Ответ — число скрытых листов книги (у DOCX и PPTX — 0) и число рисунков пакета, текст которых не распознаётся."""
     cells = _Cells(max_chars)
     try:
         package = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
-        return 0, 0
+        raise ExtractError(_MISMATCH) from None
     with package:
         parts = package.infolist()
         images = sum(
             1 for part in parts
             if "/media/" in f"/{part.filename}" and PurePath(part.filename).suffix.lower().lstrip(".") in _PICTURES
         )
-        # Размеры — из каталога, без распаковки: больше заявленного zipfile не отдаст ни Docling, ни openpyxl (CRC).
         if sum(part.file_size for part in parts) > _UNPACKED:
             raise ExtractError(f"Документ слишком большой для разбора: без сжатия больше {_UNPACKED // 2**20} МБ")
+        markup = _check_parts(package, parts)
         if kind == "xlsx":             # таблица — точнее, по ячейкам: причина отказа понятнее пользователю
             hidden = _hidden_worksheets(package)
             for part in parts:
+                if part.filename not in markup:
+                    continue
                 cells.read(package, part, visible=part.filename not in hidden)
                 if cells.text_too_long():
                     raise ExtractError(
@@ -414,14 +443,11 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int]:
                         f"Таблица слишком большая для разбора: в областях данных листов больше {_SHEET_AREA} клеток. "
                         f"{_SPLIT_TABLE}"
                     )
-        if sum(part.file_size for part in parts if _is_markup(package, part)) > _MARKUP:
-            raise ExtractError(
-                f"Документ слишком большой для разбора: его разметка без сжатия больше {_MARKUP // 2**20} МБ. "
-                "Разделите его на части"
-            )
         if kind in _TEXT_PATHS:        # после предела разметки: дольше всего читается XML без текста
             text = _Text(kind, max_chars)
             for part in parts:
+                if part.filename not in markup:
+                    continue
                 text.read(package, part)       # каждая часть, как у листов: основная может лежать под любым именем
                 if text.too_long():
                     raise ExtractError(
@@ -492,7 +518,7 @@ def _layer_inside(textpage, boxes: list[_Box]) -> int:
     left, bottom, right, top = (ctypes.c_double() for _ in range(4))
     for index in range(textpage.count_chars()):
         code = pdfium_c.FPDFText_GetUnicode(textpage, index)
-        if code > 0x10FFFF or chr(code).isspace():
+        if not 0 < code <= 0x10FFFF or chr(code).isspace():
             continue
         if not pdfium_c.FPDFText_GetCharBox(textpage, index, left, right, bottom, top):    # порядок в pdfium — лпнв
             continue
@@ -514,7 +540,7 @@ def _page_kinds(data: bytes, pdf=None) -> list[tuple[str, bool, int]]:
         result = []
         for index in range(len(pdf)):
             with closing(pdf[index]) as page, closing(page.get_textpage()) as textpage:
-                chars = len("".join(textpage.get_text_range().split()))
+                chars = len("".join(textpage.get_text_range().replace("\x00", "").split()))
                 found, boxes, truncated = _images(page)
                 left, bottom, right, top = page.get_cropbox()
                 area = (right - left) * (top - bottom)
@@ -608,13 +634,12 @@ def _merge(recognised: str, layer: str) -> str:
             if matching:
                 ocr_lines[matching.pop()] = line
                 continue
-        else:
-            if key not in wrapped:
-                wrapped[key] = sum(1 for _ in re.finditer(r"(?<!\w)" + re.escape(key) + r"(?!\w)", seen_text))
-                wrapped[key] = max(0, wrapped[key] - ocr_counts[key])
-            if wrapped[key]:
-                wrapped[key] -= 1
-                continue
+        if key not in wrapped:
+            wrapped[key] = sum(1 for _ in re.finditer(r"(?<!\w)" + re.escape(key) + r"(?!\w)", seen_text))
+            wrapped[key] = max(0, wrapped[key] - ocr_counts[key])
+        if wrapped[key]:
+            wrapped[key] -= 1
+            continue
         extra.append(line)
     return "\n\n".join(part for lines in (ocr_lines, extra) if (part := "\n".join(lines).strip()))
 
@@ -642,6 +667,7 @@ def _is_email_attachment(part: Message) -> bool:
     return bool(
         disposition == "attachment" or part.get_filename()
         or content_type in ("message/rfc822", "text/rtf")
+        or part.get_content_maintype() not in ("text", "multipart")
         or ((disposition == "inline" or part.get("Content-ID")) and content_type not in ("text/plain", "text/html"))
     )
 
@@ -689,15 +715,18 @@ def _msg_attachment_count(data: bytes) -> int:
 
 
 class Extractor:
-    def __init__(self, documents: Documents, ocr: Ocr, max_chars: int = 500_000):
+    def __init__(self, documents: Documents, ocr: Ocr, max_chars: int = 500_000, max_file_mb: int = Config.max_file_mb):
         self.documents = documents
         self.ocr = ocr
         self.max_chars = max_chars          # предел текста элемента (max_text_chars): длиннее служба не очистит
+        self.max_file_mb = max_file_mb
 
     def extract(
         self, filename: str, data: bytes, progress: Progress = lambda done, total: None, ocr_all: bool = False,
     ) -> Extracted:
         """ocr_all — распознать каждую страницу PDF, и со слоем текста тоже (выбор пользователя при загрузке)."""
+        if len(data) > self.max_file_mb * 2**20:
+            raise ExtractError(f"Файл больше {self.max_file_mb} МБ")
         kind = detect_kind(filename, data)
         if kind == "pdf":
             result = self._pdf(data, progress, ocr_all)

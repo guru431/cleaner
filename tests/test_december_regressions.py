@@ -142,7 +142,8 @@ def test_clearing_an_old_undo_snapshot_preserves_a_new_edit(repo, monkeypatch, s
     item = service.add_input(chat_id, user, "alpha beta")
     service.mask_value(chat_id, user, item.id, "alpha", T.TERM)
     if stale:
-        service.add_input(chat_id, user, "another line")
+        # Mimic a snapshot from a database created before commit_chat cleared obsolete undo.
+        repo.conn.execute("UPDATE chats SET version = version + 1 WHERE id = ?", (chat_id,))
     clear = repo.clear_undo
 
     def concurrent_edit(chat, version):

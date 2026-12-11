@@ -11,7 +11,7 @@ import threading
 from collections import OrderedDict
 
 from cleaner.core.entities import hostmap, macsid
-from cleaner.core.types import ChatState, Surrogate
+from cleaner.core.types import ChatState, EntityType, Surrogate
 
 _LABEL = re.compile(r"<[A-Z]+(?:_[A-Z]+)*_\d+>|\[\[[A-Z]+(?:_[A-Z]+)*_\d+\]\]")
 # Адрес через «\.» или «\\.» (регулярное выражение, в том числе в строке JSON) — та же подмена: восстановление пишет
@@ -20,7 +20,7 @@ _IPV4 = re.compile(r"(?<![\w.])\d{1,3}(\\{0,2}\.)\d{1,3}\1\d{1,3}\1\d{1,3}(?:/\d
 # Как в слое 3: адрес может стоять сразу за подписью («Source:2001:db8:1::1»), подпись в замену не входит.
 _IPV6 = re.compile(
     r"(?<![\w:.])(?:(?=\w*[^\W\dA-Fa-f])\w+:|\w{5,}:)?"
-    r"(?P<addr>(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?![\w:])"
+    r"(?P<addr>(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?P<prefix>/[0-9]{1,3})?(?![\w:])"
 )
 _MAC = re.compile(
     r"(?<![\w:.-])[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}(?![\w:-])"
@@ -180,7 +180,11 @@ class Finder:
                 key = str(ipaddress.IPv6Address(token))
             except ValueError:
                 continue
-            if self._of_kind(key, "ip6"):
+            prefix = m.group("prefix")
+            network = f"{key}{prefix}" if prefix else key
+            if prefix and self._of_kind(network, "ip6"):
+                hits.append(Hit(m.start("addr"), m.end(), network, text))
+            elif self._of_kind(key, "ip6"):
                 hits.append(Hit(m.start("addr"), m.start("addr") + len(token), key, text))
         return hits
 
@@ -249,6 +253,36 @@ def owners(state: ChatState, key: str) -> list[str]:
             if part is not None:
                 ids.append(part.entity_id)
     return list(dict.fromkeys(ids))
+
+
+def held_keys(state: ChatState, written: str, finder: Finder) -> list[str]:
+    """Ключи замены с учётом её написания и восстановления сети без префикса."""
+    keys = [written] if written in state.surrogates else [hit.key for hit in finder.finditer(written)]
+    aliases = []
+    for key in keys:
+        surrogate = state.surrogates[key]
+        bare, slash, _ = key.partition("/")
+        if slash and surrogate.kind in ("ip", "ip6"):
+            alias = state.surrogates.get(bare)
+            if alias and alias.entity_id == surrogate.entity_id:
+                aliases.append(bare)
+    return keys + aliases
+
+
+def held_types(state: ChatState) -> dict[str, tuple[EntityType, ...] | None]:
+    """Канонические ключи политик, в том числе у чатов со старой записью замен."""
+    held = state.surrogate_held
+    if all(key in state.surrogates for key in held):
+        return held
+    normalized = {key: types for key, types in held.items() if key in state.surrogates}
+    finder = Finder(state, loose=True)
+    for written, types in held.items():
+        if written in state.surrogates:
+            continue
+        for key in held_keys(state, written, finder):
+            old = normalized.get(key, ())
+            normalized[key] = None if types is None or old is None else tuple(dict.fromkeys((*old, *types)))
+    return normalized
 
 
 def find(state: ChatState, text: str) -> list[tuple[int, int]]:

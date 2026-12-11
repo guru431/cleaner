@@ -28,6 +28,9 @@ def table():
         rule("cleaner", [match({"meta": {"key": "l4proto"}}, "tcp"), {"reject": {"type": "tcp reset"}}]),
         rule("cleaner", [{"reject": None}]),
         rule("input", [match({"meta": {"key": "nfproto"}}, "ipv6"), {"drop": None}]),
+        {"table": {"family": "inet", "name": "cleaner_egress"}},
+        {"chain": {"family": "inet", "table": "cleaner_egress", "name": "output", "type": "filter", "hook": "output"}},
+        {"chain": {"family": "inet", "table": "cleaner_egress", "name": "cleaner"}},
     ]}
 
 
@@ -48,4 +51,16 @@ def test_missing_or_incorrect_tcp_reset_is_refused():
     assert not ipv6_closed(changed)
     changed = table()
     changed["nftables"][4]["rule"]["expr"][1] = {"reject": None}
+    assert not ipv6_closed(changed)
+
+
+def test_only_an_active_output_hook_for_a_numeric_uid_counts():
+    changed = table()
+    changed["nftables"][-3]["table"]["flags"] = ["dormant"]
+    assert not ipv6_closed(changed)
+    changed = table()
+    del changed["nftables"][-2]["chain"]["hook"]
+    assert not ipv6_closed(changed)
+    changed = table()
+    changed["nftables"][0]["rule"]["expr"][0]["match"]["right"] = True
     assert not ipv6_closed(changed)

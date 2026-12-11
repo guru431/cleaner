@@ -231,26 +231,37 @@ def check(text: str, state: ChatState, settings: Settings) -> list[Leak]:
     chars = list(text)
     for start, end in surrogates.find(state, text):
         chars[start:end] = " " * (end - start)
-    # Открытые значения тоже вырезаются: внутри открытого «srv-dc01.corp.contoso.ru» части
-    # «srv-dc01» и «contoso.ru» — не утечка, их показали намеренно. Только целыми словами:
-    # открытое «Ivan» не должно прятать от проверки «ivanov».
-    for start, end, _ in index.opened.find("".join(chars)):
-        chars[start:end] = " " * (end - start)
     remaining = "".join(chars)
+    # Открытое значение покрывает свои части, но не скрывает находку, выходящую за его границы.
+    opened_starts: list[int] = []
+    opened_ends: list[int] = []
+    for start, end, _ in sorted(index.opened.find(remaining)):
+        if not opened_ends or end > opened_ends[-1]:
+            opened_starts.append(start)
+            opened_ends.append(end)
+
+    def outside_open(start: int, end: int) -> bool:
+        position = bisect.bisect_right(opened_starts, start) - 1
+        return position < 0 or end > opened_ends[position]
+
     # Одно место — одна утечка: значение, которое нашли и написание сущности, и словарь, удваивало счётчик утечек
     # (LeakDetected). Сущность важнее словаря — по ней видно, чьё значение ушло; из сущностей — первая по порядку.
     places: dict[tuple[int, int], Leak] = {}
     for start, end, payload in index.entities.find(remaining):
-        places.setdefault((start, end), Leak(start, end, payload))
+        if outside_open(start, end):
+            places.setdefault((start, end), Leak(start, end, payload))
     for start, end, _ in index.always.find(remaining):
-        places.setdefault((start, end), Leak(start, end, None))
+        if outside_open(start, end):
+            places.setdefault((start, end), Leak(start, end, None))
     found = set(places.values())
     if index.keys:
-        found |= _other_notations(remaining, index.keys, state, found)
+        found.update(leak for leak in _other_notations(remaining, index.keys, state, found)
+                     if outside_open(leak.start, leak.end))
     if index.digits.keys:
         # Номер в другой записи: «9031112233» при известном «+7 (903) 111-22-33». Найденное написанием — уже находка.
         found |= {
             Leak(start, end, payload)
             for start, end, payload in index.digits.find(remaining, [(leak.start, leak.end) for leak in found])
+            if outside_open(start, end)
         }
     return sorted(found, key=lambda leak: (leak.start, leak.end))

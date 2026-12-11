@@ -16,8 +16,9 @@ TEXT = "Сервер srv-01 недоступен. Ответственный: П
 @pytest.mark.parametrize(
     "data",
     [TEXT.encode("utf-8"), TEXT.encode("utf-8-sig"), codecs.BOM_UTF16_LE + TEXT.encode("utf-16-le"),
-     codecs.BOM_UTF16_BE + TEXT.encode("utf-16-be")],
-    ids=["utf-8", "utf-8-bom", "utf-16-le-bom", "utf-16-be-bom"],
+     codecs.BOM_UTF16_BE + TEXT.encode("utf-16-be"), codecs.BOM_UTF32_LE + TEXT.encode("utf-32-le"),
+     codecs.BOM_UTF32_BE + TEXT.encode("utf-32-be")],
+    ids=["utf-8", "utf-8-bom", "utf-16-le-bom", "utf-16-be-bom", "utf-32-le-bom", "utf-32-be-bom"],
 )
 def test_unicode_files(data):
     assert textfiles.decode(data) == TEXT
@@ -52,6 +53,14 @@ def test_ascii_line_is_not_mistaken_for_utf16():
 def test_binary_file_is_not_text():
     with pytest.raises(textfiles.NotText):
         textfiles.decode(bytes(range(256)) * 4)
+
+
+def test_text_check_rejects_control_heavy_binary_without_nul_but_keeps_ansi_logs():
+    with pytest.raises(textfiles.NotText):
+        textfiles.decode(b"\x01\x02\x03\xff" * 100)
+    with pytest.raises(textfiles.NotText):
+        textfiles.decode(codecs.BOM_UTF8 + b"plain text\x00")
+    assert textfiles.decode(b"\x1b[32mOK\x1b[0m\n") == "\x1b[32mOK\x1b[0m\n"
 
 
 def test_binary_with_zero_bytes_like_utf16_is_not_text():

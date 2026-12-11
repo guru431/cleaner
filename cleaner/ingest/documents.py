@@ -73,7 +73,13 @@ class Docling:
             return result.document
 
     def convert(self, data: bytes, kind: str) -> str:
-        return self._document(data, kind).export_to_markdown(**_EXPORT)
+        document = self._document(data, kind)
+        if kind in {"docx", "pptx"}:
+            from docling_core.types.doc import ContentLayer
+
+            return document.export_to_markdown(included_content_layers={ContentLayer.BODY, ContentLayer.FURNITURE},
+                                               **_EXPORT)
+        return document.export_to_markdown(**_EXPORT)
 
     def pdf_pages(self, data: bytes, pages: Sequence[int]) -> dict[int, str]:
         """Markdown страниц с текстом. Абзац, продолженный на следующей странице (даже через страницу-скан),

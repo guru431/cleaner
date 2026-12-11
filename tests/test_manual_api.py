@@ -86,6 +86,10 @@ def test_manual_transfer_uses_the_copied_snapshot_and_preserves_the_dialogue(api
     assert client.get(url).json()["preview"].get("text") is None
     answer = {"text": "Ответ <TERM_1> и <EMAIL_1>", "transfer": token}
     assert ivan.post(f"/chats/{chat}/input", text="Ещё вопрос").status_code == 409
+    assert ivan.upload(f"/chats/{chat}/upload", "test.txt", b"sample").status_code == 409
+    assert ivan.post(f"/chats/{chat}/ask-local").status_code == 409
+    assert ivan.post(f"/chats/{chat}/send").status_code == 409
+    assert "Отменить перенос" in ivan.get(f"/chats/{chat}/advanced").text
     assert ivan.post(f"/chats/{chat}/answer", answer=answer["text"], transfer=token).status_code == 303
     response = client.post(url + "/restore", answer)
     assert response.status_code == 200, response.text

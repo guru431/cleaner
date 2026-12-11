@@ -36,16 +36,17 @@ def test_template_has_no_inline_styles_or_scripts(template):
 
 def css_block(css: str, pattern: str) -> dict[str, str]:
     body = re.search(pattern + r"\s*\{([^{}]*)\}", css).group(1)
+    body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
     pairs = (declaration.split(":", 1) for declaration in body.split(";") if declaration.strip())
     return {name.strip(): " ".join(value.split()) for name, value in pairs}
 
 
 def test_dark_palette_is_the_same_by_the_system_and_by_the_switch():
-    """Тёмный набор записан дважды (спецификация вида, раздел 3): по системе и по кнопке темы. Правка одной копии
-    без другой дала бы две разные тёмные темы — и ни один другой тест этого не заметил бы."""
+    """The dark scheme selected by the OS or manually uses the same palette."""
     css = (WEB / "static" / "app.css").read_text(encoding="utf-8")
+    assert css_block(css, r":root")["--bg"] == "light-dark(#ffffff, #0d1117)"
     system = css_block(css, r'@media \(prefers-color-scheme: dark\)\s*\{\s*:root:not\(\[data-theme="light"\]\)')
-    assert system["--bg"] == "#0d1117" and system == css_block(css, r':root\[data-theme="dark"\]')
+    assert system == css_block(css, r':root\[data-theme="dark"\]') == {"color-scheme": "dark"}
 
 
 def theme_modes(page: str) -> list[str]:

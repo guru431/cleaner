@@ -5,7 +5,7 @@ import pytest
 
 from cleaner.core.entities import hostmap, labels, netmap, ops
 from cleaner.core.pipeline import sanitize
-from cleaner.core.restore import RestoreResult, StreamRestorer, originals, restore
+from cleaner.core.restore import RestoreResult, SecretGuard, StreamRestorer, _Restorer, originals, restore
 from cleaner.core.types import ChatRule, ChatState, Entity, Policy, Settings, Surrogate, default_policies
 from cleaner.core.types import EntityType as T
 
@@ -19,6 +19,48 @@ def test_nested_hide_keeps_exact_and_changed_labels_but_resumes_other_restoratio
     result = restore(state, f"<TERM_1> / [[term _ 01]] / {unknown} / <EMAIL_1>", settings)
     assert result.text == f"<TERM_1> / <TERM_1> / {unknown} / probe@example.test"
     assert (result.counters["kept"], result.counters["unknown"], result.counters["restored"]) == (2, 1, 1)
+
+
+def test_guard_trusts_complete_hosts_with_sentence_punctuation():
+    guard = SecretGuard("See docs.example.org. Host: app.example.org.uk")
+    assert guard.known("docs.example.org")
+    assert guard.known("app.example.org.uk")
+    assert not guard.known("app.example.org")
+
+
+def test_guard_limits_implicit_subnet_trust_to_private_addresses(state, settings):
+    scoped = sanitize(state, "Endpoints 198.18.0.4 and 10.1.2.13", settings)
+    other = sanitize(state, "Endpoints 198.18.0.5 and 10.1.2.14", settings)
+    public, private = (span.surrogate for span in scoped.spans)
+    unrelated, assigned = (span.surrogate for span in other.spans)
+    derived = str(ipaddress.IPv4Address(int(ipaddress.IPv4Address(private)) + 2))
+
+    restorer = _Restorer(state, settings)
+    guard = SecretGuard(scoped.sanitized)
+    assert restorer._known_host(public, guard)
+    assert restorer._known_host(derived, guard)
+    assert not restorer._known_host(unrelated, guard)
+    assert not restorer._known_host(assigned, guard)
+
+
+@pytest.mark.parametrize("types", [None, (T.SECRET,)])
+def test_guard_holds_a_surrogate_with_nested_or_unknown_types(state, settings, types):
+    original = "synthetic-entry"
+    ops.mask(state, original, T.TERM)
+    token = sanitize(state, original, settings).sanitized
+    state.surrogate_held[token] = types
+    restorer = _Restorer(state, replace(settings, policies=settings.policies | {T.SECRET: Policy.MASK}))
+    restorer.hold = frozenset({T.SECRET, T.ACCOUNT})
+    [hit] = restorer.exact.finditer(token)
+    assert restorer._exact(hit) == (token, "held")
+
+
+def test_guard_probe_does_not_double_count_unrestricted_restoration(state, settings):
+    ops.mask(state, "sample-user", T.PERSON)
+    token = sanitize(state, "sample-user", settings).sanitized
+    exact = originals(state, settings, exact=True, guard=SecretGuard(""))
+    assert exact(f"https://example.test/users/{token}") == "https://example.test/users/sample-user"
+    assert exact.counters()["restored"] == 1
 
 
 def person_state(style: str = "angle") -> ChatState:

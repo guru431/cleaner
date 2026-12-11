@@ -336,6 +336,9 @@ class AnthropicStream:
                 for key in ("thinking", "signature"):
                     if isinstance(delta.get(key), str):
                         block.start[key] = block.start.get(key, "") + delta[key]
+                if (block.start.get("type") == "server_tool_use" and delta.get("type") == "input_json_delta"
+                        and isinstance(delta.get("partial_json"), str)):
+                    block.parts.append(delta["partial_json"])
                 return [event]
             if block.kind == "text" and delta.get("type") == "text_delta":
                 block.parts.append(delta.get("text", ""))
@@ -356,6 +359,11 @@ class AnthropicStream:
     def _close(self, block: _Block, index: int) -> list[dict]:
         """Конец блока: остаток текста или аргументы целиком; пара — в pairs."""
         if block.kind == "opaque":
+            if block.parts:
+                try:
+                    block.start["input"] = json.loads("".join(block.parts))
+                except ValueError:
+                    return []                       # незаконченный JSON уже отдан агенту, пары нет
             self.pairs.append((dict(block.start), dict(block.start)))
             return []
         if block.kind == "text":
@@ -388,7 +396,7 @@ class AnthropicStream:
         for index, block in self.blocks.items():
             if block.kind == "text":
                 out += self._text_delta(block, index, block.restorer.finish())
-            elif block.parts:
+            elif block.kind == "tool_use" and block.parts:
                 out.append(self._json_delta(index, "".join(block.parts)))
         self.blocks.clear()
         return out

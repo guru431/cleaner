@@ -62,7 +62,7 @@ def choose(request: Request, chat_id: str, form: dict[str, str] = Depends(get_fo
 
 
 def _numbers(values: Iterable[str]) -> set[int]:
-    return {int(value) for value in values if value.isdigit() and len(value) < 10}
+    return {int(value) for value in values if value.isascii() and value.isdigit() and len(value) < 10}
 
 
 def _exclude(request: Request, chat_id: str) -> frozenset[int]:
@@ -196,6 +196,8 @@ def send(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form
     exclude = frozenset(_numbers(form.get("exclude", "").split(","))) | _exclude(request, chat_id)
     try:
         item = service_of(request).send(chat_id, viewer.user.id, form.get("digest", ""), exclude)
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
     except EditRefused as exc:
         raise HTTPException(400, str(exc)) from None
     return RedirectResponse(f"/chats/{chat_id}/advanced#item-{item.id}", status_code=303)
@@ -233,6 +235,7 @@ def stream(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
             if live is None or live.finished:
                 yield "event: done\ndata: {}\n\n"
                 return
+            yield ": keepalive\n\n"
             await asyncio.sleep(_TICK)
 
     return StreamingResponse(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
@@ -256,6 +259,8 @@ def ask_local(request: Request, chat_id: str, form: dict[str, str] = Depends(get
     writable_chat(request, chat_id, viewer)
     try:
         item = service_of(request).ask_local(chat_id, viewer.user.id)
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
     except EditRefused as exc:
         raise HTTPException(400, str(exc)) from None
     return RedirectResponse(f"/chats/{chat_id}/advanced#item-{item.id}", status_code=303)

@@ -1,10 +1,14 @@
-"""Кодировка текстовых файлов (FR-2.4): метка порядка байтов, UTF-16 без метки, UTF-8, Windows-1251 или CP866."""
+"""Кодировка текстовых файлов (FR-2.4): BOM, UTF-16 без метки, UTF-8, Windows-1251 или CP866."""
 from __future__ import annotations
 
 import codecs
 import re
 
-_BOMS = ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"))
+_BOMS = (
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"),
+)
 _RUSSIAN = re.compile(r"[А-Яа-яЁё]")
 _SAMPLE = 4096
 
@@ -36,7 +40,13 @@ def _utf16_without_bom(data: bytes) -> str | None:
 
 def _printable(text: str) -> bool:
     sample = text[:_SAMPLE]
-    return sum(ch.isprintable() or ch in "\r\n\t" for ch in sample) >= 0.95 * len(sample)
+    return "\x00" not in text and sum(ch.isprintable() or ch in "\r\n\t\v\f\x1b" for ch in sample) >= 0.95 * len(sample)
+
+
+def _checked(text: str) -> str:
+    if not _printable(text):
+        raise NotText("это двоичный файл")
+    return text
 
 
 def _russian_share(text: str) -> float:
@@ -49,7 +59,7 @@ def decode(data: bytes) -> str:
     for bom, codec in _BOMS:
         if data.startswith(bom):
             try:
-                return data.decode(codec)
+                return _checked(data.decode(codec))
             except UnicodeDecodeError:
                 raise NotText("файл с меткой кодировки не декодируется") from None
     if (text := _utf16_without_bom(data)) is not None:
@@ -57,14 +67,14 @@ def decode(data: bytes) -> str:
     if b"\x00" in data[:_SAMPLE]:
         raise NotText("это двоичный файл")
     try:
-        return data.decode("utf-8")
+        return _checked(data.decode("utf-8"))
     except UnicodeDecodeError as exc:
         if exc.reason == "unexpected end of data" and not data[:exc.start].isascii():
-            return data[:exc.start].decode("utf-8")      # файл обрезан посреди знака: последний знак неполный
+            return _checked(data[:exc.start].decode("utf-8"))   # файл обрезан посреди знака: последний знак неполный
     mixed = _utf8_with_foreign_lines(data)
     if mixed is not None:
-        return mixed
-    return _single_byte(data)[1]
+        return _checked(mixed)
+    return _checked(_single_byte(data)[1])
 
 
 def _single_byte(data: bytes, preferred: str = "cp1251") -> tuple[str, str]:

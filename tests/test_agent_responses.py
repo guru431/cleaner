@@ -11,6 +11,7 @@ from cleaner.agent_service import AgentCall, AgentService
 from cleaner.core.agent import ledger
 from cleaner.core.agent.protocol import PROTOCOLS
 from cleaner.core.agent.responses import ResponsesStream
+from cleaner.core.agent.stream import ARGUMENT_BYTES
 from cleaner.core.pipeline import sanitize
 from cleaner.core.restore import originals
 from cleaner.core.types import ChatState, Policy, Settings
@@ -180,6 +181,27 @@ def test_codex_history_hits_the_ledger(gw, stub, repo):
     assert latest["blocks_new"] == 2        # результат команды и впервые пересланный summary рассуждения
 
 
+def test_child_replacement_survives_rebuilding_a_reasoning_item():
+    summary = [{"type": "summary_text", "text": "Notes"}]
+    item = dict(REASONING, summary=summary)
+    body = {"input": [item]}
+    written = [{"type": "summary_text", "text": "Edited"}]
+    replaced = {("input", 0, "summary"): written, ("input", 0): dict(item)}
+    assert RESPONSES.rebuild(body, replaced)["input"][0]["summary"] == written
+    assert body["input"][0]["summary"] == summary
+
+
+def test_string_input_stays_frozen_after_a_new_rule(gw, stub, repo):
+    request = {"model": "m-1", "stream": True, "input": "Проверь проект Заря"}
+    answer = message("msg_1", "Готово")
+    stub.script += [[completed(answer)], [completed(answer)]]
+    gw.send(request)
+    repo.add_dictionary("always", "Заря", T.TERM)
+    gw.send(request)
+    assert stub.requests[1]["body"]["input"] == stub.requests[0]["body"]["input"]
+    assert repo.audit_events("agent_send")[0].details["blocks_repeated"] == 1
+
+
 def test_reserialized_arguments_still_hit_the_ledger(gw, stub):
     sent: dict = {}
 
@@ -238,7 +260,8 @@ def test_apply_patch_is_restored_exactly_once(chat):
     line = fake(chat, "Учётная запись: CONTOSO\\ivanov, почта ivan.petrov@contoso.ru")
     patch = f"*** Begin Patch\n*** Update File: notes.txt\n@@\n-{line}\n+{line} (проверено)\n*** End Patch\n"
     item = {"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1", "name": "apply_patch", "input": patch, "status": "completed"}
-    out = run(ResponsesStream(state, settings), [*call_events(0, item, size=4), completed(item)])
+    stream = ResponsesStream(state, settings)
+    out = run(stream, [*call_events(0, item, size=4), completed(item)])
     real = "Учётная запись: CONTOSO\\ivanov, почта ivan.petrov@contoso.ru"
     expected = f"*** Begin Patch\n*** Update File: notes.txt\n@@\n-{real}\n+{real} (проверено)\n*** End Patch\n"
     deltas = [e for e in out if e["type"] == "response.custom_tool_call_input.delta"]
@@ -246,6 +269,7 @@ def test_apply_patch_is_restored_exactly_once(chat):
     assert [e["input"] for e in out if e["type"] == "response.custom_tool_call_input.done"] == [expected]
     assert [e["item"]["input"] for e in out if e["type"] == "response.output_item.done"] == [expected]
     assert out[-1]["response"]["output"][0]["input"] == expected
+    assert stream.budget.arguments == ARGUMENT_BYTES - len(expected.encode("utf-8"))
     order = [e["type"] for e in out]
     assert order.index("response.custom_tool_call_input.delta") == order.index("response.custom_tool_call_input.done") - 1
 
@@ -255,12 +279,14 @@ def test_shell_command_arguments_are_restored_exactly(chat):
     arguments = json.dumps({"cmd": fake(chat, r"Get-Content C:\Users\ivanov_ii\notes.txt; ping srv-dc01.corp.contoso.ru"),
                             "workdir": fake(chat, r"C:\Users\ivanov_ii")}, ensure_ascii=False)
     item = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "exec_command", "arguments": arguments}
-    out = run(ResponsesStream(state, settings), [*call_events(0, item, size=3), completed(item)])
+    stream = ResponsesStream(state, settings)
+    out = run(stream, [*call_events(0, item, size=3), completed(item)])
     expected = {"cmd": r"Get-Content C:\Users\ivanov_ii\notes.txt; ping srv-dc01.corp.contoso.ru", "workdir": r"C:\Users\ivanov_ii"}
     assert not [e for e in out if e["type"] == "response.function_call_arguments.delta"]
     assert [json.loads(e["arguments"]) for e in out if e["type"] == "response.function_call_arguments.done"] == [expected]
     assert json.loads([e for e in out if e["type"] == "response.output_item.done"][0]["item"]["arguments"]) == expected
     assert json.loads(out[-1]["response"]["output"][0]["arguments"]) == expected
+    assert stream.budget.arguments == ARGUMENT_BYTES - sum(len(value.encode("utf-8")) for value in expected.values())
 
 
 def test_instruction_goes_before_the_first_user_message():

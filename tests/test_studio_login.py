@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from cleaner.egress import studio_oidc
 from cleaner.web import auth
+from cleaner.web.deps import WORKSPACE_COOKIE, session_hash
 
 
 OIDC = studio_oidc.StudioOIDC("https://studio.example", "https://cleaner.example/login/studio/callback", "a" * 43)
@@ -211,6 +212,41 @@ def test_manual_history_reads_own_cleaner_chats(tls_browser, studio, repo):
     assert original["sanitized"] == "Почта <EMAIL_1>"
     assert answer["text"] == "Ответ для test@example.org"
     assert answer["raw"] == "Ответ для <EMAIL_1>"
+
+
+def test_studio_key_requires_an_enabled_studio_grant(tls_browser, studio, repo):
+    b = tls_browser()
+    assert login(b, studio).status_code == 200
+    user = repo.user_by_login("studio-user")
+    key = auth.new_api_key()
+    repo.add_api_key(user.id, "synthetic", auth.token_hash(key), key[-4:])
+    headers = {"X-Cleaner-Key": key}
+    assert b.client.get("/api/v1/chats", headers=headers).status_code == 200
+    assert repo.set_studio_access(OIDC.issuer, SUBJECT, False)
+    assert b.client.get("/api/v1/chats", headers=headers).status_code == 401
+    assert b.client.get("/agent/openai/v1/models", headers=headers).status_code == 401
+    assert repo.set_studio_access(OIDC.issuer, SUBJECT, True)
+    assert b.client.get("/api/v1/chats", headers=headers).status_code == 200
+
+
+def test_workspace_download_uses_the_partitioned_session(tls_browser, studio, repo, app):
+    b = tls_browser()
+    b.user("standalone")
+    assert b.login("standalone").status_code == 303
+    token = auth.new_token()
+    owner = repo.create_studio_session(OIDC.issuer, SUBJECT, "studio-user", session_hash(token, workspace=True),
+                                       "csrf", ACCESS)
+    chat = repo.create_chat(owner, "Workspace")
+    item = app.state.service.add_input(chat, owner, "Почта demo@example.org")
+    b.client.cookies.set(WORKSPACE_COOKIE, token, domain="cleaner.example", path="/")
+    path = f"/chats/{chat}/items/{item.id}"
+    framed = b.client.get(path, headers={"Sec-Fetch-Dest": "iframe"})
+    assert f'{path}/download?workspace_download=1' in framed.text
+    headers = {"Sec-Fetch-Dest": "empty", "Sec-Fetch-Site": "same-origin"}
+    downloaded = b.client.get(path + "/download?workspace_download=1", headers=headers)
+    assert downloaded.status_code == 200 and downloaded.text == "Почта <EMAIL_1>"
+    assert downloaded.headers["content-disposition"] == 'attachment; filename="cleaned-1.txt"'
+    assert b.client.get(path + "/download", headers=headers).status_code == 404
 
 
 def test_state_binding_expiry_and_replay(tls_browser, studio, repo, clock):

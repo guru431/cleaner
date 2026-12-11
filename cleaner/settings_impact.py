@@ -85,11 +85,11 @@ def _reading(repo):
             yield repo
         return
     with repo.reading():
-        conn = db.connect(path)
+        conn = db.connect(path, read_only=True)
         try:
             conn.execute("BEGIN DEFERRED")
             conn.execute("SELECT COUNT(*) FROM settings").fetchone()       # снимок фиксируется первым чтением
-            yield Repository(conn, repo.master, repo.clock)
+            yield Repository(conn, repo.master, repo.clock, read_only=True)
         finally:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -208,8 +208,11 @@ def preview(repo, user_id, operation):
                         pending += 1
                         continue
                     layers, _ = _cached_layers(item, on)
+                    options = {"strict_config": item.strict_config, "item_id": item.id}
                     with hostmap.using_suffixes(before.internal_suffixes):
-                        a, b = sanitize(old, item.original, before, layers), sanitize(new, item.original, after, layers)
+                        a = sanitize(old, item.original, before, layers, **options)
+                    with hostmap.using_suffixes(after.internal_suffixes):
+                        b = sanitize(new, item.original, after, layers, **options)
                     if (a.sanitized, bool(a.blocked), bool(a.blocked_surrogates)) != (b.sanitized, bool(b.blocked), bool(b.blocked_surrogates)):
                         touched = True
                         counts["items"] += 1

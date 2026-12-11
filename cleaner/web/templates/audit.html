@@ -12,8 +12,9 @@
   <button formaction="/settings/audit/export" title="{{ _("Все строки с этим отбором, без предела страницы; выгрузка записывается в журнал") }}">{{ _("Выгрузить CSV") }}</button>
 </form>
 <section class="panel">
+  <div class="panel-body">
   <p class="muted">{{ _("Событий по отбору — {total}", total=total) }}{% if rows and rows | length < total %}{{ _("; показаны {offset_1}–{offset_rows_length}, свежие первыми", offset_1=offset + 1, offset_rows_length=offset + rows | length) }}{% endif %}.</p>
-  <table class="grid">
+  <div class="table-scroll"><table class="grid">
     <thead><tr><th>{{ _("Время") }}</th><th>{{ _("Пользователь") }}</th><th>{{ _("Чат") }}</th><th>{{ _("Событие") }}</th><th>{{ _("Подробности") }}</th></tr></thead>
     <tbody>
     {% for r in rows %}
@@ -28,12 +29,13 @@
     <tr><td colspan="5" class="empty">{{ _("Событий нет") }}</td></tr>
     {% endfor %}
     </tbody>
-  </table>
+  </table></div>
   {% if newer or older %}
-  <p class="buttons">
+  <p class="pagination">
     {% if newer %}<a class="btn" href="{{ newer }}">{{ _("Новее") }}</a>{% endif %}
     {% if older %}<a class="btn" href="{{ older }}">{{ _("Старше") }}</a>{% endif %}
   </p>
   {% endif %}
+  </div>
 </section>
 {% endblock %}

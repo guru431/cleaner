@@ -206,12 +206,15 @@ def _addresses(text: str, parts: list[Found]) -> list[tuple[int, int, float]]:
     Адрес GLiNER рядом с частями русской модели входит в тот же ADDRESS: двумя находками запятая между ними
     оставалась открытой."""
     groups: list[list[Found]] = []
+    group_end = 0
     for part in sorted(parts, key=lambda f: f.start):
-        gap = text[groups[-1][-1].end:part.start] if groups else ""
+        gap = text[group_end:part.start]
         if groups and len(gap) <= ADDRESS_GAP_MAX and ADDRESS_GAP.fullmatch(gap):
             groups[-1].append(part)
+            group_end = max(group_end, part.end)
         else:
             groups.append([part])
+            group_end = part.end
     return [
         (group[0].start, max(p.end for p in group), max(p.score for p in group))
         for group in groups if any(_street(text, p) for p in group)

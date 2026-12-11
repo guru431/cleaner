@@ -1,8 +1,37 @@
 """English UI preferences follow each browser through sign-in and full and partial page renders."""
 import re
 from html import unescape
+from string import Formatter
 from urllib.parse import urljoin
 
+from jinja2 import nodes
+
+from cleaner.web.deps import templates
+from cleaner.web.i18n import _ENGLISH, english, error_text
+
+
+def test_templates_have_translations_and_matching_format_fields():
+    formatter = Formatter()
+
+    def fields(message):
+        return {name for _, name, _, _ in formatter.parse(message) if name is not None}
+
+    for filename in templates.env.list_templates():
+        source, _, _ = templates.env.loader.get_source(templates.env, filename)
+        for call in templates.env.parse(source).find_all(nodes.Call):
+            if not isinstance(call.node, nodes.Name) or call.node.name != "_" or not call.args:
+                continue
+            message = call.args[0]
+            if isinstance(message, nodes.Const):
+                assert message.value in _ENGLISH, (filename, call.lineno, message.value)
+                assert fields(message.value) == fields(_ENGLISH[message.value]), (filename, message.value)
+
+
+def test_home_keeps_language_and_nested_errors_are_translated(ivan):
+    target = ivan.get("/", lang="en").headers["location"]
+    assert_language(ivan.get(target), "en")
+    assert_language(ivan.get("/chats"), "en")
+    assert error_text(english, "Слой 5: локальная модель ответила 502") == "Layer 5: The local model returned HTTP 502"
 
 def switch(response, target):
     link = re.search(r'<a class="language-switch" href="([^"]+)" lang="' + target + '"', response.text)

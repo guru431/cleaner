@@ -28,6 +28,13 @@ for _catalog in sorted(_directory.glob("*.json")):
 
 # Numeric details in older stored errors and shared service errors are already formatted in Russian.
 _ERROR_DETAILS = tuple((re.compile(pattern), message) for pattern, message in (
+    (r"Файл больше (?P<limit>\d+) МБ", _ENGLISH["Файл больше {limit} МБ"]),
+    (r"пароль короче (?P<limit>\d+) знаков", "Use a password of at least {limit} characters"),
+    (r"Ответ длиннее (?P<limit>\d+) знаков: дальше он не читается",
+     "The reply exceeds {limit} characters. The rest was discarded"),
+    (r"Тип не изменён: значение найдено как (?P<kind>[A-Z_]+), и политика этого типа \(«(?P<policy>[^»]+)»\) "
+     r"строже выбранного\. Открыть значение можно, сняв с него замену",
+     "Type unchanged. The value was detected as {kind}, whose {policy} policy is stricter. Unmask the value to reveal it"),
     (r"текст длиннее (?P<limit>\d+) знаков", "The text exceeds the {limit}-character limit"),
     (r"Текст (?P<index>\d+) ещё обрабатывается: дождитесь очистки", "Text {index} is still being cleaned. Wait for it to finish"),
     (r"Строка (?P<index>\d+) не подходит для строгой очистки \.env", "Line {index} has unsupported .env syntax"),
@@ -75,10 +82,10 @@ def error_text(translate: Translation, message: str) -> str:
         return translated
     for pattern, text in _ERROR_DETAILS:
         if match := pattern.fullmatch(message):
-            return text.format(**match.groupdict())
+            return text.format(**{name: english(value) for name, value in match.groupdict().items()})
     for prefix, label in _ERROR_PREFIXES.items():
         if message.startswith(prefix):
-            return f"{label}: {english(message.removeprefix(prefix))}"
+            return f"{label}: {error_text(translate, message.removeprefix(prefix))}"
     return message
 
 
@@ -123,6 +130,22 @@ def for_request(request: Request) -> Translation:
 @pass_context
 def template_translation(context: Context, message: str, /, **values: object) -> str:
     return context["translate"](message, **values)
+
+
+@pass_context
+def template_error_text(context: Context, message: str) -> str:
+    return error_text(context["translate"], message)
+
+
+@pass_context
+def plural(context: Context, count: int, one: str, few: str, many: str) -> str:
+    tr = context["translate"]
+    if tr is english:
+        return tr(one if count == 1 else many)
+    if 11 <= count % 100 <= 14:
+        return many
+    tail = count % 10
+    return one if tail == 1 else few if 2 <= tail <= 4 else many
 
 
 def switch_url(request: Request, template: str, language: str, back: object) -> str:

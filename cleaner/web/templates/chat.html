@@ -85,7 +85,7 @@
           <a class="btn" href="/chats/{{ chat.id }}/items/{{ e.id }}">{{ _("Проверка") }}</a>
           {% if e.deliverable %}
           <button type="button" data-copy="text-{{ e.id }}" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенное") }}</span></button>
-          <a class="btn" href="/chats/{{ chat.id }}/items/{{ e.id }}/download" download>{{ icon("download") }}{{ _("Скачать .txt") }}</a>
+          <a class="btn" href="/chats/{{ chat.id }}/items/{{ e.id }}/download{% if workspace_origin %}?workspace_download=1{% endif %}" download>{{ icon("download") }}<span>{{ _("Скачать .txt") }}</span></a>
           {% endif %}
           {% include "_request_mark.html" %}
         </span>
@@ -161,6 +161,15 @@
   {# Выбранная модель, которой больше нет среди включённых, — ручной режим, как его и показывает список. #}
   {% set connected = chosen and chosen in choices | map("first") | list %}
   <footer class="composer">
+    {% if transfer %}
+    <form method="post" action="/chats/{{ chat.id }}/manual/cancel" class="bar transfer">
+      {% include "_csrf.html" %}
+      <input type="hidden" name="transfer" value="{{ transfer.id }}">
+      <input type="hidden" name="back" value="advanced">
+      <span>{{ _("Вставьте ответ на скопированный запрос или отмените перенос.") }}</span>
+      <button>{{ _("Отменить перенос") }}</button>
+    </form>
+    {% endif %}
     <div class="send-row">
       {% if choices %}
       <form method="post" action="/chats/{{ chat.id }}/provider" class="auto-submit" data-auto-submit>
@@ -172,18 +181,18 @@
         </select>
         <button>{{ _("Выбрать") }}</button>
       </form>
-      {% if connected and next_step != "/chats/" ~ chat.id ~ "/send" %}
+      {% if connected and not transfer and next_step != "/chats/" ~ chat.id ~ "/send" %}
       {% if no_question %}<button type="button" disabled title="{{ _(no_question) }}">{{ _("Отправить очищенный чат…") }}</button>
       {% else %}<a class="btn" href="/chats/{{ chat.id }}/send" title="{{ _("Сначала экран подтверждения с тем, что уйдёт") }}">{{ _("Отправить очищенный чат…") }}</a>{% endif %}
       {% endif %}
       {% else %}
       <span class="muted">{{ _("Подключений к облачным моделям нет") }}</span>
       {% endif %}
-      {% if not connected and next_step != "/chats/" ~ chat.id ~ "/manual" %}
+      {% if not connected and not transfer and next_step != "/chats/" ~ chat.id ~ "/manual" %}
       {% if no_question %}<button type="button" disabled title="{{ _(no_question) }}">{{ _("Перенос вручную…") }}</button>
       {% else %}<a class="btn" href="/chats/{{ chat.id }}/manual" title="{{ _("Весь очищенный диалог одним текстом с ролями и инструкцией о метках — для интерфейса облачной модели") }}">{{ _("Перенос вручную…") }}</a>{% endif %}
       {% endif %}
-      {% if local %}
+      {% if local and not transfer %}
       <form method="post" action="/chats/{{ chat.id }}/ask-local" class="ask-local">
         {% include "_csrf.html" %}
         {% if local_pending %}
@@ -199,7 +208,7 @@
         <button type="button" role="tab" data-tab="text" aria-selected="true">{{ _("Текст") }}</button>
         <button type="button" role="tab" data-tab="file" aria-selected="false">{{ _("Файлы") }}</button>
         <button type="button" role="tab" data-tab="instruction" aria-selected="false">{{ _("Инструкция") }}</button>
-        {% if not connected %}<button type="button" role="tab" data-tab="answer" aria-selected="false">{{ _("Ответ вручную") }}</button>{% endif %}
+        {% if not connected or transfer %}<button type="button" role="tab" data-tab="answer" aria-selected="false">{{ _("Ответ вручную") }}</button>{% endif %}
       </div>
       {# Свёрнутый редактор — одна строка вкладок (меню «Вид»); вкладка или эта кнопка разворачивают его. Кнопка — вне
          tablist (там только вкладки), на строку вкладок её ставит app.css. #}
@@ -207,19 +216,19 @@
       <div class="tab-panel on" role="tabpanel" data-tab-panel="text">
         <form method="post" action="/chats/{{ chat.id }}/input" class="compose">
           {% include "_csrf.html" %}
-          <textarea name="text" rows="4" required placeholder="{{ _("Текст для очистки") }}" aria-label="{{ _("Текст для очистки") }}"></textarea>
-          <button class="primary">{{ _("Очистить") }}</button>
-          <label class="check"><input type="checkbox" name="strict_config" value="yes"> {{ _("Скрыть все значения и комментарии .env") }}</label>
+          <textarea name="text" rows="4" required placeholder="{{ _("Текст для очистки") }}" aria-label="{{ _("Текст для очистки") }}"{% if transfer %} disabled{% endif %}></textarea>
+          <button class="primary"{% if transfer %} disabled{% endif %}>{{ _("Очистить") }}</button>
+          <label class="check"><input type="checkbox" name="strict_config" value="yes"{% if transfer %} disabled{% endif %}> {{ _("Скрыть все значения и комментарии .env") }}</label>
         </form>
       </div>
       <div class="tab-panel" role="tabpanel" data-tab-panel="file">
-        <form method="post" action="/chats/{{ chat.id }}/upload" enctype="multipart/form-data" class="compose">
+        <form method="post" action="/chats/{{ chat.id }}/upload" enctype="multipart/form-data" class="compose upload-compose">
           {% include "_csrf.html" %}
-          <input type="file" name="file" multiple required aria-label="{{ _("Файлы") }}" data-upload-batch data-max-bytes="{{ max_file_mb * 1024 * 1024 }}">
-          <button class="primary">{{ _("Загрузить и очистить") }}</button>
+          <input type="file" name="file" multiple required aria-label="{{ _("Файлы") }}" data-upload-batch data-max-bytes="{{ max_file_mb * 1024 * 1024 }}"{% if transfer %} disabled{% endif %}>
+          <button class="primary"{% if transfer %} disabled{% endif %}>{{ _("Загрузить и очистить") }}</button>
           <div class="upload-preview" data-upload-preview hidden aria-live="polite"></div>
-          <label class="check"><input type="checkbox" name="ocr" value="all"> {{ _(ocr_all) }}</label>
-          <label class="check"><input type="checkbox" name="strict_config" value="yes"> {{ _("Скрыть все значения и комментарии .env") }}</label>
+          <label class="check"><input type="checkbox" name="ocr" value="all"{% if transfer %} disabled{% endif %}> {{ _(ocr_all) }}</label>
+          <label class="check"><input type="checkbox" name="strict_config" value="yes"{% if transfer %} disabled{% endif %}> {{ _("Скрыть все значения и комментарии .env") }}</label>
           <details class="upload-help"><summary>{{ _("Форматы и ограничения") }}</summary>
             <ul class="hint">
               <li>{{ _("До 10 файлов, весь пакет до {max_file_mb} МБ: DOCX, XLSX, PPTX, PDF (и скан), EML, MSG, HTML, CSV, текст, PNG, JPEG.", max_file_mb=max_file_mb) }}</li>
@@ -235,16 +244,17 @@
         <form method="post" action="/chats/{{ chat.id }}/input" class="compose">
           {% include "_csrf.html" %}
           <input type="hidden" name="source" value="instruction">
-          <textarea name="text" rows="2" required placeholder="{{ _("Инструкция для модели") }}" aria-label="{{ _("Инструкция для модели") }}"></textarea>
-          <button class="primary">{{ _("Добавить инструкцию") }}</button>
+          <textarea name="text" rows="2" required placeholder="{{ _("Инструкция для модели") }}" aria-label="{{ _("Инструкция для модели") }}"{% if transfer %} disabled{% endif %}></textarea>
+          <button class="primary"{% if transfer %} disabled{% endif %}>{{ _("Добавить инструкцию") }}</button>
           <small class="hint">{{ _("Очищается так же и уходит в системную часть запроса") }}</small>
         </form>
       </div>
-      {% if not connected %}
+      {% if not connected or transfer %}
       <div class="tab-panel" role="tabpanel" data-tab-panel="answer">
         <form method="post" action="/chats/{{ chat.id }}/answer" class="compose">
           {% include "_csrf.html" %}
           <input type="hidden" name="back" value="advanced">
+          {% if transfer %}<input type="hidden" name="transfer" value="{{ transfer.id }}">{% endif %}
           <textarea name="answer" rows="4" required placeholder="{{ _("Ответ модели, полученный вручную") }}" aria-label="{{ _("Ответ модели, полученный вручную") }}"></textarea>
           <button class="primary">{{ _("Восстановить") }}</button>
         </form>

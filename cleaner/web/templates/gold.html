@@ -34,15 +34,18 @@
 </table>
 {% if p.controls %}
 <div class="table-scroll">
+  {% set negative_layers = p.controls.negative_layers | default({"1-3": p.controls.negatives}) %}
+  {% if negative_layers %}
   <table class="grid">
-    <caption>{{ _("Лишние замены в синтетических текстах без чувствительных значений (слои 1–3)") }}</caption>
-    <thead><tr><th>{{ _("Сценарий") }}</th><th>{{ _("Изменённые документы") }}</th><th>{{ _("Лишне скрытые знаки") }}</th></tr></thead>
-    <tbody>{% for scenario, control in p.controls.negatives.items() %}
-      <tr><td>{{ _(scenario_names[scenario]) }}</td>
+    <caption>{{ _("Лишние замены в синтетических текстах без чувствительных значений") }}</caption>
+    <thead><tr><th>{{ _("Слои") }}</th><th>{{ _("Сценарий") }}</th><th>{{ _("Изменённые документы") }}</th><th>{{ _("Лишне скрытые знаки") }}</th></tr></thead>
+    <tbody>{% for name, scenarios in negative_layers.items() %}{% for scenario, control in scenarios.items() %}
+      <tr><td>{{ name }}</td><td>{{ _(scenario_names[scenario]) }}</td>
           <td>{{ control.changed }} / {{ control.documents }} ({{ (100 * control.changed / control.documents) | int }}%)</td>
           <td>{{ control.chars }}</td></tr>
-    {% endfor %}</tbody>
+    {% endfor %}{% endfor %}</tbody>
   </table>
+  {% endif %}
   <table class="grid">
     <caption>{{ _("Синтетический контроль цикла очистки и восстановления") }}</caption>
     <thead><tr><th>{{ _("Сценарий") }}</th><th>{{ _("Политика") }}</th><th>{{ _("Примеров") }}</th><th>{{ _("Точные восстановления") }}</th><th>{{ _("Сохранено по политике") }}</th><th>{{ _("Неизвестные метки") }}</th><th>{{ _("Ошибки") }}</th></tr></thead>
@@ -105,7 +108,7 @@
   {% if measure.status in ("queued", "running") %}
   <div class="panel-body"><p class="muted" data-poll="/settings/gold/measure/status">{% if measure.status == "queued" %}{{ _("Замер в очереди") }}{% else %}{{ _("Идёт замер") }}{% endif %} {{ _("(слои {measure_layers_join})…", measure_layers_join=measure.layers | join(", ")) }}</p></div>
   {% elif measure.status == "failed" %}
-  <div class="panel-body"><p class="flash bad">{{ _(measure.error, detail=_(measure.error_detail)) if measure.error_detail else _(measure.error) }}</p></div>
+  <div class="panel-body"><p class="flash bad">{{ _(measure.error, detail=error_text(measure.error_detail)) if measure.error_detail else error_text(measure.error) }}</p></div>
   {% endif %}
   {% if not rows %}
   <div class="panel-body"><p class="flash warn">{{ _("Собственный набор пуст: полнота по QA-1 не измерена.") }}</p></div>

@@ -119,7 +119,7 @@ _LINK = re.compile(
     r"\s*=\s*(?:(?P<quote>[\"'])(?P<attr>[\s\S]*?)(?P=quote)|(?P<unquoted>[^\t\n\f\r \"'][^\t\n\f\r ]*))"
     rf"|(?<![\w-]){_URL}\(\s*(?P<cq>[\"'])(?P<css>(?:\\[\s\S]|[^\\])*?)(?:(?P=cq)|\Z)"
     rf"|{_IMPORT}(?P<imp>(?>\s|/\*[\s\S]*?(?:\*/|\Z))*+(?:\"(?:\\[\s\S]|[^\\\"])*+|'(?:\\[\s\S]|[^\\'])*+)?)"
-    rf"|(?<![\w-]){_URL}\((?P<cssu>(?:\\[\s\S]|[^\\()\"'])*)\)"
+    rf"|(?<![\w-]){_URL}\((?P<cssu>(?:\\[\s\S]|[^\\()\"'])*+)(?:\)|\Z)"
     rf"|(?<![\w-]){_SET}\((?P<set>{_css_args(_CSS_DEPTH)}(?=[)\]}}])|[\s\S]*)"
     rf"|(?P<mailto>mailto:[^\s\"']*{_END})"
     rf"|(?<=\")(?P<dq>{_START}[^\s\"]*{_END})"
@@ -145,6 +145,8 @@ _URL_HOSTS = re.compile(
     r"(\[[^\]/\\?#\s]+\]|[^/\\:?#\s]+|(?=:))",
     re.IGNORECASE,
 )
+_MAILTO_SCHEME = re.compile(r"(?<![\w+.-])mailto:", re.IGNORECASE)
+_URL_EDGE = "".join(map(chr, range(33)))  # WHATWG: крайние управляющие символы C0 и пробел
 # Ссылка на знак HTML («&#47;», «&#x2F», «&sol;», «&nbsp» без «;») — так же, как её находит html.unescape.
 _CHARREF = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[^\t\n\f <&#;]{1,32};?)")
 # Числовая ссылка, которую раскрывает CommonMark: только с «;», до семи десятичных или шести шестнадцатеричных цифр.
@@ -879,12 +881,12 @@ class _Restorer:
         return all(self._is_own_reading(reading) for reading in _readings(target, markdown))
 
     def _is_own_reading(self, target: str) -> bool:
-        target = re.sub(r"[\t\r\n]", "", target.strip())   # браузер выбрасывает их из адреса
-        if target.lower().startswith("mailto:"):
-            address = target[len("mailto:"):]
-            return address in self.state.surrogates          # без параметров: в них может быть что угодно
+        target = re.sub(r"[\t\r\n]", "", target.strip(_URL_EDGE))
+        mailto = _MAILTO_SCHEME.search(target)
+        if mailto and target[mailto.end():] not in self.state.surrogates:
+            return False         # без параметров: в них может быть что угодно
         hosts = [m.group(1) for m in _URL_HOSTS.finditer(target) if m.group(1) is not None]
-        if not hosts and self.base:
+        if not hosts and self.base and not mailto:
             return False        # с <base href> адрес без узла уходит на узел из base — его не проверить
         return all(self._host_is_ours(host) for host in hosts if _ENCODED_BACKSLASH not in host)
 
@@ -895,8 +897,8 @@ class _Restorer:
         число) браузер отвергает, и он никуда не ведёт. Цель без узла, mailto: и CSS с «\\» так нашими не становятся
         (_is_own, _foreign)."""
         for reading in _readings(restored, markdown):
-            reading = re.sub(r"[\t\r\n]", "", reading.strip())
-            if reading.lower().startswith("mailto:") or (css and "\\" in reading):
+            reading = re.sub(r"[\t\r\n]", "", reading.strip(_URL_EDGE))
+            if _MAILTO_SCHEME.search(reading) or (css and "\\" in reading):
                 return False
             hosts = [m.group(1) for m in _URL_HOSTS.finditer(reading) if m.group(1) is not None]
             if not hosts or not all(
@@ -988,7 +990,7 @@ class _Restorer:
         entity = self.state.entities[surrogate.entity_id] if surrogate else None
         return entity.restore_value if entity and entity.restore_rank == FIXED_RANK else None
 
-    def _parts(self, key: str, surrogate: Surrogate) -> list[tuple[Surrogate | None, str]]:
+    def _parts(self, key: str, surrogate: Surrogate) -> list[tuple[str | None, str]]:
         """Имя узла целиком выдано не своей сущности, а составлено из замен частей: замена каждой части (None — у
         служебной, «www») и её оригинал. Домен — domain-N.example или метка, если домену дан другой тип
         (host-1.<ORG_1>). У замены, которая не составное имя, частей нет."""
@@ -1000,35 +1002,45 @@ class _Restorer:
             return []
         table = self.state.surrogates       # метка части — в своём регистре, подмена — в нижнем
         pairs = [*zip(fakes[:left], parts), (".".join(fakes[left:]), ".".join(parts[left:]))]
-        return [(table.get(fake) or table.get(fake.lower()), part) for fake, part in pairs]
+        return [(fake if fake in table else fake.lower() if fake.lower() in table else None, part)
+                for fake, part in pairs]
 
     def _original(self, key: str, surrogate: Surrogate) -> str:
         """Оригинал замены. Значение, заданное пользователем, важнее записанного при выдаче. Составное имя узла
         собирается по частям."""
         parts = self._parts(key, surrogate)
         if parts:
-            return ".".join(self._fixed(part) or original for part, original in parts)
+            return ".".join(self._fixed(self.state.surrogates.get(part)) or original for part, original in parts)
         if surrogate.original is None:
             return self.state.entities[surrogate.entity_id].restore_value       # метка
         return self._fixed(surrogate) or surrogate.original
 
-    def _kept(self, key: str, surrogate: Surrogate) -> bool:
-        if self._hidden(self.state.entities[surrogate.entity_id].type):
+    @functools.cached_property
+    def _held_types(self) -> dict[str, tuple[EntityType, ...] | None]:
+        return surrogates.held_types(self.state)
+
+    def _type_of(self, key: str) -> EntityType:
+        return self.state.entities[self.state.surrogates[key].entity_id].type
+
+    def _kept(self, key: str) -> bool:
+        if self._hidden(self._type_of(key)):
             return True
-        return any(map(self._hidden, self.state.surrogate_held.get(key) or ()))
+        return any(map(self._hidden, self._held_types.get(key) or ()))
+
+    def _held_by_guard(self, key: str) -> bool:
+        hidden = self._held_types.get(key, ())
+        return self._type_of(key) in self.hold or hidden is None or not self.hold.isdisjoint(hidden)
 
     def _exact(self, m: surrogates.Hit) -> Replaced:
         text = m.group()
         surrogate = self.state.surrogates[m.key]
         # Политика каждой части составного имени: часть, которую не восстанавливают, оставляет заменой всё имя —
         # как отдельная метка остаётся меткой (FR-7.7).
-        parts = self._parts(m.key, surrogate)
-        owners = [surrogate, *(part for part, _ in parts if part)]
-        if self._kept(m.key, surrogate) or any(self._hidden(self.state.entities[part.entity_id].type)
-                                               for part, _ in parts if part):
+        keys = [m.key, *(part for part, _ in self._parts(m.key, surrogate) if part)]
+        if any(self._kept(key) for key in keys):
             self.counters["kept"] += 1
             return text, "kept_by_policy"
-        if self.hold and any(self.state.entities[owner.entity_id].type in self.hold for owner in owners):
+        if self.hold and any(self._held_by_guard(key) for key in keys):
             self.held += 1
             return text, "held"
         original = _one_prefix(
@@ -1064,7 +1076,7 @@ class _Restorer:
             self.counters["unknown"] += 1
             return m.group(), "unknown"
         entity = self.state.entities[surrogate.entity_id]
-        if self._kept(canonical, surrogate):
+        if self._kept(canonical):
             self.counters["kept"] += 1
             return canonical, "kept_by_policy"
         self.counters["altered"] += 1
@@ -1107,34 +1119,43 @@ class _Restorer:
         так, как его видела модель, или оно наше — подмена или метка (_host_is_ours), оригинал, адрес в фиктивной подсети
         (FR-7.6) — и собрано из замен, которые есть в их тексте. Замена, которую Cleaner выдал узлу из результата
         инструмента, узел известным не делает: враждебная страница сама называет внутренний адрес."""
-        bare = host.strip("[]").lower()
-        if guard.known(bare):
+        written = host.strip("[]")
+        bare = written.lower()
+        hits = self.exact.finditer(written)
+        if not hits and guard.known(bare):
             return True
         entities, hosts, nets = self._trusted(guard)
+        if len(hits) == 1 and hits[0].span() == (0, len(written)):
+            key = hits[0].key
+            return (self.state.surrogates[key].kind in ("host", "ip", "ip6") or self._host_is_ours(host)) and (
+                self._owners(key) <= entities
+            )
         if bare in hosts:
             return True
-        if self._host_is_ours(host):
-            hits = self.exact.finditer(host.strip("[]"))
-            if hits and all(owner in entities for hit in hits for owner in self._owners(hit.key)):
-                return True
+        if hits and self._host_is_ours(host):
+            return all(self._owners(hit.key) <= entities for hit in hits)
         try:
-            return (int(ipaddress.IPv4Address(hostmap.dotted(bare))) >> 8) in nets
+            ip = ipaddress.IPv4Address(hostmap.dotted(bare))
         except ValueError:
             return False
+        return netmap.private_bits(ip) is not None and (int(ip) >> 8) in nets
 
     def _owners(self, key: str) -> set[str]:
         """Сущности замены key: её и частей составного имени узла."""
         surrogate = self.state.surrogates[key]
-        return {surrogate.entity_id, *(part.entity_id for part, _ in self._parts(key, surrogate) if part)}
+        return {surrogate.entity_id, *(self.state.surrogates[part].entity_id
+                                      for part, _ in self._parts(key, surrogate) if part)}
 
     def _trusted(self, guard: SecretGuard) -> tuple[set[str], frozenset[str], set[int]]:
         """Сущности, замены которых есть в тексте пользователя и оператора, их оригиналы-узлы и фиктивные подсети. Один
         раз на ответ: снимок чата у всех аргументов один, а текст — вся история запроса."""
         if guard.sets is None or guard.sets[0] is not self.state:
             entities = {owner for hit in self.exact.finditer(guard.trusted) for owner in self._owners(hit.key)}
-            ours = [(text, s) for text, s in self.state.surrogates.items() if s.entity_id in entities]
-            hosts = frozenset(self._original(text, s).lower() for text, s in ours if s.kind in ("host", "ip", "ip6"))
-            nets = {int(ipaddress.IPv4Address(text.split("/")[0])) >> 8 for text, s in ours if s.kind == "ip"}
+            ours = [(text, s) for text, s in self.state.surrogates.items()
+                    if s.kind in ("host", "ip", "ip6") and s.entity_id in entities and self._owners(text) <= entities]
+            hosts = frozenset(self._original(text, s).lower() for text, s in ours)
+            ips = (ipaddress.IPv4Address(text.split("/")[0]) for text, s in ours if s.kind == "ip")
+            nets = {int(ip) >> 8 for ip in ips if netmap.private_bits(ip) is not None}
             guard.sets = (self.state, entities, hosts, nets)
         return guard.sets[1:]
 
@@ -1145,11 +1166,13 @@ class _Restorer:
         if all(self._known_host(host, guard) for host in hosts):
             return None
         held, self.hold = self.held, _GUARDED
+        counters = self.counters.copy()
         try:
             pieces = self.run([(m.group(), None, m.group())], links=False, tolerant=False)
         finally:
             self.hold = frozenset()
         if self.held == held:
+            self.counters = counters
             return None
         guard.held += self.held - held
         return "".join(piece for piece, _, _ in pieces), "held"
@@ -1246,7 +1269,7 @@ class SecretGuard:
             return False
         if self._lower is None:
             self._lower = self.trusted.lower()
-        return re.search(rf"(?<![\w.-]){re.escape(host)}(?![\w-])", self._lower) is not None
+        return re.search(rf"(?<![\w.-]){re.escape(host)}(?!(?:\.)?[\w-])", self._lower) is not None
 
 
 @dataclass

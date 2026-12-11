@@ -326,7 +326,7 @@ class ChatStream:
         return out
 
     def feed(self, event: dict) -> list[dict]:
-        if "error" in event:
+        if event.get("error") is not None:
             return self.cut() + [event]
         choices = event.get("choices")
         if not isinstance(choices, list) or not choices:
