@@ -152,6 +152,33 @@ def test_manual_copy_successive_fragments(api, repo):
     assert client.post(path + "/copy", body).status_code == 409
 
 
+def test_manual_dialogue_accepts_repeated_answers_without_copy_and_inputs_during_cleanup(api, app, repo, monkeypatch):
+    client = api()
+    url, chat = create(client)
+    first = client.post(url + "/restore", {"text": "Первый ответ"})
+    assert first.status_code == 200, first.text
+    assert first.json()["text"] == "Первый ответ"
+    assert client.post(url + "/restore", {"text": "Второй ответ"}).json()["text"] == "Второй ответ"
+
+    jobs = []
+    service = app.state.service
+    monkeypatch.setattr(service, "_submit", lambda submit, fn, *args: jobs.append((fn, args)))
+    tail = client.get(url).json()["items"][-1]["id"]
+    one = client.post(url + "/texts", {"text": "Почта test@example.org", "previous": tail}).json()["item_id"]
+    two = client.post(url + "/texts", {"text": "Почта backup@example.org", "previous": one})
+    assert two.status_code == 202, two.text
+    assert client.post(url + "/restore", {"text": "Ответ во время очистки"}).status_code == 200
+    assert len(jobs) == 2 and repo.item(chat, one).status == "queued"
+    for fn, args in jobs:
+        fn(*args)
+
+    for _ in range(2):
+        restored = client.post(url + "/restore", {"text": "Ответ <EMAIL_1> и <EMAIL_2>"})
+        assert restored.json()["text"] == "Ответ test@example.org и backup@example.org"
+    answers = [item for item in client.get(url).json()["items"] if item["role"] == "assistant"]
+    assert len(answers) == 5 and answers[-1]["id"] != answers[-2]["id"]
+
+
 def test_edit_manual_text_rechecks_the_version_and_preserves_the_copied_snapshot(api, repo):
     client = api()
     url, chat = create(client)

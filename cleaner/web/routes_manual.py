@@ -113,7 +113,7 @@ class EditText(ConfirmCopy):
 
 class Restore(StudioBody):
     text: str
-    transfer: _ID
+    transfer: _ID | None = None
 
 
 @router.put("/chats", status_code=204)
@@ -256,10 +256,7 @@ def add_text(request: Request, chat_id: str, body: Prompt, caller: ManualCaller 
             if (active["id"] if active is not None else None) != body.transfer:
                 raise HTTPException(409, _PENDING)
             last = items[-1] if items else None
-            ready = not last or last.status == "done" or (last.kind == "answer" and last.status in ("failed", "partial"))
-            if (last.id if last else None) != body.previous or not ready or any(
-                item.status in ("queued", "running") for item in items
-            ):
+            if (last.id if last else None) != body.previous:
                 raise HTTPException(409, _CHANGE)
             service = service_of(request)
             if sum(len(item.original) for item in items) + len(body.text) > service.max_text_chars:

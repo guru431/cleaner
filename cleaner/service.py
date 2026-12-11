@@ -856,40 +856,50 @@ class ChatService:
         return item
 
     @admitted("restore")
-    def restore_transfer(self, chat_id: str, user_id: str, transfer_id: str, text: str) -> Item:
-        """Restore with the replacement table saved when this exact request was copied."""
+    def restore_transfer(self, chat_id: str, user_id: str, transfer_id: str | None, text: str) -> Item:
+        """Restore using the copied request's snapshot or the current dialogue's replacement table."""
         self._check_length(text)
         stale = "Этот перенос уже завершён или отменён"
-        with self.repo.lock:
-            existing = self.repo.item(chat_id, transfer_id)
-            if existing is not None:
-                if existing.source == STUDIO_MANUAL and existing.original == text:
-                    return existing
-                raise EditRefused(stale)
-            transfer = self.repo.manual_transfer(chat_id)
-            if transfer is None or transfer["id"] != transfer_id:
-                raise EditRefused(stale)
-            snapshot = self.repo.manual_transfer_state(chat_id, transfer)
+        snapshot = None
+        replacement_count = 0
+        if transfer_id is not None:
+            with self.repo.lock:
+                existing = self.repo.item(chat_id, transfer_id)
+                if existing is not None:
+                    if existing.source == STUDIO_MANUAL and existing.original == text:
+                        return existing
+                    raise EditRefused(stale)
+                transfer = self.repo.manual_transfer(chat_id)
+                if transfer is None or transfer["id"] != transfer_id:
+                    raise EditRefused(stale)
+                snapshot = self.repo.manual_transfer_state(chat_id, transfer)
+                replacement_count = transfer["replacement_count"]
+        item_id = transfer_id or uuid.uuid4().hex
         counters = {}
 
         def work(state: ChatState, items: list[Item], settings: Settings) -> tuple[list[Item], list[Item]]:
-            result = restore(snapshot, text, settings)
-            counters.update(result.counters, in_request=transfer["replacement_count"], label_style=snapshot.label_style)
-            return [Item(transfer_id, 0, "answer", text, result.text, source=STUDIO_MANUAL,
-                         meta={"in_request": transfer["replacement_count"],
+            used_state = snapshot if snapshot is not None else state
+            in_request = replacement_count if snapshot is not None else _in_request(
+                items, frozenset(item.seq for item in items if item.excluded)
+            )[-1]
+            result = restore(used_state, text, settings)
+            counters.update(result.counters, in_request=in_request, label_style=used_state.label_style)
+            return [Item(item_id, 0, "answer", text, result.text, source=STUDIO_MANUAL,
+                         meta={"in_request": in_request,
                                "unknown": sum(segment.kind == "unknown" for segment in result.segments)})], []
 
         def consume() -> None:
-            if not self.repo.consume_manual_transfer(chat_id, transfer_id):
+            if not self.repo.consume_manual_transfer(chat_id, item_id):
                 raise EditRefused(stale)
 
         # Consumption and answer insertion share the same transaction, including retries on a changed version.
         try:
-            [item] = self._apply(chat_id, work, validate=consume)
+            [item] = self._apply(chat_id, work, validate=consume if transfer_id is not None else None)
         except EditRefused:
-            existing = self.repo.item(chat_id, transfer_id)
-            if existing is not None and existing.source == STUDIO_MANUAL and existing.original == text:
-                return existing
+            if transfer_id is not None:
+                existing = self.repo.item(chat_id, transfer_id)
+                if existing is not None and existing.source == STUDIO_MANUAL and existing.original == text:
+                    return existing
             raise
         self.repo.audit("restore", user_id, chat_id, **counters)
         return item
