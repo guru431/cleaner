@@ -547,14 +547,42 @@ class ChatService:
 
     @admitted("text")
     def add_input(self, chat_id: str, user_id: str, text: str, source: str = "paste",
-                  *, strict_config: bool = False) -> Item:
+                  *, strict_config: bool = False, validate: Callable[[], None] | None = None) -> Item:
         self._check_length(text)
         if source not in INPUT_SOURCES:
             raise EditRefused("неизвестный вид текста")
         item = self.repo.add_item(chat_id, Item(uuid.uuid4().hex, 0, "input", text, None, source=source, status="queued",
-                                                meta={"strict_config": True} if strict_config else {}))
+                                                meta={"strict_config": True} if strict_config else {}), validate=validate)
         self._submit(self.submit, self.process, chat_id, item.id, user_id)
         return self.repo.item(chat_id, item.id) or item
+
+    @admitted("text")
+    def replace_manual_text(self, chat_id: str, user_id: str, item_id: str, text: str, digest: str) -> None:
+        self._check_length(text)
+        with self.repo.lock:
+            entries = self.view(chat_id, item_id).items
+            if not entries:
+                raise KeyError(item_id)
+            entry, = entries
+            item = entry.item
+            is_input = isinstance(entry, InputView)
+            editable = ("done", "failed") if is_input else ("done", "partial")
+            previous = item.original if is_input else entry.result.text
+            if item.status not in editable or hashlib.sha256(previous.encode()).hexdigest() != digest:
+                raise EditRefused(_CHANGED)
+            state, version = self.repo.load_state(chat_id)
+            if is_input:
+                length = sum(len(row.original) for row in self.repo.items(chat_id)) - len(previous) + len(text)
+                if length > self.max_text_chars:
+                    raise TextTooLong("Достигнут предел длины диалога: начните новый")
+                meta = {key: item.meta[key] for key in ("kind", "strict_config") if key in item.meta}
+                updated = replace(item, original=text, sanitized=None, spans=[], notices=[], model_spans=[],
+                                  status="queued", meta=meta)
+            else:
+                updated = replace(item, sanitized=text, meta=item.meta | {"restored_edited": True})
+            self.repo.commit_chat(chat_id, state, version, updated_items=[updated])
+        if is_input:
+            self._submit(self.submit, self.process, chat_id, item_id, user_id)
 
     @admitted("file")
     def add_file(self, chat_id: str, user_id: str, filename: str, data: bytes, ocr_all: bool = False,
@@ -930,8 +958,8 @@ class ChatService:
                     blocked.extend(notice for notice in _notices(pasted_notices(state, settings, hits))
                                    if _blocks(policies, notice.get("held", ())))
                 views.append(InputView(item, leaks, blocked))
-            elif item.source == STUDIO_MANUAL:
-                # The pasted answer was restored against the snapshot of the copied request.
+            elif item.source == STUDIO_MANUAL or item.meta.get("restored_edited"):
+                # Studio stores the snapshot-restored answer and any subsequent user revision here.
                 counters = {"in_request": item.meta.get("in_request", in_request), "unknown": item.meta.get("unknown", 0)}
                 views.append(AnswerView(item, RestoreResult(item.sanitized or "", [], counters)))
             elif item.source == "local":

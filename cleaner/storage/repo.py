@@ -810,11 +810,13 @@ class Repository:
             ),
         )
 
-    def add_item(self, chat_id: str, item: Item) -> Item:
+    def add_item(self, chat_id: str, item: Item, *, validate: Callable[[], None] | None = None) -> Item:
         """Элемент в очередь фоновой обработки: состояние чата не меняется. Возвращается с номером."""
         key = self._dek(chat_id)
         now = self._now()
         with self.lock, transaction(self.conn):
+            if validate is not None:
+                validate()
             seq = self.conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) + 1 FROM items WHERE chat_id = ?", (chat_id,)
             ).fetchone()[0]

@@ -116,6 +116,67 @@ def test_policy_blocks_preview_and_stale_copy(api, repo):
     assert client.post(url + "/copy", {"digest": before["digest"]}).status_code == 409
 
 
+def test_manual_copy_successive_fragments(api, repo):
+    client = api()
+    url, chat = create(client)
+    first = client.post(url + "/texts", {"text": "Почта test@example.org", "previous": None}).json()["item_id"]
+    shown = client.get(url).json()["items"][0]
+    first_copy = client.post(url + f"/items/{first}/copy", {"digest": shown["review_digest"]})
+    assert first_copy.status_code == 200, first_copy.text
+    assert first_copy.json()["text"] == "Почта <EMAIL_1>"
+    token = first_copy.json()["transfer"]
+
+    body = {"text": "Резерв backup@example.org", "previous": first}
+    assert client.post(url + "/texts", body).status_code == 409
+    assert repo.manual_transfer(chat)["id"] == token
+    next_text = client.post(url + "/texts", body | {"transfer": token})
+    assert next_text.status_code == 202, next_text.text
+    second = next_text.json()["item_id"]
+    assert client.post(url + "/restore", {"text": "Старый ответ", "transfer": token}).status_code == 409
+    shown = client.get(url).json()["items"][-1]
+    path = url + f"/items/{second}"
+    next_copy = client.post(path + "/copy", {"digest": shown["review_digest"]}).json()
+    assert next_copy["text"] == "Резерв <EMAIL_2>" and next_copy["transfer"] != token
+
+    edit = {"text": "Резерв new@example.org", "digest": shown["edit_digest"]}
+    assert client.client.patch(path, headers=client._headers(None), json=edit).status_code == 204
+    shown = client.get(url).json()["items"][-1]
+    body = {"digest": shown["review_digest"]}
+    assert client.post(path + "/copy", body).status_code == 409
+    recopied = client.post(path + "/copy", body | {"transfer": next_copy["transfer"]}).json()
+    assert recopied["text"] == "Резерв <EMAIL_3>" and recopied["transfer"] != next_copy["transfer"]
+    answer = client.post(url + "/restore", {"text": "Копия <EMAIL_1> и <EMAIL_3>", "transfer": recopied["transfer"]})
+    assert answer.json()["text"] == "Копия test@example.org и new@example.org"
+
+    repo.set_policy(EntityType.EMAIL, Policy.BLOCK)
+    assert client.post(path + "/copy", body).status_code == 409
+
+
+def test_edit_manual_text_rechecks_the_version_and_preserves_the_copied_snapshot(api, repo):
+    client = api()
+    url, chat = create(client)
+    item = client.post(url + "/texts", {"text": "Почта test@example.org", "previous": None}).json()["item_id"]
+    path = url + f"/items/{item}"
+    before = client.get(url).json()
+    token = client.post(url + "/copy", {"digest": before["preview"]["digest"]}).json()["transfer"]
+    edit = {"digest": before["items"][0]["edit_digest"], "text": "Почта new@example.org"}
+    other = api("other")
+    assert other.client.patch(path, headers=other._headers(None), json=edit).status_code == 404
+    assert client.client.patch(path, headers=client._headers(None), json=edit).status_code == 204
+    assert client.client.patch(path, headers=client._headers(None), json=edit).status_code == 409
+    assert client.get(url).json()["items"][0]["sanitized"] == "Почта <EMAIL_2>"
+
+    answer = client.post(url + "/restore", {"text": "Ответ <EMAIL_1>", "transfer": token}).json()
+    assert answer["text"] == "Ответ test@example.org"
+    edit = {"digest": answer["edit_digest"], "text": "Уточнённый ответ"}
+    response = client.client.patch(url + f"/items/{token}", headers=client._headers(None), json=edit)
+    assert response.status_code == 204, response.text
+    assert client.get(url).json()["items"][-1]["text"] == edit["text"]
+    assert repo.item(chat, token).original == answer["raw"]
+    row = repo.conn.execute("SELECT sanitized_enc, meta FROM items WHERE id = ?", (token,)).fetchone()
+    assert edit["text"].encode() not in row["sanitized_enc"] and edit["text"] not in row["meta"]
+
+
 def test_legacy_manual_transfer_digest_is_protected_without_losing_the_transfer(api, repo):
     client = api()
     url, chat = create(client)

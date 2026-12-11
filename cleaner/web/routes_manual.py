@@ -20,6 +20,7 @@ router = APIRouter(prefix="/api/v1/manual")
 _CHANGE = "Запрос изменился: проверьте его ещё раз"
 _PENDING = "Сначала восстановите ответ или отмените перенос"
 _ID = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+_Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
 @dataclass(frozen=True)
@@ -95,10 +96,19 @@ class NewChat(StudioBody):
 class Prompt(StudioBody):
     text: str
     previous: _ID | None
+    transfer: _ID | None = None
 
 
 class ConfirmCopy(StudioBody):
-    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    digest: _Digest
+
+
+class CopyItem(ConfirmCopy):
+    transfer: _ID | None = None
+
+
+class EditText(ConfirmCopy):
+    text: str
 
 
 class Restore(StudioBody):
@@ -198,6 +208,8 @@ def _input_output(entry: InputView, state) -> dict:
     result = {"id": item.id, "role": "user", "text": item.original, "status": item.status,
               "replacements": replacements(item, state), "error": item.meta.get("error", ""),
               "readiness": entry.readiness}
+    if item.status in ("done", "failed"):
+        result["edit_digest"] = hashlib.sha256(item.original.encode()).hexdigest()
     if entry.deliverable:
         result["sanitized"] = item.sanitized
         result["review_digest"] = shown_digest(item)
@@ -215,6 +227,8 @@ def _answer_output(item, entry=None) -> dict:
               "error": item.meta.get("error", "")}
     if item.source != "local":
         result["raw"] = item.original
+    if item.status in ("done", "partial"):
+        result["edit_digest"] = hashlib.sha256(result["text"].encode()).hexdigest()
     return result
 
 
@@ -238,21 +252,48 @@ def add_text(request: Request, chat_id: str, body: Prompt, caller: ManualCaller 
     with repo.lock:
         try:
             items = repo.items(chat_id)
-            if repo.manual_transfer(chat_id) is not None:
+            active = repo.manual_transfer(chat_id)
+            if (active["id"] if active is not None else None) != body.transfer:
                 raise HTTPException(409, _PENDING)
             last = items[-1] if items else None
             ready = not last or last.status == "done" or (last.kind == "answer" and last.status in ("failed", "partial"))
-            if (last.id if last else None) != body.previous or not ready:
+            if (last.id if last else None) != body.previous or not ready or any(
+                item.status in ("queued", "running") for item in items
+            ):
                 raise HTTPException(409, _CHANGE)
             service = service_of(request)
             if sum(len(item.original) for item in items) + len(body.text) > service.max_text_chars:
                 raise HTTPException(413, "Достигнут предел длины диалога: начните новый")
-            item = service.add_input(chat_id, caller.user_id, body.text, "program")
+
+            def consume() -> None:
+                if body.transfer is not None and not repo.consume_manual_transfer(chat_id, body.transfer):
+                    raise EditRefused(_CHANGE)
+
+            item = service.add_input(chat_id, caller.user_id, body.text, "program",
+                                     validate=consume if active is not None else None)
+        except EditRefused as exc:
+            raise HTTPException(409, str(exc)) from None
         except TextTooLong as exc:
             raise HTTPException(413, str(exc)) from None
         except KeyError:
             raise HTTPException(404, "Чат не найден") from None
     return {"item_id": item.id}
+
+
+@router.patch("/chats/{chat_id}/items/{item_id}", status_code=204)
+def edit_text(request: Request, chat_id: str, item_id: str, body: EditText,
+              caller: ManualCaller = Depends(_owner)) -> Response:
+    if not body.text.strip():
+        raise HTTPException(422, "Пустой текст")
+    try:
+        service_of(request).replace_manual_text(chat_id, caller.user_id, item_id, body.text, body.digest)
+    except EditRefused as exc:
+        raise HTTPException(409, str(exc)) from None
+    except TextTooLong as exc:
+        raise HTTPException(413, str(exc)) from None
+    except KeyError:
+        raise HTTPException(404, "Текст не найден") from None
+    return Response(status_code=204)
 
 
 @router.post("/chats/{chat_id}/rules")
@@ -285,19 +326,54 @@ def copy(request: Request, chat_id: str, body: ConfirmCopy, caller: ManualCaller
             preview = _preview(request, chat_id, repo.items(chat_id))
             if preview.get("digest") != body.digest:
                 raise HTTPException(409, _CHANGE)
-            active = repo.manual_transfer(chat_id)
-            if active is not None:
-                if active["digest"] != repo.manual_digest(chat_id, body.digest):
-                    raise HTTPException(409, _PENDING)
-                return {"transfer": active["id"], "text": preview["text"]}
-            transfer = uuid.uuid4().hex
-            _, count = service_of(request).manual_snapshot(chat_id, preview["receipt"])
-            state, _ = repo.load_state(chat_id)
-            repo.save_manual_transfer(chat_id, transfer, body.digest, count, state)
-            service_of(request).remember_manual_request(chat_id, preview["receipt"])
+            transfer = _start_transfer(request, chat_id, preview)
         except KeyError:
             raise HTTPException(404, "Чат не найден") from None
     return {"transfer": transfer, "text": preview["text"]}
+
+
+def _start_transfer(request: Request, chat_id: str, preview: dict, previous: str | None = None) -> str:
+    repo = repo_of(request)
+    active = repo.manual_transfer(chat_id)
+    if active is not None:
+        if active["digest"] == repo.manual_digest(chat_id, preview["digest"]):
+            return active["id"]
+        if active["id"] != previous:
+            raise HTTPException(409, _PENDING)
+    transfer = uuid.uuid4().hex
+    service = service_of(request)
+    _, count = service.manual_snapshot(chat_id, preview["receipt"])
+    state, _ = repo.load_state(chat_id)
+    with transaction(repo.conn):
+        if active is not None:
+            repo.consume_manual_transfer(chat_id, active["id"])
+        repo.save_manual_transfer(chat_id, transfer, preview["digest"], count, state)
+        service.remember_manual_request(chat_id, preview["receipt"])
+    return transfer
+
+
+@router.post("/chats/{chat_id}/items/{item_id}/copy")
+def copy_item(request: Request, chat_id: str, item_id: str, body: CopyItem,
+              caller: ManualCaller = Depends(_owner)) -> dict:
+    repo = repo_of(request)
+    with repo.lock:
+        try:
+            items = repo.items(chat_id)
+            entries = service_of(request).view(chat_id, item_id).items
+            if not entries or not isinstance(entries[0], InputView):
+                raise KeyError(item_id)
+            entry, = entries
+            if not entry.deliverable or shown_digest(entry.item) != body.digest:
+                raise HTTPException(409, _CHANGE)
+            transfer = None
+            if items[-1].id == item_id and not entry.item.excluded:
+                preview = _preview(request, chat_id, items)
+                if not preview.get("digest"):
+                    raise HTTPException(409, _CHANGE)
+                transfer = _start_transfer(request, chat_id, preview, body.transfer)
+            return {"transfer": transfer, "text": entry.item.sanitized}
+        except KeyError:
+            raise HTTPException(404, "Текст не найден") from None
 
 
 @router.post("/chats/{chat_id}/restore")
