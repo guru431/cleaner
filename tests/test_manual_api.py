@@ -216,3 +216,35 @@ def test_legacy_manual_transfer_digest_is_protected_without_losing_the_transfer(
     Repository(repo.conn, repo.master, repo.clock)
     assert repo.manual_transfer(chat)["digest"] == row["digest"]
     assert client.post(url + "/copy", {"digest": preview["digest"]}).json() == copied
+
+
+def test_manual_answer_marks_survive_reload_legacy_rows_and_edits(api, repo, ivan):
+    client = api()
+    url, chat = create(client)
+    client.post(url + "/texts", {"text": "Почта test@example.org", "previous": None})
+    answer = client.post(url + "/restore", {"text": "📧 <EMAIL_1> и <TERM_4242>"}).json()
+
+    def marks(entry, field, text):
+        return [(entry[text][mark["start"]:mark["end"]], mark["kind"], mark["type"]) for mark in entry[field]]
+
+    raw = [("<EMAIL_1>", "restored", "EMAIL"), ("<TERM_4242>", "unknown", None)]
+    restored = [("test@example.org", "restored", "EMAIL"), ("<TERM_4242>", "unknown", None)]
+    for entry in (answer, client.get(url).json()["items"][-1]):
+        assert marks(entry, "raw_marks", "raw") == raw
+        assert marks(entry, "marks", "text") == restored
+    html = ivan.get(f"/chats/{chat}").text
+    assert '<mark class="r-restored" title="восстановлено">test@example.org</mark>' in html
+    assert '<mark class="r-restored" title="восстановлено">&lt;EMAIL_1&gt;</mark>' in html
+
+    repo.conn.execute("UPDATE items SET meta = json_remove(meta, '$.restored_segments', '$.raw_segments') "
+                      "WHERE chat_id = ? AND id = ?", (chat, answer["id"]))
+    legacy = client.get(url).json()["items"][-1]
+    assert marks(legacy, "marks", "text") == restored
+    assert marks(legacy, "raw_marks", "raw") == raw
+
+    edit = {"text": "Адрес: test@example.org. Метка удалена.", "digest": legacy["edit_digest"]}
+    response = client.client.patch(url + f"/items/{answer['id']}", headers=client._headers(None), json=edit)
+    assert response.status_code == 204, response.text
+    updated = client.get(url).json()["items"][-1]
+    assert marks(updated, "marks", "text") == restored[:1]
+    assert marks(updated, "raw_marks", "raw") == raw

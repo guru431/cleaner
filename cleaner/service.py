@@ -12,7 +12,7 @@ import threading
 import uuid
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
 from typing import Any
 
@@ -26,7 +26,7 @@ from cleaner.core.pipeline import (
     Layers, LocalContext, NotSendable, Notice, Outgoing, OutgoingContext, SanitizeResult, Turn, build_outgoing,
     pasted_notices, probe_context, sanitize,
 )
-from cleaner.core.restore import RestoreResult, restore, restore_answers
+from cleaner.core.restore import RestoreResult, Segment, restore, restore_answers, retained_segments
 from cleaner.core.types import STRICTNESS, ChatState, EntityType, Policy, Settings, Span
 from cleaner.egress import ProviderError, cloud
 from cleaner.queueing import Budget, Reservation
@@ -579,7 +579,11 @@ class ChatService:
                 updated = replace(item, original=text, sanitized=None, spans=[], notices=[], model_spans=[],
                                   status="queued", meta=meta)
             else:
-                updated = replace(item, sanitized=text, meta=item.meta | {"restored_edited": True})
+                segments = retained_segments(previous, text, entry.result.segments)
+                updated = replace(item, sanitized=text, meta=item.meta | {
+                    "restored_edited": True, "restored_segments": [asdict(mark) for mark in segments],
+                    "raw_segments": [asdict(mark) for mark in entry.result.raw_segments],
+                })
             self.repo.commit_chat(chat_id, state, version, updated_items=[updated])
         if is_input:
             self._submit(self.submit, self.process, chat_id, item_id, user_id)
@@ -882,11 +886,13 @@ class ChatService:
             in_request = replacement_count if snapshot is not None else _in_request(
                 items, frozenset(item.seq for item in items if item.excluded)
             )[-1]
-            result = restore(used_state, text, settings)
+            result = restore(used_state, text, settings, raw_marks=True)
             counters.update(result.counters, in_request=in_request, label_style=used_state.label_style)
             return [Item(item_id, 0, "answer", text, result.text, source=STUDIO_MANUAL,
                          meta={"in_request": in_request,
-                               "unknown": sum(segment.kind == "unknown" for segment in result.segments)})], []
+                               "unknown": sum(segment.kind == "unknown" for segment in result.segments),
+                               "restored_segments": [asdict(mark) for mark in result.segments],
+                               "raw_segments": [asdict(mark) for mark in result.raw_segments]})], []
 
         def consume() -> None:
             if not self.repo.consume_manual_transfer(chat_id, item_id):
@@ -937,6 +943,13 @@ class ChatService:
         inputs = hashlib.sha256(state_to_json(state)).digest() + hashlib.sha256(pickle.dumps(settings)).digest()
         views: list[InputView | AnswerView] = []
         restore_answer = None
+
+        def reconstruct(text: str) -> RestoreResult:
+            nonlocal restore_answer
+            if restore_answer is None:
+                restore_answer = restore_answers(state, settings, raw_marks=True)
+            return restore_answer(text)
+
         if item_id is None:
             items = self.repo.items(chat_id)
         else:
@@ -971,15 +984,21 @@ class ChatService:
             elif item.source == STUDIO_MANUAL or item.meta.get("restored_edited"):
                 # Studio stores the snapshot-restored answer and any subsequent user revision here.
                 counters = {"in_request": item.meta.get("in_request", in_request), "unknown": item.meta.get("unknown", 0)}
-                views.append(AnswerView(item, RestoreResult(item.sanitized or "", [], counters)))
+                text = item.sanitized or ""
+                if item.source != "local" and "restored_segments" not in item.meta:
+                    reconstructed = reconstruct(item.original)
+                    segments = retained_segments(reconstructed.text, text, reconstructed.segments)
+                    raw_segments = reconstructed.raw_segments
+                else:
+                    segments = [Segment(**mark) for mark in item.meta.get("restored_segments", ())]
+                    raw_segments = [Segment(**mark) for mark in item.meta.get("raw_segments", ())]
+                views.append(AnswerView(item, RestoreResult(text, segments, counters, raw_segments)))
             elif item.source == "local":
                 # Локальная модель видела оригиналы: в её ответе нет замен, и «восстанавливать» в нём нечего —
                 # настоящий адрес в выданной подсети иначе приняли бы за выведенный (FR-7.6).
                 views.append(AnswerView(item, RestoreResult(item.original, [], {})))
             else:
-                if restore_answer is None:
-                    restore_answer = restore_answers(state, settings)
-                result = restore_answer(item.original)
+                result = reconstruct(item.original)
                 result.counters["in_request"] = item.meta.get("in_request", in_request)
                 views.append(AnswerView(item, result))
         return ChatView(state, settings, views)

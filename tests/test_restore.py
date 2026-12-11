@@ -839,9 +839,11 @@ def test_name_that_no_renderer_takes_into_an_address_restores(settings):
 
 def test_address_at_a_foreign_domain_is_one_foreign_segment(settings):
     """Та же находка: чужой адрес — один кусок foreign_link с записью ответа, метка рядом восстанавливается."""
-    result = restore(account_state(), "Пишите <ACCOUNT_1>@evil.example.org, вход <ACCOUNT_1>", settings)
+    raw = "Пишите <ACCOUNT_1>@evil.example.org, вход <ACCOUNT_1>"
+    result = restore(account_state(), raw, settings, raw_marks=True)
     assert result.text == "Пишите <ACCOUNT_1>@evil.example.org, вход petrov"
     assert [result.text[s.start:s.end] for s in result.segments] == ["<ACCOUNT_1>@evil.example.org", "petrov"]
+    assert [raw[s.start:s.end] for s in result.raw_segments] == ["<ACCOUNT_1>@evil.example.org", "<ACCOUNT_1>"]
     assert (result.counters["restored"], result.counters["foreign_links"]) == (1, 1)
 
 

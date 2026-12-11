@@ -145,7 +145,7 @@
         {% else %}
         <p class="counters">{{ _("Замен в запросе: {in_request}, восстановлено: {restored}, из искажённой записи: {altered}, выведено: {derived}, неизвестных меток: {unknown}, оставлено по политике: {kept}, посторонних ссылок: {foreign_links}.", in_request=e.counters.in_request, restored=e.counters.restored, altered=e.counters.altered, derived=e.counters.derived, unknown=e.counters.unknown, kept=e.counters.kept, foreign_links=e.counters.foreign_links) }}</p>
         <details class="raw"><summary>{{ _("Как получено") }}</summary><pre class="text">
-{{ e.raw }}</pre></details>
+{{ e.raw_html }}</pre></details>
         {% endif %}
       </div>
       {% endif %}

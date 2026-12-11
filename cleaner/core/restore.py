@@ -9,7 +9,8 @@ import ipaddress
 import re
 import unicodedata
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from difflib import SequenceMatcher
 from html.entities import html5 as _ENTITIES
 
 from cleaner.core import surrogates
@@ -368,6 +369,7 @@ class Segment:
     start: int
     end: int
     kind: str       # restored | altered | derived | unknown | kept_by_policy | foreign_link
+    type: str | None = None
 
 
 @dataclass
@@ -375,6 +377,34 @@ class RestoreResult:
     text: str
     segments: list[Segment]
     counters: dict[str, int]
+    raw_segments: list[Segment] = field(default_factory=list)
+
+
+def retained_segments(before: str, after: str, segments: list[Segment]) -> list[Segment]:
+    """Move complete marks through edits using only unchanged ranges."""
+    if not segments or before == after:
+        return segments
+    shortest = min(len(before), len(after))
+    prefix = next((i for i, (a, b) in enumerate(zip(before, after)) if a != b), shortest)
+    suffix = next((i for i, (a, b) in enumerate(zip(reversed(before[prefix:]), reversed(after[prefix:]))) if a != b),
+                  shortest - prefix)
+    before_end, after_end = len(before) - suffix, len(after) - suffix
+    blocks = [(0, 0, prefix)]
+    # Bound the quadratic diff to a short changed region even for very large pasted answers.
+    if max(before_end, after_end) - prefix <= 4096:
+        matcher = SequenceMatcher(None, before[prefix:before_end], after[prefix:after_end])
+        blocks.extend((left + prefix, right + prefix, size) for left, right, size in matcher.get_matching_blocks() if size)
+    blocks.append((before_end, after_end, suffix))
+    moved = []
+    i = 0
+    for left, right, size in blocks:
+        while i < len(segments) and segments[i].start < left + size:
+            segment = segments[i]
+            if left <= segment.start and segment.end <= left + size:
+                delta = right - left
+                moved.append(replace(segment, start=segment.start + delta, end=segment.end + delta))
+            i += 1
+    return moved
 
 
 def _nowhere(token: str) -> bool:
@@ -1140,12 +1170,12 @@ class _Restorer:
 _BASE = re.compile(r"<\s*base[\s/>]", re.IGNORECASE)
 
 
-def restore(state: ChatState, answer: str, settings: Settings) -> RestoreResult:
+def restore(state: ChatState, answer: str, settings: Settings, *, raw_marks: bool = False) -> RestoreResult:
     """Подставляет оригиналы вместо замен чата. Замены сопоставляются только точно."""
-    return _restore(_Restorer(state, settings), answer)
+    return _restore(_Restorer(state, settings), answer, raw_marks=raw_marks)
 
 
-def restore_answers(state: ChatState, settings: Settings) -> Callable[[str], RestoreResult]:
+def restore_answers(state: ChatState, settings: Settings, *, raw_marks: bool = False) -> Callable[[str], RestoreResult]:
     """restore для нескольких ответов одного чата (вид чата, запрос локальной модели): таблица чата между ними не
     меняется, и _Restorer собирается при первом ответе, один на все, — на 12 000 заменах сборка стоит 33 мс на ответ."""
     built: _Restorer | None = None
@@ -1154,25 +1184,34 @@ def restore_answers(state: ChatState, settings: Settings) -> Callable[[str], Res
         nonlocal built
         if built is None:
             built = _Restorer(state, settings)
-        return _restore(built, answer)
+        return _restore(built, answer, raw_marks=raw_marks)
 
     return run
 
 
-def _restore(restorer: _Restorer, answer: str, *, streaming: bool = False) -> RestoreResult:
+def _restore(restorer: _Restorer, answer: str, *, streaming: bool = False, raw_marks: bool = False) -> RestoreResult:
     """Восстановление готовым _Restorer: от прежнего ответа остаются только сведения о таблице чата."""
     restorer.counters = dict.fromkeys(restorer.counters, 0)
     restorer.tags = None
     restorer.base = streaming or _BASE.search(answer) is not None
     parts: list[str] = []
     segments: list[Segment] = []
-    position = 0
-    for piece, kind, _ in restorer.run([(answer, None, answer)], links=True):
+    raw_segments: list[Segment] = []
+    position = raw_position = 0
+    for piece, kind, raw in restorer.run([(answer, None, answer)], links=True):
         if kind is not None:
-            segments.append(Segment(position, position + len(piece), kind))
+            type_ = None
+            if raw_marks:
+                surrogate = restorer.state.surrogates.get(raw)
+                entity = restorer.state.entities.get(surrogate.entity_id) if surrogate else None
+                type_ = entity.type.value if entity else None
+                raw_segments.append(Segment(raw_position, raw_position + len(raw), kind, type_))
+            segments.append(Segment(position, position + len(piece), kind, type_))
         parts.append(piece)
         position += len(piece)
-    return RestoreResult("".join(parts), segments, restorer.counters)
+        if raw_marks:
+            raw_position += len(raw)
+    return RestoreResult("".join(parts), segments, restorer.counters, raw_segments)
 
 
 class RestoreLimit(ValueError):

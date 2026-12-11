@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import Field
 
+from cleaner.core.restore import Segment
 from cleaner.egress import studio_oidc
 from cleaner.service import STUDIO_MANUAL, EditRefused, InputView, SendRefused, TextTooLong
 from cleaner.storage.db import transaction
@@ -229,7 +230,17 @@ def _answer_output(item, entry=None) -> dict:
         result["raw"] = item.original
     if item.status in ("done", "partial"):
         result["edit_digest"] = hashlib.sha256(result["text"].encode()).hexdigest()
+        segments = entry.result.segments if entry else [Segment(**mark) for mark in item.meta.get("restored_segments", ())]
+        result["marks"] = _answer_marks(segments)
+        if "raw" in result:
+            raw_segments = entry.result.raw_segments if entry else [Segment(**mark) for mark in item.meta.get("raw_segments", ())]
+            result["raw_marks"] = _answer_marks(raw_segments)
     return result
+
+
+def _answer_marks(segments: list[Segment]) -> list[dict]:
+    return [{"start": mark.start, "end": mark.end, "type": mark.type, "kind": mark.kind,
+             "title": render.SEGMENT_NAMES.get(mark.kind, mark.kind)} for mark in segments]
 
 
 @router.post("/chats/{chat_id}/items/{item_id}/reviewed", status_code=204)

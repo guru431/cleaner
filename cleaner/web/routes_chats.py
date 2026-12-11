@@ -266,6 +266,7 @@ def _entries(view: ChatView, *, tr=identity) -> list[dict[str, object]]:
                 "status": item.status, "error": error_text(tr, item.meta.get("error", "")), "model": item.meta.get("model", ""),
                 "provider": item.meta.get("provider", ""), "counters": entry.result.counters,
                 "html": render.highlight(entry.result.text, render.restored_marks(entry.result.segments, tr=tr)),
+                "raw_html": render.highlight(item.original, render.restored_marks(entry.result.raw_segments, tr=tr)),
                 # Переключатель «не входит в запросы» — у ответа, который может стать ходом запроса (ChatService._turns).
                 "pickable": item.source != "local" and item.status in ("done", "partial") and bool(item.original)
                 and not item.meta.get("aborted"), "excluded": item.excluded,
