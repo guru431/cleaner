@@ -13,4 +13,14 @@
 <td>{% if job.cancellable %}<form method="post" action="/jobs/{{ job.id }}/cancel"><input type="hidden" name="csrf" value="{{ csrf }}"><button>{{ _("Отменить ожидающее") }}</button></form>{% else %}{{ _("Отмена после начала недоступна") }}{% endif %}</td>
 </tr>{% endfor %}</tbody></table></div>
 {% else %}<p>{{ _("Сейчас заданий нет.") }}</p>{% endif %}
+<div data-job-batches>
+{% for batch, rows in batches.items() %}
+<section class="panel" id="batch-{{ batch }}"><h2>{{ _("Пакет") }} {{ batch[:8] }}</h2>
+<p>{{ _("В очереди") }} {{ rows|selectattr("status","eq","queued")|list|length }} · {{ _("В работе") }} {{ rows|selectattr("status","eq","running")|list|length }} · {{ _("Завершено") }} {{ rows|selectattr("status","eq","done")|list|length }} · {{ _("Снято с очереди") }} {{ rows|selectattr("cancelled")|list|length }}</p>
+{% if rows|selectattr("status","eq","queued")|list %}
+<form method="post" action="/jobs/batch/{{ batch }}/cancel">{% include "_csrf.html" %}<button>{{ _("Отменить оставшиеся файлы") }}</button></form>{% endif %}
+{% for row in rows|sort(attribute="position") %}<a class="btn" href="/chats/{{ row.chat_id }}/items/{{ row.id }}">{{ _("Файл") }} {{ row.position }} · {{ _("Отменено") if row.cancelled else _({"queued":"В очереди","running":"В работе","done":"Готово","failed":"Ошибка"}[row.status]) }}</a>{% endfor %}
+</section>
+{% endfor %}
+</div>
 {% endblock %}

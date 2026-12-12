@@ -4,6 +4,7 @@
 {% block main_class %}page review-page{% endblock %}
 {% block main %}
 <div class="bar">
+  <a class="btn" href="/chats/{{ chat.id }}/demo">{{ _("Показывать только очищенное") }}</a>
   <nav class="crumbs"><a href="/chats/{{ chat.id }}" title="{{ chat.title }}">{{ chat.title }}</a><span class="sep">/</span><h1>{{ _("Проверка текста {seq}", seq=item.seq) }}</h1></nav>
   <span class="spacer"></span>
   <a class="btn" href="/chats/{{ chat.id }}/entities">{{ _("Таблица замен") }}</a>
@@ -12,6 +13,11 @@
     {% include "_csrf.html" %}
     <input type="hidden" name="item_id" value="{{ item.id }}">
     <button title="{{ _("Последняя правка — {undo_names}. Сначала покажет, что вернётся; уже скопированное или отправленное отмена не вернёт", undo_names=_(undo_names[undo[0]])) }}">{{ _("Отменить последнюю правку…") }}</button>
+  </form>
+  {% endif %}
+  {% if item.meta.retry_cancelled and item.sanitized is not none %}
+  <form method="post" action="/chats/{{ chat.id }}/items/{{ item.id }}/resume">
+    {% include "_csrf.html" %}<button>{{ _("Проверить и вернуть прежний результат") }} · 1–3 {{ item.meta.layers|join(", ") }}</button>
   </form>
   {% endif %}
   {% if retry %}
@@ -25,7 +31,7 @@
 {% if pending %}
 <section class="summary">
   {% if item.status in ("queued", "running") %}
-  <p class="muted" data-poll="/chats/{{ chat.id }}/items/{{ item.id }}/status">{% if item.status == "queued" %}{{ _("Текст в очереди") }}{% else %}{{ _("Текст обрабатывается") }}{% endif %}… <span data-progress>{{ progress }}</span></p>
+  <p class="muted" data-poll="/chats/{{ chat.id }}/items/{{ item.id }}/status"><span data-running="{{ _("Текст обрабатывается") }}">{% if item.status == "queued" %}{{ _("Текст в очереди") }}{% else %}{{ _("Текст обрабатывается") }}{% endif %}</span>… <span data-progress>{{ progress }}</span></p>
   {% else %}
   <p class="flash bad">{{ _("Текст не обработан: {error}", error=error) }}</p>
   {% endif %}
@@ -54,7 +60,7 @@
   </form>
   {% endif %}
   {% if next_review %}<a class="btn" href="/chats/{{ chat.id }}/items/{{ next_review }}">{{ _("Следующий текст") }}</a>{% endif %}
-  <a class="btn" href="/chats/{{ chat.id }}/{{ transfer }}">{{ _("Подтвердить отправку…") if transfer == "send" else _("Копировать очищенное…") }}</a>
+  <a class="btn" href="/chats/{{ chat.id }}/{{ transfer }}">{{ _("Подтвердить отправку…") if transfer == "send" else _("Подготовить диалог…") }}</a>
   {% if transfer_note %}<p class="hint">{{ _(transfer_note) }}</p>{% endif %}
 </section>
 {% if offer_gold %}
@@ -114,6 +120,12 @@
 <p class="hint review-keys" id="review-keys">{{ _("В панели текста: N / P — следующая / предыдущая замена, Enter — её пара в соседней панели, Esc — снять выбор. Типы над строкой поиска — фильтры замен.") }}</p>
 </details>
 
+<div class="bar review-issues" data-review-tools hidden>
+  <strong>{{ _("Места для проверки") }}</strong>
+  <button type="button" data-issue="-1">{{ _("Назад") }}</button>
+  <button type="button" data-issue="1">{{ _("Далее") }}</button>
+  <span role="status"></span>
+</div>
 <div class="review-pane-switch segmented" role="group" aria-label="{{ _("Версия текста") }}" data-review-tools>
   <button type="button" data-review-pane="original" aria-pressed="true" aria-controls="original">{{ _("Оригинал") }}</button>
   <button type="button" data-review-pane="sanitized" aria-pressed="false" aria-controls="sanitized">{{ _("Очищенный") }}</button>
@@ -124,7 +136,7 @@
   {% if gap_offsets %}<button type="button" data-pdf-offset="{{ gap_offsets[0] }}" data-pdf-gaps="{{ gap_offsets | join(',') }}">{{ _("К следующему пропуску") }}</button>{% endif %}
   <ol>
   {% for p in pdf_pages %}
-    <li>{% if p.offset is not none %}<button type="button" data-pdf-offset="{{ p.offset }}">{{ _("Страница {number}", number=p.number) }}</button>{% else %}{{ _("Страница {number}", number=p.number) }}{% endif %}
+    <li{% if p.gap %} data-gap="{{ p.number }}"{% endif %}>{% if p.offset is not none %}<button type="button" data-pdf-offset="{{ p.offset }}">{{ _("Страница {number}", number=p.number) }}</button>{% else %}{{ _("Страница {number}", number=p.number) }}{% endif %}
       {% if p.gap %}<span class="badge warn">{{ _("неполное извлечение") }}</span>{% endif %}
       {% if p.ocr %}<span class="badge">{{ _("OCR") }}</span>{% endif %}</li>
   {% endfor %}
@@ -157,7 +169,7 @@
       <h2 class="title">{{ _("Очищенный") }}</h2>
       {% if deliverable %}
       <span class="actions">
-        <button type="button" data-copy="sanitized" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенное") }}</span></button>
+        <button type="button" data-copy="sanitized" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенный текст") }}</span></button>
         <a class="btn" href="/chats/{{ chat.id }}/items/{{ item.id }}/download{% if workspace_origin %}?workspace_download=1{% endif %}" download>{{ icon("download") }}<span>{{ _("Скачать .txt") }}</span></a>
       </span>
       {% endif %}
@@ -203,6 +215,7 @@
 <form method="post" action="/chats/{{ chat.id }}/mask/preview" class="panel mask-row">
   {% include "_csrf.html" %}
   <input type="hidden" name="item_id" value="{{ item.id }}">
+  <button type="button" data-use-selection hidden>{{ _("Вставить выделенное") }}</button>
   <label for="mask-value">{{ _("Скрыть фрагмент") }}</label>
   <textarea id="mask-value" name="value" rows="1" required placeholder="{{ _("Выделите фрагмент в оригинале или впишите его") }}"></textarea>
   <select name="type" aria-label="{{ _("Тип") }}">{% for code, name in types.items() %}<option value="{{ code.value }}">{{ _(name) }}</option>{% endfor %}</select>
@@ -256,6 +269,8 @@
     <p class="muted" data-poll="/chats/{{ chat.id }}/items/{{ item.id }}/status" data-poll-field="risk">{{ _("Локальная модель проверяет текст…") }}</p>
     {% elif item.risk_status == "failed" %}
     <p class="flash bad">{{ _("Проверка не выполнена: локальная модель недоступна или ответила не по правилам.") }}</p>
+    {% elif item.risk_status in ("expired", "cancelled") %}
+    <p class="flash warn">{{ _("Истекло время ожидания проверки") if item.risk_status == "expired" else _("Проверка отменена") }}</p>
     {% elif item.risk_status == "interrupted" %}
     <p class="flash bad">{{ _("Проверка прервана перезапуском службы: запустите её ещё раз.") }}</p>
     {% elif risk is not none %}

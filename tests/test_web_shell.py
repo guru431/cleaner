@@ -28,7 +28,7 @@ def test_top_bar_has_three_sections_and_the_mode_switch_only_in_the_sidebar(ivan
     page = ivan.get("/chats").text
     assert sections(page) == [("/chats", "Чаты"), ("/keys", "Ключи")]
     assert sections(boss.get("/chats").text) == [("/chats", "Чаты"), ("/keys", "Ключи"), ("/settings", "Настройки")]
-    assert "kind=" not in top(page) and "Мои задания" not in top(page) and 'href="/jobs"' not in top(page)
+    assert "kind=" not in top(page) and "Мои задания" in top(page) and 'href="/jobs"' in top(page)
     kinds = re.search(r'<nav class="chat-kinds"[^>]*>(.*?)</nav>', page, re.S).group(1)
     assert re.findall(r'>(Все|Чаты|Агенты)</a>', kinds) == ["Все", "Чаты", "Агенты"]
 
@@ -54,7 +54,7 @@ def test_user_menu_holds_own_pages_and_logout_and_the_footer_only_the_code(ivan)
     menu = re.search(r'<details class="menu user-menu">(.*?)</details>', top(page), re.S).group(1)
     assert re.search(r"<summary[^>]*>.*ivan.*</summary>", menu, re.S)
     assert re.findall(r'<a href="([^"]+)">([^<]+)</a>', menu) == [
-        ("/keys", "Мои ключи"), ("/account/password", "Сменить пароль"), ("/account/sessions", "Мои сессии"),
+        ("/jobs", "Мои задания"), ("/keys", "Мои ключи"), ("/account/password", "Сменить пароль"), ("/account/sessions", "Мои сессии"),
     ]
     assert re.search(r'<form method="post" action="/logout"><input type="hidden" name="csrf" value="[^"]+"><button>Выйти</button></form>', menu)
     footer = re.search(r"<footer[^>]*>(.*?)</footer>", page, re.S).group(1)

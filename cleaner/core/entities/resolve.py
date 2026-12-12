@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from uuid import uuid4
 
@@ -132,7 +132,10 @@ class Resolver:
         self.text = text
         self.text_lower = text.lower()
         self.generic = generic_labels
-        self.index = {(e.type, e.key): e for e in state.entities.values()}
+        self.index = {kind: {} for kind in T}
+        for entity in state.entities.values():
+            self.index[entity.type][entity.key] = entity
+        self._detached = set()
         # Режим написаний (чат шлюза, спецификация 2026-10-28, раздел 11): ключ сущности — точное написание, без сведения
         # регистра, формата и вариантов словаря; восстановление каждой замены возвращает строку, как она была в тексте.
         self.written = state.written
@@ -147,7 +150,7 @@ class Resolver:
             encoded = entity.type is T.EMAIL
             for form in entity.forms:
                 if has_invisible(form) or (encoded and "%" in form):
-                    self.index.setdefault((entity.type, canonical_key(entity.type, form)), entity)
+                    self.index[entity.type].setdefault(canonical_key(entity.type, form), entity)
         self.alias: dict[tuple[EntityType, str], str] = {}
         for entry in () if self.written else settings.always:
             key = self._dictionary_key(entry.type, entry.value)
@@ -235,14 +238,21 @@ class Resolver:
         if entity is None:
             entity = Entity(uuid4().hex, type_, self._next(type_), key, value, origin)
             self.state.entities[entity.id] = entity
-            self.index[(type_, key)] = entity
+            self.index[type_][key] = entity
+            if self.written:
+                self._detached.add(entity.id)
+        elif self.written and entity.id not in self._detached:
+            # Agent snapshots share untouched entities. Detach before adding forms or issuing another spelling.
+            entity = replace(entity, forms=entity.forms.copy(), parts=entity.parts.copy(), words=entity.words.copy())
+            self.state.entities[entity.id] = self.index[entity.type][entity.key] = entity
+            self._detached.add(entity.id)
         self._remember(entity, value, searchable, forms)
         return entity
 
     def _known(self, type_: EntityType, key: str) -> Entity | None:
         """Сущность чата с этим ключом — или та, в которую её влили объединением."""
         merged_into = self.state.key_alias.get(f"{type_.value}:{key}")
-        return self.state.entities.get(merged_into) if merged_into else self.index.get((type_, key))
+        return self.state.entities.get(merged_into) if merged_into else self.index[type_].get(key)
 
     def _remember(self, entity: Entity, value: str, searchable: bool, forms: tuple[str, ...]) -> None:
         """Искомые написания: значение — или написания находок, слитых в него (MergedSpan.forms). Написание находки, уже
@@ -281,18 +291,23 @@ class Resolver:
             self.state.issued[key] = make()
         return self.state.issued[key]
 
+    @staticmethod
+    def reserve_names(state: ChatState, text: str) -> None:
+        state.reserved_names.update(m.group() for m in _ISSUED_NAME.finditer(text.lower()))
+
     def _taken(self, candidate: str) -> bool:
         if self._text_names is None:
             # Подмены «host-N», «sub-N», «domain-N», которые стоят в тексте, и внутри слова тоже: «host-12» — это и
             # «host-1». Собираются один раз на текст: искать каждую новую по всему тексту было бы квадратично.
             self._text_names = {
                 f"{m.group(1)}-{m.group(2)[:length]}"
-                for m in _ISSUED_NAME.finditer(self.text_lower) for length in range(1, len(m.group(2)) + 1)
+                for value in (self.text_lower, *self.open_values)
+                for m in _ISSUED_NAME.finditer(value) for length in range(1, len(m.group(2)) + 1)
             }
         return (
-            candidate in self._text_names
-            or (T.HOST, candidate) in self.index
-            or (T.DOMAIN, candidate) in self.index
+            candidate in self._text_names or candidate in self.state.reserved_names
+            or candidate in self.index[T.HOST]
+            or candidate in self.index[T.DOMAIN]
         )
 
     def _free_number(self, entity: Entity, template: str) -> None:
@@ -304,10 +319,10 @@ class Resolver:
     def _label_taken(self, type_: EntityType, number: int) -> bool:
         """Метка с этим номером уже встречалась как посторонняя или стоит в тексте (в любом виде)."""
         if self._text_labels is None:      # один раз на текст, как и подмены имён (_taken)
-            self._text_labels = {m.group() for m in labels.SHAPE.finditer(self.text)}
+            self._text_labels = {m.group().upper() for m in labels.SHAPE.finditer(self.text)}
         for style in ("angle", "square"):
             label = labels.format_label(style, type_, number)
-            if label in self.state.foreign_labels or label in self._text_labels:
+            if label in self.state.foreign_labels or label in self.state.reserved_names or label in self._text_labels:
                 return True
         return False
 
@@ -342,7 +357,7 @@ class Resolver:
         run = bool(forms) and len(value.split()) > NAME_WORDS
         mention = () if run else names.parse(value)
         merged_into = self.state.key_alias.get(f"{T.PERSON.value}:{key}")
-        entity = self.state.entities.get(merged_into) if merged_into else self.index.get((T.PERSON, key))
+        entity = self.state.entities.get(merged_into) if merged_into else self.index[T.PERSON].get(key)
         if entity is None:
             # Написание, уже отнесённое к сущности, за ней и остаётся: иначе на следующем проходе (5.10) или в
             # следующем тексте появившийся тёзка сделал бы его неоднозначным и выдал новую метку.
@@ -351,7 +366,7 @@ class Resolver:
             fitting = [e for e in self._fitting(mention) if e.forms and not self._run(e) and names.compatible(mention, e)]
             if len(fitting) == 1:
                 entity = fitting[0]
-                self.index[(T.PERSON, key)] = entity
+                self.index[T.PERSON][key] = entity
         if entity is None:
             entity = self._entity(T.PERSON, key, value, origin, searchable, forms)
         else:
@@ -424,7 +439,7 @@ class Resolver:
             while fake is not None and self._address_in_text(fake) and netmap.private_bits(ip) is None:
                 fake = netmap.fake_ip(canonical, self.state)
             collides = fake is not None and (
-                fake in self.real_ips or (T.IP, fake) in self.index or self._address_open(fake)
+                fake in self.real_ips or fake in self.index[T.IP] or self._address_open(fake)
                 or self._address_in_text(fake) or self._claimed(fake, ip)
             )
             if fake is None or collides:
@@ -508,7 +523,7 @@ class Resolver:
             if self.written:
                 self._macs.update(macsid.mac_key(fake) for fake, entry in self.state.surrogates.items() if entry.kind == "mac")
                 self._macs.update(macsid.mac_key(e.restore_value) for e in self.state.entities.values() if e.type is T.MAC)
-        return key in self._macs or (T.MAC, key) in self.index
+        return key in self._macs or key in self.index[T.MAC]
 
     def _sid(self, value: str, type_: EntityType, origin: str) -> tuple[Entity, str] | None:
         m = macsid.SID.fullmatch(value)
@@ -524,7 +539,7 @@ class Resolver:
                 self._sids.update(f"S-1-5-21-{hit.group(1)}" for text in self.open_values
                                   for hit in macsid.SID.finditer(text.upper()))
             fake = macsid.fake_sid_prefix(entity.number)
-            while fake in self._sids or fake in self.state.surrogates or (T.SID, fake[9:]) in self.index:
+            while fake in self._sids or fake in self.state.surrogates or fake[9:] in self.index[T.SID]:
                 entity.number = self._next(T.SID)
                 fake = macsid.fake_sid_prefix(entity.number)
             self.state.surrogates[fake] = Surrogate(entity.id, original, "sid")

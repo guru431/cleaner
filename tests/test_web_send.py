@@ -359,7 +359,7 @@ def test_manual_transfer_with_new_replacements_offers_to_clean_again(ivan, repo)
 
 
 def test_route_leads_from_review_to_transfer_and_the_mark_is_cleared_by_an_edit(ivan, repo):
-    """Маршрут чата: после очистки — «Проверить», после отметки — «Копировать очищенное…»; правка снимает отметку."""
+    """Маршрут чата: после очистки — «Проверить», после отметки — «Подготовить диалог…»; правка снимает отметку."""
     chat_id = ivan.chat()
     ivan.post(f"/chats/{chat_id}/input", text="Проект Заря, почта a@x.example")
     item_id = repo.items(chat_id)[0].id
@@ -372,7 +372,7 @@ def test_route_leads_from_review_to_transfer_and_the_mark_is_cleared_by_an_edit(
     assert ivan.post(f"/chats/{chat_id}/items/{item_id}/reviewed", digest=shown).status_code == 303
     assert "Отметить проверенным" not in ivan.get(f"/chats/{chat_id}/items/{item_id}").text
     page = ivan.get(f"/chats/{chat_id}/advanced").text
-    assert "проверено пользователем" in page and f'href="/chats/{chat_id}/manual">Копировать очищенное…</a>' in page
+    assert "проверено пользователем" in page and f'href="/chats/{chat_id}/manual">Подготовить диалог…</a>' in page
     assert "анонимн" not in page.lower() and "безопасн" not in page.lower()
     ivan.post(f"/chats/{chat_id}/mask", item_id=item_id, value="Заря", type="TERM")
     assert "требуется проверка" in ivan.get(f"/chats/{chat_id}/advanced").text
@@ -390,7 +390,7 @@ def test_route_of_a_chat_with_a_disabled_connection_says_so_instead_of_offering_
     page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert "Подтвердить отправку…" not in page and f'href="/chats/{chat_id}/send"' not in page
     assert "Подключение «Облако» выключено администратором" in page and "выберите другую модель" in page
-    assert f'<a class="btn primary" href="/chats/{chat_id}/manual">Копировать очищенное…</a>' in page
+    assert f'<a class="btn primary" href="/chats/{chat_id}/manual">Подготовить диалог…</a>' in page
 
 
 def stages(page: str) -> list[tuple[str, str]]:
@@ -429,3 +429,25 @@ def test_manual_transfer_after_an_answer_says_what_to_do_instead_of_an_error(iva
     response = ivan.get(f"/chats/{chat_id}/manual")
     assert response.status_code == 200 and 'class="flash bad">Последним в чате должен быть вопрос' in response.text
     assert "Выйти" in response.text and 'id="manual-text"' not in response.text
+
+
+def test_changed_selection_is_refused_even_without_javascript(ivan, provider, cloud):
+    chat_id = three_items(ivan, provider)
+    page = ivan.get(f"/chats/{chat_id}/send").text
+    response = ivan.post(f"/chats/{chat_id}/send", shown="1,2,3", digest=digest(page), exclude="",
+                         **{"in-2": "yes", "in-3": "yes"})
+    assert response.status_code == 400
+    assert not cloud
+
+
+def test_cloud_counts_the_confirmed_mapping_after_dictionary_change(ivan, repo, provider, cloud):
+    chat_id = ivan.chat()
+    ivan.post(f"/chats/{chat_id}/input", text="INVOICE 223")
+    assert not repo.items(chat_id)[0].spans
+    ivan.post(f"/chats/{chat_id}/provider", choice=f"{provider}|m-1")
+    repo.add_dictionary("always", "INVOICE", T.TERM)
+    url = f"/chats/{chat_id}/send"
+    assert ivan.post(url, digest=digest(ivan.get(url).text)).status_code == 303
+    assert cloud[0].messages[-1].text == "<TERM_1> 223"
+    assert repo.items(chat_id)[-1].meta["in_request"] == 1
+    assert repo.audit_events("restore")[0].details["in_request"] == 1

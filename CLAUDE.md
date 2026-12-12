@@ -69,3 +69,13 @@ python deploy/lock_linux.py requirements-dev.in requirements-dev-linux.txt requi
 Установщик сохраняет профиль в `/etc/cleaner/host.env`, откуда его читают экран и проверка.
 При обновлении существующие настройки, ключи, сертификат и база сохраняются.
 Смена сертификата — только явным `CLEANER_REISSUE_CERT=1`; отпечаток не записывается в документы.
+
+
+После обновления замков проверяйте загрузку и вывод обеих моделей NER на Linux CPython 3.12 и Windows
+CPython 3.14 командой `.venv/Scripts/python.exe -m pytest -n 0 tests/test_ner_integration.py -m integration`.
+На Linux используйте .venv/bin/python. На 3.14 импорт GLiNER загружает DeBERTa V2 из Transformers,
+где декоратор torch.jit.script вызывает FutureWarning. Не подавляйте его при обновлении зависимостей.
+
+Браузерная проверка с синтетической БД и заглушкой облака требует Playwright и Chromium.
+Команда `.venv/Scripts/python.exe -m pytest -n 0 tests/test_browser_review.py -m integration`.
+При необходимости задайте путь к установленному Chromium в `CLEANER_TEST_CHROMIUM`.

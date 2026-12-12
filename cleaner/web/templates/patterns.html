@@ -35,6 +35,11 @@
       </div>
     </form>
     {% if matches is not none %}
+    {% for text, blocked, spans in results %}
+    <h3>{{ _("Сейчас") if loop.first else _("С новым шаблоном") }}</h3>
+    <pre>{{ text }}</pre><p>{{ _("Блокировок") }} {{ blocked }}</p>
+    {% for start, end, kind, sources in spans %}<p>{{ start }}–{{ end }} · {{ kind }} · {{ sources|join(", ") }}</p>{% endfor %}
+    {% endfor %}
     <p class="counters">{{ _("Совпадений: {matches_length}", matches_length=matches | length) }}</p>
     <ul class="values">{% for m in matches %}<li>{{ m }}</li>{% endfor %}</ul>
     {% endif %}

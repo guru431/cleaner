@@ -5,7 +5,11 @@ import json
 import sqlite3
 import threading
 import unicodedata
+import uuid
 from collections import Counter
+from dataclasses import replace
+from cleaner.core.types import ChatState, CustomPattern
+from cleaner.core.pipeline import sanitize
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -81,6 +85,8 @@ def _list(value: str) -> str:
 def _impact(request, viewer, operation, **shown):
     try:
         result = settings_impact.preview(repo_of(request), viewer.user.id, operation)
+    except DetectorError:
+        raise HTTPException(409, "Не удалось выполнить оценку. Проверьте шаблоны.") from None
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
     return page(request, "settings_impact.html", viewer, **result, **shown, lists=LIST_NAMES, shown_rows=_SHOWN,
@@ -511,7 +517,20 @@ def save_pattern(request: Request, form: dict[str, str] = Depends(get_form), vie
         repo.add_pattern(name, expression, type_)
         repo.audit("pattern_changed", viewer.user.id, action="add")
         return _redirect("/settings/patterns")
-    return page(request, "patterns.html", viewer, rows=repo.patterns(), types=render.TYPE_NAMES, form=form, matches=matches)
+    sample = form.get("sample", "")
+    settings = repo.settings()
+    trial = replace(settings, patterns=(*settings.patterns, CustomPattern(name, expression, type_)))
+    results = []
+    for options in (settings, trial):
+        state = ChatState("sample", bytes(32))
+        try:
+            result = sanitize(state, sample, options)
+        except DetectorError as exc:
+            raise HTTPException(400, str(exc)) from None
+        results.append((result.sanitized, len(result.blocked) + len(result.blocked_surrogates),
+                        [(s.start, s.end, state.entities[s.entity_id].type.value, s.sources) for s in result.spans]))
+    return page(request, "patterns.html", viewer, rows=repo.patterns(), types=render.TYPE_NAMES, form=form,
+                matches=matches, results=results)
 
 
 @router.post("/patterns/{pattern_id}/delete")
@@ -926,15 +945,18 @@ def export_audit(
         writer = csv.writer(out, lineterminator="\r\n")
         writer.writerow(["time_utc", "login", "user_id", "chat_id", "event", "details"])
         yield "﻿" + out.getvalue()
-        for rows in batches:
-            out.seek(0)
-            out.truncate()
-            for row in rows:
-                writer.writerow([_cell(value) for value in (
-                    row.ts, logins.get(row.user_id, ""), row.user_id, row.chat_id, row.event,
-                    json.dumps(row.details, ensure_ascii=False),
-                )])
-            yield out.getvalue()
+        try:
+            for rows in batches:
+                out.seek(0)
+                out.truncate()
+                for row in rows:
+                    writer.writerow([_cell(value) for value in (
+                        row.ts, logins.get(row.user_id, ""), row.user_id, row.chat_id, row.event,
+                        json.dumps(row.details, ensure_ascii=False),
+                    )])
+                yield out.getvalue()
+        finally:
+            batches.close()
 
     return StreamingResponse(
         stream(), media_type="text/csv; charset=utf-8",
@@ -944,11 +966,7 @@ def export_audit(
 
 # --- сохранность меток (FR-7.3, FR-7.5, FR-5.10; открытый вопрос ТЗ, раздел 14) ---------------------------------
 
-# Модель «искажает метки», когда за период доля искажённых замен в её ответах больше LABEL_DISTORTION_SHARE при не
-# меньше LABEL_MIN_LABELS замен (решение владельца, 09.11.2026). Искажённые — восстановленные из искажённой записи
-# (altered: FR-7.3 их вернул, но модель записала метку не так, как выдана) и неизвестные (unknown: такой метки чат не
-# выдавал — данные не вернутся). 5 % — каждая двадцатая замена: ответы этой модели уже приходится перечитывать.
-# 50 замен — меньше одна-две метки решали бы долю случайно (один ответ с тремя метками давал бы 33 %).
+# Сигнал наблюдения вычисляется только по распознанным меткам известной модели.
 LABEL_DISTORTION_SHARE = 0.05
 LABEL_MIN_LABELS = 50
 LABEL_DAYS = 30            # период отчёта и карточки на главной настроек по умолчанию
@@ -975,7 +993,7 @@ def _label_report(repo, since: str | None, before: str | None, source: str = "",
         provider, model = sums["provider"] or "", sums["model"] or ""
         style = sums["label_style"] or ""
         group = groups.setdefault((provider, model, style), {
-            "connection": names.get(provider, provider) if provider else "",
+            "provider_id": provider, "connection": names.get(provider, provider) if provider else "",
             "model": model, "style": translate(LABEL_STYLES[style]) if style in LABEL_STYLES else style,
             "answers": 0, "sources": set(),
         } | dict.fromkeys(_LABEL_COUNTERS, 0))
@@ -986,22 +1004,29 @@ def _label_report(repo, since: str | None, before: str | None, source: str = "",
     for group in groups.values():
         group["sources"] = ", ".join(translate(label) for name, label in LABEL_SOURCES.items() if name in group["sources"])
         group["labels"] = group["restored"] + group["altered"] + group["derived"] + group["unknown"]
-        group["share"] = (group["altered"] + group["unknown"]) / group["labels"] if group["labels"] else 0.0
-        group["flagged"] = group["labels"] >= LABEL_MIN_LABELS and group["share"] > LABEL_DISTORTION_SHARE
+        known = group["labels"] - group["unknown"]
+        group["share"] = group["altered"] / known if known else 0.0
+        group["flagged"] = bool(group["provider_id"] and group["model"] and known >= LABEL_MIN_LABELS
+                                and group["share"] > LABEL_DISTORTION_SHARE)
     return sorted(groups.values(), key=lambda group: (not group["flagged"], -group["labels"]))
 
 
+def _label_dates(request):
+    today = request.app.state.clock.now().astimezone(request.app.state.tz).date()
+    return (today - timedelta(days=LABEL_DAYS - 1)).isoformat(), today.isoformat()
+
+
 def _labels_card(request: Request) -> tuple[str, str, str]:
-    """Карточка «Сохранность меток» на главной настроек: за LABEL_DAYS дней — модели, искажающие метки (warn)."""
     _ = for_request(request)
-    since = (request.app.state.clock.now() - timedelta(days=LABEL_DAYS)).isoformat(timespec="seconds")
-    rows = _label_report(repo_of(request), since, None)
-    flagged = [row for row in rows if row["flagged"]]
+    since, until = _label_dates(request)
+    rows = _label_report(repo_of(request), _day_start(request, since), _day_start(request, until, 1))
+    flagged = {(row["provider_id"], row["model"]) for row in rows if row["flagged"]}
+    period = f"{since} — {until}"
     if flagged:
-        return ("warn", _("искажают метки — {count}", count=len(flagged)),
-                ", ".join(row["model"] or _("модель не указана") for row in flagged))
+        return ("warn", _("отклонения в метках — {count}", count=len(flagged)),
+                ", ".join(name for _, name in sorted(flagged)) + " · " + period)
     return ("good", _("ответов за {days} дней — {count}", days=LABEL_DAYS, count=sum(row["answers"] for row in rows)),
-            _("замен в них — {count}", count=sum(row["labels"] for row in rows)))
+            _("замен в них — {count}", count=sum(row["labels"] for row in rows)) + " · " + period)
 
 
 @router.get("/labels")
@@ -1011,8 +1036,8 @@ def labels(
     """Отчёт «Сохранность меток»: как облачные модели возвращают метки, по счётчикам событий restore за период.
     Без отбора — последние LABEL_DAYS дней; пустое поле «с» — весь журнал; source — чаты или агенты."""
     if since is None:
-        today = request.app.state.clock.now().astimezone(request.app.state.tz).date()
-        since = (today - timedelta(days=LABEL_DAYS - 1)).isoformat()
+        since, today = _label_dates(request)
+        until = until or today
     if source and source not in LABEL_SOURCES:
         raise HTTPException(400, "Неизвестный источник ответов")
     rows = _label_report(repo_of(request), _day_start(request, since), _day_start(request, until, 1), source,
@@ -1142,7 +1167,11 @@ def _passport_view(request: Request, dataset: str, entry: dict, current: str | N
         "measured_at": entry["measured_at"], "examples": entry["examples"], "unit": entry["unit"],
         "fingerprint": entry["fingerprint"][:12], "changed": current is not None and current != entry["fingerprint"],
         "versions": shown, "layers": names, "classes": classes, "quality": quality, "types": by_type,
-        "transitions": entry.get("transitions", []),
+        "transitions": entry.get("transitions", []), "changes": entry.get("changes", {}),
+        "misses": [(name, title, total - hidden, runner.confidence(hidden, total))
+                   for name in names for title, (hidden, total) in layers[name]["classes"].items()]
+                  if dataset == "gold:control" else [],
+        "variants": entry.get("variants", {}), "strict": entry.get("strict", 0), "unknown_mode": entry.get("unknown_mode", entry["examples"]),
         "controls": entry.get("controls", {}),
         "own": own, "source_digest": source_digest, "source_warnings": source_warnings,
         "manifest_checked": manifest_status == "match",
@@ -1166,11 +1195,28 @@ def _measure(app, user_id: str, layers: list[str]) -> None:
     state, repo, engines = app.state.measure, app.state.repo, app.state.engines
     state["status"] = "running"
     try:
-        done = runner.measure(repo, runner.GOLD, runner.gold_examples(repo), layers, engines, engines.models_dir)
-        for purpose in runner.PARTITIONS:
-            examples = runner.gold_examples(repo, purpose)
-            if examples:
-                runner.measure(repo, f"gold:{purpose}", examples, layers, engines, engines.models_dir)
+        with repo.lock:
+            rows = repo.gold()
+            snapshot = {"id": uuid.uuid4().hex, "time": repo.clock.now().isoformat(timespec="seconds"),
+                        "settings": repo.settings(apply_suffixes=False), "baseline": runner.baselines(repo)}
+        snapshot["layers"] = {name: runner.layers_for(name, engines) for name in layers}
+        pending, parts = {}, {}
+        datasets = [runner.GOLD] + [f"gold:{purpose}" for purpose in runner.PARTITIONS]
+        for dataset in datasets:
+            examples = runner.gold_examples(repo, dataset.partition(":")[2], rows=rows)
+            if not examples and dataset != runner.GOLD:
+                parts[dataset] = {"status": "empty", "drops": 0, "unchecked": 0}
+                continue
+            done = runner.measure(repo, dataset, examples, layers, engines, engines.models_dir,
+                                  snapshot=snapshot, pending=pending)
+            result = done.comparison
+            parts[dataset] = {"status": "failed" if result.drops else "unchecked" if result.unchecked else "passed",
+                              "drops": len(result.drops), "unchecked": len(result.unchecked)}
+        with repo.lock, transaction(repo.conn):
+            stored = runner.passport(repo)
+            for dataset in datasets:
+                stored.pop(dataset, None)
+            repo.set_setting(runner.PASSPORT_KEY, json.dumps(stored | pending, ensure_ascii=False))
     except DetectorError as exc:
         state.update(status="failed", error="Замер не выполнен: {detail}", error_detail=str(exc))
         repo.audit("eval_run", user_id, dataset=runner.GOLD, layers=layers, outcome="failed")
@@ -1180,8 +1226,9 @@ def _measure(app, user_id: str, layers: list[str]) -> None:
         repo.audit("eval_run", user_id, dataset=runner.GOLD, layers=layers, outcome="failed")
         raise                                   # вид ошибки — в журнал службы (jobs._run), без текста
     repo.audit(
-        "eval_run", user_id, dataset=runner.GOLD, layers=layers, outcome="done", examples=done.examples,
-        drops=len(done.comparison.drops), unchecked=len(done.comparison.unchecked),
+        "eval_run", user_id, dataset=runner.GOLD, layers=layers, outcome="done", examples=len(rows),
+        run_id=snapshot["id"], parts=parts, drops=sum(p["drops"] for p in parts.values()),
+        unchecked=sum(p["unchecked"] for p in parts.values()),
     )
     state["status"] = "done"
 
@@ -1193,9 +1240,11 @@ def gold(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
     repo = repo_of(request)
     logins = {user.id: user.login for user in repo.users()}
     examples = repo.gold()
+    valid = [row for row in examples if runner.valid_annotation(row)]
     rows = [
         {
             "id": row.id, "created_at": row.created_at, "login": logins.get(row.user_id, "—"), "length": len(row.text),
+            "invalid": not runner.valid_annotation(row),
             "types": ", ".join(f"{type_} — {count}" for type_, count in sorted(Counter(s["type"] for s in row.spans).items())),
             "scenario": dict(coverage.SCENARIOS).get(row.metadata.get("scenario"), "Не указан"),
             "purpose": runner.PARTITIONS.get(row.metadata.get("purpose"), "Не назначено"),
@@ -1203,17 +1252,17 @@ def gold(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
         for row in examples
     ]
     stored = runner.passport(repo)
-    current = runner.fingerprint(runner.gold_examples(repo, rows=examples), repo.global_key)
+    current = runner.fingerprint(runner.gold_examples(repo, rows=valid), repo.global_key)
     own = _passport_view(request, runner.GOLD, stored[runner.GOLD], current) if runner.GOLD in stored else None
     opened = [_passport_view(request, name, entry, None) for name, entry in sorted(stored.items())
               if name.startswith(runner.OPEN_PREFIX)]
     partitions = [_passport_view(request, f"gold:{purpose}", stored[f"gold:{purpose}"],
-                                runner.fingerprint(runner.gold_examples(repo, purpose, rows=examples), repo.global_key))
+                                runner.fingerprint(runner.gold_examples(repo, purpose, rows=valid), repo.global_key))
                   for purpose in runner.PARTITIONS if f"gold:{purpose}" in stored]
     return page(
         request, "gold.html", viewer, rows=rows, target=GOLD_TARGET, own=own, opened=opened,
         measure=request.app.state.measure, measure_layers=_measure_layers(repo), engines=request.app.state.engines is not None,
-        coverage=coverage.matrix(examples), scenario_names=dict(coverage.SCENARIOS),
+        coverage=coverage.matrix(valid), independence=coverage.independence(valid), scenario_names=dict(coverage.SCENARIOS),
         partitions=partitions,
     )
 
@@ -1224,8 +1273,11 @@ def measure_gold(request: Request, form: dict[str, str] = Depends(get_form), vie
     app, repo = request.app, repo_of(request)
     if app.state.engines is None:
         raise HTTPException(400, "Модели слоя 4 не подключены к приложению")
-    if not repo.gold():
+    rows = repo.gold()
+    if not rows:
         raise HTTPException(400, "Эталонный набор пуст: измерять нечего")
+    if not all(map(runner.valid_annotation, rows)):
+        raise HTTPException(409, "Разметка эталона требует сверки с исходным текстом")
     layers = _measure_layers(repo)
     with _MEASURING:
         if app.state.measure["status"] in ("queued", "running"):

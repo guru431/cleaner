@@ -56,3 +56,30 @@ def matrix(examples: Sequence) -> dict:
         "checks": [(label, checked[key]) for key, label in CHECKS],
         "repeated": repeated,
     }
+
+
+def independence(rows):
+    """Control coverage by distinct document, without exposing document identifiers."""
+    sources = {}
+    missing = {}
+    for row in rows:
+        if row.metadata.get("purpose") != "control":
+            continue
+        entities = {}
+        for span in row.spans:
+            entities.setdefault(span["entity"], []).append(span)
+        for mentions in entities.values():
+            for title in entity_classes((EntityType(m["type"]), m.get("origin", ""), m.get("secret_context", ""))
+                                        for m in mentions):
+                sources.setdefault(title, Counter())[row.metadata.get("source")] += 1
+                missing.setdefault(title, Counter())[row.metadata.get("scenario")] += 1
+    result = []
+    for title, _, target in CLASSES:
+        if target is None:
+            continue
+        counts = sources.get(title, Counter())
+        total = sum(counts.values())
+        scenario = min(SCENARIOS, key=lambda pair: missing.get(title, {}).get(pair[0], 0))[1]
+        result.append((title, len(counts.keys() - {None, ""}), total,
+                       round(100 * max(counts.values(), default=0) / total) if total else 0, scenario))
+    return result

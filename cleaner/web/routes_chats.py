@@ -3,6 +3,7 @@ import bisect
 import hashlib
 import ipaddress
 import json
+import uuid
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
@@ -16,7 +17,7 @@ from cleaner.core import leakcheck
 from cleaner.core.agent import walk
 from cleaner.core.types import ChatState, EntityType, Settings
 from cleaner.engines import local_settings
-from cleaner.service import LOCAL_PENDING, AnswerView, ChatView, EditRefused, InputView, TextTooLong, local_pending
+from cleaner.service import LOCAL_PENDING, AnswerView, ChatView, EditRefused, InputView, TextTooLong, last_included, local_pending
 from cleaner.storage.repo import Chat, Item
 from cleaner.web import auth, render
 from cleaner.web.deps import (
@@ -48,6 +49,8 @@ def partial_extraction(meta: dict[str, object], *, tr=identity) -> str:
             parts.append(tr("страница {pages}" if len(pages) == 1 else "страницы {pages}", pages=listed))
     if meta.get("hidden_sheets"):
         parts.append(tr("скрытых листов — {count}", count=meta["hidden_sheets"]))
+    if meta.get("truncated_utf8"):
+        parts.append(tr("Неполный символ UTF-8"))
     if meta.get("omitted_attachments"):
         parts.append(tr("вложений — {count}", count=meta["omitted_attachments"]))
     if meta.get("images"):
@@ -105,7 +108,7 @@ def chat_list(request: Request, viewer: Viewer, query: str = "") -> list[ListedC
     """Поиск по названиям и именам ключей — только среди чатов владельца. need=1 — только обычные чаты,
     которые требуют действия (NEEDS_ACTION)."""
     repo = repo_of(request)
-    selected = chat_filter(request)
+    selected = request.state.chat_kind = chat_filter(request)
     keys = {key.id: key.name for key in repo.api_keys(viewer.user.id)}
     states = repo.item_states(viewer.user.id)
     chats = []
@@ -173,10 +176,10 @@ def no_question(view: ChatView) -> str:
     """Почему передавать нечего — подсказка недоступных кнопок передачи: последним в запросе должен быть вопрос
     (раздел 10.1). Ответ, не полученный или оборванный ошибкой, не ход диалога — вопрос уходит снова (FR-8.9).
     Пусто — передать можно."""
-    if not view.items:
+    last = last_included([entry.item for entry in view.items])
+    if last is None:
         return "В чате ещё нет текста: сначала добавьте текст или вопрос"
-    last = view.items[-1]
-    if isinstance(last, AnswerView) and last.item.status != "failed" and not last.item.meta.get("aborted"):
+    if last.kind == "answer":
         return "Последним в чате стоит ответ: сначала добавьте текст или вопрос"
     return ""
 
@@ -187,17 +190,17 @@ def route(view: ChatView, chat_id: str, chosen: bool, off: str = "") -> dict[str
     текст, изменённый правкой после прошлого ответа, уйдёт в новом виде. Подсказка, а не запрет: копирование и
     отправку решают проверка утечек и политики, как прежде. chosen — выбранная модель доступна для отправки;
     off — почему выбранная недоступна (подключение выключено): тогда ручной перенос с этой подсказкой."""
-    entries = view.items
+    entries = [e for e in view.items if not e.item.excluded and e.item.source != "local"]
     if not entries:
         return {"stage": 0, "state": "", "action": None, "hint": "Вставьте текст или загрузите файл ниже"}
-    last = entries[-1]
+    last = last_included([e.item for e in entries])
     inputs = [entry for entry in entries if isinstance(entry, InputView)]
-    if isinstance(last, AnswerView):
+    if last and last.kind == "answer":
         # Проверка пройдена, только если все тексты отмечены проверенными; иначе этап «пропущен», а не зелёная галочка.
         skipped = (1,) if any(entry.readiness not in ("reviewed", "failed") for entry in inputs) else ()
-        if last.item.status in ("queued", "running"):
+        if last.status in ("queued", "running"):
             return {"stage": 3, "state": "", "action": None, "hint": "Модель отвечает…", "skipped": skipped}
-        if last.item.status != "failed" and not last.item.meta.get("aborted"):
+        if last.original:
             return {"stage": 3, "state": "", "action": None, "hint": "Продолжить — следующий текст или вопрос ниже",
                     "skipped": skipped}
         # Ответ не получен — вопрос уходит снова (FR-8.9): этап передачи.
@@ -212,9 +215,11 @@ def route(view: ChatView, chat_id: str, chosen: bool, off: str = "") -> dict[str
         first = inputs[-1] if inputs else None
         return {"stage": 0, "state": "failed" if first else "", "hint": "",
                 "action": ("Открыть", f"#item-{first.item.id}") if first else None}
+    if last is None:
+        return {"stage": 0, "state": "", "action": None, "hint": "Вставьте текст или загрузите файл ниже"}
     if chosen:
         return {"stage": 2, "state": "reviewed", "action": ("Подтвердить отправку…", f"/chats/{chat_id}/send"), "hint": ""}
-    return {"stage": 2, "state": "reviewed", "action": ("Копировать очищенное…", f"/chats/{chat_id}/manual"),
+    return {"stage": 2, "state": "reviewed", "action": ("Подготовить диалог…", f"/chats/{chat_id}/manual"),
             "hint": off or "ответ модели — затем во вкладку «Ответ вручную»"}
 
 
@@ -243,6 +248,7 @@ def _entries(view: ChatView, *, tr=identity) -> list[dict[str, object]]:
             common = {
                 "kind": "input", "id": item.id, "seq": item.seq, "source": item.source, "status": item.status,
                 "readiness": entry.readiness, "original": item.original,
+                "batch": item.meta.get("batch"), "position": item.meta.get("position"),
             }
             if item.status != "done":
                 entries.append(common | {
@@ -266,6 +272,7 @@ def _entries(view: ChatView, *, tr=identity) -> list[dict[str, object]]:
                 "kind": "answer", "id": item.id, "seq": item.seq, "raw": item.original, "source": item.source,
                 "status": item.status, "error": error_text(tr, item.meta.get("error", "")), "model": item.meta.get("model", ""),
                 "provider": item.meta.get("provider", ""), "counters": entry.result.counters,
+                "edited": item.meta.get("restored_edited", False), "received_counts": item.meta.get("received_counts"),
                 "html": render.highlight(entry.result.text, render.restored_marks(entry.result.segments, tr=tr)),
                 "raw_html": render.highlight(item.original, render.restored_marks(entry.result.raw_segments, tr=tr)),
                 # Переключатель «не входит в запросы» — у ответа, который может стать ходом запроса (ChatService._turns).
@@ -275,10 +282,10 @@ def _entries(view: ChatView, *, tr=identity) -> list[dict[str, object]]:
     return entries
 
 
-def _local_hint(request: Request) -> str:
+def _local_hint(request: Request, target) -> str:
     """Куда уходят оригиналы с вопросом локальной модели (FR-9.4). Адрес бывает и частным, и доверенным (FR-9.1, SEC-12),
     и тогда это уже другой сервер. Показываются только узел и порт: учётные данные в адресе — не для подсказки."""
-    parts = urlsplit(local_settings(repo_of(request)).url)
+    parts = urlsplit(target.url)
     host = parts.hostname or ""
     try:
         port = parts.port
@@ -399,9 +406,21 @@ def _agent_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
     raw = request.query_params.get("offset", "0")
     offset = int(raw) if raw.isascii() and raw.isdigit() and len(raw) < 9 else 0
     every = request.query_params.get("open") == "1" and not request.query_params.get("request")
-    shown = repo.ledger_page(chat.id, 0, -1) if every else repo.ledger_page(chat.id, offset, LEDGER_PAGE)
-    receipts = repo.agent_receipts(chat.id, offset, LEDGER_PAGE)
+    shown = repo.ledger_page(chat.id, 0, -1) if every else repo.ledger_page(chat.id, offset, LEDGER_PAGE + 1)
+    more = not every and len(shown) > LEDGER_PAGE
+    if more:
+        shown = shown[:LEDGER_PAGE]
+    raw = request.query_params.get("receipts", "0")
+    start = int(raw) if raw.isascii() and raw.isdigit() and len(raw) < 9 else 0
+    receipts = repo.agent_receipts(chat.id, start, LEDGER_PAGE + 1)
     selected = repo.agent_receipt(chat.id, request.query_params.get("request", ""))
+    compare = repo.agent_receipt(chat.id, request.query_params.get("compare", ""))
+    if (request.query_params.get("request") and not selected) or (request.query_params.get("compare") and not compare):
+        raise HTTPException(404, "Квитанция не найдена")
+    changes = None
+    if selected and compare:
+        previous = {(b["direction"], b["digest"]) for b in compare["blocks"]}
+        changes = [i + 1 for i, b in enumerate(selected["blocks"]) if (b["direction"], b["digest"]) not in previous]
     if selected:
         shown = []
         for direction in ("in", "out"):
@@ -432,8 +451,9 @@ def _agent_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
     return page(
         request, "agent_chat.html", viewer, chat=chat, chats=chat_list(request, viewer), rows=rows,
         opened=sum(opened), keys=", ".join(key.name for key in keys if key), conversations=len(conversations),
-        receipts=receipts, selected_request=selected,
-        offset=offset, more=not every and not selected and len(shown) == LEDGER_PAGE, step=LEDGER_PAGE, every=every,
+        receipts=receipts[:LEDGER_PAGE], selected_request=selected, receipt_offset=start,
+        next_receipts=len(receipts) > LEDGER_PAGE, compare=compare, changes=changes,
+        offset=offset, more=more and not selected, step=LEDGER_PAGE, every=every,
     )
 
 
@@ -472,7 +492,25 @@ def chat_page(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewe
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     return page(request, "conversation.html", viewer, chat=chat, chats=chat_list(request, viewer),
-                entries=_entries(view, tr=for_request(request)), transfer=repo_of(request).manual_transfer(chat_id))
+                entries=_entries(view, tr=for_request(request)), transfer=repo_of(request).manual_transfer(chat_id),
+                gold_count=len(links := repo_of(request).gold_links(chat_id)),
+                gold_purposes=[meta.get("purpose") for meta in links.values()])
+
+
+@router.get("/chats/{chat_id}/demo")
+def demo(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)) -> Response:
+    chat = own_chat(request, chat_id, viewer)
+    if chat.kind == "agent":
+        repo = repo_of(request)
+        state, _ = repo.load_state(chat_id)
+        nodes = [_ledger_node(entry.wire) for entry, _ in repo.ledger_page(chat_id, 0, LEDGER_PAGE)
+                 if entry.direction == "in" and not entry.withheld]
+        texts = [node["text"] for node, opened in zip(nodes, _opened(nodes, state, repo.settings()))
+                 if not opened and isinstance(node, dict) and node.get("type") == "text" and isinstance(node.get("text"), str)]
+    else:
+        view = service_of(request).view(chat_id)
+        texts = [e.item.sanitized for e in view.items if isinstance(e, InputView) and e.deliverable]
+    return page(request, "demo.html", None, texts=texts, chat_id=chat_id)
 
 
 @router.get("/chats/{chat_id}/advanced")
@@ -485,6 +523,8 @@ def advanced_chat(request: Request, chat_id: str, viewer: Viewer = Depends(get_v
     provider_id, model = repo_of(request).chat_provider(chat_id)
     off = _unavailable(request, provider_id, model)
     transfer = repo_of(request).manual_transfer(chat_id)
+    target = local_settings(repo_of(request))
+    selection, numbers = service_of(request).local_selection(target, [e.item for e in view.items])
     progress = route(view, chat_id, bool(provider_id) and not off, off)
     if transfer and progress["action"] and progress["action"][1].endswith(("/manual", "/send")):
         progress["action"] = None
@@ -496,9 +536,11 @@ def advanced_chat(request: Request, chat_id: str, viewer: Viewer = Depends(get_v
         choices=_choices(request), chosen=f"{provider_id}|{model}" if provider_id else "",
         route=progress, stages=STAGES,
         local=request.app.state.engines is not None,
-        local_hint=_local_hint(request) if request.app.state.engines is not None else "",
+        local_selection=selection, local_numbers=numbers, local_model=target.model,
+        local_hint=_local_hint(request, target) if request.app.state.engines is not None else "",
         local_pending=LOCAL_PENDING if local_pending(entry.item for entry in view.items) else "",
-        gold_count=len(repo_of(request).chat_gold(chat_id)), no_question=no_question(view),
+        gold_count=len(links := repo_of(request).gold_links(chat_id)),
+        gold_purposes=[meta.get("purpose") for meta in links.values()], no_question=no_question(view),
     )
 
 
@@ -555,11 +597,13 @@ def add_input(request: Request, chat_id: str, form: dict[str, str] = Depends(get
 def upload(request: Request, chat_id: str, upload: list[Upload] = Depends(get_upload), viewer: Viewer = Depends(get_viewer)) -> Response:
     writable_chat(request, chat_id, viewer)
     items = []
+    batch = uuid.uuid4().hex
     try:
         while upload:
             file = upload[0]
             items.append(service_of(request).add_file(chat_id, viewer.user.id, file.filename, file.data, file.ocr_all,
-                                                    strict_config=file.strict_config, reservation=file.reservation))
+                                                    strict_config=file.strict_config, reservation=file.reservation,
+                                                    batch=batch, position=len(items) + 1))
             upload.pop(0)                # зависимости больше не держат копию исходных bytes принятого задания
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
@@ -585,14 +629,42 @@ def _my_jobs(request: Request, viewer: Viewer) -> list[dict]:
                                "name": tr(JOB_NAMES.get(job["kind"], "Обработка")),
                                "progress": progress_text(tr, item.meta) if item else ""})
     rows.sort(key=lambda row: row["created_at"])
-    for position, row in enumerate([row for row in rows if row["status"] == "queued"], 1):
-        row["position"] = position
+    positions = Counter()
+    for row in rows:
+        if row["status"] == "queued":
+            pool = row["kind"] if row["kind"] in ("file", "send") else "general"
+            positions[pool] += 1
+            row["position"] = positions[pool]
     return rows
 
 
 @router.get("/jobs")
 def my_jobs(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
-    return page(request, "jobs.html", viewer, jobs=_my_jobs(request, viewer))
+    batches = {}
+    for row in repo_of(request).recent_batches(viewer.user.id):
+        batches.setdefault(row["batch"], []).append(dict(row) | {"cancelled": (row["error"] or "").startswith("Отменено")})
+    return page(request, "jobs.html", viewer, jobs=_my_jobs(request, viewer), batches=batches)
+
+
+@router.post("/jobs/batch/{batch}/cancel")
+def cancel_batch(request: Request, batch: str, form=Depends(get_form), viewer: Viewer = Depends(get_viewer)):
+    rows = repo_of(request).recent_batches(viewer.user.id)
+    ids = {row["id"] for row in rows if row["batch"] == batch}
+    for pool in request.app.state.job_pools:
+        for job in pool.owned(viewer.user.id):
+            if job["kind"] == "file" and job["item_id"] in ids:
+                pool.cancel(job["id"], viewer.user.id)
+    return RedirectResponse(f"/jobs#batch-{batch}", status_code=303)
+
+
+@router.post("/chats/{chat_id}/items/{item_id}/resume")
+def resume(request: Request, chat_id: str, item_id: str, form=Depends(get_form), viewer: Viewer = Depends(get_viewer)):
+    writable_chat(request, chat_id, viewer)
+    try:
+        service_of(request).resume_previous(chat_id, viewer.user.id, item_id)
+    except EditRefused as exc:
+        raise HTTPException(409, str(exc)) from None
+    return RedirectResponse(f"/chats/{chat_id}/items/{item_id}", status_code=303)
 
 
 @router.get("/jobs/status")

@@ -54,7 +54,9 @@ All captures show the English interface in dark mode with fictional data. Open a
 
 ## Getting started
 
-Use CPython 3.12 on Linux x86_64. The Windows lock supports Python 3.12 or newer. The dependency lock files include hashes and are separate for Windows and Linux. The local named-entity and document models take about 2 GB of disk space.
+Use CPython 3.12 on Linux x86_64. Windows testing used CPython 3.14.7. GLiNER loads Transformers code that calls torch.jit.script, which raises a PyTorch compatibility warning on Python 3.14. Model loading and inference were verified with the pinned packages. The dependency lock files include hashes and are separate for Windows and Linux. The local named-entity and document models take about 2 GB of disk space.
+
+For development, keep the master key in your home directory outside `data/`. Check older installations for a key file before copying the whole directory. Use `backup` and keep the encrypted key export separate from the backup. In service deployments only root reads the key file.
 
 <details open>
 <summary>Windows · PowerShell</summary>
@@ -62,14 +64,14 @@ Use CPython 3.12 on Linux x86_64. The Windows lock supports Python 3.12 or newer
 ```powershell
 python -m venv .venv
 .venv/Scripts/python.exe -m pip install --require-hashes -r requirements.txt -r requirements-dev.txt
-.venv/Scripts/python.exe -m cleaner init --admin dev --env-file data/cleaner.env
+.venv/Scripts/python.exe -m cleaner init --admin dev --env-file "$HOME/cleaner-dev.env"
 .venv/Scripts/python.exe -m cleaner models download
 ```
 
 Initialization prompts for the administrator password and writes the master key into a restricted environment file. Load that generated variable into the current PowerShell process before starting Cleaner.
 
 ```powershell
-$name, $value = (Get-Content -LiteralPath data/cleaner.env -TotalCount 1) -split '=', 2
+$name, $value = (Get-Content -LiteralPath "$HOME/cleaner-dev.env" -TotalCount 1) -split '=', 2
 [Environment]::SetEnvironmentVariable($name, $value, 'Process')
 .venv/Scripts/python.exe -m cleaner serve
 ```
@@ -82,10 +84,10 @@ $name, $value = (Get-Content -LiteralPath data/cleaner.env -TotalCount 1) -split
 ```bash
 python3.12 -m venv .venv
 .venv/bin/python -m pip install --require-hashes -r requirements-linux.txt -r requirements-dev-linux.txt
-.venv/bin/python -m cleaner init --admin dev --env-file data/cleaner.env
+.venv/bin/python -m cleaner init --admin dev --env-file "$HOME/cleaner-dev.env"
 .venv/bin/python -m cleaner models download
 set -a
-. data/cleaner.env
+. "$HOME/cleaner-dev.env"
 set +a
 .venv/bin/python -m cleaner serve
 ```

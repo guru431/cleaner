@@ -34,6 +34,7 @@ class Example:
     spans: tuple[GoldSpan, ...]
     scenario: str = ""
     source: str = ""
+    strict_config: bool | None = None
 
 
 Predicted = tuple[int, int, EntityType]
@@ -83,6 +84,7 @@ class Report:
     classes: dict[str, list[int]] = field(default_factory=dict)  # класс QA-3 -> [скрыто, всего]
     scenarios: dict[str, dict[str, list[int]]] = field(default_factory=dict)
     sources: set[str] = field(default_factory=set)
+    outcomes: dict[str, dict[str, str]] = field(default_factory=dict)
     found: Counter = field(default_factory=Counter)              # тип найденного -> фрагментов
     correct: Counter = field(default_factory=Counter)            # тип найденного -> задевших эталон
     typed: Counter = field(default_factory=Counter)              # тип найденного -> задевших эталон того же типа
@@ -142,12 +144,13 @@ def _candidates(text: str) -> list[tuple[int, int]]:
 
 def evaluate(
     examples: Sequence[Example], predict: Predict, observe: Callable[[tuple[str, ...], bool], None] | None = None,
+    *, strict_predict: Predict | None = None, identifiers=(),
 ) -> Report:
     report = Report()
-    for example in examples:
+    for index, example in enumerate(examples):
         if example.source:
             report.sources.add(example.source)
-        predicted = predict(example.text)
+        predicted = (strict_predict if example.strict_config and strict_predict else predict)(example.text)
         ranges = [(start, end) for start, end, _ in predicted]
         gold = [(span.start, span.end) for span in example.spans]
         by_entity: dict[int, list[GoldSpan]] = {}
@@ -163,6 +166,10 @@ def evaluate(
             report.mentions_hidden[first.type] += sum(closed)
             classes = entity_classes((m.type, m.origin, m.secret_context) for m in mentions)
             for title in classes:
+                if identifiers:
+                    outcomes = report.outcomes.setdefault(title, {})
+                    key = identifiers[index]
+                    outcomes[key] = outcomes.get(key, "") + ("1" if hidden else "0")
                 counts = report.classes.setdefault(title, [0, 0])
                 counts[0] += hidden
                 counts[1] += 1

@@ -201,8 +201,17 @@ def send(
                 for event in _events(_lines(response.iter_bytes())):
                     if cancel is not None and cancel.is_set():
                         return
+                    if event is DONE and connection.protocol == "responses":
+                        break
                     if event is DONE or protocol.finished(event):
                         ended = True
+                    if outcome is not None and event is not DONE:
+                        if event.get("type") == "response.incomplete" and not protocol.stopped_by_length(event):
+                            details = (event.get("response") or {}).get("incomplete_details") or {}
+                            outcome["incomplete"] = ("Ответ ограничен фильтром провайдера" if details.get("reason") == "content_filter"
+                                                     else "Провайдер вернул неполный ответ")
+                        if event.get("type") in ("response.refusal.delta", "response.refusal.done"):
+                            outcome["incomplete"] = "Модель отказалась отвечать"
                     if outcome is not None and protocol.stopped_by_length(event):
                         outcome["truncated"] = True
                     try:
@@ -217,6 +226,8 @@ def send(
                         visible, pending = _redact_piece(pending + piece, key)
                         if visible:
                             yield visible
+                    if ended and connection.protocol == "responses":
+                        break
                 if not ended:
                     # Соединение закрылось без признака конца: это обрыв, а не весь ответ (раздел 16).
                     raise ProviderError("поток ответа оборвался до конца")

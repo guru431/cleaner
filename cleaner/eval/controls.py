@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from cleaner.core.entities import ops
 from cleaner.core.pipeline import sanitize
 from cleaner.core.restore import restore
-from cleaner.core.types import ChatState, EntityType, Policy, Settings
+from cleaner.core.types import ChatState, DictEntry, EntityType, Policy, Settings
 from cleaner.eval.metrics import Predict
 
 
@@ -73,3 +73,37 @@ def restoration() -> list[dict]:
     return [
         {"scenario": scenario, "policy": policy, **counts} for (scenario, policy), counts in cycle.items()
     ]
+
+
+def variants() -> dict:
+    """Compare equivalent inputs, including the echo seen by the user."""
+    errors = {}
+    phone = DictEntry(EntityType.PHONE, "123456789")
+    term = DictEntry(EntityType.TERM, "123")
+    for name in ("spacing", "order", "case", "separator", "messages"):
+        mismatches = 0
+        for policy in (Policy.MASK, Policy.HIDE, Policy.BLOCK):
+            for alternate in (False, True):
+                state = ChatState("variants", bytes(32))
+                kind = EntityType.PHONE
+                entries = (term, phone) if alternate and name == "order" else (phone, term)
+                text = "123 456 789" if alternate or name == "order" else "123456789"
+                if name == "separator":
+                    kind, entries, text = EntityType.MAC, (), "00:1A:2B:3C:4D:5E"
+                if name in ("case", "messages"):
+                    kind, entries, text = EntityType.EMAIL, (), "test@example.org"
+                settings = Settings(always=entries, policies={kind: policy})
+                if name == "messages" and alternate:
+                    sanitize(state, text, settings)
+                result = sanitize(state, text, settings)
+                echo = result.sanitized
+                if alternate and name == "case":
+                    echo = echo.lower()
+                if alternate and name == "separator":
+                    echo = echo.replace(":", "-")
+                original = restore(state, echo, settings).text
+                mismatches += (bool(result.blocked or result.leaks) != (policy is Policy.BLOCK) or
+                               result.sanitized == text or (policy is Policy.HIDE and original.lower() != echo.lower()) or
+                               (policy is Policy.MASK and original.lower() != text.lower()))
+        errors[name] = mismatches
+    return errors

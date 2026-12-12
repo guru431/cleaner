@@ -207,7 +207,8 @@ def test_replacing_a_changed_dataset_drops_stale_unmeasured_layers(repo):
     before = {name: classes(fio=(1, 1)) for name in runner.LAYER_SETS}
     runner.save_baseline(repo, runner.GOLD, before, "old", 1)
     after = {"1-3": classes(fio=(2, 2))}
-    runner.save_baseline(repo, runner.GOLD, after, "new", 2, replace=True)
+    changes = runner.save_baseline(repo, runner.GOLD, after, "new", 2, replace=True)
+    assert changes.updates == {"saved": [], "retained": [], "replaced": ["1-3"], "excluded": ["1-4", "1-5"]}
     stored = runner.baselines(repo)[runner.GOLD]
     assert list(stored) == ["1-3"]
     assert not runner.compare(after, stored, "new", 2).unchecked
@@ -381,3 +382,30 @@ def test_coverage_includes_empty_cells_and_counts_examples_once(repo):
     assert fio["cells"][names.index("agent")] == 0
     assert matrix["repeated"] == 1
     assert dict(matrix["checks"])["Все повторные упоминания проверены"] == 1
+
+
+def test_negative_only_qa6_and_strict_examples(repo, tmp_path):
+    record = {"text": "VALUE=7", "spans": []}
+    examples = runner.jsonl_examples(tmp_path / "set", data=json.dumps(record).encode())
+    done = runner.measure(repo, runner.GOLD, examples, ["1-3"], None, None)
+    runner.save_baseline(repo, runner.GOLD, done.results, done.fingerprint, done.examples)
+    again = runner.measure(repo, runner.GOLD, examples, ["1-3"], None, None)
+    assert runner.json_report(again, again.comparison, [], targets=False, saved=False)["qa6"]["status"] == "unchecked"
+    record["spans"] = [{"start": 6, "end": 7, "type": "SECRET", "entity": 0}]
+    record["strict_config"] = True
+    strict = runner.jsonl_examples(tmp_path / "set", data=json.dumps(record).encode())
+    assert runner.run(strict, Settings(), ["1-3"], None)["1-3"].protected[T.SECRET] == 1
+    record["spans"].append({"start": 0, "end": 5, "type": "ORG", "entity": 0})
+    with pytest.raises(ValueError, match="JSONL 2"):
+        runner.jsonl_examples(tmp_path / "set", data=b"\n" + json.dumps(record).encode())
+
+
+def test_same_recall_shows_new_misses_and_fixes(repo):
+    before = classes(fio=(9, 10))
+    before.outcomes = {"ФИО": {"case": "1111111110"}}
+    runner.save_baseline(repo, runner.GOLD, {"1-3": before}, "fp", 1)
+    after = classes(fio=(9, 10))
+    after.outcomes = {"ФИО": {"case": "0111111111"}}
+    result = runner.compare({"1-3": after}, runner.baselines(repo)[runner.GOLD], "fp", 1)
+    assert result.changes["1-3"]["ФИО"] == {"gained": 1, "lost": 1}
+    assert not any(runner.controls.variants().values())

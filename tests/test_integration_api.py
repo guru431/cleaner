@@ -250,3 +250,17 @@ def test_failed_required_layer_is_a_closed_boundary(integration, repo, app, monk
     response = preview(integration)
     assert response.status_code == 503 and integration[2] == []
     assert "synthetic layer failure" not in response.text
+
+
+def test_blocked_preview_cannot_be_promoted_and_initial_assistant_is_rejected(integration, repo):
+    client, chat_id, calls = integration
+    repo.set_policy(EntityType.EMAIL, Policy.BLOCK)
+    version = repo.chat_version(chat_id)
+    response = preview(integration, messages=[{"role": "assistant", "content": "a@example.org"},
+                                              {"role": "user", "content": "ok"}])
+    assert response.status_code == 409 and repo.chat_version(chat_id) == version
+    shown = preview(integration).json()
+    assert not shown["deliverable"]
+    repo.set_policy(EntityType.EMAIL, Policy.MASK)
+    assert send(integration, shown["receipt"]).status_code == 409
+    assert not calls

@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Только очищенное") }} — Cleaner{% endblock %}
+{% block main %}
+<header class="bar"><h1>{{ _("Только очищенное") }}</h1><a class="btn" href="/chats/{{ chat_id }}">{{ _("Вернуться к полному виду") }}</a></header>
+<p>{{ _("Показаны только доступные для выдачи входные тексты. Проверьте их перед демонстрацией.") }}</p>
+{% for text in texts %}
+<section class="panel"><header class="panel-head"><button type="button" data-copy="demo-{{ loop.index }}">{{ _("Копировать очищенный текст") }}</button></header>
+<pre class="text" id="demo-{{ loop.index }}">
+{{ text }}</pre></section>
+{% endfor %}
+{% endblock %}

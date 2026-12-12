@@ -88,7 +88,8 @@ def _glued(preview: Preview) -> list[int]:
 def _request(preview: Preview, *, tr=identity) -> dict[str, object]:
     """Общее экранам отправки и переноса вручную: выбор состава, исключённое, итоговый объём и сам запрос."""
     picks = [
-        {"seq": seq, "role": tr(render.ROLE_NAMES[role]), "chars": chars, "on": seq not in preview.excluded}
+        {"seq": seq, "role": tr(render.ROLE_NAMES[role]), "chars": chars, "clean": len(preview.elements[seq]) if seq in preview.elements else None,
+         "on": seq not in preview.excluded}
         for seq, role, chars in preview.candidates
     ]
     common = {
@@ -148,6 +149,9 @@ def manual(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer))
     text = None
     if outgoing is not None and not preview.stale:
         context = outgoing.context
+        parts = [render.dialogue_heading("system", tr=tr) + context.system]
+        parts += [render.dialogue_heading(m.role, tr=tr) + m.text for m in context.messages]
+        shown["total"] = len("\n\n".join(parts).replace("\r\n", "\n"))
         text = render.dialogue(context.system, [(m.role, m.text) for m in context.messages], outgoing.leaks, tr=tr)
     return page(
         request, "manual.html", viewer, chat=chat, text=text, stale=preview.stale, back="manual",
@@ -193,7 +197,12 @@ def send(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form
     writable_chat(request, chat_id, viewer)
     # Исключённое после показа (переключатель в ленте в другой вкладке) тоже не уходит: состав меняется, отпечаток
     # не совпадает — отказ «Запрос изменился после показа» вместо отправки помеченного элемента облаку.
-    exclude = frozenset(_numbers(form.get("exclude", "").split(","))) | _exclude(request, chat_id)
+    exclude = frozenset(_numbers(form.get("exclude", "").split(",")))
+    if "shown" in form:
+        shown = _numbers(form["shown"].split(","))
+        if {seq for seq in shown if f"in-{seq}" not in form} != exclude:
+            raise HTTPException(400, "Состав изменился. Пересоберите запрос.")
+    exclude |= _exclude(request, chat_id)
     try:
         item = service_of(request).send(chat_id, viewer.user.id, form.get("digest", ""), exclude)
     except KeyError:
@@ -221,10 +230,14 @@ def stream(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
 
     async def events() -> AsyncIterator[str]:
         seen = 0
+        waiting = item.status == "queued"
         while True:
             if await request.is_disconnected():
                 return
             if live is not None:
+                if waiting and await anyio.to_thread.run_sync(repo_of(request).item_status, chat_id, item_id) == "running":
+                    waiting = False
+                    yield "event: started\ndata: {}\n\n"
                 text = live.text()
                 if len(text) > seen:
                     # Восстановление всего показанного префикса — в потоке, не в цикле событий: на длинном ответе
@@ -258,7 +271,7 @@ def ask_local(request: Request, chat_id: str, form: dict[str, str] = Depends(get
     (петлевой, частный или доверенный, SEC-12), не облаку."""
     writable_chat(request, chat_id, viewer)
     try:
-        item = service_of(request).ask_local(chat_id, viewer.user.id)
+        item = service_of(request).ask_local(chat_id, viewer.user.id, form.get("selection"))
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     except EditRefused as exc:

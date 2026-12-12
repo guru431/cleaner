@@ -3,7 +3,8 @@
 {% block title %}{{ _("Ключи — Cleaner") }}{% endblock %}
 {% block main %}
 <h1>{{ _("Ключи доступа") }}</h1>
-<p class="lead">{{ _("Ключ открывает программе API Cleaner от вашего имени: она создаёт чаты, очищает и восстанавливает тексты, а чаты видны здесь, в списке чатов. Ключ с доступом к модели открывает ещё и шлюз для агентов (Claude Code, Codex, OpenCode): агент ходит в модель подключения или своей подписки через Cleaner, модель видит тексты с заменами, а агент получает ответ с настоящими значениями. Ключ показывается один раз. Отключённый ключ снова не включается — выпустите новый.") }}</p>
+<p class="lead">{{ _("Ключ показывается один раз и действует до отзыва. Отключение необратимо.") }}</p>
+{% if viewer.is_admin %}<nav class="buttons"><a class="btn" href="/keys?scope=mine" {% if mine %}aria-current="page"{% endif %}>{{ _("Мои ключи") }}</a><a class="btn" href="/keys" {% if not mine %}aria-current="page"{% endif %}>{{ _("Все владельцы") }}</a></nav>{% endif %}
 {% if issued %}
 <section class="panel">
   <header class="panel-head"><h2 class="title">{{ _("Ключ показан один раз") }}</h2></header>
@@ -49,6 +50,11 @@
   </div>
 </section>
 {% endif %}
+<form class="buttons" method="get" action="/keys">
+{% if mine %}<input type="hidden" name="scope" value="mine">{% endif %}
+<select name="state" aria-label="{{ _("Состояние") }}">{% for value, label in [("", "Все"),("active","действует"),("disabled","отключён")] %}<option value="{{ value }}" {% if request.query_params.get('state') == value %}selected{% endif %}>{{ _(label) }}</option>{% endfor %}</select>
+<select name="channel" aria-label="{{ _("Подключение") }}"><option value="">{{ _("Все") }}</option>{% for value in channels %}<option value="{{ value }}" {% if request.query_params.get('channel') == value %}selected{% endif %}>{{ names.get(value, _("подключение удалено")) }}</option>{% endfor %}</select>
+<button>{{ _("Применить") }}</button></form>
 <section class="panel keys-table-scroll" tabindex="0" aria-label="{{ _("Ключи") }}">
   <table class="grid keys-table">
     <thead><tr><th>{{ _("Имя") }}</th>{% if viewer.is_admin %}<th>{{ _("Владелец") }}</th>{% endif %}<th>{{ _("Ключ") }}</th><th>{{ _("Доступ") }}</th><th>{{ _("Создан") }}</th><th>{{ _("Последний запрос") }}</th><th>{{ _("Состояние") }}</th><th></th></tr></thead>
@@ -58,22 +64,25 @@
       <td>{{ k.name }}</td>
       {% if viewer.is_admin %}<td>{{ logins.get(k.user_id, "?") }}</td>{% endif %}
       <td class="mono">…{{ k.tail }}</td>
-      <td>{{ access[k.id] }}<div class="sub">{{ key_details[k.id] }}</div>{% if k.chat_id %}<br>{% if k.user_id == viewer.user.id %}<a href="/chats/{{ k.chat_id }}">{{ _("текущий чат шлюза") }}</a>{% else %}<span class="muted">{{ _("Есть текущий чат шлюза у владельца") }}</span>{% endif %}{% endif %}</td>
+      <td>{{ access[k.id] }}<div class="sub">{{ key_details[k.id] }}</div><p>{{ _(rights[k.id]) }}</p>
+      {% if k.id in availability %}{{ _("Доступные модели") }} · {{ availability[k.id] or _("нет") }}{% endif %}{% if k.chat_id %}<br>{% if k.user_id == viewer.user.id %}<a href="/chats/{{ k.chat_id }}">{{ _("текущий чат шлюза") }}</a>{% else %}<span class="muted">{{ _("Есть текущий чат шлюза у владельца") }}</span>{% endif %}{% endif %}</td>
       <td class="nowrap">{{ k.created_at | local(tz) }}</td>
       <td class="nowrap">{{ k.last_used_at | local(tz) if k.last_used_at else "—" }}</td>
       <td>{% if k.disabled %}<span class="badge bad">{{ _("отключён") }}</span>{% else %}<span class="badge good">{{ _("действует") }}</span>{% endif %}</td>
       <td class="actions">
         {% if not k.disabled %}
-        {% if k.upstream and k.upstream != "client" %}
+        {% if k.upstream and k.upstream not in ("client", "isolated") %}
         <form method="post" action="/keys/{{ k.id }}/restart" title="{{ _("Новые разговоры агента — в новом чате с новой таблицей замен; идущие доживают в своём") }}">
           {% include "_csrf.html" %}
-          <button aria-label="{{ _("Начать новый чат ключа {name}", name=k.name) }}">{{ _("Начать заново") }}</button>
+          <button aria-label="{{ _("Начать новый чат ключа {name}", name=k.name) }}">{{ _("Новая таблица для новых разговоров") }}</button>
         </form>
         {% endif %}
+        <details><summary>{{ _("Отключить") }}</summary>
+        <p>{{ logins.get(k.user_id, viewer.user.login) }} · {{ k.name }} · …{{ k.tail }} · {{ _("Последний запрос") }} {{ k.last_used_at|local(tz) if k.last_used_at else "—" }}</p>
         <form method="post" action="/keys/{{ k.id }}/disable">
           {% include "_csrf.html" %}
           <button class="danger" title="{{ _("Программы с этим ключом потеряют доступ; снова включить ключ нельзя") }}" aria-label="{{ _("Отключить ключ {name} навсегда", name=k.name) }}">{{ _("Отключить") }}</button>
-        </form>
+        </form></details>
         {% endif %}
       </td>
     </tr>
@@ -90,7 +99,8 @@
       {% include "_csrf.html" %}
       <label class="field key-mode"><span>{{ _("Режим") }}</span><span class="control">
         <select data-key-mode aria-label="{{ _("Режим нового ключа") }}">
-          <option value="api">{{ _("Только очистка API") }}</option>
+          <option value="api">{{ _("Личный API") }}</option>
+          <option value="isolated">{{ _("Изолированная очистка") }}</option>
           {% if gateway %}<option value="connection">{{ _("Агент через подключение") }}</option>{% endif %}
           {% if subscriptions %}<option value="subscription">{{ _("Агент по подписке") }}</option>{% endif %}
           {% if client_name %}<option value="client">{{ client_name }}</option>{% endif %}
@@ -102,7 +112,7 @@
       </span></label>
       <label class="field" data-key-access><span>{{ _("Доступ к модели") }}</span><span class="control">
         <select name="provider" data-key-provider>
-          <option value="">{{ _("Нет (только API)") }}</option>
+          <option value="">{{ _("Нет (личный API)") }}</option>
           {% for p in gateway %}<option value="{{ p.id }}" data-mode="connection" data-protocol="{{ protocols[p.protocol] }}" data-connection="{{ p.name }}">{{ p.name }} ({{ protocols[p.protocol] }})</option>{% endfor %}
           {% for value, label in subscriptions.items() %}<option value="{{ value }}" data-mode="subscription" data-protocol="{{ 'Anthropic' if value == 'claude-subscription' else 'OpenAI Responses' }}" data-connection="{{ label }}">{{ label }}</option>{% endfor %}
           {% if client_name %}<option value="client" data-mode="client" data-protocol="{{ protocols['openai'] }}" data-connection="{{ client_name }}">{{ client_name }}</option>{% endif %}
@@ -130,6 +140,7 @@
         <small class="hint" data-key-restore>{{ _("Без отметки пароль или учётная запись в адресе узла, которого нет в запросе агента и среди узлов чата (") }}<code>{{ _("curl https://чужой-узел/?k=…") }}</code> {{ _("из внедрённой инструкции), остаётся заменой; квитанция запроса это отмечает") }}</small>
       </span></div>
       {% endif %}
+      {% for mode, description in permissions.items() if mode in ("api", "isolated") or mode == "connection" and gateway or mode == "subscription" and subscriptions or mode == "client" and client_name %}<p data-rights="{{ mode }}">{{ _(description) }}</p>{% endfor %}
       <div class="key-summary flash" data-key-summary role="status" aria-live="polite"></div>
       <noscript><p class="hint">{{ _("Для очистки API оставьте «Нет». Для агента выберите одно подключение или подписку; учитываются модели только выбранного доступа. Шлюз отправляет запросы автоматически, без подтверждения каждого хода. Пустой список моделей разрешает все модели выбранного доступа.") }}</p></noscript>
       <div class="buttons"><button class="primary">{{ _("Выпустить") }}</button></div>

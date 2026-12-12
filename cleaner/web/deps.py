@@ -254,6 +254,8 @@ def api_chat(request: Request, chat_id: str, caller: ApiCaller, *, allow_manual:
     ключу client, и ключу client — только контексты: прочие ключи владельца его не видят."""
     chat = repo_of(request).chat(chat_id)
     if (chat is None or chat.user_id != caller.user.id or (chat.kind == CLIENT) != (caller.key.upstream == CLIENT)
+            or (caller.key.upstream == "isolated" and chat.kind != f"isolated:{caller.key.id}")
+            or (chat.kind.startswith("isolated:") and caller.key.upstream != "isolated")
             or (chat.kind == STUDIO_MANUAL and not allow_manual)):
         raise HTTPException(404, "Чат не найден")
     return chat
@@ -301,6 +303,7 @@ class MemoryMultipart(MultiPartParser):
         super().on_headers_finished()
         upload = self._current_part.file
         if upload is not None:
+            self.reserve_file(self._current_files)
             empty_spool = upload.file
             empty_spool.close()              # ещё ни одного байта файла не принято
             memory = MemoryBuffer()
@@ -333,16 +336,22 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
     # Предел на весь пакет. На разборе одновременно живут буфер multipart и извлечённые bytes, плюс текст очистки.
     text_memory = request.app.state.service.max_text_chars * 8
     budget = request.app.state.jobs.budget
-    initial = int(length) * 2 + count * text_memory
+    initial = int(length) * 2 + text_memory
     capacity = min(budget.user_bytes, budget.max_bytes)
     if initial > capacity:
         raise HTTPException(413, translate("Размер загрузки превышает бюджет памяти обработки"))
-    reserve = budget.reserve(user_id, initial, count)
+    reserve = budget.reserve(user_id, initial)
     parser = None
     form = None
     uploads = []
     try:
         received = 0
+
+        def reserve_file(parts):
+            size = max(received, int(length)) * 2 + parts * text_memory
+            if size > capacity:
+                raise HTTPException(413, translate("Размер загрузки превышает бюджет памяти обработки"))
+            reserve.grow(size, parts)
 
         async def bounded_stream():
             nonlocal received
@@ -350,16 +359,14 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
                 received += len(chunk)
                 if received > limit + _UPLOAD_OVERHEAD:
                     raise HTTPException(413, too_large)
-                size = received * 2 + count * text_memory
-                if size > capacity:
-                    raise HTTPException(413, translate("Размер загрузки превышает бюджет памяти обработки"))
-                reserve.grow(size)
+                reserve_file(reserve.count)
                 yield chunk
 
         if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
             raise HTTPException(400, "Выберите файл")
-        parser = MemoryMultipart(request.headers, bounded_stream(), max_files=count, max_fields=4,
+        parser = MemoryMultipart(request.headers, bounded_stream(), max_files=count, max_fields=4 + 2 * count,
                                  max_part_size=_UPLOAD_OVERHEAD)
+        parser.reserve_file = reserve_file
         form = await parser.parse()
         if csrf is not None and not hmac.compare_digest(str(form.get("csrf", "")).encode("utf-8"), csrf.encode("utf-8")):
             raise HTTPException(403, "Форма устарела — обновите страницу")
@@ -369,13 +376,13 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
         if any(isinstance(value, UploadFile) and key != "file" for key, value in form.multi_items()):
             raise HTTPException(400, "Неверное поле файла")
         total = 0
-        for upload in files:
+        for number, upload in enumerate(files):
             data = await upload.read(limit + 1)
             total += len(data)
             if total > limit:
                 raise HTTPException(413, too_large)
-            uploads.append(Upload(upload.filename, data, form.get("ocr") == "all",
-                                  strict_config=form.get("strict_config") == "yes"))
+            uploads.append(Upload(upload.filename, data, form.get(f"ocr-{number}", form.get("ocr")) == "all",
+                                  strict_config=form.get(f"strict-{number}", form.get("strict_config")) == "yes"))
         reservations = reserve.split([len(upload.data) * 2 + text_memory for upload in uploads])
         return [Upload(upload.filename, upload.data, upload.ocr_all, ticket, upload.strict_config)
                 for upload, ticket in zip(uploads, reservations)]

@@ -44,7 +44,11 @@ def example_from(text: str, spans: Sequence[dict], metadata: dict | None = None)
     return Example(text, tuple(
         GoldSpan(int(s["start"]), int(s["end"]), EntityType(s["type"]), int(s["entity"]), s.get("origin", ""), s.get("secret_context", ""))
         for s in spans
-    ), metadata.get("scenario", ""), metadata.get("source", ""))
+    ), metadata.get("scenario", ""), metadata.get("source", ""), metadata.get("strict_config"))
+
+
+def valid_annotation(row) -> bool:
+    return all(0 <= span["start"] < span["end"] <= len(row.text) for span in row.spans)
 
 
 def gold_examples(repo, purpose: str = "", *, rows=None) -> list[Example]:
@@ -52,6 +56,8 @@ def gold_examples(repo, purpose: str = "", *, rows=None) -> list[Example]:
         rows = repo.gold()
     assignments = {}
     for row in rows:
+        if not valid_annotation(row):
+            raise ValueError("Разметка эталона требует сверки с исходным текстом")
         source, part = row.metadata.get("source"), row.metadata.get("purpose")
         if source and part:
             if source in assignments and assignments[source] != part:
@@ -77,11 +83,17 @@ def jsonl_examples(path: Path, *, data: bytes | None = None) -> list[Example]:
                    for start, end in bounds):
                 raise ValueError(f"строка JSONL {number}: недопустимые границы интервала разметки")
             try:
+                types = {}
                 for span in spans:
                     entity = span["entity"]
                     if type(entity) is not int and not (isinstance(entity, str) and re.fullmatch(r"[+-]?[0-9]+", entity)):
                         raise ValueError
-                examples.append(example_from(text, spans))
+                    if types.setdefault(int(entity), span["type"]) != span["type"]:
+                        raise ValueError
+                mode = record.get("strict_config")
+                if mode is not None and type(mode) is not bool:
+                    raise ValueError
+                examples.append(example_from(text, spans, {"strict_config": mode}))
             except (TypeError, KeyError, ValueError, OverflowError):
                 raise ValueError(f"строка JSONL {number}: неверный тип или номер сущности") from None
     return examples
@@ -95,11 +107,11 @@ def layers_for(name: str, engines: Any) -> Layers:
     return Layers(ner=engines.ner(), llm=engines.llm())
 
 
-def predictor(settings: Settings, layers: Layers) -> Predict:
+def predictor(settings: Settings, layers: Layers, *, strict=False) -> Predict:
     """Каждый пример — в новом чате, с общими настройками (словарь организации, политики)."""
     def predict(text: str):
         state = ChatState(chat_id="eval", net_key=bytes(32))
-        result = sanitize(state, text, settings, layers)
+        result = sanitize(state, text, settings, layers, strict_config=strict)
         return [(s.start, s.end, state.entities[s.entity_id].type) for s in result.spans]
 
     return predict
@@ -108,6 +120,7 @@ def predictor(settings: Settings, layers: Layers) -> Predict:
 def run(
     examples: Sequence[Example], settings: Settings, layer_sets: Sequence[str], engines: Any,
     *, transitions: list[dict] | None = None, versions: dict | None = None, negative_controls: dict | None = None,
+    identifiers=(), prepared_layers=None,
 ) -> dict[str, Report]:
     results = {}
     previous: list[bool] = []
@@ -126,7 +139,7 @@ def run(
                         totals["lost"] += was_hidden and not hidden
                 current.append(hidden)
 
-            layers = layers_for(name, engines)
+            layers = prepared_layers[name] if prepared_layers else layers_for(name, engines)
             if versions is not None and name == "1-5" and (layer := layers.llm) is not None:
                 client = getattr(layer, "completer", None)
                 config = getattr(client, "config", None)
@@ -134,7 +147,8 @@ def run(
                     versions["local_model"] = config.model
                     versions["local_schema"] = "response_format" if layer.send_schema else "prompt"
             predict = predictor(settings, layers)
-            results[name] = evaluate(examples, predict, observe if transitions is not None else None)
+            results[name] = evaluate(examples, predict, observe if transitions is not None else None,
+                                     strict_predict=lambda text: predictor(settings, layers, strict=True)(text), identifiers=identifiers)
             if negative_controls is not None:
                 negative_controls[name] = controls.negatives(predict)
             if transitions is not None and preceding is not None:
@@ -216,7 +230,7 @@ def fingerprint(examples: Sequence[Example], key: bytes) -> str:
     """Отпечаток набора: тексты и разметка, порядок примеров не важен."""
     digests = sorted(
         hashlib.sha256(json.dumps(
-            [example.text, [[s.start, s.end, s.type.value, s.entity, s.origin, s.secret_context] for s in example.spans], example.scenario, example.source],
+            [example.text, [[s.start, s.end, s.type.value, s.entity, s.origin, s.secret_context] for s in example.spans], example.scenario, example.source, example.strict_config],
             ensure_ascii=False,
         ).encode("utf-8")).hexdigest()
         for example in examples
@@ -293,6 +307,8 @@ def summary(report: Report) -> dict:
 
 @dataclass
 class Comparison:
+    updates: dict = field(default_factory=dict)
+    changes: dict = field(default_factory=dict)
     drops: list[str] = field(default_factory=list)       # полнота класса упала
     unchecked: list[str] = field(default_factory=list)   # сопоставимого базового замера нет — QA-6 не проверена
     replace: list[str] = field(default_factory=list)     # слои, чей базовый замер снят на другом наборе: замена — только явно
@@ -308,6 +324,8 @@ class Comparison:
     def lines(self) -> list[str]:
         return (
             [f"ПОЛНОТА УПАЛА: {d}" for d in self.drops] + [f"НЕ ПРОВЕРЕНО: {u}" for u in self.unchecked]
+            + [f"{layer} · {title} · исправлено {row['gained']}, новых пропусков {row['lost']}"
+               for layer, changes in self.changes.items() for title, row in changes.items()]
             + [f"ПОЛЕЗНОСТЬ: {w}" for w in self.warnings] + [self.verdict()]
         )
 
@@ -326,7 +344,7 @@ def save_baseline(repo, dataset: str, results: dict[str, Report], fp: str, examp
                   *, replace: bool = False) -> Comparison:
     """Сохраняет результаты измеренных слоёв и сохраняет совместимые результаты остальных."""
     update = {
-        name: {"fingerprint": fp, "examples": examples, **summary(report)}
+        name: {"fingerprint": fp, "examples": examples, "outcomes": report.outcomes, **summary(report)}
         for name, report in results.items()
     }
     with repo.lock, transaction(repo.conn):
@@ -336,6 +354,11 @@ def save_baseline(repo, dataset: str, results: dict[str, Report], fp: str, examp
             return comparison
         layers = {name: entry for name, entry in stored.get(dataset, {}).items()
                   if entry and (not replace or entry.get("fingerprint") == fp)}
+        previous = stored.get(dataset, {})
+        comparison.updates = {"saved": sorted(update.keys() - previous.keys()),
+                              "replaced": sorted(update.keys() & previous.keys()),
+                              "retained": sorted(layers.keys() - update.keys()),
+                              "excluded": sorted(previous.keys() - layers.keys() - update.keys())}
         stored[dataset] = layers | update
         repo.set_setting(BASELINE_KEY, json.dumps({"version": 2, "datasets": stored}, ensure_ascii=False))
     return comparison
@@ -377,6 +400,17 @@ def compare(results: dict[str, Report], baseline: dict[str, dict], fp: str, exam
             result.replace.append(name)
             continue
         old, new = before["classes"], report.classes
+        if not any(total for _, total in new.values()):
+            result.unchecked.append(f"слои {name}: нет размеченных сущностей для проверки полноты")
+        for title, actual in report.outcomes.items():
+            previous = before.get("outcomes", {}).get(title, {})
+            if previous.keys() == actual.keys() and all(len(previous[k]) == len(actual[k]) for k in actual):
+                gained = lost = 0
+                for key, bits in actual.items():
+                    for was, now in zip(previous[key], bits):
+                        gained += was < now
+                        lost += was > now
+                result.changes.setdefault(name, {})[title] = {"gained": gained, "lost": lost}
         if "chars" in before and "types" in before:
             previous = before["chars"][0]
             if report.chars_outside > previous:
@@ -431,7 +465,8 @@ def json_report(
         "controls": done.controls if done is not None else {},
         "qa3": {"status": ("failed" if failures else "passed") if targets else "unchecked", "failures": failures},
         "qa6": {"status": qa6, "drops": comparison.drops, "unchecked": comparison.unchecked,
-                "warnings": comparison.warnings, "baseline_saved": saved},
+                "warnings": comparison.warnings, "baseline_saved": saved,
+                "baseline_layers": comparison.updates, "changes": comparison.changes},
     }
 
 
@@ -446,10 +481,10 @@ def passport(repo) -> dict[str, dict]:
 
 def measure(
     repo, dataset: str, examples: Sequence[Example], layer_sets: Sequence[str], engines: Any, models_dir: Path | None,
-    unit: str = UNIT_GOLD, source: dict | None = None,
+    unit: str = UNIT_GOLD, source: dict | None = None, *, snapshot=None, pending=None,
 ) -> Measurement:
     """Замер, сравнение с базовым и запись в паспорт как последнего замера этого набора."""
-    settings = repo.settings(apply_suffixes=False)
+    settings = snapshot["settings"] if snapshot else repo.settings(apply_suffixes=False)
     transitions: list[dict] = []
     fp = fingerprint(examples, repo.global_key)
     versions = {
@@ -458,21 +493,33 @@ def measure(
     }
     negative_controls = {} if dataset == GOLD else None
     results = run(examples, settings, layer_sets, engines, transitions=transitions, versions=versions,
-                  negative_controls=negative_controls)
+                  negative_controls=negative_controls, prepared_layers=snapshot["layers"] if snapshot else None,
+                  identifiers=[fingerprint([ex], repo.global_key) for ex in examples])
     synthetic = {} if negative_controls is None else {
         "negatives": negative_controls.get("1-3", {}),
         "negative_layers": negative_controls, "restoration": controls.restoration(),
     }
     entry = {
-        "measured_at": repo.clock.now().isoformat(timespec="seconds"), "examples": len(examples), "fingerprint": fp,
+        "measured_at": snapshot["time"] if snapshot else repo.clock.now().isoformat(timespec="seconds"),
+        "run_id": snapshot["id"] if snapshot else "", "examples": len(examples), "fingerprint": fp,
+        "strict": sum(ex.strict_config is True for ex in examples),
+        "unknown_mode": sum(ex.strict_config is None for ex in examples),
         "unit": unit, "versions": versions, "source": snapshot_metadata(source or {}),
         "layers": {name: summary(report) for name, report in results.items()},
         "transitions": transitions,
-        "controls": synthetic,
+        "controls": synthetic, "variants": controls.variants() if dataset == GOLD else {},
     }
-    with repo.lock, transaction(repo.conn):
-        comparison = compare(results, baselines(repo).get(dataset, {}), fp, len(examples))
-        stored = passport(repo)
-        stored[dataset] = entry | {"drops": comparison.drops, "unchecked": comparison.unchecked, "warnings": comparison.warnings}
-        repo.set_setting(PASSPORT_KEY, json.dumps(stored, ensure_ascii=False))
+    def record(baseline, stored):
+        comparison = compare(results, baseline.get(dataset, {}), fp, len(examples))
+        stored[dataset] = entry | {"drops": comparison.drops, "unchecked": comparison.unchecked,
+                                   "warnings": comparison.warnings, "changes": comparison.changes}
+        return comparison
+
+    if snapshot:
+        comparison = record(snapshot["baseline"], pending)
+    else:
+        with repo.lock, transaction(repo.conn):
+            stored = passport(repo)
+            comparison = record(baselines(repo), stored)
+            repo.set_setting(PASSPORT_KEY, json.dumps(stored, ensure_ascii=False))
     return Measurement(results, comparison, fp, len(examples), transitions, synthetic)

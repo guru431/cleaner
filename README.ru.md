@@ -54,7 +54,9 @@ Cleaner заменяет чувствительные данные меткам�
 
 ## Быстрый старт
 
-Для Linux x86_64 используйте CPython 3.12. Для Windows нужен Python 3.12 или новее. Файлы зависимостей с хешами разделены для Windows и Linux. Локальные модели распознавания имён и разбора документов занимают около 2 ГБ.
+Для Linux x86_64 используйте CPython 3.12. На Windows проверен CPython 3.14.7. При загрузке GLiNER зависимость Transformers вызывает torch.jit.script и получает предупреждение PyTorch о совместимости с Python 3.14. Загрузка и распознавание проверены на текущих версиях зависимостей. Файлы зависимостей с хешами разделены для Windows и Linux. Локальные модели распознавания имён и разбора документов занимают около 2 ГБ.
+
+Для разработки храните главный ключ в личном каталоге вне `data/`. В старой установке проверьте наличие файла ключа перед копированием каталога целиком. Для резервирования используйте `backup` и храните защищённую выгрузку ключа отдельно от копии. В службе ключ читает только root.
 
 <details open>
 <summary>Windows · PowerShell</summary>
@@ -62,14 +64,14 @@ Cleaner заменяет чувствительные данные меткам�
 ```powershell
 python -m venv .venv
 .venv/Scripts/python.exe -m pip install --require-hashes -r requirements.txt -r requirements-dev.txt
-.venv/Scripts/python.exe -m cleaner init --admin dev --env-file data/cleaner.env
+.venv/Scripts/python.exe -m cleaner init --admin dev --env-file "$HOME/cleaner-dev.env"
 .venv/Scripts/python.exe -m cleaner models download
 ```
 
 При инициализации Cleaner запросит пароль администратора и запишет главный ключ в файл окружения с ограниченным доступом. Перед запуском загрузите переменную из этого файла в текущий процесс PowerShell.
 
 ```powershell
-$name, $value = (Get-Content -LiteralPath data/cleaner.env -TotalCount 1) -split '=', 2
+$name, $value = (Get-Content -LiteralPath "$HOME/cleaner-dev.env" -TotalCount 1) -split '=', 2
 [Environment]::SetEnvironmentVariable($name, $value, 'Process')
 .venv/Scripts/python.exe -m cleaner serve
 ```
@@ -82,10 +84,10 @@ $name, $value = (Get-Content -LiteralPath data/cleaner.env -TotalCount 1) -split
 ```bash
 python3.12 -m venv .venv
 .venv/bin/python -m pip install --require-hashes -r requirements-linux.txt -r requirements-dev-linux.txt
-.venv/bin/python -m cleaner init --admin dev --env-file data/cleaner.env
+.venv/bin/python -m cleaner init --admin dev --env-file "$HOME/cleaner-dev.env"
 .venv/bin/python -m cleaner models download
 set -a
-. data/cleaner.env
+. "$HOME/cleaner-dev.env"
 set +a
 .venv/bin/python -m cleaner serve
 ```

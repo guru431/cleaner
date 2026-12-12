@@ -5,20 +5,8 @@
 {% block main %}
 {% include "_sidebar.html" %}
 <section class="work chat">
-  <header class="chat-head">
-    <h1 title="{{ chat.title }}">{{ chat.title }}</h1>
-    <details class="inline">
-      <summary class="btn" title="{{ _("Переименовать") }}" aria-label="{{ _("Переименовать") }}">{{ icon("edit") }}</summary>
-      <div class="pop">
-        <strong class="menu-group">{{ _("Изменение названия чата") }}</strong>
-        <form method="post" action="/chats/{{ chat.id }}/rename">
-          {% include "_csrf.html" %}
-          <input type="hidden" name="back" value="advanced">
-          <input name="title" value="{{ chat.title }}" maxlength="200" required aria-label="{{ _("Название чата") }}">
-          <button class="primary">{{ _("Переименовать") }}</button>
-        </form>
-      </div>
-    </details>
+  {% set advanced = true %}
+  {% include "_chat_head.html" %}
     <div class="layers">
       {% for name, label in layer_names.items() %}
       <form method="post" action="/chats/{{ chat.id }}/layers">
@@ -29,26 +17,6 @@
       </form>
       {% endfor %}
     </div>
-    <span class="spacer"></span>
-    <a class="btn" href="/chats/{{ chat.id }}">{{ _("К переписке") }}</a>
-    <a href="/chats/{{ chat.id }}/entities">{{ _("Таблица замен") }}</a>
-    <details class="menu">
-      <summary class="btn" title="{{ _("Ещё") }}" aria-label="{{ _("Ещё") }}">{{ icon("more") }}</summary>
-      <div class="pop">
-        <strong class="menu-group">{{ _("Удаление чата «{title}»", title=chat.title) }}</strong>
-        <form method="post" action="/chats/{{ chat.id }}/delete">
-          {% include "_csrf.html" %}
-          <label class="check"><input type="checkbox" name="confirm" value="yes" required> {{ _("Удалить чат безвозвратно, вместе с таблицей замен и ключом") }}</label>
-          {% if gold_count %}
-          <input type="hidden" name="gold_shown" value="yes">
-          <label class="check"><input type="checkbox" name="gold" value="yes" checked> {{ _("Удалить и примеры эталона из этого чата — {gold_count}", gold_count=gold_count) }}</label>
-          <small class="hint">{{ _("Без этой отметки примеры с исходным текстом останутся в эталонном наборе под общим ключом; удалить их сможет только администратор на странице «Эталонный набор».") }}</small>
-          {% endif %}
-          <button class="danger">{{ _("Удалить") }}</button>
-        </form>
-      </div>
-    </details>
-  </header>
 
   {# Маршрут чата (routes_chats.route): этапы, готовность текстов и основное действие следующего шага — подсказка. #}
   <nav class="route" aria-label="{{ _("Этапы чата") }}">
@@ -69,7 +37,7 @@
       <header class="panel-head"{% if polling %} data-poll="/chats/{{ chat.id }}/items/{{ e.id }}/status"{% endif %}>
         <span class="title">{% if e.source == "file" %}{{ _("Файл") }}{% elif e.source == "instruction" %}{{ _("Инструкция для модели") }}{% elif e.source == "program" %}{{ _("Текст из программы") }}{% elif e.source == "config" %}{{ _("Конфигурация .env") }}{% else %}{{ _("Текст") }}{% endif %} {{ e.seq }}</span>
         {% if polling %}
-        <span class="state">{% if e.status == "queued" %}{{ _("В очереди") }}{% else %}{{ _("Обрабатывается") }}{% endif %}… <span data-progress>{{ e.progress }}</span></span>
+        <span class="state"><span data-running="{{ _("Обрабатывается") }}">{% if e.status == "queued" %}{{ _("В очереди") }}{% else %}{{ _("Обрабатывается") }}{% endif %}</span>… <span data-progress>{{ e.progress }}</span></span>
         {% elif e.status == "done" %}
         {{ readiness(e.readiness) }}
         <span class="badge" title="{{ _("Слои распознавания, выполненные для этого текста") }}">{{ _("слои {layers}", layers=e.layers) }}</span>
@@ -77,6 +45,7 @@
         {% if e.status == "done" and e.ocr %}
         <span class="badge warn" title="{{ _("Распознавание ошибается в именах и числах — проверьте замены особенно внимательно") }}">{{ icon("warning") }}{{ _("распознано страниц — {ocr}", ocr=e.ocr) }}</span>
         {% endif %}
+        {% if e.batch %}<a href="/jobs#batch-{{ e.batch }}">{{ _("Пакет") }} {{ e.batch[:8] }} · № {{ e.position }}</a>{% endif %}
         {% if e.status == "done" and e.partial %}
         <span class="badge warn" title="{{ _("Что пропало — на экране проверки") }}">{{ icon("warning") }}{{ _("извлечено частично: {partial}", partial=e.partial) }}</span>
         {% endif %}
@@ -84,7 +53,7 @@
         <span class="actions">
           <a class="btn" href="/chats/{{ chat.id }}/items/{{ e.id }}">{{ _("Проверка") }}</a>
           {% if e.deliverable %}
-          <button type="button" data-copy="text-{{ e.id }}" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенное") }}</span></button>
+          <button type="button" data-copy="text-{{ e.id }}" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенный текст") }}</span></button>
           <a class="btn" href="/chats/{{ chat.id }}/items/{{ e.id }}/download{% if workspace_origin %}?workspace_download=1{% endif %}" download>{{ icon("download") }}<span>{{ _("Скачать .txt") }}</span></a>
           {% endif %}
           {% include "_request_mark.html" %}
@@ -116,15 +85,15 @@
       <header class="panel-head"{% if polling %} data-poll="/chats/{{ chat.id }}/items/{{ e.id }}/status"{% endif %}>
         <span class="title">{% if e.source == "api" %}{{ _("Ответ {provider} — {model}", provider=e.provider, model=e.model) }}{% elif e.source == "local" %}{{ _("Ответ локальной модели") }}{% else %}{{ _("Ответ модели") }}{% endif %} {{ e.seq }}</span>
         {% if polling %}
-        <span class="state">{% if e.status == "queued" %}{{ _("В очереди") }}{% else %}{{ _("Модель отвечает") }}{% endif %}… <span data-progress></span></span>
+        <span class="state"><span data-running="{{ _("Модель отвечает") }}">{% if e.status == "queued" %}{{ _("В очереди") }}{% else %}{{ _("Модель отвечает") }}{% endif %}</span>… <span data-progress></span></span>
         {% elif streaming %}
-        <span class="state">{{ _("Модель отвечает…") }}</span>
+        <span class="state" data-sending="{{ _("Модель отвечает…") }}">{{ _("В очереди") if e.status == "queued" else _("Модель отвечает…") }}</span>
         {% endif %}
         <span class="actions">
           {% if streaming %}
           <form method="post" action="/chats/{{ chat.id }}/items/{{ e.id }}/stop">{% include "_csrf.html" %}<button>{{ icon("x") }}{{ _("Остановить") }}</button></form>
           {% elif not polling and e.status != "failed" %}
-          <button type="button" data-copy="text-{{ e.id }}" aria-label="{{ _("Копировать локальный ответ") if e.source == "local" else _("Копировать восстановленный ответ") }}" data-copy-done="{{ _("Локальный ответ скопирован") if e.source == "local" else _("Восстановленный ответ скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать ответ") }}</span></button>
+          <button type="button" data-copy="text-{{ e.id }}" aria-label="{{ _("Копировать локальный ответ") if e.source == "local" else _("Копировать восстановленный ответ") }}" data-copy-done="{{ _("Локальный ответ скопирован") if e.source == "local" else _("Восстановленный ответ скопирован") }}">{{ icon("copy") }}<span>⚠ {{ _("Копировать с оригиналами") }}</span></button>
           {% endif %}
           {% include "_request_mark.html" %}
         </span>
@@ -143,7 +112,10 @@
         {% if e.source == "local" %}
         <p class="counters">{{ _("Локальная модель видела оригиналы: ответ показан как получен, восстанавливать в нём нечего.") }}</p>
         {% else %}
-        <p class="counters">{{ _("Замен в запросе: {in_request}, восстановлено: {restored}, из искажённой записи: {altered}, выведено: {derived}, неизвестных меток: {unknown}, оставлено по политике: {kept}, посторонних ссылок: {foreign_links}.", in_request=e.counters.in_request, restored=e.counters.restored, altered=e.counters.altered, derived=e.counters.derived, unknown=e.counters.unknown, kept=e.counters.kept, foreign_links=e.counters.foreign_links) }}</p>
+        <p class="counters">{{ _("Замен в запросе: {in_request}, восстановлено: {restored}, из искажённой записи: {altered}, выведено: {derived}, неизвестных меток: {unknown}, оставлено по политике: {kept}, посторонних ссылок: {foreign_links}.", in_request=e.counters.in_request, restored=e.counters.restored|default(_("нет данных")), altered=e.counters.altered|default(_("нет данных")), derived=e.counters.derived|default(_("нет данных")), unknown=e.counters.unknown, kept=e.counters.kept|default(_("нет данных")), foreign_links=e.counters.foreign_links|default(_("нет данных"))) }}</p>
+        {% if e.edited %}<p class="sub">{{ _("Исправленная версия используется в следующих запросах.") }}
+        {% if e.received_counts %}{{ _("Неизвестных меток при получении") }} {{ e.received_counts.unknown }}{% endif %}</p>{% endif %}
+        {% include "_result_legend.html" %}
         <details class="raw"><summary>{{ _("Как получено") }}</summary><pre class="text">
 {{ e.raw_html }}</pre></details>
         {% endif %}
@@ -195,6 +167,8 @@
       {% if local and not transfer %}
       <form method="post" action="/chats/{{ chat.id }}/ask-local" class="ask-local">
         {% include "_csrf.html" %}
+        <input type="hidden" name="selection" value="{{ local_selection }}">
+        <div class="sub">{{ local_hint }} · {{ local_model }} · {{ _("Сообщения") }} {{ local_numbers | join(", ") or "—" }}</div>
         {% if local_pending %}
         <button disabled title="{{ _(local_pending) }}">{{ _("Спросить локальную модель") }}</button>
         {% else %}

@@ -361,3 +361,11 @@ def test_chat_send_and_provider_check_carry_the_session_header(ctx, state, setti
     recorder = Recorder(anthropic_chunks("x"))
     run(probe_context("p", "m"), connection("anthropic", "https://llm.example/anthropic"), recorder)
     assert "x-opencode-session" not in recorder.requests[0].headers
+
+
+def test_responses_filter_preserves_the_partial_text_and_safe_reason():
+    conn = Connection("responses", "https://llm.example/v1", "bearer", KEY, 1024)
+    incomplete = {"type": "response.incomplete", "response": {"incomplete_details": {"reason": "content_filter"}}}
+    outcome = {}
+    assert run(probe_context("p", "m"), conn, Recorder(responses_events("part", end=incomplete)), outcome=outcome) == "part"
+    assert outcome == {"incomplete": "Ответ ограничен фильтром провайдера"}

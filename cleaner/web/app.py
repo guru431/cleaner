@@ -540,9 +540,9 @@ def create_app(
             except Exception as audit_error:
                 log.error("не удалось записать ошибку в журнал: %s", type(audit_error).__name__)
             if _for_openai_agent(request):
-                response = _openai_error(500, "внутренняя ошибка, запрос не отправлен")
+                response = _openai_error(500, "внутренняя ошибка, проверьте состояние доставки перед повтором")
             elif _for_agent(request):
-                response = _agent_error(500, "внутренняя ошибка, запрос не отправлен")
+                response = _agent_error(500, "внутренняя ошибка, проверьте состояние доставки перед повтором")
             elif _for_program(request):
                 response = _json_error(500, _INTERNAL)
             else:

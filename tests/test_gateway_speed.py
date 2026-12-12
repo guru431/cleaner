@@ -186,6 +186,10 @@ def test_first_text_reaches_the_agent_before_the_model_goes_on(repo, engines, cl
     state, version = repo.load_state(chat_id)
     fill_state(state, repo.settings(), 20_000)
     repo.commit_chat(chat_id, state, version)
+    # Не удерживаем синтетическую таблицу и мусор её построения при холодном чтении той же версии из БД.
+    # Замер включает load_state и сборки мусора самого запроса, как в остальных сценариях.
+    del state
+    gc.collect()
     turn = model_turn("Проверяю узел и журнал")
     delta = turn[2]
     thinking = [*turn[:2], {**delta, "delta": {"type": "text_delta", "text": "Проверяю узел "}}, {"pause": 1.0},

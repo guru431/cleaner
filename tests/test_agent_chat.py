@@ -430,3 +430,21 @@ def test_media_parts_are_withheld(gw, stub, repo):
     assert parts[0] == {"type": "text", "text": "Что на снимке?"} and parts[1]["type"] == "text"
     assert "Cleaner: блок не передан" in parts[1]["text"] and "base64" not in stub.bodies()
     assert repo.audit_events("agent_withheld")[0].details["reasons"] == {"media": 1}
+
+
+def test_interleaved_fragments_and_late_tool_names_hold_the_right_arguments(chat):
+    state, settings = chat
+    value = fake(chat, "Ivan.Petrov@Contoso.RU")
+    args = json.dumps({"email": value})
+    stream = ChatStream(state, settings)
+    stream.hold = frozenset({"web_search"})
+    out = run(stream, [
+        chunk({"tool_calls": [{"index": 0, "id": "call", "function": {"name": "web_", "arguments": args}},
+                              {"index": 1, "id": "other", "function": {"arguments": args}}]}),
+        chunk({"tool_calls": [{"index": 1, "function": {"name": "edit"}},
+                              {"index": 0, "id": "_0", "function": {"name": "search"}}]}),
+        chunk({}, "tool_calls"),
+    ])
+    assert json.loads(calls_of(out)[-2]["function"]["arguments"])["email"] == value
+    assert stream.pairs[0][0]["id"] == "call_0" and stream.pairs[0][0]["function"]["name"] == "web_search"
+    assert stream.pairs[1][0]["function"]["arguments"]["email"] == "Ivan.Petrov@Contoso.RU"

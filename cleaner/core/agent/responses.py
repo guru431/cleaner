@@ -363,12 +363,25 @@ class ResponsesStream:
         """Итоговый текст части: остаток после дельт; без дельт — весь текст одной дельтой."""
         key, part = self._slot(event)
         out = []
-        if not part.parts and isinstance(text, str) and text:
-            part.parts.append(text)
-            out += self._delta(key, part, part.restorer.feed(text))
+        if isinstance(text, str):
+            prefix = "".join(part.parts)
+            if not text.startswith(prefix) or (part.done and text != prefix):
+                raise ValueError("conflicting final text")
+            if tail := text[len(prefix):]:
+                part.parts.append(tail)
+                out += self._delta(key, part, part.restorer.feed(tail))
         if not part.done:
             part.done = True
             out += self._delta(key, part, part.restorer.finish())
+        return out
+
+    def _complete_texts(self, item: dict, index) -> list[dict]:
+        out = []
+        if item.get("type") == "message":
+            for j, part in enumerate(item.get("content") or ()):
+                if part.get("type") == "output_text":
+                    out.extend(self._whole({"item_id": item.get("id"), "output_index": index,
+                                            "content_index": j}, part.get("text")))
         return out
 
     def _close(self, item_id: object = None, output_index: object = None) -> list[dict]:
@@ -458,15 +471,20 @@ class ResponsesStream:
             return [event]
         if type_ == "response.output_item.done" and isinstance(event.get("item"), dict):
             index = event.get("output_index")
-            return self._close(event["item"].get("id"), index) + [dict(event, item=self._item(event["item"], index))]
+            out = self._complete_texts(event["item"], index)
+            return out + self._close(event["item"].get("id"), index) + [dict(event, item=self._item(event["item"], index))]
         if type_ in ("response.completed", "response.incomplete") and isinstance(event.get("response"), dict):
             response = event["response"]
-            out = self._close()
+            out = []
             if isinstance(response.get("output"), list):
+                for i, item in enumerate(response["output"]):
+                    if isinstance(item, dict):
+                        out.extend(self._complete_texts(item, i))
+                out.extend(self._close())
                 output = [self._item(item, i) if isinstance(item, dict) else item for i, item in enumerate(response["output"])]
                 return out + [dict(event, response=dict(response, output=output))]
-            return out + [event]
-        if type_ == "error":
+            return self._close() + [event]
+        if type_ in ("error", "response.failed"):
             return self.cut() + [event]
         return [event]
 

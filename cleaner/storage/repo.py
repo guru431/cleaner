@@ -42,6 +42,7 @@ class CheckpointBusy(Exception):
 
 
 _CHECKPOINT_ATTEMPTS = 3            # каждая попытка сама ждёт читателей до busy_timeout (5 с)
+LEDGER_DAYS = 30
 AUDIT_DAYS = 365                    # срок хранения журнала (решение владельца 12.11.2026); для долгого — выгрузка CSV
 SUFFIXES_KEY = "internal_suffixes.extra"        # внутренние суффиксы администратора (FR-10.5), список JSON
 
@@ -639,10 +640,18 @@ class Repository:
     def delete_chat_with_gold(self, chat_id: str, *, gold: bool | None) -> tuple[str, int]:
         """Под одним замком SQLite учитывает примеры, а при gold=True удаляет их вместе с чатом."""
         with self.lock, transaction(self.conn):
-            examples = self.chat_gold(chat_id) if gold is not None else []
+            examples = self.gold_links(chat_id)
             if gold and examples:
                 self._gold_overview = None
                 self.conn.executemany("DELETE FROM gold WHERE id = ?", ((example,) for example in examples))
+            elif examples:
+                self._gold_overview = None
+                for example, meta in examples.items():
+                    meta["chat"] = None  # Explicitly detached. Keep source for independent splits.
+                    meta.pop("item", None)
+                    self.conn.execute("UPDATE gold SET metadata_enc = ? WHERE id = ?", (
+                        self._enc(self.global_key, json.dumps(meta), f"gold.metadata:{example}"), example,
+                    ))
             self.conn.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
         self._forget_chat(chat_id)
         wal = self.truncate_wal()
@@ -912,15 +921,25 @@ class Repository:
                 (json.dumps(meta, ensure_ascii=False), status or row["status"], item_id),
             )
 
-    def set_item_status(self, chat_id: str, item_id: str, status: str, error: str | None = None) -> None:
+    def set_item_status(self, chat_id: str, item_id: str, status: str, error: str | None = None, *, cancelled=False) -> None:
         """Состояние обработки. error — причина отказа для пользователя, без его данных (FR-2.9)."""
         def change(meta: dict) -> None:
             meta.pop("progress", None)
             meta.pop("error", None)
+            meta.pop("retry_cancelled", None)
+            if cancelled:
+                meta["retry_cancelled"] = True
             if error is not None:
                 meta["error"] = error
 
         self._update_meta(chat_id, item_id, change, status)
+
+    def recent_batches(self, user_id: str) -> list:
+        return self._all(
+            "SELECT i.chat_id, i.id, i.status, json_extract(i.meta,'$.error') AS error, json_extract(i.meta,'$.batch') AS batch, "
+            "json_extract(i.meta,'$.position') AS position FROM items i JOIN chats c ON c.id=i.chat_id "
+            "WHERE c.user_id=? AND i.source='file' AND json_extract(i.meta,'$.batch') IS NOT NULL "
+            "ORDER BY i.created_at DESC, i.rowid DESC LIMIT 100", user_id)
 
     def queue_item(self, chat_id: str, item_id: str) -> bool:
         """Готовый или отказавший входной текст — снова в очередь, одним UPDATE. False — он уже в очереди
@@ -1068,10 +1087,13 @@ class Repository:
 
     def chat_layers(self, chat_id: str) -> dict[str, bool]:
         """Только явные решения пользователя в этом чате."""
-        row = self._one("SELECT layers FROM chats WHERE id = ?", chat_id)
+        row = self._one("SELECT layers, kind FROM chats WHERE id = ?", chat_id)
         if row is None:
             raise KeyError(chat_id)
-        return {name: bool(value) for name, value in json.loads(row["layers"]).items()}
+        chosen = {name: bool(value) for name, value in json.loads(row["layers"]).items()}
+        if row["kind"].startswith("isolated:"):
+            chosen["llm"] = False
+        return chosen
 
     def set_chat_layer(self, chat_id: str, layer: str, enabled: bool) -> None:
         with self.lock, transaction(self.conn):
@@ -1232,13 +1254,23 @@ class Repository:
             row["id"], row["chat_id"], row["key_id"], row["session"], row["first_seen"], row["last_seen"], row["requests"],
         )
 
+    def _ledger_cutoff(self):
+        return (self.clock.now() - timedelta(days=LEDGER_DAYS)).isoformat(timespec="seconds")
+
     def chat_conversations(self, chat_id: str) -> list[Conversation]:
         """Разговоры чата шлюза — для его страницы; новые первыми."""
-        rows = self._all("SELECT * FROM agent_conversations WHERE chat_id = ? ORDER BY last_seen DESC, id", chat_id)
+        rows = self._all("SELECT * FROM agent_conversations WHERE chat_id = ? AND last_seen > ? ORDER BY last_seen DESC, id",
+                         chat_id, self._ledger_cutoff())
         return [self._conversation(row) for row in rows]
 
     def conversation(self, conv_id: str) -> Conversation | None:
-        return self._conversation(self._one("SELECT * FROM agent_conversations WHERE id = ?", conv_id))
+        with self.lock:
+            row = self._one("SELECT * FROM agent_conversations WHERE id = ?", conv_id)
+            if row and row["last_seen"] <= self._ledger_cutoff():
+                self._run("DELETE FROM agent_conversations WHERE id = ? AND last_seen <= ?", conv_id, self._ledger_cutoff())
+                self._wal_due = True
+                return None
+            return self._conversation(row)
 
     def add_conversation(self, conv_id: str, chat_id: str, key_id: str, session: str) -> Conversation:
         """Новый разговор в чате; уже записанный (параллельный запрос успел первым) остаётся в своём чате."""
@@ -1281,7 +1313,7 @@ class Repository:
             )
 
     def add_ledger(self, chat_id: str, entries: Iterable[LedgerEntry]) -> None:
-        """Записи без состояния чата — блоки ответа модели (out) по концу потока."""
+        """Сохранить доставленные блоки или пары ответа без повторной записи состояния."""
         key = self._dek(chat_id)
         with self.lock, transaction(self.conn):
             self._insert_ledger(key, entries, self._now())
@@ -1296,6 +1328,8 @@ class Repository:
         )
 
     def _ledger_rows(self, columns: str, conversation: str, direction: str, digests: list[str]) -> Iterator[sqlite3.Row]:
+        if self.conversation(conversation) is None:
+            return
         unique = list(dict.fromkeys(digests))
         for start in range(0, len(unique), _IN_CHUNK):
             chunk = unique[start:start + _IN_CHUNK]
@@ -1339,9 +1373,9 @@ class Repository:
         """Записи журнала чата шлюза — новые первыми — и время первой записи каждой; limit -1 — все."""
         key = self._dek(chat_id)
         rows = self._all(
-            "SELECT l.* FROM agent_ledger l JOIN agent_conversations c ON c.id = l.conversation WHERE c.chat_id = ? "
+            "SELECT l.* FROM agent_ledger l JOIN agent_conversations c ON c.id = l.conversation WHERE c.chat_id = ? AND c.last_seen > ? "
             "ORDER BY l.first_seen DESC, l.rowid DESC LIMIT ? OFFSET ?",
-            chat_id, limit, offset,
+            chat_id, self._ledger_cutoff(), limit, offset,
         )
         return [(self._ledger_entry(row, key), row["first_seen"]) for row in rows]
 
@@ -1368,15 +1402,15 @@ class Repository:
     def agent_receipts(self, chat_id: str, offset: int = 0, limit: int = 20) -> list[dict]:
         key = self._dek(chat_id)
         rows = self._all(
-            "SELECT r.* FROM agent_receipts r JOIN agent_conversations c ON c.id = r.conversation WHERE c.chat_id = ? "
-            "ORDER BY r.created_at DESC, r.rowid DESC LIMIT ? OFFSET ?", chat_id, limit, offset,
+            "SELECT r.* FROM agent_receipts r JOIN agent_conversations c ON c.id = r.conversation WHERE c.chat_id = ? AND c.last_seen > ? "
+            "ORDER BY r.created_at DESC, r.rowid DESC LIMIT ? OFFSET ?", chat_id, self._ledger_cutoff(), limit, offset,
         )
         return [self._agent_receipt(key, row) for row in rows]
 
     def agent_receipt(self, chat_id: str, request_id: str) -> dict | None:
         row = self._one(
             "SELECT r.* FROM agent_receipts r JOIN agent_conversations c ON c.id = r.conversation "
-            "WHERE c.chat_id = ? AND r.id = ?", chat_id, request_id,
+            "WHERE c.chat_id = ? AND r.id = ? AND c.last_seen > ?", chat_id, request_id, self._ledger_cutoff(),
         )
         return None if row is None else self._agent_receipt(self._dek(chat_id), row)
 
@@ -1433,6 +1467,8 @@ class Repository:
                     raise KeyError(item_id)
                 if item["version"] != version:
                     raise StaleState(chat_id)
+                if any(not 0 <= span["start"] < span["end"] <= len(text) for span in spans):
+                    raise ValueError("Разметка выходит за границы текста")
                 metadata = metadata | {"chat": chat_id, "item": item_id}
             requested = metadata.get("purpose") or ""
             if source_item is not None or requested:
@@ -1444,7 +1480,7 @@ class Repository:
                             if existing is None or (purpose == requested if requested else bool(purpose)):
                                 existing, matched_purpose = row, purpose
                         elif source_item is not None and not previous.get("item") and (
-                            previous.get("chat") == chat_id or previous.get("source") == f"chat:{chat_id}"
+                            self._belongs(previous, chat_id)
                         ) and text == self._dec(key, row["text_enc"], f"gold.text:{row['id']}"):
                             if legacy is None or (purpose == requested if requested else bool(purpose)):
                                 legacy, legacy_purpose = row, purpose
@@ -1460,11 +1496,13 @@ class Repository:
             spans_json, metadata_json = json.dumps(spans), json.dumps(metadata)
             self._gold_overview = None
             if existing is not None:
-                if (spans_json, metadata_json) != (
+                if (text, spans_json, metadata_json) != (
+                    self._dec(key, existing["text_enc"], f"gold.text:{gold_id}"),
                     self._dec(key, existing["spans_enc"], f"gold.spans:{gold_id}"),
                     self._dec(key, existing["metadata_enc"], f"gold.metadata:{gold_id}"),
                 ):
-                    self.conn.execute("UPDATE gold SET spans_enc = ?, metadata_enc = ? WHERE id = ?", (
+                    self.conn.execute("UPDATE gold SET text_enc = ?, spans_enc = ?, metadata_enc = ? WHERE id = ?", (
+                        self._enc(key, text, f"gold.text:{gold_id}"),
                         self._enc(key, spans_json, f"gold.spans:{gold_id}"),
                         self._enc(key, metadata_json, f"gold.metadata:{gold_id}"), gold_id,
                     ))
@@ -1476,6 +1514,13 @@ class Repository:
                      self._enc(key, metadata_json, f"gold.metadata:{gold_id}")),
                 )
         return gold_id
+
+    def gold_annotation(self, gold_id: str) -> tuple[str, list] | None:
+        row = self._one("SELECT text_enc, spans_enc FROM gold WHERE id = ?", gold_id)
+        if row:
+            return (self._dec(self.global_key, row["text_enc"], f"gold.text:{gold_id}"),
+                    json.loads(self._dec(self.global_key, row["spans_enc"], f"gold.spans:{gold_id}")))
+        return None
 
     def gold(self) -> list[GoldRow]:
         key = self.global_key
@@ -1512,15 +1557,24 @@ class Repository:
             self._gold_overview = None
             return self._run("DELETE FROM gold WHERE id = ?", gold_id) == 1
 
+    @staticmethod
+    def _belongs(meta: dict, chat_id: str) -> bool:
+        if "chat" in meta:
+            return meta["chat"] == chat_id
+        return meta.get("source") == f"chat:{chat_id}"
+
     def chat_gold(self, chat_id: str) -> list[str]:
+        return list(self.gold_links(chat_id))
+
+    def gold_links(self, chat_id: str) -> dict[str, dict]:
         """Примеры эталона, сохранённые из чата: отметка chat в метаданных (ChatService.save_gold) или источник по
         умолчанию «chat:<id>» у сохранённых до отметки. Расшифровываются только метаданные, не тексты."""
         key = self.global_key
-        found = []
+        found = {}
         for row in self._all("SELECT id, metadata_enc FROM gold WHERE metadata_enc IS NOT NULL"):
             metadata = json.loads(self._dec(key, row["metadata_enc"], f"gold.metadata:{row['id']}"))
-            if metadata.get("chat") == chat_id or metadata.get("source") == f"chat:{chat_id}":
-                found.append(row["id"])
+            if self._belongs(metadata, chat_id):
+                found[row["id"]] = metadata
         return found
 
     # --- словарь, шаблоны, политики -------------------------------------------
@@ -1723,21 +1777,18 @@ class Repository:
             now = self.clock.now()
             if self._audit_purged != now.date().isoformat():
                 self._purge_audit(now)
-            maximum = self._one("SELECT COALESCE(MAX(id), 0) FROM audit")[0]
-            count = self._one("SELECT COUNT(*) FROM audit" + where + " AND id <= ?", *args, maximum)[0]
+            # A single SELECT also freezes retention deletions. Release the live DB before streaming.
+            snapshot = sqlite3.connect("", check_same_thread=False)
+            snapshot.execute("CREATE TABLE events (id, ts, user_id, chat_id, event, details)")
+            snapshot.executemany("INSERT INTO events VALUES (?,?,?,?,?,?)", self.conn.execute(
+                "SELECT id, ts, user_id, chat_id, event, details FROM audit" + where + " ORDER BY ts DESC, id DESC", args))
+            count = snapshot.total_changes
 
         def batches():
-            boundary = ()
-            while True:
-                sql = "SELECT * FROM audit" + where + " AND id <= ?"
-                if boundary:
-                    sql += " AND (ts, id) < (?, ?)"
-                rows = self._all(sql + " ORDER BY ts DESC, id DESC LIMIT 256", *args, maximum, *boundary)
-                if not rows:
-                    return
-                yield [AuditRow(row["id"], row["ts"], row["user_id"], row["chat_id"], row["event"], json.loads(row["details"]))
-                       for row in rows]
-                boundary = rows[-1]["ts"], rows[-1]["id"]
+            with closing(snapshot):
+                rows = snapshot.execute("SELECT * FROM events ORDER BY rowid")
+                while chunk := rows.fetchmany(256):
+                    yield [AuditRow(*row[:5], json.loads(row[5])) for row in chunk]
 
         return count, batches()
 

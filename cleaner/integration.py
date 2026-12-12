@@ -186,6 +186,8 @@ class IntegrationService(ChatService):
     def prepare_request(self, chat_id: str, user_id: str, key, model: str, messages: list[dict], rules=(), *,
                         receipt_limit: int | None = None):
         self._check_length("".join(message["content"] for message in messages))
+        if next((m["role"] for m in messages if m["role"] != "system"), "") != "user":
+            raise SendRefused("Первым сообщением после инструкции должен быть вопрос")
         provider, _ = provider_for(self.repo, key, model)
         layers, ran = self._live_layers(chat_id)
         prepared = {}
@@ -221,7 +223,7 @@ class IntegrationService(ChatService):
             payload.update(key=key.id, version=self.repo.chat_version(chat_id) + 1,
                            expires=self.repo.clock.now().timestamp() + RECEIPT_SECONDS,
                            provider=_binding(provider), model=model, messages=messages,
-                           cached=prepared["cached"], digest=outgoing.context.digest(),
+                           cached=prepared["cached"], digest=outgoing.context.digest(), deliverable=outgoing.sendable,
                            layer_snapshot={name: name in ran for name in LAYERS})
             receipt = base64.urlsafe_b64encode(crypto.seal(
                 self.repo.chat_secret(chat_id),
@@ -260,6 +262,8 @@ class IntegrationService(ChatService):
         accepted = self.repo.accepted_request(chat_id, fingerprint)
         if accepted is not None:
             return accepted
+        if not payload.get("deliverable"):
+            raise SendRefused("Предпросмотр не разрешал отправку: проверьте запрос ещё раз")
         try:
             item = self._send_prepared(chat_id, user_id, key, payload, fingerprint)
         except (EditRefused, SendRefused, StaleState):

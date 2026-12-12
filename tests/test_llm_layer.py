@@ -133,3 +133,11 @@ def test_schema_is_sent_only_when_the_setting_says_so():
     LlmLayer(first).find("текст", "текст", ChatState("c", bytes(32)))
     LlmLayer(second, send_schema=False).find("текст", "текст", ChatState("c", bytes(32)))
     assert first.requests[0][1] == SCHEMA and second.requests[0][1] is None
+
+
+@pytest.mark.parametrize("types", [("ORG", "SECRET"), ("SECRET", "ORG")])
+def test_all_distinct_types_from_the_model_reach_policy_merging(state, types):
+    from cleaner.core.types import EntityType as T, Policy, Settings
+    layer = LlmLayer(Completer(items(*[("Solara", kind) for kind in types])))
+    result = sanitize(state, "Solara", Settings(policies={T.ORG: Policy.OFF, T.SECRET: Policy.BLOCK}), Layers(llm=layer))
+    assert result.blocked and result.sanitized == "<SECRET_1>"

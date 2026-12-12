@@ -29,6 +29,7 @@ from cleaner.core.pipeline import (
 from cleaner.core.restore import RestoreResult, Segment, restore, restore_answers, retained_segments
 from cleaner.core.types import STRICTNESS, ChatState, EntityType, Policy, Settings, Span
 from cleaner.egress import ProviderError, cloud
+from cleaner.engines import local_settings
 from cleaner.queueing import Budget, Reservation
 from cleaner.storage import crypto
 from cleaner.storage.codec import state_to_json
@@ -58,7 +59,7 @@ UNDOABLE = {
 }
 _EXAMPLES = 5                       # примеров «было → станет» в предпросмотре
 _EXAMPLE_CONTEXT, _EXAMPLE_WIDTH = 40, 120
-_RISK_IDLE = ("", "done", "failed", "interrupted")     # состояния проверки риска, из которых её можно запустить
+_RISK_IDLE = ("", "done", "failed", "interrupted", "expired", "cancelled")     # состояния проверки риска, из которых её можно запустить
 # Вставленный текст, инструкция пользователя для модели (FR-8.5) и текст, присланный программой по /api/v1 (FR-13.3).
 INPUT_SOURCES = ("paste", "instruction", "program", "config")
 LOCAL_ANSWER_TOKENS = 4096
@@ -217,7 +218,23 @@ def _model_spans(result: SanitizeResult) -> list[dict]:
     ]
 
 
-def _in_request(items: list[Item], exclude: frozenset[int] = frozenset()) -> list[int]:
+def _edit_version(version):
+    if isinstance(version, str):
+        number, digest = version.split(".")
+        return int(number), digest
+    return version, ""
+
+
+def _settings_digest(settings, layers):
+    return hashlib.sha256(json.dumps([asdict(settings), layers], sort_keys=True, default=sorted).encode()).hexdigest()
+
+
+def last_included(items):
+    return next((i for i in reversed(items) if not i.excluded and i.source not in ("instruction", "local")
+                 and not i.meta.get("aborted") and i.status != "failed"), None)
+
+
+def _in_request(items: list[Item], exclude: frozenset[int] = frozenset(), replacements=None) -> list[int]:
     """«Замен в запросе» (FR-7.5) ответа на месте каждого элемента и ответа после всех: замены во входных текстах
     после предыдущего ответа, у первого — с начала чата. Отказ без текста и ответ, оборванный ошибкой провайдера
     (FR-8.9), границей не считаются: вопрос уходит снова, и в запросе следующего ответа — те же тексты. exclude —
@@ -229,7 +246,7 @@ def _in_request(items: list[Item], exclude: frozenset[int] = frozenset()) -> lis
         if item.seq in exclude:
             continue
         if item.kind == "input" and item.status == "done":
-            count += len(item.spans)
+            count += len(item.spans) if replacements is None else replacements.get(item.seq, 0)
         elif item.kind == "answer" and item.original and not item.meta.get("aborted"):
             count = 0
     return [*counts, count]
@@ -277,6 +294,7 @@ class Preview:
     # Перенос вручную: сборка выдала бы значениям новые замены (словарь или правила изменились после очистки) —
     # копировать нечего, пока тексты чата не очищены заново (ChatService.manual).
     stale: bool = False
+    in_request: int = 0
     manual_receipt: str = ""
     elements: dict[int, str] = field(default_factory=dict)
 
@@ -291,7 +309,8 @@ class TextChange:
     opened: int                         # вхождений станет открыто
     relabeled: int                      # вхождений получит другую замену (объединение, смена типа)
     exposed: int                        # значений, открытых в прежнем варианте, а теперь скрываемых (FR-6.8)
-    sent: bool                          # после текста в чате есть ответ облака: прежний вариант уже ушёл
+    sent: bool
+    uncertain: bool = False
     source: str = "paste"               # вид текста — подпись, как в ленте: «Текст», «Файл», «Инструкция для модели»
     before: str = ""                    # пример: очищенный текст вокруг первого различия — только для страницы
     after: str = ""
@@ -302,9 +321,12 @@ class EditPreview:
     """Последствия правки, посчитанные без записи (FR-6.2–6.4): страница подтверждения и её отпечаток — версия чата."""
 
     action: str
-    version: int
+    version: int | str
     texts: list[TextChange]
     leaks: int
+    answers: int = 0
+    snapshots: int = 0
+    examples: list = field(default_factory=list)
 
 
 def _common_start(a: str, b: str) -> int:
@@ -337,14 +359,26 @@ def _example(before: str, after: str) -> tuple[str, str]:
 
 
 def _changes(pairs: list[tuple[Item, Item]], items: list[Item]) -> list[TextChange]:
-    """Сводка правки по текстам, очищенный вариант которых изменится. «Ушёл» — после текста есть ответ облака,
-    полученный по API или вставленный: запрос с прежним вариантом уже состоялся, и правка его не вернёт."""
-    sent, later = set(), False
-    for item in reversed(items):
-        if item.kind == "answer" and item.source in ("api", "pasted_answer") and item.original:
-            later = True
-        elif item.kind == "input" and later:
-            sent.add(item.id)
+    """Only delivery with a known composition is evidence of a cloud transfer."""
+    sent = {seq for item in items if item.source == "api" and item.original for seq in item.meta.get("included", ())}
+    uncertain = max((item.seq for item in items if item.kind == "answer" and item.source != "local"
+                     and not item.meta.get("included")), default=0)
+
+    def exposed(source, target):
+        intervals = []
+        for left, right in sorted(target):
+            if intervals and intervals[-1][1] >= left:
+                intervals[-1] = (intervals[-1][0], max(intervals[-1][1], right))
+            else:
+                intervals.append((left, right))
+        count = index = 0
+        for left, right in sorted(source):
+            while index < len(intervals) and intervals[index][1] <= left:
+                index += 1
+            if index == len(intervals) or intervals[index][0] > left or intervals[index][1] < right:
+                count += 1
+        return count
+
     changes = []
     for old, fresh in pairs:
         if fresh.sanitized == old.sanitized:
@@ -352,9 +386,10 @@ def _changes(pairs: list[tuple[Item, Item]], items: list[Item]) -> list[TextChan
         was = {(s["start"], s["end"]): s["surrogate"] for s in old.spans}
         now = {(s["start"], s["end"]): s["surrogate"] for s in fresh.spans}
         change = TextChange(
-            old.id, old.seq, hidden=len(now.keys() - was.keys()), opened=len(was.keys() - now.keys()),
+            old.id, old.seq, hidden=exposed(now, was), opened=exposed(was, now),
             relabeled=sum(1 for key in now.keys() & was.keys() if now[key] != was[key]),
-            exposed=len(set(fresh.exposed) - set(old.exposed)), sent=old.id in sent, source=old.source,
+            exposed=len(set(fresh.exposed) - set(old.exposed)), sent=old.seq in sent, source=old.source,
+            uncertain=old.seq not in sent and old.seq < uncertain,
         )
         if len(changes) < _EXAMPLES:
             change.before, change.after = _example(old.sanitized or "", fresh.sanitized or "")
@@ -476,9 +511,11 @@ class ChatService:
         def cancelled(reason):
             try:
                 if kind == "risk":
-                    self.repo.set_item_risk_status(chat_id, item_id, args[3], "interrupted", ("queued",))
+                    status = "expired" if reason.startswith("Время ожидания") else (
+                        "cancelled" if reason.startswith("Отменено") else "interrupted")
+                    self.repo.set_item_risk_status(chat_id, item_id, args[3], status, ("queued",))
                 elif self.repo.item(chat_id, item_id) is not None:
-                    self.repo.set_item_status(chat_id, item_id, "failed", reason)
+                    self.repo.set_item_status(chat_id, item_id, "failed", reason, cancelled=kind == "text")
                 self.repo.audit("job_cancelled", user_id, chat_id, item_id=item_id)
             finally:
                 # ответ облака снят с очереди: страница и SSE не ждут его бесконечно. После записи состояния —
@@ -588,13 +625,20 @@ class ChatService:
                 length = sum(len(row.original) for row in self.repo.items(chat_id)) - len(previous) + len(text)
                 if length > self.max_text_chars:
                     raise TextTooLong("Достигнут предел длины диалога: начните новый")
-                meta = {key: item.meta[key] for key in ("kind", "strict_config") if key in item.meta}
+                state.person_splits.pop(item_id, None)
+                meta = {key: value for key, value in item.meta.items()
+                        if key not in ("page_bounds", "layers", "error", "progress")}
+                if item.source == "file":
+                    meta["edited"] = True
                 updated = replace(item, original=text, sanitized=None, spans=[], notices=[], model_spans=[],
                                   status="queued", meta=meta)
             else:
                 segments = retained_segments(previous, text, entry.result.segments)
+                if item.source != "local":
+                    sanitize(state, text, self.repo.settings(), answer=True)
                 updated = replace(item, sanitized=text, meta=item.meta | {
-                    "restored_edited": True, "restored_segments": [asdict(mark) for mark in segments],
+                    "restored_edited": True, "unknown": sum(mark.kind == "unknown" for mark in segments),
+                    "restored_segments": [asdict(mark) for mark in segments],
                     "raw_segments": [asdict(mark) for mark in entry.result.raw_segments],
                 })
             self.repo.commit_chat(chat_id, state, version, updated_items=[updated])
@@ -603,7 +647,7 @@ class ChatService:
 
     @admitted("file")
     def add_file(self, chat_id: str, user_id: str, filename: str, data: bytes, ocr_all: bool = False,
-                 *, strict_config: bool = False) -> Item:
+                 *, strict_config: bool = False, batch: str = "", position: int = 0) -> Item:
         """Файл — в очередь. Его байты живут только в памяти задания; имя нужно лишь для расширения (FR-2.7).
         ocr_all — распознать каждую страницу PDF: выбор пользователя, когда слой текста неполон или нечитаем.
         У PDF до очереди — оценка (страниц, сканов, минут распознавания) в ходе обработки, а текст заведомо длиннее
@@ -621,6 +665,8 @@ class ChatService:
                 estimate.check(self.max_text_chars)
         except ExtractError as exc:
             refused = exc if meta else None     # PDF не открылся — причину скажет само задание, как раньше
+        if batch:
+            meta.update(batch=batch, position=position)
         if strict_config:
             meta["strict_config"] = True
         item = self.repo.add_item(
@@ -676,10 +722,14 @@ class ChatService:
         # До записи: текст, который всё равно не очистить, не хранится, и повторить нечего (файл не хранится).
         self._check_length(extracted.text)
         meta: dict[str, object] = {"kind": extracted.kind}
+        if "batch" in item.meta:
+            meta.update(batch=item.meta["batch"], position=item.meta["position"])
         if item.strict_config:
             meta["strict_config"] = True
         if "estimate" in item.meta:
             meta["estimate"] = item.meta["estimate"]        # оценка при загрузке (add_file): её видит и программа
+        if extracted.truncated_utf8:
+            meta["truncated_utf8"] = True
         if extracted.pages:
             meta["pages"] = extracted.pages
         if extracted.page_bounds:
@@ -766,6 +816,23 @@ class ChatService:
         self._submit(self.submit, self.process, chat_id, item_id, user_id)
 
     # --- проверка остаточного риска (FR-9.3) ------------------------------------------
+
+    @admitted("text")
+    def resume_previous(self, chat_id: str, user_id: str, item_id: str) -> None:
+        def work(state, items, settings):
+            item = next((row for row in items if row.id == item_id), None)
+            if not item or item.status != "failed" or item.sanitized is None or not item.meta.get("retry_cancelled"):
+                raise EditRefused(_CHANGED)
+            layers, _ = _cached_layers(item, self._enabled(chat_id))
+            result = sanitize(state, item.original, settings, layers, strict_config=item.strict_config, item_id=item_id)
+            if result.leaks or result.blocked or result.blocked_surrogates or result.sanitized != item.sanitized:
+                raise EditRefused("Правила изменились. Очистите текст заново.")
+            meta = {k: v for k, v in item.meta.items() if k not in ("error", "retry_cancelled")}
+            return [], [replace(item, status="done", meta=meta, spans=_spans(result), notices=_notices(result.notices))]
+
+        with self.repo.lock:
+            self._apply(chat_id, work)
+        self.repo.audit("sanitize", user_id, chat_id, resumed=True)
 
     @admitted("risk")
     def check_risk(self, chat_id: str, user_id: str, item_id: str) -> None:
@@ -867,6 +934,7 @@ class ChatService:
             counters.update(
                 restore(state, text, settings).counters, in_request=in_request, label_style=state.label_style,
             )
+            sanitize(state, text, settings, answer=True)
             return [Item(uuid.uuid4().hex, 0, "answer", text, None, source="pasted_answer",
                          meta={"in_request": in_request})], []
 
@@ -903,8 +971,9 @@ class ChatService:
             )[-1]
             result = restore(used_state, text, settings, raw_marks=True)
             counters.update(result.counters, in_request=in_request, label_style=used_state.label_style)
+            sanitize(state, text, settings, answer=True)
             return [Item(item_id, 0, "answer", text, result.text, source=STUDIO_MANUAL,
-                         meta={"in_request": in_request,
+                         meta={"in_request": in_request, "received_counts": result.counters,
                                "unknown": sum(segment.kind == "unknown" for segment in result.segments),
                                "restored_segments": [asdict(mark) for mark in result.segments],
                                "raw_segments": [asdict(mark) for mark in result.raw_segments]})], []
@@ -998,7 +1067,8 @@ class ChatService:
                 views.append(InputView(item, leaks, blocked))
             elif item.source == STUDIO_MANUAL or item.meta.get("restored_edited"):
                 # Studio stores the snapshot-restored answer and any subsequent user revision here.
-                counters = {"in_request": item.meta.get("in_request", in_request), "unknown": item.meta.get("unknown", 0)}
+                counters = {**item.meta.get("received_counts", {}), "in_request": item.meta.get("in_request", in_request),
+                            "unknown": item.meta.get("unknown", 0)}
                 text = item.sanitized or ""
                 if item.source != "local" and "restored_segments" not in item.meta:
                     reconstructed = reconstruct(item.original)
@@ -1048,7 +1118,7 @@ class ChatService:
         turns, seqs, skipped, candidates = [], [], [], []
         for item in items:
             if item.kind == "input":
-                if item.status in ("queued", "running"):
+                if item.status in ("queued", "running") and item.seq not in exclude:
                     raise SendRefused(f"Текст {item.seq} ещё обрабатывается: дождитесь очистки")
                 if item.status != "done":
                     skipped.append((item.seq, "текст не очищен"))
@@ -1065,11 +1135,13 @@ class ChatService:
                 skipped.append((item.seq, "ответ оборван ошибкой провайдера"))
                 continue
             elif item.status in ("done", "partial") and item.original:
-                turns.append(Turn("assistant", item.original))
+                edited = item.meta.get("restored_edited")
+                turns.append(Turn("assistant", (item.sanitized or "") if edited else item.original,
+                                  user_supplied=bool(edited or item.source in ("pasted_answer", STUDIO_MANUAL))))
             else:
                 skipped.append((item.seq, "ответа нет"))
                 continue
-            candidates.append((item.seq, turns[-1].role, len(item.original)))
+            candidates.append((item.seq, turns[-1].role, len(turns[-1].text)))
             if item.seq in exclude:
                 turns.pop()
                 continue
@@ -1098,7 +1170,8 @@ class ChatService:
             outgoing.context = replace(outgoing.context, connection_binding=provider.binding())
         skipped += [(seqs[number], "ответ до первого вопроса") for number in outgoing.skipped]
         return Preview(outgoing, provider, sorted(skipped), candidates, excluded,
-                       elements={seqs[number]: text for number, text in outgoing.elements.items()})
+                       in_request=_in_request(items, exclude, {seqs[n]: v for n, v in outgoing.counts.items()})[-1],
+                   elements={seqs[number]: text for number, text in outgoing.elements.items()})
 
     def outgoing(self, chat_id: str, exclude: frozenset[int] = frozenset()) -> Preview:
         """Экран подтверждения: запрос, как он уйдёт сейчас. Состояние чата не записывается."""
@@ -1120,9 +1193,7 @@ class ChatService:
         preview = self._build(chat_id, state, items, self.repo.settings(), None, "", exclude)
         preview.stale = state_to_json(state) != before
         if preview.outgoing and preview.outgoing.sendable and not preview.stale:
-            included = frozenset(seq for seq, _, _ in preview.candidates) - set(preview.excluded)
-            omitted = frozenset(item.seq for item in items if item.seq not in included)
-            payload = json.dumps([manual_turn(items), _in_request(items, omitted)[-1], preview.outgoing.context.digest()]).encode()
+            payload = json.dumps([manual_turn(items), preview.in_request, preview.outgoing.context.digest()]).encode()
             blob = crypto.seal(self.repo.chat_secret(chat_id), payload, f"manual:{chat_id}")
             preview.manual_receipt = base64.urlsafe_b64encode(blob).decode("ascii")
         return preview
@@ -1185,10 +1256,11 @@ class ChatService:
             built["context"] = outgoing.context
             built["elements"] = preview.elements
             built["validate"] = self._queued_cloud_guard(provider, model, settings, lambda: self._connection(chat_id))
-            in_request, excluded = _in_request(items, exclude)[-1], len(preview.excluded)
+            in_request, excluded = preview.in_request, len(preview.excluded)
             # Число — то, что ушло: вид чата пересчитать его не может, исключённые элементы запрос не хранит (FR-7.5).
-            meta = {"provider": provider.name, "model": model, "in_request": in_request}
-            return [Item(item_id, 0, "answer", "", None, source="api", status="running", meta=meta)], []
+            meta = {"provider": provider.name, "model": model, "in_request": in_request, "included": sorted(preview.elements)}
+            status = "queued" if self.budget is not None else "running"
+            return [Item(item_id, 0, "answer", "", None, source="api", status=status, meta=meta)], []
 
         self.live.start(item_id)
         try:
@@ -1236,6 +1308,8 @@ class ChatService:
                 self.repo.remember_request(chat_id, elements)
 
         try:
+            if self.budget is not None and self.repo.item_status(chat_id, item_id) == "queued":
+                self.repo.set_item_status(chat_id, item_id, "running")
             state, _ = self.repo.load_state(chat_id)
             settings = self.repo.settings()
             if get_local_client is None:
@@ -1261,7 +1335,12 @@ class ChatService:
                     break
             if live.cancel.is_set():
                 error = live.reason or _STOPPED
+            elif outcome.get("incomplete"):
+                error, aborted = outcome["incomplete"], True
+            elif not live.text().strip():
+                error, aborted = "Провайдер не вернул текст ответа", True
             elif outcome.get("truncated"):
+                aborted = bool(connection and connection.protocol == "responses")
                 error = "Ответ обрезан пределом длины, заданным в подключении"
         except cloud.LeakDetected as exc:
             error = "В исходящем тексте найден оригинал: запрос не отправлен"
@@ -1308,6 +1387,9 @@ class ChatService:
         live = self.live.get(item_id) if item is not None and item.source in ("api", "local") else None
         if live is None:
             raise KeyError(item_id)
+        pool = getattr(self.send_submit, "__self__", None)
+        if hasattr(pool, "cancel_item") and pool.cancel_item(chat_id, item_id):
+            return
         live.stop(_STOPPED)
 
     def stop_chat(self, chat_id: str) -> None:
@@ -1350,6 +1432,8 @@ class ChatService:
         system, messages = [], []
         restore_answer = restore_answers(state, settings)
         for item in items:
+            if item.excluded:
+                continue
             if item.kind == "input":
                 if not item.original:
                     continue
@@ -1358,7 +1442,10 @@ class ChatService:
                     continue
                 role, text = "user", item.original
             elif item.original and item.status in ("done", "partial"):
-                text = item.original if item.source == "local" else restore_answer(item.original).text
+                if item.meta.get("restored_edited") or item.source == STUDIO_MANUAL:
+                    text = item.sanitized or ""
+                else:
+                    text = item.original if item.source == "local" else restore_answer(item.original).text
                 role = "assistant"
             else:
                 continue
@@ -1370,8 +1457,26 @@ class ChatService:
             raise SendRefused("Последним в чате должен быть вопрос: вставьте текст")
         return ([{"role": "system", "content": "\n\n".join(system)}] if system else []) + messages
 
+    @staticmethod
+    def local_selection(target, items):
+        seqs = []
+        started = False
+        for item in items:
+            if item.excluded or not item.original:
+                continue
+            if item.kind == "input":
+                started |= item.source != "instruction"
+            elif not started or item.status not in ("done", "partial"):
+                continue
+            seqs.append(item.seq)
+        included = set(seqs)
+        digest = hashlib.sha256(json.dumps([target.url, target.model,
+                                [(item.id, item.original, item.sanitized) for item in items if item.seq in included]]
+                                ).encode()).hexdigest()
+        return digest, seqs
+
     @admitted("local")
-    def ask_local(self, chat_id: str, user_id: str) -> Item:
+    def ask_local(self, chat_id: str, user_id: str, shown: str | None = None) -> Item:
         """FR-9.4: вопрос локальной модели вместо облачной. Текст не очищается: оригиналы уходят только по адресу
         локальной модели — петлевому, частному или доверенному (SEC-12); при частном или доверенном это другой сервер.
 
@@ -1380,26 +1485,33 @@ class ChatService:
         self.require_no_transfer(chat_id)
         if self.engines is None:
             raise SendRefused("Локальная модель не подключена")
+        target = local_settings(self.repo)
         built: dict[str, list[dict[str, str]]] = {}
 
         def work(state: ChatState, items: list[Item], settings: Settings) -> tuple[list[Item], list[Item]]:
             if local_pending(items):
                 # Двойная отправка формы заняла бы оба потока общего пула одной генерацией, а очистка ждала бы.
                 raise SendRefused(LOCAL_PENDING)
+            if shown is not None and shown != self.local_selection(target, items)[0]:
+                raise SendRefused(_CHANGED)
             built["messages"] = self._local_messages(state, settings, items)
             return [Item(uuid.uuid4().hex, 0, "answer", "", None, source="local", status="queued")], []
 
         [item] = self._apply(chat_id, work, validate=lambda: self.require_no_transfer(chat_id))
-        self._submit(self.submit, self.run_local, chat_id, item.id, user_id, built["messages"])
+        self._submit(self.submit, self.run_local, chat_id, item.id, user_id, built["messages"], target)
         return item
 
-    def run_local(self, chat_id: str, item_id: str, user_id: str, messages: list[dict[str, str]]) -> None:
+    def run_local(self, chat_id: str, item_id: str, user_id: str, messages: list[dict[str, str]], target) -> None:
         """Задание: событие local_answer — здесь, когда вопрос уходит модели, а не при постановке в очередь, как
         cloud_send в run_send: снятый с очереди вопрос модели не достиг."""
         try:
             self.repo.set_item_status(chat_id, item_id, "running")
+            with self.repo.lock:
+                if local_settings(self.repo) != target:
+                    raise DetectorError("Адрес или модель изменились. Подтвердите запрос заново.")
+                client = self.engines.client()
             self.repo.audit("local_answer", user_id, chat_id, messages=len(messages))
-            text, truncated = self.engines.client().answer(messages, max_tokens=LOCAL_ANSWER_TOKENS)
+            text, truncated = client.answer(messages, max_tokens=LOCAL_ANSWER_TOKENS)
             if truncated:
                 self.repo.finish_answer(chat_id, item_id, text, "partial", {"error": "Ответ обрезан пределом длины"})
             else:
@@ -1427,11 +1539,15 @@ class ChatService:
         version — версия чата, для которой показан предпросмотр: изменился чат — правка отклоняется (_CHANGED).
         Правка из UNDOABLE оставляет снимок состояния до себя для отмены (undo), одной глубины; undone — вид
         отменяемой правки, для журнала отмены."""
+        version, expected_settings = _edit_version(version)
         leaks = Counter()
         on = self._enabled(chat_id)
         done: dict[str, Any] = {}
 
         def work(state: ChatState, items: list[Item], settings: Settings) -> tuple[list[Item], list[Item]]:
+            done["settings"] = settings
+            if expected_settings and _settings_digest(settings, on) != expected_settings:
+                raise EditRefused(_CHANGED)
             before = set(state.rules)
             if action in UNDOABLE and not dry:
                 done["before"] = state_to_json(state)
@@ -1447,6 +1563,10 @@ class ChatService:
             leaks.clear()                       # при повторе на свежем состоянии считаем заново
             pairs = []
             for item in items:
+                if item.kind == "answer" and item.source != "local" and item.status in ("done", "partial") and (
+                        item.source in ("pasted_answer", STUDIO_MANUAL) or item.meta.get("restored_edited")):
+                    text = item.sanitized if item.meta.get("restored_edited") else item.original
+                    sanitize(state, text or "", settings, answer=True)
                 if item.kind != "input" or item.status != "done":
                     continue
                 layers, ran = _cached_layers(item, on)
@@ -1506,8 +1626,29 @@ class ChatService:
             state, current = self.repo.load_state(chat_id)
             if version is not None and current != version:
                 raise EditRefused(_CHANGED)
-            work(state, self.repo.items(chat_id), self.repo.settings())
-            return EditPreview(action, current, _changes(done["pairs"], done["items"]), leaks["count"])
+            items, settings = self.repo.items(chat_id), self.repo.settings()
+            before = restore_answers(state, settings) if action == "restore_value" else None
+            previous = {}
+            fixed = 0
+            if before:
+                for item in items:
+                    if item.kind != "answer" or item.source == "local":
+                        continue
+                    if item.source == STUDIO_MANUAL or item.meta.get("restored_edited"):
+                        fixed += 1
+                    else:
+                        previous[item.id] = before(item.original).text
+            work(state, items, settings)
+            preview = EditPreview(action, f"{current}.{_settings_digest(settings, on)}",
+                                  _changes(done["pairs"], done["items"]), leaks["count"], snapshots=fixed)
+            if previous:
+                after_restore = restore_answers(state, settings)
+                for item in items:
+                    if item.id in previous and (text := after_restore(item.original).text) != previous[item.id]:
+                        preview.answers += 1
+                        if preview.answers <= 3:
+                            preview.examples.append(_example(previous[item.id], text))
+            return preview
 
         def after(committed: int) -> None:
             done["version"] = committed
@@ -1518,7 +1659,11 @@ class ChatService:
             elif action == "undo":
                 self.repo.clear_undo(chat_id, committed - 1)
 
-        self._apply(chat_id, work, expected=version, after=after)
+        def validate():
+            if self.repo.settings() != done["settings"] or self._enabled(chat_id) != on:
+                raise EditRefused(_CHANGED)
+
+        self._apply(chat_id, work, expected=version, after=after, validate=validate if version is not None else None)
         # В журнал — вид правки и сколько текстов она изменила, без значений (FR-11.2).
         changed = sum(1 for old, fresh in done["pairs"] if fresh.sanitized != old.sanitized)
         if action == "undo":
@@ -1549,10 +1694,10 @@ class ChatService:
             if not dry:
                 self.repo.clear_undo(chat_id, made)
             raise EditRefused(_UNDO_STALE)
-        if version is not None and version != made:
+        if version is not None and _edit_version(version)[0] != made:
             raise EditRefused(_CHANGED)
         # Версия — всегда та, что дала правка: запись, успевшая между чтением снимка и отменой, её отклонит.
-        result = self._edit(chat_id, user_id, "undo", lambda state, items: ops.revert(state, before), made, dry, kind)
+        result = self._edit(chat_id, user_id, "undo", lambda state, items: ops.revert(state, before), version if version is not None else made, dry, kind)
         if result is not None:
             result.action = kind
         return result
@@ -1633,7 +1778,8 @@ class ChatService:
         return self._edit(chat_id, user_id, "merge", change, version, dry)
 
     @admitted("rule")
-    def set_restore_value(self, chat_id: str, user_id: str, entity_id: str, value: str) -> None:
+    def set_restore_value(self, chat_id: str, user_id: str, entity_id: str, value: str,
+                          version=None, dry=False) -> EditPreview | None:
         cleaned = value.strip()
         if not cleaned:
             raise EditRefused("пустое значение")
@@ -1643,27 +1789,53 @@ class ChatService:
                 raise EditRefused(_WRITTEN)
             ops.set_restore_value(state, entity_id, cleaned)
 
-        self._edit(chat_id, user_id, "restore_value", change)
+        return self._edit(chat_id, user_id, "restore_value", change, version, dry)
 
     # --- эталонный набор (FR-6.10, QA-1) --------------------------------------------------
 
-    def save_gold(self, chat_id: str, user_id: str, item_id: str, *, scenario: str = "", checks: tuple[str, ...] = (),
-                  purpose: str = "", source: str = "", secret_contexts: dict[str, str] | None = None) -> str:
+    @staticmethod
+    def gold_digest(item: Item, state: ChatState) -> str:
+        kinds = [state.entities[span["entity_id"]].type.value for span in item.spans]
+        return hashlib.sha256(json.dumps([item.original, item.spans, kinds, item.strict_config],
+                                         sort_keys=True).encode()).hexdigest()
+
+    def gold_defaults(self, chat_id: str, item: Item) -> tuple[dict, dict]:
+        for gold_id, meta in self.repo.gold_links(chat_id).items():
+            if meta.get("item") == item.id:
+                row = self.repo.gold_annotation(gold_id)
+                if row is None or row[0] != item.original:
+                    return meta | {"checks": []}, {}
+                contexts = {(span["start"], span["end"]): span.get("secret_context", "") for span in row[1]}
+                return meta, {sp["entity_id"]: contexts.get((sp["start"], sp["end"]), "") for sp in item.spans}
+        return {}, {}
+
+    def save_gold(self, chat_id: str, user_id: str, item_id: str, *, scenario: str | None = None,
+                  checks: tuple[str, ...] | None = None, purpose: str = "", source: str | None = None,
+                  secret_contexts: dict[str, str] | None = None, shown: str | None = None) -> str:
         """Проверенный пользователем текст и итоговая разметка — копией под общим ключом."""
         from cleaner.eval.coverage import metadata
 
-        try:
-            reviewed = metadata(scenario, checks, purpose, source or f"chat:{chat_id}")
-        except ValueError as exc:
-            raise EditRefused(str(exc)) from None
         state, version = self.repo.load_state(chat_id)
         item = self.repo.item(chat_id, item_id)
         if item is None or item.kind != "input":
             raise KeyError(item_id)
         if item.status != "done":
             raise EditRefused("текст ещё не очищен")
+        if shown is not None and shown != self.gold_digest(item, state):
+            raise EditRefused(_CHANGED)
+        previous, contexts = self.gold_defaults(chat_id, item)
+        try:
+            reviewed = metadata(
+                previous.get("scenario", "") if scenario is None else scenario,
+                previous.get("checks", ()) if checks is None else checks,
+                purpose or previous.get("purpose", ""),
+                (previous.get("source") if source is None else source) or f"chat:{chat_id}",
+            )
+            reviewed["strict_config"] = item.strict_config
+        except ValueError as exc:
+            raise EditRefused(str(exc)) from None
         numbers: dict[str, int] = {}
-        secret_contexts = secret_contexts or {}
+        secret_contexts = contexts | (secret_contexts or {})
         if any(value not in ("", "format_key", "free") for value in secret_contexts.values()):
             raise EditRefused("Неизвестный вид эталонного секрета")
         spans = []

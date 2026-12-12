@@ -136,7 +136,7 @@ def test_parallel_init_reserves_the_database_across_distinct_key_paths(home, mon
         repo.conn.close()
 
 
-def test_users_key_export_import_and_backup(home, monkeypatch, clock):
+def test_users_key_export_import_and_backup(home, monkeypatch, clock, capsys):
     key = init(home)
     secret = str(home / "secret.txt")
     assert main(["user", "add", "ivan", "--password-file", secret]) == 1          # ключа в окружении нет
@@ -153,6 +153,11 @@ def test_users_key_export_import_and_backup(home, monkeypatch, clock):
     verify = ["backup-verify", str(home / "copy.db"), "--key-file", str(home / "key.bin"), "--passphrase-file", secret]
     copy_bytes = (home / "copy.db").read_bytes()
     assert main(verify) == 0 and (home / "copy.db").read_bytes() == copy_bytes
+    capsys.readouterr()
+    assert main(verify + ["--full", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] and not report["restore_rehearsal"] and report["checks"]["content"]
+    assert report["total"] == sum(report["fields"].values()) and str(home) not in str(report)
     monkeypatch.setenv(crypto.MASTER_KEY_ENV, crypto.encode_key(crypto.new_key()))
     assert main(["key", "export", str(home / "wrong.bin"), "--passphrase-file", secret]) == 0
     assert main(verify[:3] + [str(home / "wrong.bin")] + verify[4:]) == 1
@@ -243,7 +248,7 @@ def test_rehearse_recovery_from_separate_database_and_key(home, monkeypatch, clo
         assert "<EMAIL_1>" in repo.item(chat, item.id).sanitized
         api_key = auth.new_api_key()
         repo.add_api_key(user.id, "Recovery rehearsal", auth.token_hash(api_key), api_key[-4:])
-        legacy = db.SCHEMA_VERSION - 1
+        legacy = 19  # Последняя схема без last_request_enc (миграция 0020).
         repo.conn.execute("ALTER TABLE chats DROP COLUMN last_request_enc")
         repo.conn.execute(f"PRAGMA user_version = {legacy}")
 

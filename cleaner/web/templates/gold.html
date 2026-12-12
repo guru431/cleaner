@@ -11,6 +11,17 @@
   </p>
   <p class="sub">{{ _("Единица подсчёта: {p_unit}. Точность — по пересечению: найденное засчитывается, если задело любой эталонный фрагмент, без учёта типа и лишнего захвата.", p_unit=_(p.unit)) }}</p>
   <p class="sub">{{ _("Интервал 95% — описательный интервал Wilson по сущностям. Зависимость сущностей одного документа может сужать его: это не гарантия полноты на будущих данных. Источников: {p_sources}; малое число источников и пробелы сценариев ограничивают выводы.", p_sources=p.sources) }}</p>
+  <p>{{ _("Строгий режим") }} {{ p.strict }} · {{ _("Режим неизвестен") }} {{ p.unknown_mode }}</p>
+  {% if p.variants %}<p>{{ _("Расхождения в синтетических примерах") }}
+  {% for key, count in p.variants.items() %} · {{ _({"spacing":"Пробелы","order":"Порядок правил","case":"Регистр","separator":"Разделители","messages":"Разные сообщения"}[key]) }} {{ count }}{% endfor %}</p>{% endif %}
+  {% for layer, changes in p.changes.items() %}{% for title, row in changes.items() %}
+  <p>{{ layer }} · {{ _(title) }} · {{ _("Исправлено") }} {{ row.gained }} · {{ _("Новые пропуски") }} {{ row.lost }}</p>
+  {% endfor %}{% endfor %}
+  {% if p.misses %}
+  <details><summary>{{ _("Пропуски на контроле по слоям") }}</summary>
+  {% for layer, title, misses, interval in p.misses %}<p>{{ layer }} · {{ _(title) }} · {{ _("Пропуски") }} {{ misses }} · {{ interval }}</p>{% endfor %}
+  </details>
+  {% endif %}
   {% for line in p.drops %}<p class="flash bad">{{ _("Полнота упала: {line}", line=line) }}</p>{% endfor %}
   {% for line in p.unchecked %}<p class="flash warn">{{ _("Не проверено: {line}", line=line) }}</p>{% endfor %}
   {% for line in p.warnings %}<p class="flash warn">{{ _("Полезность: {line}", line=line) }}</p>{% endfor %}
@@ -116,6 +127,10 @@
   {% if own %}{{ passport(own) }}{% elif rows %}<div class="panel-body"><p class="muted">{{ _("Замеров собственного набора ещё не было.") }}</p></div>{% endif %}
 </section>
 <p class="sub">{{ _("Контрольная часть хранится отдельно от настройки, со своим базовым замером. Примеры без назначения входят только в общий QA-6. Число примеров само по себе не доказывает выполнение QA-3; для контрольной части нужны разные источники и сценарии.") }}</p>
+<section class="panel"><div class="panel-body"><h2>{{ _("Независимость контроля") }}</h2>
+{% for title, sources, total, share, scenario in independence %}
+<p>{{ _(title) }} · {{ _("Источников") }} {{ sources }} · {{ _("Сущностей") }} {{ total }} · {{ _("Крупнейший источник") }} {{ share }} % · {{ _("Полезно добавить") }} {{ _(scenario) }}</p>
+{% endfor %}</div></section>
 {% for p in partitions %}<section class="panel"><header class="panel-head"><h2 class="title">{{ _(p.title) }}</h2></header>{{ passport(p) }}</section>{% endfor %}
 {% for p in opened %}
 <section class="panel">
@@ -130,7 +145,7 @@
     <tbody>
     {% for row in rows %}
     <tr>
-      <td class="mono nowrap">{{ row.created_at | local(tz) }}</td><td>{{ row.login }}</td><td>{{ _(row.scenario) }}</td><td>{{ _(row.purpose) }}</td><td class="num">{{ row.length }}</td><td>{{ row.types }}</td>
+      <td class="mono nowrap">{{ row.created_at | local(tz) }}</td><td>{{ row.login }}</td><td>{{ _(row.scenario) }}</td><td>{{ _(row.purpose) }}</td><td class="num">{{ row.length }}</td><td>{{ row.types }}{% if row.invalid %}<span class="badge bad">{{ _("Разметка эталона требует сверки с исходным текстом") }}</span>{% endif %}</td>
       <td class="actions"><form method="post" action="/settings/gold/{{ row.id }}/delete">{% include "_csrf.html" %}<button class="danger">{{ _("Удалить") }}</button></form></td>
     </tr>
     {% else %}

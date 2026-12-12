@@ -11,7 +11,7 @@ from cleaner.core.types import ChatState, EntityType
 _STYLES = {"angle": ("<", ">"), "square": ("[[", "]]")}
 
 # Любая строка, оформленная как метка, — в том числе пришедшая извне.
-SHAPE = re.compile(r"<[A-Z]+(?:_[A-Z]+)*_\d+>|\[\[[A-Z]+(?:_[A-Z]+)*_\d+\]\]")
+SHAPE = re.compile(r"<[A-Z]+(?:_[A-Z]+)*_\d+>|\[\[[A-Z]+(?:_[A-Z]+)*_\d+\]\]", re.IGNORECASE)
 _DOMAIN_NAME = re.compile(r"[\w-]+(?:\.[\w-]+)+")
 
 

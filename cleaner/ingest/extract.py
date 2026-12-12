@@ -108,6 +108,7 @@ class Extracted:
     hidden_sheets: int = 0                 # скрытые листы книги: Docling кладёт их в невидимый слой, их текста нет
     doubtful_pages: tuple[int, ...] = ()   # крупное изображение не распознано: взят только слой текста страницы
     images: int = 0                        # встроенные изображения DOCX, XLSX и PPTX: их текст не распознаётся
+    truncated_utf8: bool = False
     omitted_attachments: int = 0          # вложения письма: имена и содержимое не хранятся
     page_bounds: tuple[tuple[int, int, int], ...] = ()
 
@@ -612,17 +613,18 @@ def _merge(recognised: str, layer: str) -> str:
     numeric = {key: _alnum(key) for key in digital if any(ch.isdecimal() for ch in key)}
     variants = Counter(numeric.values())
     by_alnum: dict[str, list[int]] = {}
-    seen_text = " ".join(filter(None, ocr_keys))
+    remaining = list(ocr_keys)
     reserved = digital.copy()
     for index, key in enumerate(ocr_keys):
         if reserved[key]:
             reserved[key] -= 1
+            remaining[index] = "\0"
         else:
             by_alnum.setdefault(_alnum(key), []).append(index)
     matches = {plain: indexes[::-1] for plain, indexes in by_alnum.items()
                if variants[plain] == 1 and len({ocr_keys[index] for index in indexes}) == 1}
     extra = []
-    wrapped: dict[str, int] = {}
+    unmatched = []
     for line, key in layer_lines:
         if not _WORDS.search(key):
             continue
@@ -632,15 +634,24 @@ def _merge(recognised: str, layer: str) -> str:
         if key in numeric:
             matching = matches.get(numeric[key], [])
             if matching:
-                ocr_lines[matching.pop()] = line
+                index = matching.pop()
+                remaining[index] = "\0"
+                ocr_lines[index] = line
                 continue
-        if key not in wrapped:
-            wrapped[key] = sum(1 for _ in re.finditer(r"(?<!\w)" + re.escape(key) + r"(?!\w)", seen_text))
-            wrapped[key] = max(0, wrapped[key] - ocr_counts[key])
-        if wrapped[key]:
-            wrapped[key] -= 1
-            continue
-        extra.append(line)
+        unmatched.append((line, key))
+    seen_text = " ".join(filter(None, remaining))
+    consumed = bytearray(len(seen_text))
+    cursors = {}
+    for line, key in unmatched:
+        pattern = re.compile(r"(?<!\w)" + re.escape(key) + r"(?!\w)")
+        for hit in pattern.finditer(seen_text, cursors.get(key, 0)):
+            if not any(consumed[hit.start():hit.end()]):
+                consumed[hit.start():hit.end()] = b"\1" * len(key)
+                cursors[key] = hit.end()
+                break
+        else:
+            cursors[key] = len(seen_text)
+            extra.append(line)
     return "\n\n".join(part for lines in (ocr_lines, extra) if (part := "\n".join(lines).strip()))
 
 
@@ -734,7 +745,8 @@ class Extractor:
             result = self._image(data, progress)
         elif kind == "text":
             try:
-                result = Extracted(textfiles.decode(data), "text")
+                warnings = set()
+                result = Extracted(textfiles.decode(data, warnings=warnings), "text", truncated_utf8="truncated_utf8" in warnings)
             except textfiles.NotText as exc:
                 raise ExtractError(f"Формат файла не поддерживается: {exc}") from None
         else:

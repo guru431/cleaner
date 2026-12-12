@@ -22,6 +22,7 @@
 ] %}
 {% macro nav(path) %}
 <aside class="side side-nav" aria-label="{{ _("Разделы настроек") }}">
+  <button class="nav-toggle" aria-expanded="false">{{ _("Настройки") }} · {% for group, links in sections %}{% for href, label, _ in links if path.startswith(href) %}{{ label }}{% endfor %}{% endfor %}</button>
   {% for group, links in sections %}
   <h2>{{ group }}</h2>
   <ul>

@@ -539,7 +539,7 @@ class _Restorer:
             if surrogate.kind == "ip":
                 self.fake_nets.add(int(ipaddress.IPv4Address(text.split("/")[0])) >> 8)
             elif surrogate.kind == "mac":
-                self.macs[macsid.mac_key(text)] = surrogate
+                self.macs[macsid.mac_key(text)] = text
         self.counters = dict.fromkeys(
             ("restored", "altered", "derived", "unknown", "kept", "foreign_links"), 0
         )
@@ -1178,10 +1178,11 @@ class _Restorer:
         return "".join(piece for piece, _, _ in pieces), "held"
 
     def _mac(self, m: re.Match[str]) -> Replaced | None:
-        surrogate = self.macs.get(macsid.mac_key(m.group()))
-        if surrogate is None:
+        key = self.macs.get(macsid.mac_key(m.group()))
+        if key is None:
             return None
-        if self._hidden(self.state.entities[surrogate.entity_id].type):
+        surrogate = self.state.surrogates[key]
+        if self._kept(key):
             self.counters["kept"] += 1
             return m.group(), "kept_by_policy"
         self.counters["altered"] += 1

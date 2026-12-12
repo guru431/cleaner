@@ -10,11 +10,11 @@ from pydantic import Field
 
 from cleaner.core.restore import Segment
 from cleaner.egress import studio_oidc
-from cleaner.service import STUDIO_MANUAL, EditRefused, InputView, SendRefused, TextTooLong
+from cleaner.service import STUDIO_MANUAL, EditRefused, InputView, SendRefused, TextTooLong, last_included
 from cleaner.storage.db import transaction
 from cleaner.web import render
 from cleaner.web.deps import bearer_token, display_chat, get_api_caller, repo_of, service_of
-from cleaner.web.routes_api import RuleIn, StudioBody, edit_rule, replacements
+from cleaner.web.routes_api import RuleIn, StudioBody, edit_rule, extraction_fields, replacements
 from cleaner.web.routes_chats import list_state, shown_digest
 
 router = APIRouter(prefix="/api/v1/manual")
@@ -156,7 +156,8 @@ def delete_chat(request: Request, chat_id: str, caller: ManualCaller = Depends(_
 
 
 def _preview(request: Request, chat_id: str, items) -> dict:
-    if not items or items[-1].kind == "answer" or items[-1].status != "done":
+    last = last_included(items)
+    if last is None or last.kind == "answer" or last.status != "done":
         return {}
     repo = repo_of(request)
     service = service_of(request)
@@ -206,7 +207,8 @@ def view(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner))
 
 def _input_output(entry: InputView, state) -> dict:
     item = entry.item
-    result = {"id": item.id, "role": "user", "text": item.original, "status": item.status,
+    result = {"id": item.id, "role": "system" if item.source == "instruction" else "user",
+              "source": item.source, **extraction_fields(item), "text": item.original, "status": item.status,
               "replacements": replacements(item, state), "error": item.meta.get("error", ""),
               "readiness": entry.readiness}
     if item.status in ("done", "failed"):
@@ -228,6 +230,10 @@ def _answer_output(item, entry=None) -> dict:
               "error": item.meta.get("error", "")}
     if item.source != "local":
         result["raw"] = item.original
+        if "received_counts" in item.meta:
+            result["received_counts"] = item.meta["received_counts"]
+        if item.meta.get("restored_edited"):
+            result["edited"] = True
     if item.status in ("done", "partial"):
         result["edit_digest"] = hashlib.sha256(result["text"].encode()).hexdigest()
         segments = entry.result.segments if entry else [Segment(**mark) for mark in item.meta.get("restored_segments", ())]
@@ -310,13 +316,19 @@ def rule(request: Request, chat_id: str, body: RuleIn, caller: ManualCaller = De
 
 
 @router.post("/chats/{chat_id}/refresh", status_code=204)
-def refresh(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner)) -> Response:
+def refresh(request: Request, chat_id: str, item_id: str | None = None, caller: ManualCaller = Depends(_owner)) -> Response:
     repo = repo_of(request)
     service = service_of(request)
     try:
-        items = repo.items(chat_id)
-        if items and items[-1].kind == "input" and items[-1].status == "failed":
-            service.retry(chat_id, caller.user_id, items[-1].id)
+        if item_id is not None:
+            service.retry(chat_id, caller.user_id, item_id)
+            return Response(status_code=204)
+        failed = [i for i in repo.items(chat_id) if i.kind == "input" and i.status == "failed"]
+        if failed:
+            if any(not item.original for item in failed):
+                raise EditRefused("Файл не был извлечён. Загрузите его ещё раз.")
+            for item in failed:
+                service.retry(chat_id, caller.user_id, item.id)
         else:
             service.refresh(chat_id, caller.user_id)
     except EditRefused as exc:
@@ -374,7 +386,7 @@ def copy_item(request: Request, chat_id: str, item_id: str, body: CopyItem,
             if not entry.deliverable or shown_digest(entry.item) != body.digest:
                 raise HTTPException(409, _CHANGE)
             transfer = None
-            if items[-1].id == item_id and not entry.item.excluded:
+            if (last := last_included(items)) and last.id == item_id:
                 preview = _preview(request, chat_id, items)
                 if not preview.get("digest"):
                     raise HTTPException(409, _CHANGE)

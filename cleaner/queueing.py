@@ -65,13 +65,13 @@ class Reservation:
         if not self.attached:
             self.release()
 
-    def grow(self, size: int) -> None:
+    def grow(self, size: int, count: int = 0) -> None:
         with self._lock:
             if self._released:
                 raise ValueError("резерв уже освобождён")
-            if size > self.size:
-                self.budget._acquire(self.user, size - self.size, 0)
-                self.size = size
+            if size > self.size or count > self.count:
+                self.budget._acquire(self.user, max(0, size - self.size), max(0, count - self.count))
+                self.size, self.count = max(self.size, size), max(self.count, count)
 
     def split(self, sizes: list[int]) -> list[Reservation]:
         """Уже зарезервированный пакет становится независимыми заданиями без нового допуска."""

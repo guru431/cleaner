@@ -30,12 +30,9 @@
 {% endif %}
 {% if sendable %}
 <div class="sticky-bottom">
-  <form method="post" action="/chats/{{ chat.id }}/send">
-    {% include "_csrf.html" %}
-    <input type="hidden" name="digest" value="{{ digest }}">
-    <input type="hidden" name="exclude" value="{{ exclude }}">
-    <button class="primary">{{ _("Отправить {name} — {model}", name=provider.name, model=model) }}</button>
-  </form>
+  <input type="hidden" form="request-pick" name="digest" value="{{ digest }}">
+  <input type="hidden" form="request-pick" name="exclude" value="{{ exclude }}">
+  <button class="primary" data-deliver form="request-pick" formaction="/chats/{{ chat.id }}/send">{{ _("Отправить {name} — {model}", name=provider.name, model=model) }}</button>
 </div>
 {% endif %}
 {% endblock %}

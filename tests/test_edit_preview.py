@@ -31,9 +31,10 @@ def test_preview_counts_the_consequences_and_writes_nothing(repo, chat):
     assert (state_to_json(repo.load_state(chat_id)[0]), repo.load_state(chat_id)[1]) == (stored, version)
     assert sanitized(repo, chat_id) == ["Проект Заря запущен, Заря растёт", "без проекта", "снова Заря"]
     assert repo.audit_events("edit") == [] and repo.undo_action(chat_id) is None
-    assert preview.version == version and [t.seq for t in preview.texts] == [1, 4]
+    assert preview.version.startswith(f"{version}.") and [t.seq for t in preview.texts] == [1, 4]
     one, two = preview.texts
-    assert (one.hidden, one.opened, one.relabeled, one.exposed, one.sent) == (2, 0, 0, 1, True)    # ответ — после него
+    assert (one.hidden, one.opened, one.relabeled, one.exposed, one.sent) == (2, 0, 0, 1, False)
+    assert one.uncertain
     assert two.sent is False
     assert (one.before, one.after) == ("Проект Заря запущен, Заря растёт", "Проект <TERM_1> запущен, <TERM_1> растёт")
 

@@ -187,7 +187,8 @@ def dialogue(system: str, messages: list[tuple[str, str]], leaks: list[tuple[int
 
 
 def restored_marks(segments: list[Segment], *, tr=identity) -> list[Mark]:
-    return [(s.start, s.end, {"class": f"r-{s.kind}", "title": tr(SEGMENT_NAMES.get(s.kind, s.kind))}) for s in segments]
+    return [(s.start, s.end, {"class": f"r-{s.kind}", "title": tr(SEGMENT_NAMES.get(s.kind, s.kind)),
+                              **({"data-result-type": s.type} if s.type else {})}) for s in segments]
 
 
 def surrogates_by_entity(state: ChatState) -> dict[str, list[str]]:

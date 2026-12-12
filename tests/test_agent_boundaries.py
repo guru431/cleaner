@@ -486,3 +486,124 @@ def test_sse_limits_apply_before_an_unterminated_line_is_buffered(state, setting
             list(upstream.lines())
     finally:
         upstream.close()
+
+
+@pytest.mark.parametrize(("protocol", "events", "last", "status"), [
+    ("chat", ["[DONE]"], b'"error"', 502),
+    ("chat", [{"choices": [{"index": 0, "delta": {"content": "one"}, "finish_reason": "stop"}]}, "[DONE]"], b'"error"', 502),
+    ("chat", [{"choices": [{"index": 0, "delta": "bad"}]}], b'"error"', 502),
+    ("responses", [{"type": "response.output_text.delta", "delta": "<EMAIL_1>"}, "[DONE]"], b'"error"', 502),
+    ("responses", [{"type": "response.output_text.delta", "delta": "<EMAIL_1>"},
+                   {"type": "response.failed", "response": {}}, {"type": "response.completed"}], b'response.failed', 502),
+    ("responses", [{"type": "response.output_text.delta", "delta": "<EMAIL_1>"},
+                   {"type": "response.output_text.done", "text": "<EMAIL_1> verified"},
+                   {"type": "response.completed", "response": {"output": [
+                       {"type": "message", "content": [{"type": "output_text", "text": "<EMAIL_1> verified"}]}]}}],
+     b'response.completed', 200),
+    ("responses", [{"type": "response.output_text.delta", "delta": "<EMAIL_1>"},
+                   {"type": "response.output_text.done", "text": "different"}], b'"error"', 502),
+    ("anthropic", [{"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "<EMAIL_1>"}},
+                   {"type": "message_stop"}], b'"error"', 502),
+])
+def test_synthetic_stream_replay(gateway, repo, protocol, events, last, status):
+    make, _ = gateway
+    service, call = make(protocol)
+    payload = "".join("data: " + (e if isinstance(e, str) else json.dumps(e)) + "\n\n" for e in events)
+    service.forward = partial(egress.forward, transport=httpx.MockTransport(lambda req: httpx.Response(200, text=payload)))
+    reply = service.handle(replace(call, body={**call.body, "stream": True, **({"n": 2} if protocol == "chat" else {})}))
+    parts = list(reply.events)
+    assert last in parts[-1]
+    chat_id = repo.api_key(call.key.id).chat_id
+    receipt, = repo.agent_receipts(chat_id)
+    assert receipt["status"] == status
+    if protocol != "chat":
+        assert EMAIL.encode() in b"".join(parts[:-1])
+    if status == 200:
+        entry, = [e for e, _ in repo.ledger_page(chat_id, 0, -1) if e.direction == "out"]
+        assert EMAIL + " verified" in entry.local and "<EMAIL_1> verified" in entry.wire
+
+
+def test_confirmed_connection_failure_is_not_an_outgoing_block(gateway, repo):
+    make, sent = gateway
+    service, call = make("chat", "Solara")
+    forward = service.forward
+    def fail(_):
+        raise httpx.ConnectError("test")
+    service.forward = partial(egress.forward, transport=httpx.MockTransport(fail))
+    with pytest.raises(AgentRefused):
+        service.handle(call)
+    chat_id = repo.api_key(call.key.id).chat_id
+    assert not repo.ledger_page(chat_id, 0, -1)
+    repo.add_dictionary("always", "Solara", T.TERM)
+    service.forward = forward
+    service.handle(call)
+    assert b"Solara" not in sent[-1].content
+    assert repo.agent_receipts(chat_id)[0]["new"] == 1
+
+
+def test_receipt_write_failure_keeps_successful_provider_reply(gateway, repo, monkeypatch):
+    make, sent = gateway
+    service, call = make("chat")
+    def failed(*args):
+        raise OSError("test")
+    monkeypatch.setattr(repo, "add_agent_receipt", failed)
+    reply = service.handle(call)
+    assert reply.status == 200 and len(sent) == 1 and reply.headers["x-cleaner-request"]
+    assert reply.headers["x-cleaner-delivery"] == "responded"
+    assert reply.headers["x-cleaner-receipt"] == "unavailable"
+
+
+def test_late_connection_failure_does_not_remove_a_concurrently_delivered_block(gateway, repo):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    make, sent = gateway
+    service, call = make("chat", "Solara")
+    real = service.forward
+    started, release = Event(), Event()
+
+    def delayed_failure(request):
+        started.set()
+        assert release.wait(5)
+        raise httpx.ConnectError("test")
+
+    service.forward = partial(egress.forward, transport=httpx.MockTransport(delayed_failure))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(service.handle, call)
+        try:
+            assert started.wait(5)
+            repo.add_dictionary("always", "Solara", T.TERM)
+            service.forward = real
+            service.handle(call)
+        finally:
+            release.set()
+        with pytest.raises(AgentRefused):
+            first.result(timeout=5)
+    service.handle(call)
+    chat_id = repo.api_key(call.key.id).chat_id
+    assert repo.agent_receipts(chat_id)[0]["repeated"] == 1
+    assert len(sent) == 2 and all(b"Solara" not in request.content for request in sent)
+
+
+@pytest.mark.parametrize("reply", [{}, {"error": {"message": "invalid"}}, {"choices": []}])
+def test_invalid_successful_http_requires_a_choice(gateway, repo, reply):
+    make, _ = gateway
+    service, call = make("chat")
+    service.forward = partial(egress.forward, transport=httpx.MockTransport(lambda req: httpx.Response(200, json=reply)))
+    with pytest.raises(AgentRefused) as refused:
+        service.handle(call)
+    assert refused.value.status == 502
+    receipt, = repo.agent_receipts(repo.api_key(call.key.id).chat_id)
+    assert receipt["status"] == 502 and receipt["delivery"] == "responded"
+
+
+def test_oversized_provider_reply_records_delivery_once(gateway, repo, monkeypatch):
+    make, _ = gateway
+    service, call = make("chat")
+    monkeypatch.setattr(agent_service, "_BODY_BYTES", 8)
+    with pytest.raises(AgentRefused):
+        service.handle(call)
+    event, = repo.audit_events("agent_send")
+    assert event.details["reason"] == "response_limit" and event.details["status"] == 502
+    receipt, = repo.agent_receipts(repo.api_key(call.key.id).chat_id)
+    assert receipt["delivery"] == "responded" and receipt["reason"] == "response_limit"

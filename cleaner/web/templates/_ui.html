@@ -11,7 +11,8 @@
 {% macro user_menu(viewer) %}<details class="menu user-menu">
   <summary class="btn" title="{{ _("Учётная запись {login}", login=viewer.user.login) }}"><span class="user-login">{{ viewer.user.login }}</span></summary>
   <div class="pop" role="group" aria-label="{{ _("Учётная запись") }}">
-    <a href="/keys">{{ _("Мои ключи") }}</a>
+    <a href="/jobs">{{ _("Мои задания") }}</a>
+    <a href="/keys{% if viewer.is_admin %}?scope=mine{% endif %}">{{ _("Мои ключи") }}</a>
     {% if viewer.user.auth_source != "studio" %}<a href="/account/password">{{ _("Сменить пароль") }}</a>{% endif %}
     <a href="/account/sessions">{{ _("Мои сессии") }}</a>
     <form method="post" action="/logout">{% include "_csrf.html" %}<button>{{ _("Выйти") }}</button></form>
@@ -24,10 +25,18 @@
   <summary class="btn" title="{{ _("Вид рабочего места: тема, размер текста и плотность строк") }}">{{ icon("layout") }}{{ _("Вид") }}</summary>
   <div class="pop" role="group" aria-label="{{ _("Вид рабочего места") }}">
     {{ theme_set() }}
+    <small data-system-theme></small>
+    <div class="theme-sample"><mark class="t-EMAIL">&lt;MAIL·7&gt;</mark> <mark class="t-PERSON active">&lt;NAME·3&gt;</mark> <span class="badge warn">{{ _("Проверка") }}</span></div>
+    <strong class="menu-group">{{ _("Размер текста") }}</strong>
     {{ view_toggle("text-large", _("Текст элементов крупнее"), _("Тексты в ленте, на проверке и в таблицах — 14,5 px вместо 12,5")) }}
+    <strong class="menu-group">{{ _("Интерфейс") }}</strong>
     {{ view_toggle("ui-large", _("Весь интерфейс крупнее"), _("Увеличить элементы управления и подписи независимо от текста документов")) }}
+    <strong class="menu-group">{{ _("Интервалы") }}</strong>
     {{ view_toggle("rows-loose", _("Строки свободнее"), _("Больше межстрочный интервал и отступы строк таблиц")) }}
-    <button type="button" data-view-reset>{{ _("Вернуть стандартный вид") }}</button>
+    <strong class="menu-group">{{ _("Разметка") }}</strong>
+    {{ view_toggle("contrast", _("Контрастные замены"), _("Подчёркивание и рамка дополняют цвет; выбранный тип назван над панелями")) }}
+    <button type="button" data-view-reset>{{ _("Сбросить оформление") }}</button>
+    <button type="button" data-layout-reset>{{ _("Сбросить раскладку") }}</button>
   </div>
 </details>{% endmacro %}
 {# Готовность текста к передаче (InputView.readiness): у элемента ленты и на проверке — слово о тексте, в маршруте чата

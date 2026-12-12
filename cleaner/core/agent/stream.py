@@ -309,6 +309,8 @@ class AnthropicStream:
     def feed(self, event: dict) -> list[dict]:
         type_ = event.get("type")
         index = event.get("index")
+        if type_ == "message_stop" and self.blocks:
+            raise ValueError("unfinished block")
         if type_ == "content_block_start":
             # Совместимый провайдер присылает текст и аргументы вызова и в самом начале блока: агенту начало уходит
             # пустым, а присланное — как дельты, восстановленными (аргументы — в конце блока, _close).

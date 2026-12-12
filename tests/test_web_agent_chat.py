@@ -181,3 +181,15 @@ def test_other_users_agent_chat_is_404(browser, gateway):
     petr.login("petr")
     assert petr.get(f"/chats/{chat}").status_code == 404
     assert petr.get(f"/chats/{chat}/entities").status_code == 404
+
+
+def test_receipt_pagination_independent_of_repeated_blocks(ivan, gateway, repo):
+    chat = gateway()
+    first, = repo.agent_receipts(chat)
+    for _ in range(50):
+        repo.add_agent_receipt(chat, first["conversation"], first)
+    page = ivan.get(f"/chats/{chat}").text
+    assert "?receipts=50" in page
+    page = ivan.get(f"/chats/{chat}?receipts=50").text
+    assert f'request={first["id"]}&amp;offset=0&amp;receipts=50' in page
+    assert ivan.get(f"/chats/{chat}?request=missing").status_code == 404

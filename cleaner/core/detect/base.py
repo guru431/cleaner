@@ -1,6 +1,7 @@
 """Общее для слоёв распознавания: контекст и встроенные списки."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -45,7 +46,7 @@ def load_builtin() -> Builtin:
 @dataclass(frozen=True)
 class DetectContext:
     settings: Settings
-    known: tuple[tuple[str, EntityType], ...] = ()     # написания сущностей чата
+    known: Iterable[tuple[str, EntityType]] = ()     # написания сущностей чата
     manual: tuple[tuple[str, EntityType, str], ...] = ()    # значения, которые пользователь велел скрывать, и их границы
     unmask: frozenset[str] = frozenset()               # значения, с которых пользователь снял замену
     issued_domains: frozenset[str] = frozenset()       # подмены доменов и метки доменных имён: «domain-1.example», «<org_1>»

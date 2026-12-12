@@ -28,13 +28,18 @@ document.body.append(live);
 // Итог копирования — на кнопке словом (и цветом, data-state), через несколько секунд подпись прежняя.
 const copyTimers = new WeakMap();
 function copyState(button, text, state, ms) {
-  const label = button.querySelector("span") || button;     // подпись — в <span>, если он есть: иконка остаётся
-  button.dataset.label ??= label.textContent;
-  label.textContent = text;
+  let status = button.nextElementSibling;
+  if (!status?.hasAttribute("data-copy-status")) {
+    status = document.createElement("span");
+    status.dataset.copyStatus = "";
+    status.setAttribute("role", "status");
+    button.after(status);
+  }
+  status.textContent = text;
   button.dataset.state = state;
   live.textContent = text;
   clearTimeout(copyTimers.get(button));
-  copyTimers.set(button, setTimeout(() => { label.textContent = button.dataset.label; delete button.dataset.state; }, ms));
+  copyTimers.set(button, setTimeout(() => { status.textContent = ""; delete button.dataset.state; }, ms));
 }
 
 async function rememberManualRequest(button) {
@@ -49,9 +54,22 @@ function showManualCopyError(button) {
   copyState(button, uiText("Скопировано. Вставьте ответ на этой странице"), "failed", 8000);
 }
 
+const picks = document.getElementById("request-pick");
+if (picks) {
+  function checkSelection() {
+    const changed = [...picks.querySelectorAll("input[type=checkbox]")].some((field) => field.checked !== field.defaultChecked);
+    document.querySelectorAll("[data-deliver]").forEach((button) => { button.disabled = changed; });
+    const panel = document.querySelector("[data-prepared]");
+    if (panel) panel.hidden = changed;
+  }
+  picks.addEventListener("change", checkSelection);
+  window.addEventListener("pageshow", checkSelection);
+  checkSelection();
+}
 const manualCopy = document.querySelector("[data-manual-receipt]");
 if (manualCopy) {
   document.addEventListener("copy", () => {
+    if (manualCopy.disabled) return;
     const selection = document.getSelection();
     const source = document.getElementById(manualCopy.dataset.copy);
     if (selection && !selection.isCollapsed && source.contains(selection.anchorNode) &&
@@ -89,6 +107,14 @@ document.addEventListener("click", (event) => {
   select(event.target.closest("mark"));
 });
 
+let selectedText = "";
+document.querySelector("[data-use-selection]")?.addEventListener("click", (event) => {
+  const field = document.getElementById("mask-value");
+  field.value = selectedText;
+  delete field.dataset.fromSelection;
+  event.currentTarget.hidden = true;
+  field.focus();
+});
 document.addEventListener("selectionchange", () => {
   const panel = document.getElementById("original");
   const field = document.getElementById("mask-value");
@@ -96,7 +122,15 @@ document.addEventListener("selectionchange", () => {
   if (!panel || !field || !selection || selection.isCollapsed) return;
   if (!panel.contains(selection.anchorNode) || !panel.contains(selection.focusNode)) return;
   // Значение, а не позиции: браузер отдаёт переводы строк как LF, сервер ищет значение в оригинале сам.
-  field.value = selection.toString().trim();
+  selectedText = selection.toString().trim();
+  if (!selectedText) return;
+  const insert = document.querySelector("[data-use-selection]");
+  if (field.value && !("fromSelection" in field.dataset)) {
+    if (insert) insert.hidden = false;
+    return;
+  }
+  if (insert) insert.hidden = true;
+  field.value = selectedText;
   // Выделение (например, чтобы скопировать) — не начатый ввод: editing() его не считает, пока поле не правили руками.
   field.dataset.fromSelection = "";
 });
@@ -166,7 +200,11 @@ document.addEventListener("click", (event) => {
 });
 document.addEventListener("submit", (event) => {
   if (event.defaultPrevented) return;
-  if (editing(event.target) && !window.confirm(leaveMessage)) { event.preventDefault(); return; }
+  if (editing(event.target) && !window.confirm(leaveMessage)) {
+    event.preventDefault();
+    if (event.target.matches("[data-auto-submit]")) event.target.reset();
+    return;
+  }
   leaving = true;
   queueMicrotask(() => { if (event.defaultPrevented) leaving = false; });
 });
@@ -215,7 +253,8 @@ document.querySelectorAll("[data-key-form]").forEach((form) => {
       option.disabled = !matches;
     }
     if (provider.selectedOptions[0]?.disabled) provider.value = [...provider.options].find((option) => !option.disabled)?.value || "";
-    const agent = mode.value !== "api";
+    const agent = !["api", "isolated"].includes(mode.value);
+    form.querySelectorAll("[data-rights]").forEach((el) => { el.hidden = el.dataset.rights !== mode.value; });
     display(form.querySelector("[data-key-access]"), agent);
     display(form.querySelector("[data-key-subscription]"), mode.value === "subscription");
     display(form.querySelector("[data-key-layers]"), agent);
@@ -232,9 +271,13 @@ document.querySelectorAll("[data-key-form]").forEach((form) => {
         protocol: selected.dataset.protocol, connection: selected.dataset.connection,
         models: models || uiText("все модели выбранного доступа"), layers: layers.join(", "),
       })
-      : uiText("Только очистка API. Слои по настройкам чата. Облачная модель ключом не подключена.");
+      : mode.selectedOptions[0].textContent;
+    const relaxed = agent && mode.value !== "client" && form.elements.restore_foreign?.checked;
+    summary.classList.toggle("warn", !!relaxed);
     summary.textContent = uiText("Владелец: {owner}. {details}", { owner: form.dataset.owner, details });
+    if (agent) summary.textContent += " " + uiText(relaxed ? "Защита ослаблена. Секреты в чужих адресах восстанавливаются." : "Секреты в чужих адресах остаются скрытыми.");
   };
+  mode.addEventListener("change", () => { if (form.elements.restore_foreign) form.elements.restore_foreign.checked = false; });
   form.addEventListener("change", update);
   form.addEventListener("input", update);
   update();
@@ -243,12 +286,17 @@ document.querySelectorAll("[data-key-form]").forEach((form) => {
 // Предварительный список — имена и объём локально, содержимое читается лишь после явной отправки формы.
 document.querySelectorAll("[data-upload-batch]").forEach((field) => {
   const preview = field.form.querySelector("[data-upload-preview]");
+  const options = new WeakMap();
   const locale = document.documentElement.lang || "ru";
   const size = (bytes) => bytes < 1024 ? uiText("{size} Б", { size: bytes }) : bytes < 1048576
     ? uiText("{size} КБ", { size: (bytes / 1024).toLocaleString(locale, { maximumFractionDigits: 1 }) })
     : uiText("{size} МБ", { size: (bytes / 1048576).toLocaleString(locale, { maximumFractionDigits: 2 }) });
   field.addEventListener("change", () => {
     const files = [...field.files];
+    for (const option of field.form.querySelectorAll('input[name="strict_config"], input[name="ocr"]')) {
+      option.disabled = files.length > 0;
+      option.closest("label").hidden = option.disabled;
+    }
     const total = files.reduce((sum, file) => sum + file.size, 0);
     const invalid = files.length > 10 || total > Number(field.dataset.maxBytes);
     field.setCustomValidity(invalid ? uiText("Выберите до 10 файлов с общим объёмом в пределах лимита пакета.") : "");
@@ -258,11 +306,36 @@ document.querySelectorAll("[data-upload-batch]").forEach((field) => {
     const title = document.createElement("p");
     const message = invalid ? "Файлов: {count}; всего {size} — превышен лимит пакета." : "Файлов: {count}; всего {size}.";
     title.textContent = uiText(message, { count: files.length, size: size(total) });
+    title.textContent += " " + uiText("Осталось мест {count}, объём {size}", {count: Math.max(0, 10 - files.length), size: size(Math.max(0, Number(field.dataset.maxBytes) - total))});
     preview.append(title);
     const list = document.createElement("ul");
-    files.forEach((file) => {
+    files.forEach((file, index) => {
       const row = document.createElement("li");
       row.textContent = uiText("{name} · {size} · готов к загрузке", { name: file.name, size: size(file.size) });
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = uiText("Убрать");
+      remove.addEventListener("click", () => {
+        const kept = new DataTransfer();
+        files.forEach((entry, n) => { if (index !== n) kept.items.add(entry); });
+        field.files = kept.files;
+        field.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      row.append(" ", remove);
+      const pdf = /\.pdf$/i.test(file.name);
+      if (pdf || file.type.startsWith("text/") || /\.(env|ini|txt|csv|conf|log|yaml|yml|json|cfg|toml)$/i.test(file.name)) {
+        const option = document.createElement("input");
+        option.type = "checkbox";
+        option.name = (pdf ? "ocr-" : "strict-") + index;
+        option.value = pdf ? "all" : "yes";
+        const id = file;
+        option.checked = options.get(id) ?? !!field.form.elements[pdf ? "ocr" : "strict_config"]?.checked;
+        option.defaultChecked = option.checked;
+        option.addEventListener("change", () => options.set(id, option.checked));
+        const label = document.createElement("label");
+        label.append(option, pdf ? " OCR" : uiText(" Строгий режим"));
+        row.append(" ", label);
+      }
       list.append(row);
     });
     preview.append(list);
@@ -351,6 +424,10 @@ document.querySelectorAll("[data-stream]").forEach((element) => {
   const source = new EventSource(url);
   let failures = 0;
   source.onopen = () => { failures = 0; };
+  source.addEventListener("started", () => {
+    const label = element.closest(".item")?.querySelector("[data-sending]");
+    if (label) label.textContent = label.dataset.sending;
+  });
   source.onmessage = (event) => {
     element.classList.remove("muted");
     element.textContent = JSON.parse(event.data).text;
@@ -381,6 +458,8 @@ function watchStatus(element, done) {
         if (!element.isConnected) return;
         if (!state) { setTimeout(check, 5000); return; }
         const progress = element.querySelector("[data-progress]");
+        const label = element.querySelector("[data-running]");
+        if (label && state[field] === "running") label.textContent = label.dataset.running;
         if (progress) progress.textContent = state.progress || "";
         if (state[field] === "queued" || state[field] === "running") setTimeout(check, 1000);
         else done();
@@ -419,6 +498,13 @@ if (conversation) {
     const anchor = !follow && !atEnd && [...feed.children].find((row) => row.getBoundingClientRect().bottom > top);
     const offset = anchor ? anchor.getBoundingClientRect().top - top : 0;
     feed.replaceChildren(...next.children);
+    for (const selector of [".chat-list .current", ".jobs-count"]) {
+      const current = document.querySelector(selector);
+      const replacement = html.querySelector(selector);
+      if (current && replacement) current.replaceWith(replacement);
+      else if (current && selector === ".jobs-count") current.remove();
+      else if (replacement && selector === ".jobs-count") document.querySelector(".view-menu")?.before(replacement);
+    }
     const row = anchor && document.getElementById(anchor.id);
     if (follow || atEnd) feed.scrollTop = feed.scrollHeight;
     else if (row) feed.scrollTop += row.getBoundingClientRect().top - top - offset;
@@ -531,13 +617,16 @@ function setView(name, on) {
   } catch (error) { /* выбор — до перезагрузки */ }
 }
 document.addEventListener("click", (event) => {
+  if (event.target.closest("[data-layout-reset]")) {
+    ["side-folded", "composer-folded", "reading"].forEach((name) => setView(name, false));
+    return;
+  }
   if (event.target.closest("[data-view-reset]")) {
-    [...root.classList].filter((name) => name.startsWith("view-")).forEach((name) => root.classList.remove(name));
+    ["text-large", "ui-large", "contrast", "rows-loose"].forEach((name) => setView(name, false));
     delete root.dataset.theme;
     syncView();
     syncTheme();
     try {
-      localStorage.removeItem("cleaner-view");
       localStorage.removeItem("cleaner-theme");
     } catch (error) { /* выбор — до перезагрузки */ }
     return;
@@ -943,4 +1032,81 @@ document.querySelectorAll("[data-filter-table]").forEach((bar) => {
   };
   bar.addEventListener("change", apply);
   apply();
+});
+
+
+document.querySelectorAll("[data-system-theme]").forEach((label) => {
+  const scheme = matchMedia("(prefers-color-scheme: dark)");
+  const sync = () => { label.textContent = uiText(scheme.matches ? "Система · тёмная" : "Система · светлая"); };
+  scheme.addEventListener("change", sync);
+  sync();
+});
+
+document.querySelectorAll(".nav-toggle").forEach((button) => {
+  const side = button.parentElement;
+  function expand(on) {
+    side.classList.toggle("expanded", on);
+    button.setAttribute("aria-expanded", String(on));
+    if (on && root.classList.contains("view-side-folded")) setView("side-folded", false);
+  }
+  button.addEventListener("click", () => expand(!side.classList.contains("expanded")));
+  side.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && side.classList.contains("expanded")) {
+      expand(false);
+      button.focus();
+    }
+  });
+  const narrow = matchMedia("(max-width: 640px)");
+  narrow.addEventListener("change", () => expand(false));
+  if (narrow.matches && side.querySelector("input[type=search]")?.value) expand(true);
+});
+document.querySelectorAll("[data-mode-link]").forEach((link) => {
+  link.addEventListener("click", () => {
+    const feed = document.querySelector("[data-scroll-end]");
+    if (!feed) return;
+    const top = feed.getBoundingClientRect().top;
+    const active = [...feed.querySelectorAll("[id^=item-]")].find((item) => item.getBoundingClientRect().bottom > top);
+    if (active) link.hash = active.id;
+  });
+});
+if (window.location?.hash === "#files") document.querySelector('.composer [data-tab="file"]')?.click();
+
+document.querySelectorAll("[data-job-batches]").forEach((panel) => {
+  const timer = setInterval(async () => {
+    if (document.hidden || document.activeElement?.closest("form")) return;
+    try {
+      const response = await requestPage("/jobs", {cache: "no-store"});
+      const next = new DOMParser().parseFromString(await response.text(), "text/html").querySelector("main");
+      if (!next?.querySelector("[data-job-batches]")) { clearInterval(timer); return; }
+      document.querySelector("main").replaceChildren(...next.children);
+    } catch { /* Retry when the page is visible. */ }
+  }, 4000);
+});
+
+document.querySelectorAll(".review-issues").forEach((bar) => {
+  const entries = [];
+  for (const selector of ["#original .blocked", "#sanitized .leak", "#original .opened", "[data-gap]", ".review-explanation .warn"]) {
+    document.querySelectorAll(selector).forEach((node) => entries.push(node));
+  }
+  if (!entries.length) return;
+  bar.hidden = false;
+  let index = 0;
+  function go(step) {
+    index = (index + step + entries.length) % entries.length;
+    const node = entries[index];
+    const reason = node.dataset.gap ? uiText("Страница {number}. Сверьте с файлом или загрузите заново.", {number: node.dataset.gap})
+      : node.title || node.textContent;
+    bar.querySelector('[role="status"]').textContent = uiText("{index} из {count}", {index: index + 1, count: entries.length}) + " · " + reason;
+    if (!step) return;
+    if (node.matches("mark")) {
+      select(node, true);
+      const twin = node.dataset.occurrence && document.querySelector('#sanitized [data-occurrence="' + CSS.escape(node.dataset.occurrence) + '"]');
+      if (twin) reveal(paneOf(twin), twin.getBoundingClientRect());
+    } else {
+      node.closest("details").open = true;
+      node.scrollIntoView({block: "nearest"});
+    }
+  }
+  bar.querySelectorAll("[data-issue]").forEach((btn) => btn.addEventListener("click", () => go(Number(btn.dataset.issue))));
+  go(0);
 });

@@ -27,14 +27,13 @@ from cleaner.core.agent.protocol import PROTOCOLS, GatewayProtocol, ProtocolStre
 from cleaner.core.detect import dictionary
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.restore import RestoreLimit, SecretGuard
-from cleaner.core.types import ChatState, Entity, Policy, Settings
+from cleaner.core.types import ChatState, Policy, Settings
 from cleaner.egress import ProviderError, cloud, forward as egress, pinned, watch
 from cleaner.egress.streaming import DONE, ResponseLimit, events as sse_events
-from cleaner.storage.repo import ApiKey, CheckpointBusy, LedgerEntry, Repository, StaleState, User
+from cleaner.storage.repo import LEDGER_DAYS, ApiKey, CheckpointBusy, LedgerEntry, Repository, StaleState, User
 
 AGENT_CHAT_DAYS = 30            # текущий чат ключа сменяется новым (6.3); постоянные, а не настройки: менять их некому
 AGENT_CHAT_ENTITIES = 20_000
-LEDGER_DAYS = 30                # разговор без запросов удаляется с журналом (7.3)
 ATTEMPTS = 3                    # повторы при правке чата в интерфейсе посреди запроса (8.7)
 PRUNE_EVERY = timedelta(hours=1)
 STATE_CACHE = 8                 # состояний чатов в памяти (раздел 13: загрузка 20 000 сущностей — 161 мс)
@@ -136,6 +135,7 @@ class _Prepared:
     model_fresh: int = 0                # из них не найдено в журнале out
     sent: dict | None = None            # ключ client: «что ушло» — роли и номера блоков квитанции (_outline)
     delivery: str = "not_sent"
+    pending: list[LedgerEntry] = field(default_factory=list)
 
 
 # Роли, текст которых дали пользователь и оператор агента (сообщения и системные инструкции): узлы в нём известны
@@ -171,12 +171,16 @@ def _shape(unit: walk.Unit) -> str:
 
 def _snapshot(state: ChatState) -> ChatState:
     """Копирует таблицу перед очисткой новых блоков, пока ответы читают прежнюю версию чата."""
+    # В режиме точных написаний Resolver отделяет затронутую сущность до первого изменения.
+    entities = state.entities.copy() if state.written else {
+        key: replace(e, forms=e.forms.copy(), parts=e.parts.copy(), words=e.words.copy())
+        for key, e in state.entities.items()
+    }
     return replace(
-        state, entities={key: Entity(entity.id, entity.type, entity.number, entity.key, entity.restore_value, entity.origin,
-                                     entity.forms.copy(), entity.parts.copy(), entity.words.copy(), entity.restore_rank)
-                         for key, entity in state.entities.items()},
+        state, entities=entities,
         surrogates=dict(state.surrogates), issued=dict(state.issued),
         rules=list(state.rules), key_alias=dict(state.key_alias), foreign_labels=set(state.foreign_labels),
+        reserved_names=set(state.reserved_names),
         counters=dict(state.counters), net6=dict(state.net6), surrogate_held=dict(state.surrogate_held),
     )
 
@@ -365,7 +369,7 @@ class AgentService:
         if key.upstream == CLIENT:
             add("access", True, "ключ Studio: адрес и ключ провайдера — в запросе")
             add("protocol", family == "openai", "агенту — /agent/openai/v1/chat/completions")
-        elif not key.upstream:
+        elif not key.upstream or key.upstream == "isolated":
             add("access", False, "у ключа нет доступа к модели — он только для /api/v1")
         elif key.upstream in SUBSCRIPTIONS:
             protocol, url = SUBSCRIPTIONS[key.upstream][0], self.subscription_urls[key.upstream]
@@ -539,7 +543,7 @@ class AgentService:
 
     def _access(self, call: AgentCall, proto: GatewayProtocol) -> _Access:
         upstream = call.key.upstream
-        if not upstream:
+        if not upstream or upstream == "isolated":
             raise self._refuse(
                 call, 403, "permission_error", "Cleaner: у ключа нет доступа к модели — он только для /api/v1", "no_upstream",
             )
@@ -676,8 +680,12 @@ class AgentService:
                 prepared = self._prepare(call, proto, chat_id, conv_id, access, settings, layers)
             reply = self._dispatch(call, proto, chat_id, conv_id, access, prepared, started, request_id)
         except AgentRefused as exc:
-            self._receipt(call, proto, chat_id, conv_id, access, prepared, started, exc.status, exc.reason or exc.kind,
-                          request_id=request_id)
+            try:
+                self._receipt(call, proto, chat_id, conv_id, access, prepared, started, exc.status, exc.reason or exc.kind,
+                              request_id=request_id)
+            except Exception:
+                exc.headers.update({"x-cleaner-request": request_id, "x-cleaner-receipt": "unavailable",
+                                    "x-cleaner-delivery": prepared.delivery if prepared else "not_sent"})
             if client:
                 exc.headers["x-cleaner-request"] = request_id
             raise
@@ -696,7 +704,12 @@ class AgentService:
             self.repo.audit("agent_withheld", call.user.id, chat_id, key=call.key.id, reasons=dict(prepared.withheld))
         reply = self._send(call, proto, chat_id, conv_id, access, prepared, started, request_id)
         if reply.events is None:
-            self._receipt(call, proto, chat_id, conv_id, access, prepared, started, reply.status, request_id=request_id)
+            try:
+                self._receipt(call, proto, chat_id, conv_id, access, prepared, started, reply.status, request_id=request_id)
+            except Exception:
+                logging.getLogger(__name__).error("Receipt storage failed")
+                reply.headers.update({"x-cleaner-request": request_id, "x-cleaner-delivery": prepared.delivery,
+                                      "x-cleaner-receipt": "unavailable"})
         return reply
 
     def _receipt(
@@ -752,7 +765,8 @@ class AgentService:
                 self._remember(chat_id, version, state)         # всё из журнала: состояние не менялось
                 return prepared
             try:
-                self.repo.commit_chat(chat_id, state, version, ledger=entries)
+                self.repo.commit_chat(chat_id, state, version)
+                prepared.pending = entries
             except StaleState:
                 self._remember(chat_id, version, None)
                 continue
@@ -968,6 +982,13 @@ class AgentService:
             upstream = self.forward(prepared.out, connection, prepared.state, prepared.settings, passed=proto.passed_back,
                                     **pinned_to)
             prepared.delivery = "responded"
+            if prepared.pending:
+                try:
+                    self.repo.add_ledger(chat_id, prepared.pending)
+                    prepared.pending.clear()
+                except Exception:
+                    upstream.close()
+                    raise
             audit["ms_upstream"] = _ms(sent)
             passthrough = upstream.status >= 300 or call.path.endswith("/count_tokens")
             raw = None
@@ -984,17 +1005,22 @@ class AgentService:
                 reason="leak_egress",
             ) from None
         except egress.ProviderLimit:
+            self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=502, reason="response_limit")
             raise self._refuse(call, 502, "api_error", "Cleaner: превышен предел размера ответа провайдера",
                                "response_limit", chat_id=chat_id) from None
         except egress.ProviderTimeout as exc:
             if prepared.delivery == "not_sent":
                 prepared.delivery = exc.delivery
+            if prepared.delivery != "not_sent" and prepared.pending:
+                self.repo.add_ledger(chat_id, prepared.pending)
             audit["ms_upstream"] = _ms(sent)
             self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=504)
             raise AgentRefused(504, "api_error", "Cleaner: провайдер не ответил вовремя", reason="provider_timeout") from None
         except (ProviderError, ValueError) as exc:
             if isinstance(exc, ProviderError) and prepared.delivery == "not_sent":
                 prepared.delivery = exc.delivery
+            if prepared.delivery != "not_sent" and prepared.pending:
+                self.repo.add_ledger(chat_id, prepared.pending)
             audit["ms_upstream"] = _ms(sent)
             self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=502)
             raise AgentRefused(502, "api_error", "Cleaner: провайдер недоступен", reason="provider_unavailable") from None
@@ -1016,6 +1042,7 @@ class AgentService:
                 reply = json.loads(raw)
                 message = stream.complete(reply)
             except RestoreLimit:
+                self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=502, reason="response_limit")
                 raise self._refuse(call, 502, "api_error", "Cleaner: превышен предел размера восстановленного ответа",
                                    "response_limit", chat_id=chat_id) from None
             except (ValueError, AttributeError, TypeError, KeyError):
@@ -1122,7 +1149,7 @@ class AgentService:
             try:
                 for event in sse_events(upstream.lines()):
                     if event is DONE:
-                        done = True
+                        done = isinstance(stream, chat.ChatStream) and stream.all_choices()
                         break
                     if event.get("type") in ("error", "response.failed") or event.get("error") is not None:
                         failed = True
@@ -1130,14 +1157,16 @@ class AgentService:
                     usage.update(proto.usage(event))
                     for out in stream.feed(event):
                         yield proto.sse(out)
-                    finished = finished or stream.finished(event)
-            except (ResponseLimit, egress.ProviderLimit):
+                    finished = stream.finished(event)
+                    if failed or (finished and not isinstance(stream, chat.ChatStream)):
+                        break
+            except (RestoreLimit, ResponseLimit, egress.ProviderLimit):
                 raise
-            except ProviderError:
+            except (ProviderError, ValueError, AttributeError, KeyError, TypeError, IndexError):
                 finished = False
             if done and not failed and isinstance(stream, chat.ChatStream):
                 tail = stream.finish()
-            elif not finished or failed:
+            elif not finished and not failed:
                 tail = stream.cut()
         except (RestoreLimit, ResponseLimit, egress.ProviderLimit):
             limited = True

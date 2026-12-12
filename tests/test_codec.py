@@ -54,3 +54,19 @@ def test_rules_stored_without_bounds_are_read_as_rules_searched_anywhere(state):
     data["rules"] = [rule[:3] for rule in data["rules"]]
     restored = codec.state_from_json(json.dumps(data).encode("utf-8"))
     assert restored.rules == state.rules and [rule.bounds for rule in restored.rules] == ["none", "none"]
+
+
+def test_agent_snapshot_detaches_changed_entities_and_preserves_wire_format(state, settings):
+    from cleaner.agent_service import _snapshot
+    state.written = True
+    sanitize(state, "a@example.org b@example.org", settings)
+    current = _snapshot(state)
+    sanitize(current, "a@example.org", settings)
+    key = current.surrogates["<EMAIL_1>"].entity_id
+    assert current.entities[key] is not state.entities[key]
+    current.entities[key].forms.append("changed")
+    assert "changed" not in state.entities[key].forms
+    data = json.loads(codec.state_to_json(current))
+    assert data["surrogates"]["<EMAIL_1>"] == [key, None, "label"]
+    assert data["entities"][0]["type"] == "EMAIL"
+    assert codec.state_from_json(codec.state_to_json(current)) == current

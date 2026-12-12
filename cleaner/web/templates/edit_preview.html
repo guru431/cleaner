@@ -14,11 +14,14 @@
     <span class="badge{% if totals.opened %} warn{% endif %}">{{ _("открыто станет вхождений — {opened}", opened=totals.opened) }}</span>
     <span class="badge">{{ _("сменится замена у вхождений — {relabeled}", relabeled=totals.relabeled) }}</span>
   </div>
-  {% if not preview.texts %}
+  {% if preview.action == "restore_value" %}
+  <p>{{ _("Изменится ответов") }} {{ preview.answers }} · {{ _("Снимки и ручные правки без изменений") }} {{ preview.snapshots }}</p>
+  {% for old, new in preview.examples %}<div class="compare"><pre>{{ old }}</pre><pre>{{ new }}</pre></div>{% endfor %}
+  {% elif not preview.texts %}
   <p class="flash warn">{{ _("Ни один очищенный текст чата не изменится: правка подействует на следующие тексты.") }}</p>
   {% endif %}
   {% if sent %}
-  <p class="flash warn">{{ _("Уже ушло облачной модели — после этих текстов в чате есть её ответ:") }} {% for seq in sent %}{{ _("текст {seq}", seq=seq) }}{% if not loop.last %}, {% endif %}{% endfor %}{{ _(". Правка изменит их здесь и в следующих запросах, а состоявшуюся передачу отменить нельзя.") }}</p>
+  <p class="flash warn">{{ _("В подтверждённых запросах облачной модели") }} {% for seq in sent %}{{ _("текст {seq}", seq=seq) }}{% if not loop.last %}, {% endif %}{% endfor %}{{ _(". Правка изменит их здесь и в следующих запросах, а состоявшуюся передачу отменить нельзя.") }}</p>
   {% endif %}
   {% if totals.exposed %}
   <p class="flash warn">{{ _("Прежний вариант содержит открытым то, что теперь будет скрываться (значений — {exposed}): такие тексты будут помечены на экране проверки. Если прежний вариант уже передан, значение ушло открытым.", exposed=totals.exposed) }}</p>
@@ -35,7 +38,7 @@
     <tbody>
     {% for t in preview.texts %}
     <tr>
-      <td class="nowrap"><a href="/chats/{{ chat.id }}/items/{{ t.item_id }}">{% if t.source == "file" %}{{ _("Файл") }}{% elif t.source == "instruction" %}{{ _("Инструкция для модели") }}{% elif t.source == "program" %}{{ _("Текст из программы") }}{% elif t.source == "config" %}{{ _("Конфигурация .env") }}{% else %}{{ _("Текст") }}{% endif %} {{ t.seq }}</a>{% if t.sent %}<div class="sub">{{ _("уже ушёл облаку") }}</div>{% endif %}</td>
+      <td class="nowrap"><a href="/chats/{{ chat.id }}/items/{{ t.item_id }}">{% if t.source == "file" %}{{ _("Файл") }}{% elif t.source == "instruction" %}{{ _("Инструкция для модели") }}{% elif t.source == "program" %}{{ _("Текст из программы") }}{% elif t.source == "config" %}{{ _("Конфигурация .env") }}{% else %}{{ _("Текст") }}{% endif %} {{ t.seq }}</a>{% if t.sent %}<div class="sub">{{ _("уже ушёл облаку") }}</div>{% elif t.uncertain %}<div class="sub">{{ _("Передача не подтверждена") }}</div>{% endif %}</td>
       <td class="num">{{ t.hidden }}</td><td class="num">{{ t.opened }}</td><td class="num">{{ t.relabeled }}</td>
       {% if t.before or t.after %}
       <td class="mono example">{{ t.before }}</td><td class="mono example">{{ t.after }}</td>

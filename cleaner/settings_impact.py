@@ -10,11 +10,13 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 
 from cleaner.core.pipeline import sanitize
+from cleaner.core.restore import restore
+from cleaner.core.match import normalize, digit_keys
 from cleaner.core.detect import dictionary
 from cleaner.core.entities import hostmap
 from cleaner.core.types import EntityType, Policy
 from cleaner.eval import runner
-from cleaner.service import _cached_layers
+from cleaner.service import STUDIO_MANUAL, _cached_layers
 from cleaner.storage import crypto, db
 from cleaner.storage.db import transaction
 from cleaner.storage.repo import Repository
@@ -180,13 +182,46 @@ def _changes(before, config, imported=False):
     return events
 
 
+def conflicts(config):
+    """Same forms (including inflections) and full numeric keys as the dictionary detector."""
+    index, seen, result = {}, set(), []
+    for number, row in enumerate(config["dictionary"]):
+        kind = EntityType(row["type"]) if row["type"] else None
+        aliases = tuple(row["aliases"])
+        if kind:
+            aliases = dictionary.entry(kind, row["value"], aliases, row.get("inflect", False)).aliases
+        values = (row["value"], *aliases)
+        for value in values:
+            keys = [("Написание", normalize(value))]
+            if kind:
+                keys.extend(("Цифровой ключ", n) for n in digit_keys(kind, value))
+            for key in keys:
+                matches = index.setdefault(key, {})
+                for other, first in matches.items():
+                    pair = (other, number)
+                    if first is row or pair in seen:
+                        continue
+                    seen.add(pair)
+                    policies = [config["policies"].get(r["type"], "mask") for r in (first, row)]
+                    policy = "off" if not (first["type"] and kind) else max(policies, key=("off", "mask", "hide", "block").index)
+                    result.append((first, row, key[0], policy))
+                    if len(result) >= 100:
+                        return result
+                matches[number] = row
+    return result
+
+
+def _unavailable(strict, settings):
+    return strict and settings.policies.get(EntityType.SECRET) is Policy.OFF
+
+
 def preview(repo, user_id, operation):
     with _reading(repo) as snap:
         before_config = snapshot(snap)
         config = changed(snap, operation, before_config)
         before = snap.settings(apply_suffixes=False)
         after = settings_for(before, config)
-        mine, others = (dict(chats=0, items=0, blocked=0, replacements=0) for _ in range(2))
+        mine, others = (dict(chats=0, items=0, blocked=0, replacements=0, answers=0, snapshots=0, unavailable=[0, 0]) for _ in range(2))
         owners, pending, frozen = set(), 0, 0
         own = []
         for user in snap.users():
@@ -203,9 +238,23 @@ def preview(repo, user_id, operation):
                 on = snap.layer_defaults() | snap.chat_layers(chat.id)
                 for item in snap.items(chat.id):
                     if item.kind != "input":
+                        if item.source == STUDIO_MANUAL or item.meta.get("restored_edited"):
+                            counts["snapshots"] += 1
+                        elif item.source != "local" and item.original and (
+                                restore(old, item.original, before).text != restore(new, item.original, after).text):
+                            counts["answers"] += 1
+                            touched = True
                         continue
                     if item.status != "done":
                         pending += 1
+                        continue
+                    unavailable = [_unavailable(item.strict_config, options) for options in (before, after)]
+                    if any(unavailable):
+                        for index, refused in enumerate(unavailable):
+                            counts["unavailable"][index] += int(refused)
+                        if unavailable[0] != unavailable[1]:
+                            counts["items"] += 1
+                            touched = True
                         continue
                     layers, _ = _cached_layers(item, on)
                     options = {"strict_config": item.strict_config, "item_id": item.id}
@@ -224,8 +273,9 @@ def preview(repo, user_id, operation):
                 if touched and user.id != user_id:
                     owners.add(user.id)
         examples = runner.gold_examples(snap, "tuning")
-        old = runner.run(examples, before, ["1-3"], None)["1-3"]
-        new = runner.run(examples, after, ["1-3"], None)["1-3"]
+        comparable = [e for e in examples if not any(_unavailable(e.strict_config, s) for s in (before, after))]
+        old = runner.run(comparable, before, ["1-3"], None)["1-3"]
+        new = runner.run(comparable, after, ["1-3"], None)["1-3"]
         quality = [{"title": title, "before": runner.share(*old.classes.get(title, (0, 0))),
                     "after": runner.share(*new.classes.get(title, (0, 0)))} for title in set(old.classes) | set(new.classes)]
         binding = _binding(snap, before_config, before, examples)
@@ -243,7 +293,7 @@ def preview(repo, user_id, operation):
     shown = len(owners) >= MIN_OWNERS
     return {"mine": mine, "others": others if shown else None, "owners": len(owners) if shown else None,
             "min_owners": MIN_OWNERS, "pending": pending, "frozen": frozen, "own": own, "quality": quality,
-            "tuning_examples": len(examples),
+            "tuning_examples": len(comparable), "strict_skipped": len(examples) - len(comparable), "conflicts": conflicts(config),
             "receipt": receipt, "kind": operation["kind"], "changes": listed(before_config, config), "former": former}
 
 

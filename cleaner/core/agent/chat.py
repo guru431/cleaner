@@ -256,7 +256,10 @@ class ChatStream:
         return map_strings(value, self._exact)
 
     def finished(self, event: dict) -> bool:
-        return len(self._finished_choices) == self.expected_choices
+        return len(self._finished_choices) == self.expected_choices and self.all_choices()
+
+    def all_choices(self) -> bool:
+        return len(self.choices) == self.expected_choices and all(i < self.expected_choices for i in self.choices)
 
     def _slot(self, index: int) -> _Choice:
         if index not in self.choices:
@@ -286,12 +289,20 @@ class ChatStream:
         heads = []
         for part in parts if isinstance(parts, list) else ():
             if not isinstance(part, dict):
-                continue
+                raise ValueError("tool call")
             function = part.get("function") if isinstance(part.get("function"), dict) else {}
             index = slot.last = cls._index(slot, part)
             if index not in slot.calls:
                 slot.calls[index] = _Call(dict(part, index=index, function=dict(function, arguments="")))
-                heads.append(slot.calls[index].head)
+                heads.append(dict(slot.calls[index].head, function=dict(function, arguments="")))
+            else:
+                head = slot.calls[index].head
+                name = function.get("name") or ""
+                identifier = part.get("id") or ""
+                if name or identifier:
+                    head["function"]["name"] = (head["function"].get("name") or "") + name
+                    head["id"] = (head.get("id") or "") + identifier
+                    heads.append(dict(part, index=index, function=dict(function, arguments="")))
             arguments = function.get("arguments")
             slot.calls[index].parts.append(arguments if isinstance(arguments, str) else "")
         return heads
@@ -309,7 +320,7 @@ class ChatStream:
                 out.append({"index": index, "function": {"arguments": raw}})       # незаконченный JSON — как пришёл
                 continue
             name = (call.head.get("function") or {}).get("name")
-            if name in self.hold:
+            if self.hold and (not name or any(tool.startswith(name) for tool in self.hold)):
                 restored = arguments
                 out.append({"index": index, "function": {"arguments": raw}})
             else:
@@ -329,18 +340,23 @@ class ChatStream:
         if event.get("error") is not None:
             return self.cut() + [event]
         choices = event.get("choices")
-        if not isinstance(choices, list) or not choices:
+        if not isinstance(choices, list):
+            raise ValueError("choices")
+        if not choices:
             return [event]                      # usage после конца и прочее — как пришло
         self._head = {key: value for key, value in event.items() if key not in ("choices", "usage")}
         before: list[dict] = []
         kept = []
         for choice in choices:
             if not isinstance(choice, dict):
-                kept.append(choice)
-                continue
+                raise ValueError("choice")
             index = choice.get("index", 0)
-            if type(index) is not int or index < 0:
+            if event.get("usage") and not choice.get("delta") and not choice.get("finish_reason"):
                 continue
+            if type(index) is not int or index < 0 or index in self._finished_choices:
+                raise ValueError("choice index")
+            if choice.get("delta") is not None and not isinstance(choice["delta"], dict):
+                raise ValueError("delta")
             slot = self._slot(index)
             delta = dict(choice.get("delta") or {})
             text = delta.pop("content", None)
@@ -409,11 +425,15 @@ class ChatStream:
     def complete(self, body: dict) -> dict:
         """Ответ без потока: тот же текст, что дала бы склейка частей, и те же аргументы."""
         choices = []
-        for choice in body.get("choices") or ():
+        rows = body.get("choices")
+        if not isinstance(rows, list) or not rows or body.get("error"):
+            raise ValueError("choices")
+        if len(rows) != self.expected_choices or {row.get("index", i) for i, row in enumerate(rows)} != set(range(len(rows))):
+            raise ValueError("choice count")
+        for choice in rows:
             message = choice.get("message") if isinstance(choice, dict) else None
             if not isinstance(message, dict):
-                choices.append(choice)
-                continue
+                raise ValueError("message")
             message = dict(message)
             text = message.get("content")
             if isinstance(text, str):

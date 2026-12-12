@@ -271,7 +271,7 @@ def test_installer_refuses_a_profile_address_the_config_and_certificate_do_not_c
     assert '|| log "ВНИМАНИЕ:' in dns and "|| fail" not in dns and "${REISSUE_HINT}" in dns
     # Ревью 12.11.2026: до ловушки сбой openssl в $(…) под set -e завершал установщик без сообщения.
     assert "| tr -d ' ') || true" in san
-    assert text.index("-ext subjectAltName") < text.index('mv "$TLS/cert.pem" "$TLS/cert.pem.prev-$STAMP"')
+    assert text.index("-ext subjectAltName") < text.index('cp -a "$TLS/$f" "$TLS/$f.prev-$STAMP"')
     # Профиль, выбранный CLEANER_HOST, подсказка называет: без неё перевыпуск искал бы профиль по hostname.
     assert 'REISSUE_HINT="sudo ${CLEANER_HOST:+CLEANER_HOST=$HOST_NAME }CLEANER_REISSUE_CERT=1 bash ' in text
     docs = (ROOT / "docs" / "deployment.md").read_text(encoding="utf-8")
@@ -378,17 +378,16 @@ def test_installer_issues_a_certificate_claude_code_trusts():
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
     command = text[text.index("openssl req -x509"):text.index('fail "сертификат не выпущен')]
     assert '-addext "keyUsage=digitalSignature,keyEncipherment,keyCertSign"' in command
-    reissue = text[text.index("CLEANER_REISSUE_CERT"):text.index("openssl req -x509")]
-    assert 'mv "$TLS/cert.pem" "$TLS/cert.pem.prev-$STAMP"' in reissue and 'mv "$TLS/key.pem" "$TLS/key.pem.prev-$STAMP"' in reissue
+    assert 'cp -a "$TLS/$f" "$TLS/$f.prev-$STAMP"' in text
 
 
 def test_installer_returns_the_previous_certificate_when_the_reissue_fails():
-    """Ревью 12.11.2026: CLEANER_REISSUE_CERT=1 переименовывал cert.pem и key.pem, и при сбое openssl служба оставалась
-    без сертификата. Прежний возвращается до выхода с ошибкой."""
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
-    failed = text[text.index('echo "$out" >&2'):text.index('fail "сертификат не выпущен')]
-    assert 'mv -f "$TLS/cert.pem.prev-$STAMP" "$TLS/cert.pem"' in failed
-    assert 'mv -f "$TLS/key.pem.prev-$STAMP" "$TLS/key.pem"' in failed
+    assert text.index('cmp -s "$NEXT/key.pub"') < text.index("trap 'rollback") < text.index("TLS_SWAP=1")
+    assert text.index("TLS_SWAP=1") < text.index('"$NEXT/key.pem" "$TLS/key.pem"')
+    rollback = text[text.index("rollback() {"):text.index("trap 'rollback")]
+    assert 'cp -a "$AUX_PREV/$f" "$TLS/$f"' in rollback
+    assert 'cp -a "$AUX_PREV/cleaner.toml" "$CONF"' in rollback
 
 
 def test_installer_issues_a_certificate_codex_trusts():
@@ -792,3 +791,58 @@ journalctl() {
         tmp_path, CANARY=canary, JOURNAL=journal,
     )
     assert result.returncode == status, result.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("initial", ["active", "inactive", "activating"])
+def test_failed_upgrade_restores_only_a_running_service(tmp_path, initial):
+    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    stop = text[text.index("stop_service() {"):text.index("schema_version() {")]
+    rollback = text[text.index("rollback() {"):text.index("trap 'rollback")]
+    (tmp_path / "old").mkdir()
+    result = _run_bash(r"""
+set -euo pipefail
+APP="$TEST_DIR" PREV_CODE="$TEST_DIR/old" PREV_VENV="" PREV_UNIT="" EGRESS_UNIT=""
+DB_BACKUP="" START_ATTEMPTED=0 STOPPED=0 FIRST_INSTALL=0 INITIAL_STATE=""
+DRAIN_SOCKET="" SRC="$TEST_DIR"
+log() { :; }
+restore_aux() { return 1; }
+python3.12() { :; }
+journalctl() { :; }
+systemctl() { if [[ $1 == is-active ]]; then echo "$STATE"; else echo "$*"; fi; }
+""" + stop + rollback + "stop_service\nrollback failed\n", tmp_path, STATE=initial)
+    assert result.returncode == 1, result.stderr
+    assert ("restart cleaner.service" in result.stdout) == (initial != "inactive")
+    assert (tmp_path / "cleaner").is_dir()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("after", ["key", "cert", "address"])
+def test_tls_rollback_after_partial_switch(tmp_path, after):
+    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    rollback = text[text.index("rollback() {"):text.index("trap 'rollback")]
+    old = tmp_path / "saved"
+    old.mkdir()
+    names = ("key.pem", "cert.pem", "cleaner.toml", "host.env")
+    for number, name in enumerate(names):
+        (old / name).write_bytes(b"old")
+        (tmp_path / name).write_bytes(b"new" if number < {"key": 1, "cert": 2, "address": 4}[after] else b"old")
+    result = _run_bash(r"""
+set -euo pipefail
+APP="$TEST_DIR/app" TLS="$TEST_DIR" AUX_PREV="$TEST_DIR/saved" HOST_ENV="$TEST_DIR/host.env"
+CONF="$TEST_DIR/cleaner.toml" conf_host=127.0.0.1 HOST_IP=127.0.0.2
+PREV_CODE="" PREV_VENV="" PREV_UNIT="" EGRESS_UNIT=""
+DB_BACKUP="" START_ATTEMPTED=1 TLS_SWAP=1 STOPPED=1 FIRST_INSTALL=0 INITIAL_STATE=active
+log() { :; }
+restore_aux() { return 1; }
+journalctl() { :; }
+systemctl() {
+  case "$1" in
+    show) echo inactive ;;
+    restart) echo "$HOST_IP" ;;
+    *) : ;;
+  esac
+}
+""" + rollback + "rollback interrupted 143\n", tmp_path)
+    assert result.returncode == 143 and result.stdout.strip() == "127.0.0.1", result.stderr
+    assert all((tmp_path / name).read_bytes() == b"old" for name in names)

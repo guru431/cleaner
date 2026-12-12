@@ -242,3 +242,14 @@ def test_sent_needs_the_client_key_of_the_owner(studio, repo, api):
         assert NAME not in response.text and "PERSON" not in response.text
     assert studio.sent(key="ck_" + "x" * 43).status_code == 401
     assert json.loads(studio.sent().text)["tools"] == 1
+
+
+def test_idle_conversation_cannot_be_revived_between_hourly_sweeps(studio, clock):
+    clock.advance(days=29, hours=23, minutes=30)
+    studio.gateway._prune()
+    clock.advance(minutes=31)
+    assert studio.sent().status_code == 404
+    request = studio.send([{"role": "user", "content": "Позвони "}])
+    receipt = studio.repo.agent_receipt(studio.id, request)
+    assert receipt["repeated"] == 0 and receipt["new"] > 0
+    assert len(studio.repo.agent_receipts(studio.id)) == 1

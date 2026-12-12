@@ -145,10 +145,10 @@ conf_host=${config_fields[0]}
 conf_port=${config_fields[1]}
 DB=${config_fields[2]}
 [[ "$conf_port" == "$PORT" ]] || fail "в $port_config порт ${conf_port}, профиль Linux поддерживает только порт ${PORT}"
-if [[ -f "$CONF" ]]; then
-    [[ "$conf_host" == "$HOST_IP" ]] || fail "в $CONF host = \"${conf_host}\", а в профиле HOST_IP=${HOST_IP}. \
-Смена адреса: поправьте host через sudoedit $CONF и выпустите сертификат заново: ${REISSUE_HINT}; \
-адрес не менялся — верните HOST_IP в профиле"
+CHANGE_HOST=0
+if [[ -f "$CONF" && "$conf_host" != "$HOST_IP" ]]; then
+    [[ "${CLEANER_REISSUE_CERT:-0}" == 1 ]] || fail "адрес в $CONF не совпадает с профилем. Смена адреса: ${REISSUE_HINT}"
+    CHANGE_HOST=1
 fi
 if [[ "${CLEANER_REISSUE_CERT:-0}" != "1" && -s "$TLS/cert.pem" ]]; then
     # || true: до ловушки сбой openssl под set -e завершил бы установщик молча, без сообщения ниже.
@@ -204,17 +204,16 @@ fi
 # CLEANER_REISSUE_CERT=1 — выпустить заново (новый отпечаток: браузеры и агенты принимают его снова); прежний остаётся
 # рядом. Нужен сертификатам до 28.10.2026: без keyCertSign их не принимает Claude Code (Bun) — шлюз агентов, план 5Б;
 # и до 29.10.2026: с CA:TRUE (так openssl выпускает самоподписанный по умолчанию) их не принимает Codex (rustls) — план 5В.
-if [[ "${CLEANER_REISSUE_CERT:-0}" == "1" && -s "$TLS/cert.pem" ]]; then
-    mv "$TLS/cert.pem" "$TLS/cert.pem.prev-$STAMP"
-    mv "$TLS/key.pem" "$TLS/key.pem.prev-$STAMP"
-    log "сертификат будет выпущен заново (CLEANER_REISSUE_CERT=1); прежний — $TLS/cert.pem.prev-$STAMP"
-fi
-if [[ ! -s "$TLS/cert.pem" || ! -s "$TLS/key.pem" ]]; then
+TLS_SWAP=0
+if [[ "${CLEANER_REISSUE_CERT:-0}" == "1" || ! -s "$TLS/cert.pem" || ! -s "$TLS/key.pem" ]]; then
+    # Каталог mktemp доступен только root. Рабочая пара остаётся на месте до остановки службы.
+    NEXT="$AUX_PREV/new"
+    mkdir -m 0700 "$NEXT"
     # Вывод openssl (точки генерации ключа) показывается, только если выпуск не удался.
     if ! out=$(
         umask 077
         openssl req -x509 -newkey rsa:4096 -sha256 -days 3650 -nodes \
-            -keyout "$TLS/key.pem" -out "$TLS/cert.pem" \
+            -keyout "$NEXT/key.pem" -out "$NEXT/cert.pem" \
             -subj "/CN=${CERT_NAME} Cleaner" \
             -addext "subjectAltName=IP:${HOST_IP},DNS:${CERT_NAME}" \
             -addext "basicConstraints=critical,CA:FALSE" \
@@ -222,17 +221,28 @@ if [[ ! -s "$TLS/cert.pem" || ! -s "$TLS/key.pem" ]]; then
             -addext "extendedKeyUsage=serverAuth" 2>&1
     ); then
         echo "$out" >&2
-        if [[ -e "$TLS/cert.pem.prev-$STAMP" ]]; then      # перевыпуск: прежний сертификат — на место
-            mv -f "$TLS/cert.pem.prev-$STAMP" "$TLS/cert.pem"
-            mv -f "$TLS/key.pem.prev-$STAMP" "$TLS/key.pem"
-            log "прежний сертификат возвращён на место"
-        fi
         fail "сертификат не выпущен — причина в выводе openssl выше"
     fi
-    chown root:cleaner "$TLS/key.pem" "$TLS/cert.pem"
-    chmod 0640 "$TLS/key.pem"
-    chmod 0644 "$TLS/cert.pem"
-    log "сертификат выпущен: $TLS/cert.pem"
+    openssl x509 -in "$NEXT/cert.pem" -pubkey -noout > "$NEXT/cert.pub"
+    openssl pkey -in "$NEXT/key.pem" -pubout > "$NEXT/key.pub"
+    cmp -s "$NEXT/key.pub" "$NEXT/cert.pub" || fail "сертификат не соответствует ключу"
+    openssl x509 -in "$NEXT/cert.pem" -noout -checkip "$HOST_IP" | grep -q 'does match' || fail "адрес сертификата неверен"
+    chown root:cleaner "$NEXT/key.pem" "$NEXT/cert.pem"
+    chmod 0640 "$NEXT/key.pem"
+    chmod 0644 "$NEXT/cert.pem"
+    for f in cert.pem key.pem; do
+        if [[ -e "$TLS/$f" ]]; then
+            cp -a "$TLS/$f" "$AUX_PREV/$f"
+            cp -a "$TLS/$f" "$TLS/$f.prev-$STAMP"
+        fi
+    done
+    if [[ -e "$HOST_ENV" ]]; then cp -a "$HOST_ENV" "$AUX_PREV/host.env"; fi
+    if [[ $CHANGE_HOST -eq 1 ]]; then
+        cp -a "$CONF" "$AUX_PREV/cleaner.toml"
+        sed "s|^host = .*|host = \"${HOST_IP}\"|" "$CONF" > "$NEXT/cleaner.toml"
+        python3.12 -c 'import sys,tomllib; assert tomllib.load(open(sys.argv[1],"rb"))["server"]["host"] == sys.argv[2]' \
+            "$NEXT/cleaner.toml" "$HOST_IP" || fail "не удалось подготовить смену адреса"
+    fi
 fi
 
 # --- откат ----------------------------------------------------------------------
@@ -242,6 +252,7 @@ PREV_UNIT=""
 DB_BACKUP=""
 SCHEMA_BEFORE=""
 STOPPED=0
+INITIAL_STATE=""
 START_ATTEMPTED=0
 # Работающая служба останавливается до замены окружения и кода: её путь к пакету — $APP/cleaner, и после замены
 # ленивые импорты брали бы новые модули вперемешку с уже загруженными старыми, до самого перезапуска.
@@ -250,6 +261,7 @@ START_ATTEMPTED=0
 stop_service() {
     local state drain_status
     state=$(systemctl is-active cleaner.service 2>/dev/null || true)
+    if [[ -z "$INITIAL_STATE" ]]; then INITIAL_STATE=$state; fi
     if [[ $STOPPED -eq 0 && -z "$state" ]]; then
         rollback "не удалось определить состояние cleaner.service"
     fi
@@ -346,6 +358,26 @@ rollback() {
         fi
         swapped=1
     fi
+    if [[ ${TLS_SWAP:-0} -eq 1 ]]; then
+        local f
+        for f in cert.pem key.pem; do
+            if [[ -f "$AUX_PREV/$f" ]]; then
+                cp -a "$AUX_PREV/$f" "$TLS/$f" || failed=1
+            else
+                rm -f -- "$TLS/$f" || failed=1
+            fi
+        done
+        if [[ -f "$AUX_PREV/cleaner.toml" ]]; then
+            cp -a "$AUX_PREV/cleaner.toml" "$CONF" || failed=1
+            HOST_IP=$conf_host
+        fi
+        if [[ -f "$AUX_PREV/host.env" ]]; then
+            cp -a "$AUX_PREV/host.env" "$HOST_ENV" || failed=1
+        else
+            rm -f -- "$HOST_ENV" || failed=1
+        fi
+        log "завершён откат сертификата и профиля"
+    fi
     if restore_aux; then
         aux=1
         log "сценарии и юниты границ выхода наружу возвращены"
@@ -382,6 +414,8 @@ rollback() {
     elif [[ $swapped -eq 1 || $STOPPED -eq 1 ]]; then
         if [[ $failed -ne 0 ]]; then
             log "откат неполный: прежняя служба оставлена остановленной"
+        elif [[ ${INITIAL_STATE:-active} == inactive || ${INITIAL_STATE:-active} == failed || $STOPPED -eq 0 ]]; then
+            log "до обновления служба не работала — оставлена остановленной"
         elif systemctl restart cleaner.service; then
             if [[ -n "$DB_BACKUP" && -f "$DB_BACKUP" && "$(login_status)" != "200" ]]; then
                 failed=1
@@ -459,6 +493,15 @@ mv "$APP/cleaner.new" "$APP/cleaner"
 
 # --- юнит и проверка ---------------------------------------------------------------
 # Профиль — для cleaner-egress.sh и check-cleaner.sh, которые живут вне каталога доставки. Секретов в нём нет.
+if [[ -d "$AUX_PREV/new" ]]; then
+    if [[ $FIRST_INSTALL -eq 0 ]]; then stop_service; fi
+    TLS_SWAP=1
+    install -o root -g cleaner -m 0640 "$NEXT/key.pem" "$TLS/key.pem"
+    install -o root -g cleaner -m 0644 "$NEXT/cert.pem" "$TLS/cert.pem"
+    if [[ $CHANGE_HOST -eq 1 ]]; then
+        install -o root -g cleaner -m 0640 "$NEXT/cleaner.toml" "$CONF"
+    fi
+fi
 install -o root -g root -m 0644 "$PROFILE" "$HOST_ENV"
 if [[ -f "$UNIT" ]] && ! cmp -s "$SRC/deploy/cleaner.service" "$UNIT"; then
     cp -a "$UNIT" "$AUX_PREV/cleaner.service"

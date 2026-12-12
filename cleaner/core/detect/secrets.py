@@ -801,10 +801,12 @@ def detect_config(text: str) -> list[Span]:
         match = _CONFIG_LINE.fullmatch(line.removesuffix("\r"))
         if match is None:
             raise DetectorError(f"Строка {number} не подходит для строгой очистки .env")
-        for start, end in (match.span(group) for group in ("dq", "sq", "bare", "comment")):
+        for group in ("dq", "sq", "bare", "comment"):
+            start, end = match.span(group)
             if start < end:
                 # Короткие значения вроде «1» и «on» не становятся искомыми словами во всём чате.
-                spans.append(Span(offset + start, offset + end, EntityType.SECRET, name, searchable=False))
+                spans.append(Span(offset + start, offset + end, EntityType.SECRET, name,
+                                  searchable=group != "comment" and len(line[start:end].strip()) >= 4))
         offset += len(line) + 1
     return spans
 

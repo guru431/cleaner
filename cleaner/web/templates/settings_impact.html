@@ -5,6 +5,11 @@
 <p class="lead">{{ _("Изменения ещё не применены. Подтверждение действует 10 минут и связано с текущими настройками и эталоном.") }}</p>
 <section class="panel"><div class="panel-body">
 <p>{{ _("Ваши чаты: затронуто чатов — {mine_chats}, текстов — {mine_items}. Новых блокировок: {mine_blocked}. Изменение числа замен: {mine_replacements}.", mine_chats=mine.chats, mine_items=mine.items, mine_blocked=mine.blocked, mine_replacements=mine.replacements) }}</p>
+{% for title, group in [("Ваши чаты", mine),("Другие владельцы", others)] if group %}
+<p>{{ _(title) }} · {{ _("Изменится ответов") }} {{ group.answers }} · {{ _("Снимки и ручные правки без изменений") }} {{ group.snapshots }} · {{ _("Строгая очистка недоступна") }} {{ group.unavailable[0] }} → {{ group.unavailable[1] }}</p>{% endfor %}
+{% if strict_skipped %}<p>{{ _("Строгая очистка недоступна") }} · {{ strict_skipped }} {{ _("Эталон") }}</p>{% endif %}
+{% if conflicts %}<h2>{{ _("Пересечения словаря · первые 100") }}</h2>
+{% for first, second, reason, policy in conflicts %}<p>{{ first.value }} ({{ first.type or _("Исключение") }}) · {{ second.value }} ({{ second.type or _("Исключение") }}) · {{ _(reason) }} → {{ _(policy_names[policy]) }}</p>{% endfor %}{% endif %}
 {% if others %}<p>{{ _("Чаты других владельцев ({owners}): затронуто чатов — {others_chats}, текстов — {others_items}. Новых блокировок: {others_blocked}. Изменение числа замен: {others_replacements}.", owners=owners, others_chats=others.chats, others_items=others.items, others_blocked=others.blocked, others_replacements=others.replacements) }}</p>
 {% else %}<p>{{ _("Счётчики по чатам других владельцев скрыты: правка затрагивает чаты меньше чем {min_owners} других владельцев (в том числе ни одного).", min_owners=min_owners) }}</p>{% endif %}
 <p class="sub">{{ _("Оценка использует локальные правила и сохранённые находки моделей; модели не вызываются. Незавершённых элементов вне оценки: {pending}. Чатов агентов с замороженной отправленной историей: {frozen}; эта история не переписывается.", pending=pending, frozen=frozen) }}</p>

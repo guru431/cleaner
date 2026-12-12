@@ -8,6 +8,7 @@
   <header class="chat-head">
     <h1 title="{{ chat.title }}">{{ chat.title }}</h1>
     <span class="spacer"></span>
+    <a href="/chats/{{ chat.id }}/demo">{{ _("Показывать только очищенное") }}</a>
     <a href="/chats/{{ chat.id }}/entities">{{ _("Таблица замен") }}</a>
     <details class="menu">
       <summary class="btn" title="{{ _("Ещё") }}" aria-label="{{ _("Ещё") }}">{{ icon("more") }}</summary>
@@ -28,16 +29,27 @@
     <div class="panel-body">
       {% include "_agent_shapes.html" %}
       <p class="sub">{{ _("Один запрос объединяет новые и повторённые блоки. Содержимое доступно владельцу чата; значения ключей доступа и токенов в квитанцию не записываются.") }}</p>
+      {% if changes is not none %}
+      <p>{{ compare.model }} → {{ selected_request.model }} · {{ compare.layers|join(",") }} → {{ selected_request.layers|join(",") }}</p>
+      <p>{{ _("Добавленные блоки") }} {{ changes|join(", ") or "—" }} · {{ _("Удержанные блоки") }}
+      {% for block in selected_request.blocks %}{% if block.status == "удержан" %}#{{ loop.index }} {% endif %}{% endfor %}</p>
+      {% endif %}
       {% for receipt in receipts %}
       <details{% if selected_request and selected_request.id == receipt.id %} open{% endif %}>
         <summary>{{ _("{time} · {protocol} · {model} · {status} · {ms_total} мс", time=receipt.time | local(tz), protocol=receipt.protocol, model=receipt.model, status=receipt.status, ms_total=receipt.ms_total) }}</summary>
         <p>{{ _("Доступ: {access}. Новых блоков: {new}, повторённых: {repeated}, удержанных: {values}. Слои: {layers}.", access=receipt.access, new=receipt.new, repeated=receipt.repeated, values=receipt.withheld.values() | sum, layers=receipt.layers | join(", ")) }}{% if receipt.reason %} {{ _("Причина отказа или обрыва:") }} <code>{{ receipt.reason }}</code>.{% endif %}</p>
+        <p>{{ _({"not_sent":"Не отправлено","responded":"Получены заголовки","unknown":"Доставка неизвестна"}.get(receipt.delivery, "Доставка неизвестна")) }}
+        · {{ _("Ответ прочитан") if receipt.status < 300 else _("Ответ не завершён") }}</p>
         {% include "_agent_receipt_notes.html" %}
         <p>{{ _("Проверяемые каналы: {channels}. Заголовки: {headers}. Параметры URL: {parameters}. Учётные данные передаются отдельно: {credential_channel}.", channels=receipt.channels | join("; "), headers=receipt.headers | join(", ") or "—", parameters=receipt.parameters | join(", ") or "—", credential_channel=receipt.credential_channel) }}</p>
-        <p><a href="?request={{ receipt.id }}">{{ _("Показать блоки этого запроса") }}</a> · <span class="mono">{{ receipt.id[:12] }}</span></p>
+        <p><a href="?request={{ receipt.id }}&amp;offset={{ offset }}&amp;receipts={{ receipt_offset }}">{{ _("Показать блоки этого запроса") }}</a> · <span class="mono">{{ receipt.id[:12] }}</span></p>
+        {% if selected_request and receipt.id != selected_request.id %}<a href="?request={{ selected_request.id }}&amp;compare={{ receipt.id }}&amp;receipts={{ receipt_offset }}&amp;offset={{ offset }}">{{ _("Сравнить с выбранной") }}</a>{% endif %}
       </details>
       {% else %}<p class="sub">{{ _("Запросов ещё нет. Для старых записей журнала квитанции не создаются задним числом.") }}</p>{% endfor %}
-      {% if selected_request %}<p><a href="/chats/{{ chat.id }}">{{ _("Показать весь журнал") }}</a></p>{% endif %}
+      {% set keep = "&request=" ~ selected_request.id if selected_request else "" %}
+      {% if receipt_offset and not every %}<a href="?receipts={{ [receipt_offset - step, 0]|max }}&amp;offset={{ offset }}{{ keep }}">{{ _("Новее") }}</a>{% endif %}
+      {% if next_receipts and not every %}<a href="?receipts={{ receipt_offset + step }}&amp;offset={{ offset }}{{ keep }}">{{ _("Старше") }}</a>{% endif %}
+      {% if selected_request %}<p><a href="?receipts={{ receipt_offset }}&amp;offset={{ offset }}">{{ _("Показать весь журнал") }}</a></p>{% endif %}
     </div>
   </section>
   <section class="panel">
@@ -63,7 +75,7 @@
             <details>
               <summary>{{ _("Показать") }}</summary>
               <div class="compare">
-                <div><p class="sub">{{ _("У агента") }}</p><pre class="text">{{ r.local }}</pre></div>
+                <details><summary>{{ _("У агента") }}</summary><pre class="text">{{ r.local }}</pre></details>
                 <div><p class="sub">{{ _("У провайдера") }}</p><pre class="text">{{ r.wire }}</pre></div>
               </div>
             </details>

@@ -226,13 +226,24 @@ class SanitizeResult:
         return not self.leaks and not self.blocked and not self.blocked_surrogates
 
 
+class _KnownForms:
+    """Reuse the two columns on each pass without allocating a tuple per form."""
+    def __init__(self, state: ChatState):
+        values = state.entities.values()
+        self.forms = [form for entity in values for form in entity.forms]
+        self.types = [entity.type for entity in values for _ in entity.forms]
+
+    def __iter__(self):
+        return zip(self.forms, self.types)
+
+
 def _context(state: ChatState, settings: Settings) -> DetectContext:
     from cleaner.core.cache import lease_of
 
     return DetectContext(
         settings=settings,
         cache_lease=lease_of(state),
-        known=tuple((form, e.type) for e in state.entities.values() for form in e.forms),
+        known=_KnownForms(state),
         manual=tuple((r.value, r.type, r.bounds) for r in state.rules if r.action == "mask" and r.type is not None),
         unmask=ops.unmasked(state),
         issued_domains=frozenset(fake.lower() for slot, fake in state.issued.items() if slot.endswith("|dns"))
@@ -349,9 +360,9 @@ def _pasted(state: ChatState, settings: Settings, hits: list[surrogates.Hit]) ->
     def own(entity_id: str) -> EntityType | None:
         if entity_id not in by_entity:
             entity = state.entities.get(entity_id)
-            by_entity[entity_id] = None if entity is None or entity.restore_value.lower() in opened or any(
+            by_entity[entity_id] = None if entity is None or (entity.forms and all(
                 form.lower() in opened for form in entity.forms
-            ) else entity.type
+            )) else entity.type
         return by_entity[entity_id]
 
     for hit in hits:
@@ -397,6 +408,7 @@ def _check_config_coverage(values: list[Span], resolved: list[ResolvedSpan]) -> 
 def sanitize(
     state: ChatState, text: str, settings: Settings, layers: Layers = Layers(),
     detectors: tuple[ModuleType, ...] = DETECTORS, *, strict_config: bool = False, item_id: str = "",
+    answer: bool = False,
 ) -> SanitizeResult:
     """Заменяет чувствительные фрагменты и обновляет state. Исключения слоёв не перехватываются (FR-3.7).
     detectors — слои 1–3; у ответа модели в исходящем запросе — только известные значения (FR-8.11)."""
@@ -405,7 +417,8 @@ def sanitize(
     config_spans = secrets.detect_config(text) if strict_config else []
     people = state.person_splits.get(item_id)
     split_spans = [Span(int(start), int(end), EntityType.PERSON, "dict", 1.0)
-                   for start, end in (key.split(":") for key in people or ())]
+                   for start, end in (key.split(":") for key in people or ())
+                   if 0 <= int(start) < int(end) <= len(text)]
     if strict_config:
         hits = []
         pending = []
@@ -421,9 +434,13 @@ def sanitize(
         hits = surrogates.Finder(state, loose=True).finditer(text)
     protected = [hit.span() for hit in hits]
     notices = pasted_notices(state, settings, hits)
+    Resolver.reserve_names(state, text)
     for m in () if strict_config else labels.SHAPE.finditer(text):
         if m.group() not in state.surrogates:
-            state.foreign_labels.add(m.group())
+            if answer:
+                state.reserved_names.add(m.group().upper())
+            else:
+                state.foreign_labels.update((m.group(), m.group().upper()))
             notices.append(Notice("foreign_label", m.start(), m.end()))
             protected.append(m.span())
     protected.sort()
@@ -484,6 +501,7 @@ class Turn:
     cached: tuple[Span, ...] = ()
     strict_config: bool = False
     item_id: str = ""
+    user_supplied: bool = False
 
 
 @dataclass(frozen=True)
@@ -531,6 +549,7 @@ class Outgoing:
     blocked: int                        # фрагменты типов с политикой «блокировать»
     skipped: list[int]                  # номера ходов, не вошедших в запрос
     elements: dict[int, str] = field(default_factory=dict)
+    counts: dict[int, int] = field(default_factory=dict)
 
     @property
     def sendable(self) -> bool:
@@ -571,12 +590,17 @@ def build_outgoing(
     blocked = 0
     skipped = []
     elements = {}
+    counts = {}
     for number, turn in enumerate(turns):
         if turn.role == "assistant":
             if not messages:
                 skipped.append(number)
                 continue
-            result = sanitize(state, turn.text, settings, detectors=(dictionary,))
+            if turn.user_supplied:
+                result = sanitize(state, turn.text, settings, answer=True)
+                blocked += len(result.blocked_surrogates)
+            else:
+                result = sanitize(state, turn.text, settings, detectors=(dictionary,))
         else:
             result = sanitize(state, turn.text, settings, Layers(cached=turn.cached), strict_config=turn.strict_config,
                               item_id=turn.item_id)
@@ -585,6 +609,7 @@ def build_outgoing(
             # другой метки (_held). Замена в ответе — эхо того, что облаку уже отправили; сущность замены пришла из
             # входного текста этого чата, и он, пока значение в нём не открыто, блокирует отправку сам.
             blocked += len(result.blocked_surrogates)
+            counts[number] = len(result.spans)
         blocked += len(result.blocked)
         elements[number] = result.sanitized
         if turn.role == "system":
@@ -603,7 +628,7 @@ def build_outgoing(
         (number, leak) for number, message in enumerate(context.messages)
         for leak in leakcheck.check(message.text, state, settings)
     ]
-    return Outgoing(context, leaks, blocked, skipped, elements)
+    return Outgoing(context, leaks, blocked, skipped, elements, counts)
 
 
 @dataclass(frozen=True)

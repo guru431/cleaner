@@ -2,7 +2,7 @@
    POST: выбор запоминается в чате для следующих ходов, затем страница собирается заново (номера не данные). Отправка
    и копирование — только того, что собрано на этой странице. #}
 {% if picks %}
-<form method="post" action="/chats/{{ chat.id }}/request" class="panel pick">
+<form method="post" action="/chats/{{ chat.id }}/request" class="panel pick" id="request-pick">
   {% include "_csrf.html" %}<input type="hidden" name="back" value="{{ back }}">
   <header class="panel-head">
     <h2 class="title">{{ _("Состав запроса") }}</h2>
@@ -11,9 +11,11 @@
   </header>
   <div class="panel-body">
     <input type="hidden" name="shown" value="{{ shown }}">
+    <p class="flash warn pick-changed" role="status">{{ _("Состав изменился. Пересоберите запрос.") }}</p>
     <div class="pick-list">
-      {% for p in picks %}<label class="check"><input type="checkbox" name="in-{{ p.seq }}" value="yes"{% if p.on %} checked{% endif %}> {{ p.role }} {{ p.seq }} <span class="muted">{{ _("— {chars} знаков", chars=p.chars) }}</span></label>{% endfor %}
+      {% for p in picks %}<label class="check"><input type="checkbox" name="in-{{ p.seq }}" value="yes"{% if p.on %} checked{% endif %}> {{ p.role }} {{ p.seq }} <span class="muted">{{ _("исходный") }} {{ p.chars }}{% if p.clean is not none %} · {{ _("очищенный") }} {{ p.clean }}{% endif %}</span></label>{% endfor %}
     </div>
+    {% if back == "manual" %}<small>{{ _("Итог включает заголовки ролей и разделители. Единица измерения — кодовая точка Unicode.") }}</small>{% endif %}
     <small class="hint">{{ _("Уберите то, что модели для ответа не нужно: замены не скрывают того, что следует из остального текста (ТЗ, раздел 12). Правила чата и известные значения применяются ко всему, что остаётся.") }}</small>
     {% if excluded %}
     <p class="muted">{{ _("Исключено:") }} {% for p in excluded %}{{ _("{role} {seq} ({chars} знаков)", role=p.role, seq=p.seq, chars=p.chars) }}{% if not loop.last %}; {% endif %}{% endfor %}.</p>

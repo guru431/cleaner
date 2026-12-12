@@ -126,11 +126,11 @@ class LlmLayer:
         # Поиск замен — один на проход: собранный для каждой строки модели, он проходил бы всю таблицу чата (4 с
         # на 120 000 знаков при 12 000 заменах).
         finder = surrogates.Finder(state, loose=True)
-        accepted: dict[str, EntityType] = {}
+        accepted: set[tuple[str, EntityType]] = set()
         for start, end in chunks(sanitized):
             for value, type_ in self._ask(sanitized[start:end], finder, retry=True):
-                accepted.setdefault(value, type_)
-        forms = [(value, "letters", type_) for value, type_ in accepted.items()]
+                accepted.add((value, type_))
+        forms = [(value, "letters", type_) for value, type_ in sorted(accepted)]
         return [Span(start, end, type_, name) for start, end, type_ in find_forms(text, forms)]
 
     def _ask(self, chunk: str, finder: surrogates.Finder, retry: bool) -> list[tuple[str, EntityType]]:

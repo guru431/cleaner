@@ -81,7 +81,7 @@ def test_send_records_a_running_answer_and_finishes_it(repo, chat, provider):
     assert (item.source, item.status) == ("api", "running")
     stored = answer(repo, chat)
     assert (stored.status, stored.original, stored.meta) == (
-        "done", "Ответ: пишите на <EMAIL_1>", {"provider": "Облако", "model": "m-1", "in_request": 1},
+        "done", "Ответ: пишите на <EMAIL_1>", {"provider": "Облако", "model": "m-1", "in_request": 1, "included": [1]},
     )
     [(ctx, connection, checked)] = fake.calls
     assert checked and connection.api_key == KEY and ctx.model == "m-1"

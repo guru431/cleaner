@@ -18,6 +18,13 @@ from cleaner.web.deps import Viewer, get_form, get_viewer, page, repo_of
 from cleaner.web.i18n import for_request
 
 router = APIRouter()
+RIGHTS = {
+    "api": "Личный API. Читает оригиналы и историю обычных чатов, меняет их и удаляет без подтверждения. Разрешены запросы локальной модели. Облачная отправка выключена.",
+    "isolated": "Изолированная очистка. До отзыва. Только свои контексты, текст, текстовые файлы без OCR, восстановление и удаление. Без списка чатов и отправки запросов моделям.",
+    "connection": "Личный API с облачным подключением. Доступны прошлые чаты, оригиналы, правка и удаление без подтверждения, локальные и облачные запросы.",
+    "subscription": "Подписка. Доступ к обычному API владельца, таблицам и удалению чатов без подтверждения, локальным запросам и облачной отправке через шлюз. Без ручной истории.",
+    "client": "Studio. Создание и удаление контекстов Studio, отправка модели клиента. Личная история и локальные запросы недоступны. Защита секретов обязательна.",
+}
 SUBSCRIPTION_NAMES = {"claude-subscription": "Подписка Claude", "chatgpt-subscription": "Подписка ChatGPT"}
 SUBSCRIPTION_OPTIONS = {"claude-subscription": "Подписка Claude (Claude Code)", "chatgpt-subscription": "Подписка ChatGPT (Codex)"}
 CLIENT_NAME = "Studio: адрес провайдера в запросе"
@@ -139,21 +146,29 @@ def _agent_settings(request: Request, key: str, stored: ApiKey, providers: list)
 def _page(request: Request, viewer: Viewer, issued: str = "", issued_key: ApiKey | None = None) -> Response:
     """Пользователь видит свои ключи, администратор — все, с владельцем (без значений: их нет и в базе)."""
     repo = repo_of(request)
-    keys = repo.api_keys(None if viewer.is_admin else viewer.user.id)
+    mine = not viewer.is_admin or request.query_params.get("scope") == "mine" or bool(issued)
+    keys = repo.api_keys(viewer.user.id if mine else None)
+    state, channel = request.query_params.get("state"), request.query_params.get("channel")
+    channels = sorted({key.upstream or "api" for key in keys})
+    if state in ("active", "disabled"):
+        keys = [key for key in keys if key.disabled == (state == "disabled")]
+    if channel:
+        keys = [key for key in keys if (key.upstream or "api") == channel]
     logins = {user.id: user.login for user in repo.users()} if viewer.is_admin else {}
     providers = repo.providers()
     translate = for_request(request)
     names = {f"provider:{p.id}": p.name for p in providers} | {
         kind: translate(label) for kind, label in SUBSCRIPTION_NAMES.items()
     }
+    names.update(api=translate("Личный API"), isolated=translate("Изолированная очистка"), client=translate(CLIENT_NAME))
     access = {
-        key.id: translate("только API") if not key.upstream else translate(CLIENT_NAME) if key.upstream == CLIENT
+        key.id: names[key.upstream or "api"] if key.upstream in (None, "", CLIENT, "isolated")
         else f"{names.get(key.upstream, translate('подключение удалено'))}: {', '.join(key.models) or translate('все модели')}"
         for key in keys
     }
     gateway = [p for p in providers if p.enabled and p.protocol in GATEWAY_PROTOCOLS]
     provider_by_upstream = {f"provider:{p.id}": p for p in providers}
-    details = {}
+    details, availability, rights = {}, {}, {}
     for key in keys:
         provider = provider_by_upstream.get(key.upstream)
         protocol = PROTOCOL_LABELS.get(provider.protocol, "") if provider else (
@@ -163,14 +178,19 @@ def _page(request: Request, viewer: Viewer, issued: str = "", issued_key: ApiKey
         enabled = key.layers or {}
         layer_text = "1–3" + (", 4" if enabled.get("ner") else "") + (", 5" if enabled.get("llm") else "")
         guard = "" if key.hold_secrets else translate(" · секреты в адресах чужих узлов восстанавливаются")
-        if key.upstream:
+        mode = ("connection" if provider or (key.upstream or "").startswith("provider:") else
+                "subscription" if key.upstream in SUBSCRIPTION_NAMES else key.upstream or "api")
+        rights[key.id] = RIGHTS.get(mode, "подключение удалено")
+        if mode == "connection":
+            availability[key.id] = (", ".join(provider.allowed_models(key.models)) if provider and provider.enabled else "")
+        if key.upstream and mode != "isolated":
             label = "{protocol} · слои {layers}{guard} · автоматическая отправка" if protocol else (
                 "Слои {layers}{guard} · автоматическая отправка"
             )
             details[key.id] = translate(label, protocol=protocol, layers=layer_text, guard=guard)
         else:
             details[key.id] = translate("Слои по настройкам чата")
-    settings = _agent_settings(request, issued, issued_key, providers) if issued and issued_key and issued_key.upstream else []
+    settings = _agent_settings(request, issued, issued_key, providers) if issued and issued_key and issued_key.upstream not in ("isolated", None, "") else []
     check = ""
     if settings:
         # Самопроверка агента (…/v1/cleaner/check): маршрут того протокола, на котором агент говорит со шлюзом.
@@ -181,6 +201,7 @@ def _page(request: Request, viewer: Viewer, issued: str = "", issued_key: ApiKey
                  f'{request.base_url}agent/{"anthropic" if anthropic else "openai"}/v1/cleaner/check')
     return page(
         request, "keys.html", viewer, keys=keys, logins=logins, issued=issued, endpoint=f"{request.base_url}api/v1/chats",
+        rights=rights, permissions=RIGHTS, mine=mine, channels=channels, names=names, availability=availability,
         access=access, gateway=gateway, protocols=PROTOCOL_LABELS, agent_settings=settings, cert=bool(request.app.state.cert_file),
         subscriptions={kind: translate(label) for kind, label in SUBSCRIPTION_OPTIONS.items()} if viewer.is_admin else {},
         key_details=details, check_command=check, client_name=translate(CLIENT_NAME) if viewer.is_admin else "",
@@ -207,13 +228,13 @@ def create_key(request: Request, form: dict[str, str] = Depends(get_form), viewe
     provider_id = form.get("provider", "")
     # Новый UI указывает режим явно; старые клиенты и форма без JS сохраняют прежний контракт provider.
     mode = form.get("key_mode", "")
-    if mode and (mode not in ("api", "connection", "subscription", CLIENT) or
-                 (mode == "api" and provider_id) or
+    if mode and (mode not in ("api", "isolated", "connection", "subscription", CLIENT) or
+                 (mode in ("api", "isolated") and provider_id) or
                  (mode == "connection" and (not provider_id or provider_id in SUBSCRIPTION_NAMES or provider_id == CLIENT)) or
                  (mode == "subscription" and provider_id not in SUBSCRIPTION_NAMES) or
                  (mode == CLIENT and provider_id != CLIENT)):
         raise HTTPException(400, "Режим ключа не соответствует выбранному доступу к модели")
-    upstream, models, layers = None, (), None
+    upstream, models, layers = ("isolated" if mode == "isolated" else None), (), None
     # Отметка снимает защиту (17, риск 1): без неё — и у формы без поля — секреты в адресах чужих узлов не восстанавливаются.
     hold_secrets = form.get("restore_foreign") != "1"
     if provider_id:

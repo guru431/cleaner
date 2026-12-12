@@ -29,6 +29,10 @@ from cleaner.web.routes_chats import extraction_ocr_pages, input_view
 def _client_scope(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> None:
     """Ключ client (Studio) на /api/v1 только создаёт и удаляет контексты: прочие маршруты — 403 до разбора тела и до
     проверки чата. Маршрут узнаётся по обработчику, а не по строке пути."""
+    if caller.key.upstream == "isolated" and request.scope.get("endpoint") not in (
+        create_chat, add_text, add_file, item, restore,
+    ):
+        raise HTTPException(403, "Изолированный ключ действует только для очистки и восстановления в собственных чатах")
     if caller.key.upstream == CLIENT and request.scope.get("endpoint") is not create_chat:
         raise HTTPException(403, "Ключу Studio (client) на /api/v1 открыты только создание и удаление контекстов")
 
@@ -271,6 +275,17 @@ def replacements(item, state: ChatState) -> list[dict]:
     ]
 
 
+def extraction_fields(item) -> dict:
+    result = {}
+    for field in ("kind", "pages", "unread_pages", "failed_pages", "doubtful_pages", "hidden_sheets",
+                  "images", "omitted_attachments", "edited", "truncated_utf8"):
+        if value := item.meta.get(field):
+            result[field] = value
+    if pages := extraction_ocr_pages(item.meta):
+        result["ocr_pages"] = pages
+    return result
+
+
 def _text_result(view: InputView, state: ChatState) -> dict:
     """Состояние и результат входного текста. Позиции замен — в исходном тексте; очищенный текст — только
     выдаваемый (SEC-2, FR-4.2), как у скачивания на странице."""
@@ -282,11 +297,7 @@ def _text_result(view: InputView, state: ChatState) -> dict:
     result: dict[str, object] = {"item_id": item.id, "status": "done", "deliverable": view.deliverable}
     if view.deliverable:
         result["sanitized"] = item.sanitized
-    for field in ("pages", "unread_pages", "failed_pages", "doubtful_pages", "hidden_sheets", "images", "omitted_attachments"):
-        if value := item.meta.get(field):
-            result[field] = value
-    if pages := extraction_ocr_pages(item.meta):
-        result["ocr_pages"] = pages
+    result.update(extraction_fields(item))
     return result | {
         "replacements": replacements(item, state),
         "notices": [{"code": n["code"], "start": n["start"], "end": n["end"]} for n in item.notices],
@@ -313,8 +324,14 @@ def create_chat(request: Request, body: ChatIn, caller: ApiCaller = Depends(get_
     title = body.title.strip()[:_TITLE] or f"API {now:%d.%m.%Y %H:%M}"
     repo = repo_of(request)
     kind = CLIENT if caller.key.upstream == CLIENT else "chat"
+    layers = body.layers
+    if caller.key.upstream == "isolated":
+        if layers.get("llm"):
+            raise HTTPException(403, "Изолированный ключ не разрешает вызов модели")
+        kind = f"isolated:{caller.key.id}"
+        layers = layers | {"llm": False}
     chat_id = repo.create_chat(caller.user.id, title, body.label_style, kind)
-    for layer, enabled in body.layers.items():
+    for layer, enabled in layers.items():
         service_of(request).set_layer(chat_id, caller.user.id, layer, enabled)
     repo.audit("chat_created", caller.user.id, chat_id, via="api")
     return JSONResponse({"id": chat_id}, status_code=201)
@@ -324,7 +341,7 @@ def create_chat(request: Request, body: ChatIn, caller: ApiCaller = Depends(get_
 def chats(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     return JSONResponse([
         {"id": chat.id, "title": chat.title, "updated_at": chat.updated_at} for chat in repo_of(request).chats(caller.user.id)
-        if chat.kind not in (CLIENT, STUDIO_MANUAL)
+        if chat.kind not in (CLIENT, STUDIO_MANUAL) and not chat.kind.startswith("isolated:")
     ])
 
 
@@ -379,6 +396,13 @@ def add_file(
     """Файл — в очередь разбора (FR-2.2…2.9); результат — опросом GET …/items/{item_id}. У PDF — estimate: страниц,
     на распознавание и минут распознавания; PDF с текстом заведомо длиннее предела — сразу status failed."""
     api_writable_chat(request, chat_id, caller)
+    if caller.key.upstream == "isolated":
+        from cleaner.ingest.extract import detect_kind, ExtractError
+        try:
+            if detect_kind(upload.filename, upload.data) != "text":
+                raise HTTPException(403, "Изолированный ключ принимает только текстовые файлы без OCR")
+        except ExtractError as exc:
+            raise HTTPException(400, str(exc)) from None
     try:
         item = service_of(request).add_file(chat_id, caller.user.id, upload.filename, upload.data, upload.ocr_all,
                                             strict_config=upload.strict_config, reservation=upload.reservation)

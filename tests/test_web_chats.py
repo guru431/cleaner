@@ -74,7 +74,7 @@ def test_answer_is_restored_with_the_view_as_received(ivan):
     assert 'class="r-restored"' in page and "a@x.example</mark>" in page
     assert 'class="r-unknown"' in page
     raw = page.split('<details class="raw">', 1)[1].split('</details>', 1)[0]
-    assert '<mark class="r-restored" title="восстановлено">&lt;EMAIL_1&gt;</mark>' in raw
+    assert '<mark class="r-restored" title="восстановлено" data-result-type="EMAIL">&lt;EMAIL_1&gt;</mark>' in raw
     assert '<mark class="r-unknown" title="неизвестная метка">&lt;PERSON_7&gt;</mark>' in raw
     assert "a@x.example" not in raw                                    # вид «как получено» (FR-7.11)
 
@@ -112,7 +112,7 @@ def test_manual_conversation_adds_both_directions_to_the_same_history(ivan, boss
             assert 'class="r-restored"' in left
 
     advanced = ivan.get(f"{base}/advanced").text
-    assert f'href="{base}">К переписке</a>' in advanced and 'data-tab="file"' in advanced
+    assert f'href="{base}">Переписка</a>' in advanced and 'data-tab="file"' in advanced
     assert "Замен в запросе" in advanced and 'data-conversation-feed' not in advanced
     added = ivan.post(f"{base}/answer", answer="Дальше <EMAIL_2>", back="advanced")
     assert (added.status_code, added.headers["location"].split("#")[0]) == (303, f"{base}/advanced")

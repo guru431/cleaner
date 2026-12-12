@@ -4,6 +4,7 @@
 {% macro back_field() %}{% if back %}<input type="hidden" name="back" value="{{ back }}">{% endif %}{% endmacro %}
 {% block main %}
 <div class="bar">
+  <a class="btn" href="/chats/{{ chat.id }}/demo">{{ _("Показывать только очищенное") }}</a>
   <nav class="crumbs"><a href="/chats/{{ chat.id }}" title="{{ chat.title }}">{{ chat.title }}</a><span class="sep">/</span><h1>{{ _("Таблица замен") }}</h1></nav>
   <span class="spacer"></span>
   {% if undo %}
@@ -67,7 +68,7 @@
               <button>{{ _("Сменить тип…") }}</button>
             </form>
             {% if chat.kind != "agent" %}
-            <form method="post" action="/chats/{{ chat.id }}/entities/{{ r.id }}/restore-value">
+            <form method="post" action="/chats/{{ chat.id }}/entities/{{ r.id }}/restore-value/preview">
               {% include "_csrf.html" %}{{ back_field() }}
               <input name="value" value="{{ r.restore_value }}" required aria-label="{{ _("Значение при восстановлении") }}">
               <button>{{ _("Подставлять при восстановлении") }}</button>

@@ -54,7 +54,7 @@ def _russian_share(text: str) -> float:
     return sum(1 for ch in rare if _RUSSIAN.match(ch)) / len(rare) if rare else 1.0
 
 
-def decode(data: bytes) -> str:
+def decode(data: bytes, *, warnings: set[str] | None = None) -> str:
     """Текст файла. NotText — для двоичного файла."""
     for bom, codec in _BOMS:
         if data.startswith(bom):
@@ -70,6 +70,8 @@ def decode(data: bytes) -> str:
         return _checked(data.decode("utf-8"))
     except UnicodeDecodeError as exc:
         if exc.reason == "unexpected end of data" and not data[:exc.start].isascii():
+            if warnings is not None:
+                warnings.add("truncated_utf8")
             return _checked(data[:exc.start].decode("utf-8"))   # файл обрезан посреди знака: последний знак неполный
     mixed = _utf8_with_foreign_lines(data)
     if mixed is not None:

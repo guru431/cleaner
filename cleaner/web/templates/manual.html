@@ -23,12 +23,12 @@
 <p class="flash bad">{{ _("Копирование заблокировано:") }}{% if leaks %} {{ _("найдено оригиналов — {leaks} (выделены);", leaks=leaks) }}{% endif %}{% if blocked %} {{ _("фрагментов запрещённого типа — {blocked};", blocked=blocked) }}{% endif %} {{ _("уберите их на экранах проверки текстов.") }}</p>
 {% endif %}
 {% if text %}
-<section class="panel">
+<section class="panel" data-prepared>
   <header class="panel-head">
     <h2 class="title">{{ _("Очищенный диалог") }}</h2>
     {% if sendable %}
-    <span class="actions"><button type="button" data-copy="manual-text" data-manual-receipt="{{ manual_receipt }}"
-      data-manual-copied="/chats/{{ chat.id }}/manual/copied" data-manual-csrf="{{ csrf }}" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенное") }}</span></button></span>
+    <span class="actions"><button type="button" data-deliver data-copy="manual-text" data-manual-receipt="{{ manual_receipt }}"
+      data-manual-copied="/chats/{{ chat.id }}/manual/copied" data-manual-csrf="{{ csrf }}" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенный текст") }}</span></button></span>
     {% endif %}
   </header>
   <pre class="text" id="manual-text">

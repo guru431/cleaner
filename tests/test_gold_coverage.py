@@ -10,7 +10,7 @@ def test_gold_review_metadata_is_validated_and_private(ivan, boss, repo):
     assert ivan.post(path, scenario="config", repeated="yes", false_positives="yes").status_code == 303
     [row] = repo.gold()
     assert row.metadata == {"scenario": "config", "checks": ["false_positives", "repeated"],
-                            "chat": chat, "item": item.id}
+                            "strict_config": False, "chat": chat, "item": item.id}
     assert row.text == item.original
     raw = repo.conn.execute("SELECT metadata_enc FROM gold").fetchone()[0]
     assert b"config" not in raw and b"false_positives" not in raw and item.id.encode() not in raw

@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import NamedTuple
 
 
 class EntityType(str, Enum):
@@ -82,8 +83,7 @@ class Entity:
     restore_rank: int = 0                                   # полнота значения для восстановления (раздел 5.9)
 
 
-@dataclass(frozen=True)
-class Surrogate:
+class Surrogate(NamedTuple):
     entity_id: str
     original: str | None = None    # None — брать Entity.restore_value
     kind: str = "label"            # label | ip | ip6 | host | mac | sid
@@ -116,6 +116,7 @@ class ChatState:
     issued: dict[str, str] = field(default_factory=dict)             # «id сущности|вид» -> выданная замена
     rules: list[ChatRule] = field(default_factory=list)
     key_alias: dict[str, str] = field(default_factory=dict)          # «ТИП:ключ» -> id сущности после объединения
+    reserved_names: set[str] = field(default_factory=set)
     foreign_labels: set[str] = field(default_factory=set)            # строки вида метки, пришедшие извне
     counters: dict[str, int] = field(default_factory=dict)
     net6: dict[str, int] = field(default_factory=dict)               # подсеть /64 -> её номер

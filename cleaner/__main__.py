@@ -496,17 +496,21 @@ def cmd_backup(args: argparse.Namespace) -> int:
 
 
 def cmd_backup_verify(args: argparse.Namespace) -> int:
+    args.checks = {}
     target = Path(args.target).resolve()
     if not target.is_file() or _has_sqlite_sidecars(target):
         raise ValueError("укажите отдельный файл, созданный командой backup")
     key = crypto.import_key(Path(args.key_file).read_bytes(), _secret(args.passphrase_file, "Пароль файла ключа: "))
+    args.checks["key_file"] = True
     checked = None
     with _open_backup(target) as conn:
         if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or conn.execute("PRAGMA foreign_key_check").fetchone():
             raise ValueError("проверка целостности копии не пройдена")
+        args.checks["integrity"] = True
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if not 1 <= version <= db.SCHEMA_VERSION:
             raise ValueError(f"неподдерживаемая версия схемы копии: {version}")
+        args.checks["schema"] = True
         global_key, chat_keys = _database_keys(conn, key)
         if args.full:
             from cleaner.storage.backup import verify_content
@@ -516,6 +520,11 @@ def cmd_backup_verify(args: argparse.Namespace) -> int:
             count = len(chats)
         else:
             count = sum(1 for _ in chat_keys)
+    if getattr(args, "json", False):
+        print(json.dumps({"version": 1, "ok": True, "schema": version, "chats": count, "restore_rehearsal": False,
+                          "checks": args.checks | {"keys": True, "content": True if args.full else None},
+                          "fields": dict(checked or {}), "total": checked.total() if checked is not None else 0}))
+        return 0
     if checked is not None:
         for field, field_count in sorted(checked.items()):
             print(f"{field}: {field_count}")
@@ -611,10 +620,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     "наборе или в прежнем формате. Принять новый замер — явным решением, ключом --replace-baseline."
                 )
             else:
-                print(
-                    f"Замер сохранён как базовый для слоёв {', '.join(done.results)} (QA-6); "
-                    "базовые замеры других слоёв не тронуты."
-                )
+                print(f"Замер сохранён как базовый для слоёв {', '.join(done.results)} (QA-6).")
+                for key, label in (("saved", "Добавлены"), ("replaced", "Заменены"),
+                                   ("retained", "Сохранены прежние"), ("excluded", "Исключены из сравнения")):
+                    print(label, ", ".join(comparison.updates[key]) or "—")
     return 1 if comparison.drops else 2 if comparison.unchecked else 0
 
 
@@ -661,6 +670,7 @@ def main(argv: list[str] | None = None) -> int:
     verify_backup.add_argument("target", help="файл копии")
     verify_backup.add_argument("--key-file", required=True, help="файл, созданный командой key export")
     verify_backup.add_argument("--passphrase-file", help="пароль файла ключа — первой строкой файла")
+    verify_backup.add_argument("--json", action="store_true", help="счётчики проверки без путей и данных")
     verify_backup.add_argument("--full", action="store_true", help="проверить расшифровку всех зашифрованных полей")
 
     commands.add_parser("verify", help="самопроверка очистки и восстановления на подложенных значениях")
@@ -697,6 +707,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return handlers[args.command](args)
     except (ValueError, OSError, sqlite3.Error, crypto.CryptoError, DetectorError) as exc:
+        if args.command == "backup-verify" and args.json:
+            print(json.dumps({"version": 1, "ok": False, "checks": args.checks, "restore_rehearsal": False}))
+            return 1
         print(f"ошибка: {exc}", file=sys.stderr)
         return 1
 

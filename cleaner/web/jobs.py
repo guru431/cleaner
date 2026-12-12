@@ -56,6 +56,9 @@ class Task:
         with self.lock:
             if self.state != "queued":
                 return
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                self.cancel(EXPIRED)
+                return
             self.state = "running"
             fn, args = self.fn, self.args
             self.fn, self.args = None, ()
@@ -107,6 +110,7 @@ class Jobs:
     def submit_reserved(self, fn, args, reservation: Reservation, *, user="", chat="", item="", kind="",
                         cancelled=None) -> None:
         task = Task(fn, args, reservation, user, chat, item, kind, cancelled, self.now)
+        task.deadline = None if kind in _NO_DEADLINE else time.monotonic() + self.max_wait
         reservation.attached = True
         with self._lock:
             self._tasks[task.id] = task
@@ -167,6 +171,11 @@ class Jobs:
         with self._lock:
             task = self._tasks.get(task_id)
         return task.cancel(_cancelled(task.kind)) if task is not None and task.user == user else None
+
+    def cancel_item(self, chat: str, item: str) -> bool:
+        with self._lock:
+            tasks = [t for t in self._tasks.values() if t.chat == chat and t.item == item]
+        return any(task.cancel(_cancelled(task.kind)) for task in tasks)
 
     def cancel_chat(self, chat: str) -> None:
         with self._lock:

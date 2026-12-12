@@ -15,7 +15,7 @@ name = "dict"
 PATTERN_TIMEOUT = 1.0   # секунд на один пользовательский шаблон
 _CACHE = 8              # таблиц написаний в памяти (_compiled)
 _Key = tuple[tuple[str, ...], tuple[str, ...], tuple[int, ...]]    # написания, режимы, номера нагрузок
-_Tables = tuple[Forms[int], Digits[int]]          # написания и ключи цифровых значений (match.digit_keys)
+_Tables = tuple[Forms[int], Digits[tuple[int, ...]]]          # написания и ключи цифровых значений (match.digit_keys)
 _cache: list[tuple[_Key, _Tables]] = []
 _cache_lock = threading.Lock()
 _generation = 0
@@ -36,14 +36,14 @@ def _mode(type_: EntityType) -> str:
     return "strict" if type_ in STRICT_TYPES else "letters"
 
 
-def _digits(forms: tuple[str, ...], payloads: tuple[int, ...]) -> dict[str, int]:
-    """Ключи цифровых значений словаря и сущностей чата; у ключа — первое написание. Выделения пользователя по цифрам не
+def _digits(forms: tuple[str, ...], payloads: tuple[int, ...]) -> dict[str, tuple[int, ...]]:
+    """Все типы цифрового ключа передаются на слияние. Выделения пользователя по цифрам не
     ищутся: их ищут как написаны."""
-    keys: dict[str, int] = {}
+    keys: dict[str, set[int]] = {}
     for form, payload in [(form, payload) for form, payload in zip(forms, payloads) if payload in _DIGIT_PAYLOADS]:
         for key in digit_keys(_PAYLOADS[payload][0], form):
-            keys.setdefault(key, payload)
-    return keys
+            keys.setdefault(key, set()).add(payload)
+    return {key: tuple(sorted(values)) for key, values in keys.items()}
 
 
 def _compiled(forms: _Key, lease=None) -> _Tables:
@@ -68,8 +68,8 @@ def _compiled(forms: _Key, lease=None) -> _Tables:
     else:
         done = len(start[0])
         before, numbers = next(compiled for key, compiled in prefixes if key is start)
-        added = {key: payload for key, payload in _digits(forms[0][done:], forms[2][done:]).items()
-                 if key not in numbers.keys}
+        added = {key: tuple(sorted(set(numbers.keys.get(key, ())) | set(payload)))
+                 for key, payload in _digits(forms[0][done:], forms[2][done:]).items()}
         compiled = before.extended(zip(*(now[done:] for now in forms))), numbers.extended(added)
     with _cache_lock:
         if generation != _generation or (lease is not None and not lease.active):
@@ -98,7 +98,9 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
     found = written.find(text)
     # Номер в другой записи: «9031112233» и «903 111-22-33» при известном «+7 (903) 111-22-33» (FR-3.4).
     if numbers.keys:
-        found += numbers.find(text, [(start, end) for start, end, _ in found])
+        seen = set(found)
+        found.extend((start, end, p) for start, end, payloads in numbers.find(text)
+                     for p in payloads if (start, end, p) not in seen)
     spans = [Span(start, end, *_PAYLOADS[payload]) for start, end, payload in found]
     for pattern in ctx.settings.patterns:
         try:

@@ -173,6 +173,10 @@ def _warnings(item: Item, *, tr=identity) -> list[str]:
     """Предупреждения экрана проверки о происхождении текста и о слоях (FR-2.5, FR-6.7). «Извлечено частично» —
     содержимое файла, которое не попало в текст или могло не попасть."""
     warnings = []
+    if item.meta.get("truncated_utf8"):
+        warnings.append(tr("Файл обрывается внутри символа UTF-8. Сверьте конец текста с оригиналом."))
+    if item.meta.get("edited"):
+        warnings.append(tr("Извлечённый текст изменён вручную. Номера страниц относятся к исходному файлу."))
     if pages := extraction_ocr_pages(item.meta):
         warnings.append(tr(
             "Текст получен распознаванием изображения (страницы: {pages}). "
@@ -232,11 +236,13 @@ def _opened(text: str, state: ChatState) -> int:
     return len({value for _, _, value in find_forms(text, [(value, "letters", value) for value in ops.unmasked(state)])})
 
 
-def _version(form: dict[str, str]) -> int | None:
+def _version(form: dict[str, str]) -> int | str | None:
     """Версия чата, для которой показан предпросмотр; без поля — правка напрямую, без сверки (прежние формы, тесты)."""
     raw = form.get("version", "")
     if not raw:
         return None
+    if re.fullmatch(r"[0-9]{1,18}\.[a-f0-9]{64}", raw):
+        return raw
     if not raw.isascii() or not raw.isdigit() or len(raw) > 18:
         raise HTTPException(400, "Неверная версия чата")
     return int(raw)
@@ -346,8 +352,10 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
             if number in incomplete:
                 gaps.append(following)
             pdf_pages.append({"number": number, "offset": offset, "gap": number in incomplete, "ocr": number in ocr})
+    gold, contexts = service_of(request).gold_defaults(chat_id, item)
     return page(
-        request, "review.html", viewer, chat=chat, item=item, deliverable=entry.deliverable,
+        request, "review.html", viewer, gold=gold, contexts=contexts,
+        gold_digest=service_of(request).gold_digest(item, state), chat=chat, item=item, deliverable=entry.deliverable,
         leaks=len(entry.leaks), blocked=len(entry.blocked), opened=_opened(sanitized, state),
         layers_ran=layers_ran(item), readiness=entry.readiness, shown=shown_digest(item),
         original=render.highlight(item.original, original_marks + opened_marks[0]),
@@ -392,9 +400,10 @@ def save_gold(request: Request, chat_id: str, item_id: str, form: dict[str, str]
 
     try:
         service_of(request).save_gold(
-            chat_id, viewer.user.id, item_id, scenario=form.get("scenario", ""),
-            checks=tuple(key for key, _ in CHECKS if form.get(key) == "yes"),
-            purpose=form.get("purpose", ""), source=form.get("source", "").strip(),
+            chat_id, viewer.user.id, item_id, scenario=form.get("scenario"), shown=form.get("gold_digest"),
+            checks=tuple(key for key, _ in CHECKS if form.get(key) == "yes")
+            if "gold_digest" in form or any(key in form for key, _ in CHECKS) else None,
+            purpose=form.get("purpose", ""), source=form["source"].strip() if "source" in form else None,
             secret_contexts={key.removeprefix("secret-"): value for key, value in form.items() if key.startswith("secret-")},
         )
     except EditRefused as exc:
@@ -562,11 +571,11 @@ def retype(request: Request, chat_id: str, entity_id: str, form: dict[str, str] 
                   type_name=tr(render.TYPE_NAMES[_type(form)])))
 
 
+@router.post("/chats/{chat_id}/entities/{entity_id}/restore-value/preview")
 @router.post("/chats/{chat_id}/entities/{entity_id}/restore-value")
 def restore_value(request: Request, chat_id: str, entity_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
-    # Без предпросмотра: значение для восстановления не меняет ни одного очищенного текста.
-    return _edit(request, chat_id, viewer, form, lambda service, **_: service.set_restore_value(
-        chat_id, viewer.user.id, entity_id, form.get("value", "")
+    return _edit(request, chat_id, viewer, form, lambda service, **edit: service.set_restore_value(
+        chat_id, viewer.user.id, entity_id, form.get("value", ""), **edit
     ))
 
 

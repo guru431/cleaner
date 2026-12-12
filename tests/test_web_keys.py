@@ -174,9 +174,9 @@ def test_gateway_key_needs_an_enabled_connection_and_its_models(ivan, repo):
     assert ivan.get("/keys").text.count("секреты в адресах чужих узлов восстанавливаются") == 1
     repo.disable_api_key(second.id)
     page = ivan.get("/keys").text
-    assert "DeepSeek: m-2" in page and page.count("только API") == 1         # только пункт формы
+    assert "DeepSeek: m-2" in page and page.count("Личный API") >= 1         # только пункт формы
     issue(ivan, "скрипт")
-    assert ivan.get("/keys").text.count("только API") == 2
+    assert "Личный API. Читает оригиналы" in ivan.get("/keys").text
 
 
 def test_gateway_key_page_shows_the_claude_code_settings_once(ivan, repo):
@@ -385,3 +385,22 @@ def test_explicit_key_mode_is_validated_before_issuance(ivan, boss, repo):
     stored = next(key for key in repo.api_keys() if key.name == "агент")
     assert stored.layers == {"ner": False, "llm": True}
     assert "OpenAI Chat Completions · слои 1–3, 5 · автоматическая отправка" in ivan.get("/keys").text
+
+
+def test_isolated_keys_only_act_on_own_contexts(ivan):
+    path = "/api/v1/chats"
+    personal = ivan.chat()
+    def isolated():
+        page = issue_page(ivan, name="Batch", key_mode="isolated")
+        return {"X-Cleaner-Key": KEY.search(page.text).group(0)}
+    first, second = isolated(), isolated()
+    own = ivan.client.post(path, json={}, headers=first).json()["id"]
+    assert ivan.client.get(path, headers=first).status_code == 403
+    assert ivan.client.post(f"{path}/{own}/texts", json={"text": "a@example.org"}, headers=first).status_code == 200
+    assert ivan.client.post(f"{path}/{own}/restore", json={"text": "<EMAIL_1>"}, headers=first).status_code == 200
+    assert ivan.client.get(f"{path}/{own}/entities", headers=first).status_code == 403
+    assert ivan.client.post(f"{path}/{own}/local-requests", json={}, headers=first).status_code == 403
+    for chat in (personal, own):
+        assert ivan.client.delete(f"{path}/{chat}", headers=second).status_code == 404
+    assert ivan.client.delete(f"{path}/{own}", headers=first).status_code == 204
+    assert ivan.get(f"/chats/{personal}").status_code == 200

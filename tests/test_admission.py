@@ -360,7 +360,8 @@ def test_cloud_send_taken_off_the_queue_ends_the_wait_and_is_not_logged_as_sent(
         return item, service.live.get(item.id), next(iter(sends._tasks.values()))
 
     item, live, task = send()
-    assert sends.cancel(task.id, user)
+    service.stop(chat, item.id)
+    assert sends.budget.usage() == (0, 0)
     assert live.finished and service.live.get(item.id) is None
     assert repo.item(chat, item.id).status == "failed" and repo.audit_events("cloud_send") == []
     executor.run()
@@ -549,3 +550,44 @@ def test_batch_has_independent_results_consistent_labels_and_rejects_whole_overs
     ])
     assert refused.status_code == 413 and len(repo.items(chat)) == before
     assert app.state.jobs.budget.usage() == (0, 0)
+
+
+def test_expiration_without_timer_and_cancelled_retry_return_budget(repo, monkeypatch):
+    user = repo.create_user("test", "hash", "user")
+    chat = repo.create_chat(user, "test")
+    executor = Deferred()
+    jobs = Jobs(executor)
+    service = ChatService(repo, submit=jobs.submit, budget=jobs.budget)
+    item = service.add_input(chat, user, "a@example.org")
+    executor.run()
+    original = repo.item(chat, item.id)
+    service.retry(chat, user, item.id)
+    task, = jobs._tasks.values()
+    monkeypatch.setattr("cleaner.web.jobs.time.monotonic", lambda: task.deadline + 1)
+    executor.run()
+    assert repo.item(chat, item.id).meta["error"] == EXPIRED
+    assert jobs.budget.usage() == (0, 0)
+    service.resume_previous(chat, user, item.id)
+    assert repo.item(chat, item.id).status == "done"
+    assert repo.item(chat, item.id).sanitized == original.sanitized
+
+
+def test_cancel_one_batch_keeps_next_upload_to_same_chat(ivan, repo, app):
+    queue = Jobs(Deferred(), budget=app.state.jobs.budget)
+    app.state.job_pools += (queue,)
+    app.state.service.file_submit = queue.submit
+    chat = ivan.chat()
+    for _ in range(2):
+        result = ivan.client.post(f"/chats/{chat}/upload", data={"csrf": ivan.csrf, "strict-0": "yes"},
+                                  files=[("file", ("config.env", b"VALUE=7")), ("file", ("note.txt", b"ok"))])
+        assert result.status_code == 303
+    first, second, third, fourth = repo.items(chat)
+    assert first.strict_config and not second.strict_config
+    assert first.meta["batch"] == second.meta["batch"] != third.meta["batch"] == fourth.meta["batch"]
+    assert third.meta["position"] == 1
+    assert ivan.post(f"/jobs/batch/{first.meta['batch']}/cancel").status_code == 303
+    assert [i.status for i in repo.items(chat)] == ["failed", "failed", "queued", "queued"]
+    page = ivan.get("/jobs").text
+    assert "Снято с очереди 2" in page and "note.txt" not in page
+    queue.cancel_chat(chat)
+    assert queue.budget.usage() == (0, 0)

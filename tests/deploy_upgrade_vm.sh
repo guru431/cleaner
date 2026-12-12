@@ -85,11 +85,24 @@ if /usr/local/sbin/cleaner-egress.sh check; then exit 1; fi
 systemctl start cleaner-egress-watch.service
 /usr/local/sbin/cleaner-egress.sh check
 
+# Прервать смену пары после каждой отдельной установки файла.
+for target in key.pem cert.pem; do
+    cp "$WORK/new/deploy/install-cleaner.sh" "$WORK/signal.sh"
+    sed -i "/^    install .*NEXT.*$target.*TLS.*$target/a\    kill -TERM \$\$" "$WORK/signal.sh"
+    if CLEANER_REISSUE_CERT=1 bash "$WORK/signal.sh" "$WORK/new" > "$WORK/signal.log" 2>&1; then
+        exit 1
+    fi
+    grep -q 'получен SIGTERM' "$WORK/signal.log"
+    [[ "$(sha256sum "$CERT")" == "$cert_digest" ]]
+    installed "$WORK/new"
+    check_chat
+done
+
 # Пробная версия поднимает схему и служит на динамическом порту: проверка HTTPS на 5464 запускает откат.
 printf 'CREATE TABLE upgrade_test_marker (id INTEGER);\n' > \
     "$WORK/fail/cleaner/storage/migrations/$(printf '%04d' "$((new_schema + 1))")_vm_test.sql"
 sed -i 's/host=cfg.host, port=cfg.port,/host=cfg.host, port=0,/' "$WORK/fail/cleaner/__main__.py"
-if bash "$WORK/fail/deploy/install-cleaner.sh" "$WORK/fail" > "$WORK/rollback.log" 2>&1; then
+if CLEANER_REISSUE_CERT=1 bash "$WORK/fail/deploy/install-cleaner.sh" "$WORK/fail" > "$WORK/rollback.log" 2>&1; then
     echo "Ожидался откат после отказа проверки готовности" >&2
     exit 1
 fi

@@ -77,7 +77,7 @@ def _other_notations(
     return leaks
 
 
-_Entities = tuple[tuple[str, ...], tuple[EntityType, ...], tuple[tuple[str, ...], ...]]     # id, тип, написания
+_Entities = tuple[tuple[str, ...], tuple[EntityType, ...], tuple[str | tuple[str, ...], ...]]  # id, тип, одиночная форма или несколько
 
 
 @dataclass(frozen=True)
@@ -122,7 +122,7 @@ def _index(state: ChatState, settings: Settings) -> _Index:
     values = state.entities.values()
     entities: _Entities = (
         tuple([entity.id for entity in values]), tuple([entity.type for entity in values]),
-        tuple([tuple(entity.forms) for entity in values]),
+        tuple([entity.forms[0] if len(entity.forms) == 1 else tuple(entity.forms) for entity in values]),
     )
     rest = (
         tuple(settings.always),
@@ -189,7 +189,7 @@ def _searched(
     for payload, type_, values in pairs:
         if type_ in off:
             continue
-        for form in values:
+        for form in (values,) if isinstance(values, str) else values:
             if not opened(form, type_):
                 forms.append((form, _mode(type_), payload))
                 key = netmap.canonical_key(form) if type_ is EntityType.IP else None

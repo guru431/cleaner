@@ -419,7 +419,7 @@ def test_audit_is_exported_as_csv_with_the_current_filter(browser, repo, clock):
 
 def test_label_report_sums_restore_counters_by_model_and_label_style_and_flags_distortion(browser, repo, clock):
     """Идея «Отчёт об искажении меток облачными моделями»: сводка событий restore за период по подключению, модели и
-    виду метки; пометка «искажает метки» — доля искажённых больше 5 % при не меньше 50 замен; только администратору."""
+    виду метки; пометка «есть отклонения» — доля искажённых больше 5 % при не меньше 50 замен; только администратору."""
     from cleaner.storage.repo import Provider
     from cleaner.web.routes_settings import _label_report
 
@@ -445,19 +445,19 @@ def test_label_report_sums_restore_counters_by_model_and_label_style_and_flags_d
         ("", "", "", 1, 11, False),
         ("Облако", "m-bad", "<ТИП_N>", 1, 3, False),
     ]
-    assert (report[0]["altered"], report[0]["unknown"], report[0]["kept"], round(report[0]["share"], 3)) == (9, 3, 12, 0.167)
+    assert (report[0]["altered"], report[0]["unknown"], report[0]["kept"], round(report[0]["share"], 3)) == (9, 3, 12, 0.13)
     assert [r["answers"] for r in _label_report(repo, "2026-10-15", None)] == [1]
 
     admin = browser()
     admin.user("boss", "admin")
     admin.login("boss")                                                       # 20.10
     page = admin.get("/settings/labels").text                                 # по умолчанию — 30 дней
-    assert page.count("искажает метки</span>") == 1 and "модель не указана" in page
-    assert "15,6 %" in page                                                   # m-bad [[…]] с ответом 20.10: 12 из 77
-    assert "искажает метки</span>" not in admin.get("/settings/labels", since="2026-10-20").text
+    assert page.count("есть отклонения</span>") == 1 and "модель не указана" in page
+    assert "12,2 %" in page                                                   # m-bad [[…]] с ответом 20.10: 12 из 77
+    assert "есть отклонения</span>" not in admin.get("/settings/labels", since="2026-10-20").text
     home = admin.get("/settings").text
-    assert re.search(r'href="/settings/labels"[^>]*><strong>[^<]+</strong><span class="badge warn">.*?искажают метки — 1</span>'
-                     r'<span class="sub">m-bad</span>', home, re.S)
+    assert re.search(r'href="/settings/labels"[^>]*><strong>[^<]+</strong><span class="badge warn">.*?отклонения в метках — 1</span>'
+                     r'<span class="sub">m-bad · .*?</span>', home, re.S)
     assert admin.get("/settings/labels", since="вчера").status_code == 400
     user = browser()
     user.user("petr")
@@ -568,7 +568,9 @@ def test_gold_measure_runs_in_the_background_and_fills_the_passport(boss, ivan, 
     assert "Единица подсчёта: сущности разметки экрана проверки" in page and "QA-6 не проверена" in page
     assert "data-poll" not in page
     [event] = repo.audit_events("eval_run")
-    assert event.details == {
+    assert event.details["run_id"] == runner.passport(repo)["gold"]["run_id"]
+    assert event.details["parts"]["gold"]["status"] == "unchecked"
+    assert {k: v for k, v in event.details.items() if k not in ("run_id", "parts")} == {
         "dataset": "gold", "layers": ["1-3", "1-4"], "outcome": "done", "examples": 1, "drops": 0, "unchecked": 2,
     }
     repo.add_gold(None, "ещё пример", [])
@@ -632,3 +634,30 @@ def test_admin_sets_the_layer_defaults(boss, repo, ivan):
         {"section": "layers", "ner": True, "llm": False}, {"section": "layers", "ner": False, "llm": True},
     ]
     assert ivan.post("/settings/layers", ner="yes").status_code == 403
+
+
+def test_measurement_snapshot_is_atomic_across_partitions(boss, repo, monkeypatch):
+    from cleaner.core.detect.base import DetectorError
+    for purpose, value in (("tuning", "a"), ("control", "b")):
+        repo.add_gold(None, value, [], {"purpose": purpose, "source": purpose})
+    measure = runner.measure
+    def changed(*args, **kwargs):
+        done = measure(*args, **kwargs)
+        if args[1] == "gold":
+            repo.add_gold(None, "added", [], {"purpose": "control", "source": "other"})
+            repo.set_policy(T.EMAIL, Policy.BLOCK)
+        return done
+    monkeypatch.setattr(runner, "measure", changed)
+    boss.post("/settings/gold/measure")
+    versions = runner.passport(repo)
+    assert versions["gold:control"]["examples"] == 1
+    assert len({entry["run_id"] for entry in versions.values()}) == 1
+    assert len({entry["versions"]["settings"] for entry in versions.values()}) == 1
+    def interrupted(*args, **kwargs):
+        if args[1] == "gold:control":
+            raise DetectorError("synthetic")
+        return measure(*args, **kwargs)
+    monkeypatch.setattr(runner, "measure", interrupted)
+    boss.post("/settings/gold/measure")
+    assert runner.passport(repo) == versions
+    assert repo.audit_events("eval_run")[0].details["outcome"] == "failed"

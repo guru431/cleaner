@@ -1,0 +1,124 @@
+"""Synthetic Chromium checks. The browser only sees responses from the in-process test app."""
+import os
+from urllib.parse import urlsplit
+
+import pytest
+
+from cleaner.storage.repo import Provider
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.mark.timeout(120)
+def test_chat_layout_and_delivery(boss, app, repo, tmp_path, monkeypatch):
+    playwright = pytest.importorskip("playwright.sync_api")
+    chat = boss.chat("Synthetic private title")
+    base = f"/chats/{chat}"
+    boss.post(base + "/input", text="mail a@example.org")
+    boss.post(base + "/input", text="Second question 🌱")
+    review = base + "/items/" + repo.items(chat)[0].id
+    key = repo.add_provider(Provider("", "Test", "openai", "https://model.example/v1", "bearer", "fake", ("m1",), 512))
+    sent = []
+
+    def send(context, *args, **kwargs):
+        kwargs["before_send"]()
+        sent.append(context)
+        yield "OK"
+
+    monkeypatch.setattr(app.state.service, "cloud_send", send)
+    origin = "http://localhost"
+
+    def serve(route):
+        req = route.request
+        url = urlsplit(req.url)
+        assert url.netloc == "localhost"
+        headers = {"Content-Type": req.headers["content-type"]} if "content-type" in req.headers else {}
+        reply = boss.client.request(req.method, url.path + ("?" + url.query if url.query else ""),
+                                    headers=headers, content=req.post_data_buffer, follow_redirects=True)
+        route.fulfill(status=reply.status_code, body=reply.content,
+                      headers={k: v for k, v in reply.headers.items() if k not in ("content-length", "content-encoding", "set-cookie")})
+
+    with playwright.sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, executable_path=os.getenv("CLEANER_TEST_CHROMIUM"))
+        page = browser.new_page()
+        page.route("**/*", serve)
+        page.set_default_timeout(3000)
+        errors = []
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        page.add_init_script("""Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>window.copied=text}});""")
+
+        def visit(path):
+            result = page.goto(origin + path)
+            assert result.ok, (result.status, path)
+            assert not errors, errors
+
+        def reachable(selector):
+            button = page.locator(selector).first
+            button.scroll_into_view_if_needed()
+            assert button.evaluate("""node => {
+              const r=node.getBoundingClientRect();
+              return r.left>=-1 && r.right<=innerWidth+1 && r.width>0 && r.height>0 &&
+                     node.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+            }"""), (selector, page.viewport_size, button.bounding_box())
+
+        try:
+            for language in ("ru", "en"):
+                for theme, large in (("dark", True), ("light", False)):
+                    page.emulate_media(color_scheme=theme)
+                    visit(base + "?lang=" + language)
+                    page.evaluate("marks => localStorage.setItem('cleaner-view', marks)", "ui-large rows-loose" if large else "")
+                    for width in (320, 390, 640, 768, 1280):
+                        page.set_viewport_size({"width": width, "height": 844 if width < 1280 else 720})
+                        visit(base)
+                        reachable("[data-copy]")
+                        assert page.locator(".conversation-feed").evaluate("n => n.scrollWidth <= n.clientWidth + 1")
+                        if width <= 640:
+                            page.locator(".nav-toggle").click()
+                            page.keyboard.press("Tab")
+                            page.keyboard.press("Escape")
+                            assert page.locator(".nav-toggle").get_attribute("aria-expanded") == "false"
+                        visit(base + "/advanced")
+                        reachable(".composer [data-tab='answer']")
+                        reachable(".composer .tab-fold")
+                        reachable(".composer .on .primary")
+                        visit("/settings/policies")
+                        reachable(".sticky-bottom button")
+                        reachable(".sticky-bottom .primary")
+                        visit(review)
+                        page.evaluate("document.documentElement.classList.add('view-reading')")
+                        if width <= 640:
+                            page.locator("[data-review-pane=sanitized]").click()
+                            assert not page.locator("#original").is_visible()
+                            assert page.locator("#sanitized").is_visible()
+            visit(base + "/demo")
+            assert "a@example.org" not in page.content() and "Synthetic private title" not in page.content()
+            page.locator("[data-copy]").first.click()
+            assert page.evaluate("window.copied") == "mail <EMAIL_1>"
+            visit(base + "/manual")
+            page.locator("[name=in-1]").uncheck()
+            assert page.locator("[data-deliver]").is_disabled()
+            page.locator("[name=in-1]").check()
+            page.locator("[data-deliver]").click()
+            assert page.evaluate("window.copied") == page.locator("#manual-text").text_content()
+            assert str(len(page.evaluate("window.copied"))) in page.locator(".pick .state").inner_text()
+            visit(base + "/advanced")
+            page.locator(".composer .on textarea").fill("draft")
+            page.once("dialog", lambda dialog: dialog.dismiss())
+            page.locator("[name=choice]").select_option(key + "|m1")
+            assert page.locator("[name=choice]").input_value() == ""
+            page.locator(".composer .on textarea").fill("")
+            boss.post(base + "/provider", choice=key + "|m1")
+            visit(base + "/send")
+            page.locator("[name=in-1]").uncheck()
+            assert page.locator("[data-deliver]").is_disabled()
+            page.locator(".pick button").click()
+            page.wait_for_load_state()
+            assert page.locator("[data-deliver]").count(), (page.url, page.content()[:450])
+            page.locator("[data-deliver]").click()
+            assert len(sent) == 1 and [m.text for m in sent[0].messages] == ["Second question 🌱"]
+            assert not errors
+        except Exception:
+            page.screenshot(path=str(tmp_path / "synthetic-failure.png"))
+            raise
+        finally:
+            browser.close()

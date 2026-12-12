@@ -1,7 +1,6 @@
 """Поиск известных написаний в тексте."""
 from __future__ import annotations
 
-import bisect
 import re
 import unicodedata
 from collections.abc import Callable, Iterable
@@ -325,7 +324,7 @@ def digit_keys(type_: EntityType, form: str) -> tuple[str, ...]:
     if type_ is EntityType.PHONE:
         digits = _NOT_DIGIT.sub("", form)
         if len(digits) < _PHONE_TAIL:
-            return ()
+            return (digits,) if len(digits) >= _DIGITS_MIN else ()
         tail = digits[-_PHONE_TAIL:]
         keys = {digits, tail}
         domestic = len(digits) == _PHONE_TAIL and not form.lstrip().startswith("+")
@@ -398,19 +397,8 @@ class Digits(Generic[T]):
                 if not (before.isalpha() or before == "_" or after.isalpha() or after == "_"):
                     hits.append((start, end, payload))
                 i = best + 1
-        if not hits:
-            return hits
-        spans = sorted(found)
-        starts = [start for start, _ in spans]
-        reach: list[int] = []               # самый дальний конец найденного, начатого не позже каждого
-        for _, end in spans:
-            reach.append(max(end, reach[-1]) if reach else end)
-        outside = []
-        for start, end, payload in hits:
-            k = bisect.bisect_left(starts, end) - 1
-            if k < 0 or reach[k] <= start:
-                outside.append((start, end, payload))
-        return outside
+        existing = set(found)
+        return [hit for hit in hits if hit[:2] not in existing] if existing else hits
 
 
 def find_forms(text: str, forms: Iterable[tuple[str, str, T]]) -> list[tuple[int, int, T]]:

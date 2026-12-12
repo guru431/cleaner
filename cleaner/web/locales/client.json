@@ -1,4 +1,13 @@
 {
+  "Система · тёмная": "System · dark",
+  "Система · светлая": "System · light",
+  "Страница {number}. Сверьте с файлом или загрузите заново.": "Page {number}. Check against the file or upload again.",
+  "{index} из {count}": "{index} of {count}",
+  "Осталось мест {count}, объём {size}": "Remaining slots {count}, size {size}",
+  "Убрать": "Remove",
+  " Строгий режим": " Strict mode",
+  "Защита ослаблена. Секреты в чужих адресах восстанавливаются.": "Reduced protection. Secrets are restored in third-party URLs.",
+  "Секреты в чужих адресах остаются скрытыми.": "Secrets in third-party URLs stay masked.",
   "Не удалось скачать текст": "Could not download the text",
   "{index} из {count} (показаны первые — уточните запрос) · {panes}": "{index} of {count} (showing the first matches, refine your search) · {panes}",
   "{index} из {count} · {panes}": "{index} of {count} · {panes}",
