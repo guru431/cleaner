@@ -59,7 +59,7 @@
     <thead><tr><th>{{ _("Слои") }}</th><th>{{ _("Сценарий") }}</th><th>{{ _("Изменённые документы") }}</th><th>{{ _("Лишне скрытые знаки") }}</th></tr></thead>
     <tbody>{% for name, scenarios in negative_layers.items() %}{% for scenario, control in scenarios.items() %}
       <tr><td>{{ name }}</td><td>{{ _(scenario_names[scenario]) }}</td>
-          <td>{{ control.changed }} / {{ control.documents }} ({{ (100 * control.changed / control.documents) | int }}%)</td>
+          <td>{{ control.changed }} / {{ control.documents }}{% if control.documents %} ({{ (100 * control.changed / control.documents) | int }}%){% endif %}</td>
           <td>{{ control.chars }}</td></tr>
     {% endfor %}{% endfor %}</tbody>
   </table>

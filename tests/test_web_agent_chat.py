@@ -16,6 +16,17 @@ from tests.stub_provider import StubProvider
 TASK = "Проверь узел srv-dc01.corp.contoso.ru, проект Заря"
 
 
+@pytest.mark.parametrize("action", ["retry", "reviewed", "risk"])
+def test_agent_chat_disallows_manual_review_mutations(ivan, repo, app, monkeypatch, action):
+    user = repo.user_by_login("ivan").id
+    chat_id = repo.create_chat(user, "Agent chat", kind="agent")
+    calls = []
+    for method in ("retry", "mark_reviewed", "check_risk"):
+        monkeypatch.setattr(app.state.service, method, lambda *_: calls.append(True))
+    response = ivan.post(f"/chats/{chat_id}/items/{'a' * 32}/{action}")
+    assert response.status_code == 400 and not calls
+
+
 @pytest.fixture
 def stub():
     with StubProvider() as provider:

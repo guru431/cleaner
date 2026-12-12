@@ -99,8 +99,7 @@ def parts(name: str) -> tuple[list[str], str]:
     суффикса домен — две последние части."""
     left, registrable = split_name(name)
     if not registrable:
-        labels = name.split(".")
-        left, registrable = labels[:-2], ".".join(labels[-2:])
+        left, registrable = left[:-2], ".".join(left[-2:])
     return left, registrable
 
 

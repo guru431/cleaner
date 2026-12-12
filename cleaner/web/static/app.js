@@ -1108,17 +1108,23 @@ document.querySelectorAll("[data-mode-link]").forEach((link) => {
 });
 if (window.location?.hash === "#files") document.querySelector('.composer [data-tab="file"]')?.click();
 
-document.querySelectorAll("[data-job-batches]").forEach((panel) => {
+if (document.querySelector("[data-job-batches]")) {
+  const shouldWait = () => document.hidden || leaving || editing() || document.activeElement?.closest("form");
+  let polling = false;
   const timer = setInterval(async () => {
-    if (document.hidden || document.activeElement?.closest("form")) return;
+    if (polling || shouldWait()) return;
+    polling = true;
     try {
       const response = await requestPage("/jobs", {cache: "no-store"});
+      if (!response.ok) return;
       const next = new DOMParser().parseFromString(await response.text(), "text/html").querySelector("main");
       if (!next?.querySelector("[data-job-batches]")) { clearInterval(timer); return; }
+      if (shouldWait()) return;
       document.querySelector("main").replaceChildren(...next.children);
     } catch { /* Retry when the page is visible. */ }
+    finally { polling = false; }
   }, 4000);
-});
+}
 
 document.querySelectorAll(".review-issues").forEach((bar) => {
   const entries = [];

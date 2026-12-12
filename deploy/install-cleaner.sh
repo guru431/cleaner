@@ -187,8 +187,9 @@ DB_DIR=${DB%/*}
 if [[ ! -d "$DB_DIR" ]]; then
     install -d -o cleaner -g cleaner -m 0700 "$DB_DIR"
 fi
-runuser -u cleaner -- test -w "$DB_DIR" && runuser -u cleaner -- test -x "$DB_DIR" \
-    || fail "службе недоступен каталог базы $DB_DIR"
+if ! runuser -u cleaner -- test -w "$DB_DIR" || ! runuser -u cleaner -- test -x "$DB_DIR"; then
+    fail "службе недоступен каталог базы $DB_DIR"
+fi
 install -d -o cleaner -g cleaner -m 0750 "$APP/models"     # модели слоя 4 и Docling: пишет только models download
 
 # --- настройки: ставятся один раз, адрес службы — из профиля хоста -----------------
@@ -294,7 +295,7 @@ stop_service() {
     fi
 }
 schema_version() {  # номер схемы базы; читается от cleaner, чтобы файлы журнала WAL не стали чужими
-    runuser -u cleaner -- python3 -c \
+    runuser -u cleaner -- python3.12 -c \
         'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version").fetchone()[0])' \
         "$DB"
 }
@@ -555,7 +556,7 @@ fi
 if [[ $FIRST_INSTALL -eq 0 ]]; then
     SCHEMA_BEFORE=$(schema_version)
     DB_BACKUP="$DB.bak-$STAMP"
-    runuser -u cleaner -- python3 - "$DB" "$DB_BACKUP" <<'PY'
+    runuser -u cleaner -- python3.12 - "$DB" "$DB_BACKUP" <<'PY'
 import os
 import sqlite3
 import sys

@@ -103,6 +103,13 @@ def test_page_refusals_have_codes(status, code):
     assert raised.value.code == code
 
 
+@pytest.mark.parametrize(("markdown", "code"), [(" \n", "ocr_empty"), (None, "bad_response")])
+def test_ocr_service_distinguishes_blank_text_from_an_invalid_response(markdown, code):
+    with pytest.raises(LocalLLMError) as raised:
+        client(lambda request: httpx.Response(200, json={"markdown": markdown})).ocr_page(b"image", "image/png")
+    assert raised.value.code == code
+
+
 VISION = LocalLLMConfig("http://127.0.0.1:4000/v1", "local-chat", "k-test-secret", ocr_model="tencent/HunyuanOCR")
 
 

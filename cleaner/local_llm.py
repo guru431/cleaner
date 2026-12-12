@@ -253,6 +253,8 @@ class LocalLLM:
                     raise TypeError("markdown")
             except (ValueError, KeyError, TypeError):
                 raise LocalLLMError("bad_response", "ответ распознавания не разбирается") from None
+            if not markdown.strip():
+                raise LocalLLMError("ocr_empty", _OCR_MESSAGES["ocr_empty"])
             return markdown
         raise LocalLLMError("unavailable", "очередь распознавания занята слишком долго")
 

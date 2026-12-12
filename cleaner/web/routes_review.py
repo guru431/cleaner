@@ -14,11 +14,11 @@ from cleaner.core.entities import ops
 from cleaner.core.match import find_forms
 from cleaner.core.risk import KINDS
 from cleaner.core.types import ChatState, EntityType, Policy
-from cleaner.service import UNDOABLE, ChatService, EditPreview, EditRefused
+from cleaner.service import EDIT_PREVIEW_VERSION, UNDOABLE, ChatService, EditPreview, EditRefused
 from cleaner.storage import crypto
 from cleaner.storage.repo import Item
 from cleaner.web import render
-from cleaner.web.deps import Viewer, get_admin, get_form, get_viewer, own_chat, page, repo_of, service_of
+from cleaner.web.deps import Viewer, get_admin, get_form, get_viewer, own_chat, page, repo_of, service_of, writable_chat
 from cleaner.web.i18n import error_text, for_request, identity, progress_text
 from cleaner.web.routes_chats import LAYER_LABELS, LAYER_NAMES, OCR_ALL, can_retry, extraction_ocr_pages, input_view
 from cleaner.web.routes_chats import _unavailable, layers_ran, shown_digest
@@ -254,7 +254,7 @@ def _version(form: dict[str, str]) -> int | str | None:
     raw = form.get("version", "")
     if not raw:
         return None
-    if re.fullmatch(r"[0-9]{1,18}\.[a-f0-9]{64}", raw):
+    if EDIT_PREVIEW_VERSION.fullmatch(raw):
         return raw
     if not raw.isascii() or not raw.isdigit() or len(raw) > 18:
         raise HTTPException(400, "Неверная версия чата")
@@ -402,7 +402,7 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
 
 @router.post("/chats/{chat_id}/items/{item_id}/risk")
 def check_risk(request: Request, chat_id: str, item_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
-    own_chat(request, chat_id, viewer)
+    writable_chat(request, chat_id, viewer)
     try:
         service_of(request).check_risk(chat_id, viewer.user.id, item_id)
     except EditRefused as exc:

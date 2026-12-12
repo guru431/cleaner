@@ -63,6 +63,16 @@ def test_edit_after_a_preview_is_refused_when_the_chat_changed(repo, chat):
     assert repo.audit_events("edit")[-1].details == {"action": "mask", "texts": 1}
 
 
+@pytest.mark.parametrize("version", ["invalid", "1."])
+def test_service_refuses_an_invalid_preview_version(repo, chat, version):
+    user, chat_id = chat
+    service = ChatService(repo)
+    item = service.add_input(chat_id, user, "Проект Заря")
+    with pytest.raises(EditRefused, match="Чат изменился"):
+        service.mask_value(chat_id, user, item.id, "Заря", T.TERM, version=version)
+    assert repo.audit_events("edit") == []
+
+
 def test_undoing_a_mask_keeps_its_label_for_that_value(repo, chat):
     """FR-5.2: текст с <TERM_1> мог уйти до отмены. Номер не возвращается в счётчик: новое значение получает
     <TERM_2>, ответ с <TERM_1> восстанавливается прежним значением, а то же значение снова получает <TERM_1>."""

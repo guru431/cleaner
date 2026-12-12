@@ -601,8 +601,16 @@ def test_file_text_over_the_limit_is_refused_before_it_is_stored(repo, chat, eng
         raise AssertionError("кодировка огромного файла не определяется")
 
     monkeypatch.setattr(textfiles, "decode", never)
-    huge = service.add_file(chat_id, user, "huge.log", b"x" * 81)
-    assert repo.item(chat_id, huge.id).meta["error"] == "текст длиннее 20 знаков"
+    huge = service.add_file(chat_id, user, "huge.log", b"x" * 87)
+    assert repo.item(chat_id, huge.id).meta["error"] == "Файл слишком большой для текста до 20 знаков"
+
+
+def test_text_upload_accepts_a_bom_and_partial_utf8_after_the_last_full_character(repo, chat, engines):
+    user, chat_id = chat
+    service = ChatService(repo, max_text_chars=2, engines=engines)
+    item = service.add_file(chat_id, user, "log.txt", "🌱🌱🌱".encode("utf-8-sig")[:-1])
+    stored = repo.item(chat_id, item.id)
+    assert (stored.status, stored.original, stored.meta["truncated_utf8"]) == ("done", "🌱🌱", True)
 
 
 def test_key_error_from_a_layer_fails_the_text_instead_of_leaving_it_running(repo, chat, engines, with_ner):

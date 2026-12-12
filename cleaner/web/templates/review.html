@@ -20,7 +20,7 @@
     {% include "_csrf.html" %}<button>{{ _("Проверить и вернуть прежний результат") }} · 1–3 {{ item.meta.layers|join(", ") }}</button>
   </form>
   {% endif %}
-  {% if retry %}
+  {% if retry and chat.kind != "agent" %}
   <form method="post" action="/chats/{{ chat.id }}/items/{{ item.id }}/retry">
     {% include "_csrf.html" %}
     <button>{% if item.status == "done" %}{{ _("Очистить заново всеми включёнными слоями") }}{% else %}{{ _("Повторить") }}{% endif %}</button>
@@ -53,7 +53,7 @@
   {% endif %}
   {# Отметка «проверено» — подсказка маршрута чата, не разрешение; форма несёт отпечаток показанного текста. #}
   <span class="spacer"></span>
-  {% if readiness == "review" %}
+  {% if readiness == "review" and chat.kind != "agent" %}
   <form method="post" action="/chats/{{ chat.id }}/items/{{ item.id }}/reviewed" class="mark-reviewed">
     {% include "_csrf.html" %}<input type="hidden" name="digest" value="{{ shown }}">
     <button class="primary" title="{{ _("Вы сверили замены с оригиналом. Изменение очищенного текста снимет отметку") }}">{{ icon("check") }}{{ _("Отметить проверенным") }}</button>
@@ -284,7 +284,7 @@
       {% endfor %}
     </ul>
     {% endif %}
-    {% if item.risk_status not in ("queued", "running") %}
+    {% if chat.kind != "agent" and item.risk_status not in ("queued", "running") %}
     <form method="post" action="/chats/{{ chat.id }}/items/{{ item.id }}/risk">{% include "_csrf.html" %}<button>{{ _("Проверить остаточный риск") }}</button></form>
     {% endif %}
   </div>

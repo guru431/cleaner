@@ -78,7 +78,7 @@ _SYSLOG_HOST = re.compile(
     r"|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?)"
     rf" (?!(?i:{_LOG_LEVEL}))(?P<host>[\w.-]+) [\w./-]+(?:\[\d+\])?:"
 )
-_MACHINE = re.compile(r"(?<![\w.$-])(?P<host>(?=[A-Za-z-]*\d)[A-Za-z0-9][A-Za-z0-9-]{1,14})\$(?![\w$])")
+_MACHINE = re.compile(r"(?<![\w.$-])(?P<host>(?=[A-Za-z_-]*\d)[A-Za-z0-9][A-Za-z0-9_-]{1,14})\$(?![\w$])")
 # Начало имени. Имя начинается и после точки за знаком, который не часть имени («*.contoso.ru» сертификата и DNS,
 # «domain=.contoso.ru» cookie, «no_proxy=.contoso.ru,.corp.local», «${env}.contoso.ru»), но не после «/» и «\» с точкой —
 # это файл на точку в пути («~/.env.local», «C:\Users\ivanov\.local»); и после «@» без имени входа перед ним («все

@@ -1,15 +1,19 @@
+import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import anyio
+import pytest
 import regex
+from starlette.requests import ClientDisconnect
 
 from cleaner.core.types import EntityType as T
 from cleaner.core.types import Policy
 from cleaner.engines import LocalSettings, local_settings
 from cleaner.eval import runner
 from cleaner.local_llm import LocalLLMError
-from cleaner.web.routes_settings import EVENTS
+from cleaner.web.routes_settings import EVENTS, _AuditExportResponse
 
 
 def test_settings_are_for_admins_only(ivan):
@@ -19,6 +23,56 @@ def test_settings_are_for_admins_only(ivan):
     ):
         assert ivan.get(path).status_code == 403, path
     assert ivan.post("/settings/policies", **{"policy-CARD": "block"}).status_code == 403
+
+
+@pytest.mark.parametrize("disconnect_after_rows", [False, True])
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+def test_audit_export_releases_the_snapshot_on_disconnect(repo, monkeypatch, disconnect_after_rows, spec_version):
+    import sqlite3
+
+    repo.audit("probe")
+    connect = sqlite3.connect
+    snapshots = []
+
+    def track(path, **kwargs):
+        con = connect(path, **kwargs)
+        if path == "":
+            snapshots.append(con)
+        return con
+
+    monkeypatch.setattr(sqlite3, "connect", track)
+
+    def prepare_stream(resources):
+        _, pages = resources.enter_context(repo.audit_export("probe", None, None, None))
+        return (b"rows" for _ in pages)
+
+    async def disconnect():
+        disconnected = anyio.Event()
+
+        async def send(message):
+            if (message.get("body") == b"rows" if disconnect_after_rows else message["type"] == "http.response.start"):
+                if spec_version == "2.4":
+                    raise OSError("disconnected")
+                disconnected.set()
+                await anyio.sleep_forever()
+
+        async def receive():
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        response = _AuditExportResponse(prepare_stream)
+        scope = {"type": "http", "asgi": {"spec_version": spec_version}}
+        with anyio.fail_after(2):
+            if spec_version == "2.4":
+                with pytest.raises(ClientDisconnect):
+                    await response(scope, receive, send)
+            else:
+                await response(scope, receive, send)
+
+    anyio.run(disconnect)
+    snapshot, = snapshots
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        snapshot.execute("SELECT 1")
 
 
 def test_policies_are_saved_and_logged(boss, repo):
@@ -602,7 +656,19 @@ def test_gold_measure_failure_is_shown_and_an_empty_set_is_marked(boss, repo, en
     engines.unavailable = "модели слоя 4 не загружены"
     boss.post("/settings/gold/measure")
     assert "Замер не выполнен: модели слоя 4 не загружены" in boss.get("/settings/gold").text
+    translated = boss.get("/settings/gold", lang="en").text
+    assert "Measurement failed: модели слоя 4 не загружены" in translated
     assert [e.details["outcome"] for e in repo.audit_events("eval_run")] == ["failed"]
+
+
+def test_gold_passport_renders_a_control_without_documents(boss, repo):
+    record = runner.example_from("почта a@x.example", [{"start": 6, "end": 17, "type": "EMAIL", "entity": 0}])
+    runner.measure(repo, runner.GOLD, [record], ["1-3"], None, None)
+    stored = runner.passport(repo)
+    stored[runner.GOLD]["controls"] = {"negative_layers": {"1-3": {"log": {"changed": 0, "documents": 0, "chars": 0}}}}
+    repo.set_setting(runner.PASSPORT_KEY, json.dumps(stored))
+    response = boss.get("/settings/gold")
+    assert response.status_code == 200 and "<td>0 / 0</td>" in response.text
 
 
 def test_open_set_passport_is_shown_apart_from_the_own_set(boss, repo):

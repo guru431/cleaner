@@ -29,6 +29,17 @@ def test_split_name():
     assert hostmap.split_name("setup.unknownext") == (["setup", "unknownext"], "")
 
 
+def test_unknown_suffix_uses_the_same_labels_as_split_name():
+    assert hostmap.parts(".SRV01.contoso.unknownext.") == (["SRV01"], "contoso.unknownext")
+
+
+def test_machine_account_with_underscore_is_masked_and_restored(state, settings):
+    text = "Computer account: SRV_DB01$"
+    result = sanitize(state, text, settings)
+    assert "SRV_DB01" not in result.sanitized
+    assert restore(state, result.sanitized, settings).text == text
+
+
 def test_addresses():
     result = found("Узел 10.1.2.5, сеть 10.1.0.0/16, интерфейс 10.1.2.1/24, DNS 8.8.8.8, петля 127.0.0.1")
     assert (T.IP, "10.1.2.5") in result

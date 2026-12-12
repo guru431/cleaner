@@ -1842,27 +1842,26 @@ class Repository:
             for row in self._all(sql, *args)
         ]
 
-    def audit_export(self, event, user_id, since, before):
-        """Freeze the set of inserted rows and yield keyset-ordered batches without holding the repository lock."""
+    @contextmanager
+    def audit_export(self, event, user_id, since, before) -> Iterator[tuple[int, Iterator[list[AuditRow]]]]:
+        """Freeze the selected audit rows, then read the snapshot in batches outside the repository lock."""
         where, args = self._audit_where(event, user_id, since, before, None)
-        with self.lock:
-            now = self.clock.now()
-            if self._audit_purged != now.date().isoformat():
-                self._purge_audit(now)
-            # A single SELECT also freezes retention deletions. Release the live DB before streaming.
-            snapshot = sqlite3.connect("", check_same_thread=False)
-            snapshot.execute("CREATE TABLE events (id, ts, user_id, chat_id, event, details)")
-            snapshot.executemany("INSERT INTO events VALUES (?,?,?,?,?,?)", self.conn.execute(
-                "SELECT id, ts, user_id, chat_id, event, details FROM audit" + where + " ORDER BY ts DESC, id DESC", args))
-            count = snapshot.total_changes
+        with closing(sqlite3.connect("", check_same_thread=False)) as snapshot:
+            with self.lock:
+                now = self.clock.now()
+                if self._audit_purged != now.date().isoformat():
+                    self._purge_audit(now)
+                snapshot.execute("CREATE TABLE events (id, ts, user_id, chat_id, event, details)")
+                snapshot.executemany("INSERT INTO events VALUES (?,?,?,?,?,?)", self.conn.execute(
+                    "SELECT id, ts, user_id, chat_id, event, details FROM audit" + where + " ORDER BY ts DESC, id DESC", args))
 
-        def batches():
-            with closing(snapshot):
-                rows = snapshot.execute("SELECT * FROM events ORDER BY rowid")
-                while chunk := rows.fetchmany(256):
-                    yield [AuditRow(*row[:5], json.loads(row[5])) for row in chunk]
+            def batches():
+                with closing(snapshot.execute("SELECT * FROM events ORDER BY rowid")) as rows:
+                    while chunk := rows.fetchmany(256):
+                        yield [AuditRow(*row[:5], json.loads(row[5])) for row in chunk]
 
-        return count, batches()
+            with closing(batches()) as pages:
+                yield snapshot.total_changes, pages
 
     def backup(self, target: Path) -> None:
         """Копия базы средствами SQLite, без остановки службы. Ключ в копию не входит."""

@@ -138,6 +138,12 @@ def test_tenant_resource_is_not_a_well_known_candidate():
     assert (report.candidates, report.overmasked) == (1, 1)
 
 
+def test_only_uppercase_bare_error_codes_are_candidates():
+    text = "ab-123 AB-123 0XABCD CoDe 503"
+    report = evaluate([example(text)], lambda _: [(0, 6, T.HOST)])
+    assert (report.candidates, report.overmasked) == (3, 0)
+
+
 def test_classes_follow_qa_3():
     ex = example("ООО «Ромашка», Петров", (0, 13, T.ORG, 0, "dictionary"), (15, 21, T.PERSON, 1, ""))
     report = evaluate([ex], lambda t: [(0, 13, T.ORG)])

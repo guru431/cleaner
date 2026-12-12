@@ -111,11 +111,11 @@ def test_audit_midnight_snapshot(repo, clock):
     clock.advance(days=364, hours=23)
     for _ in range(256):
         repo.audit("probe")
-    count, pages = repo.audit_export("probe", None, None, None)
-    page = next(pages)
-    clock.advance(days=1)
-    repo.audit("other")
-    assert len(page) + sum(map(len, pages)) == count == 266
+    with repo.audit_export("probe", None, None, None) as (count, pages):
+        page = next(pages)
+        clock.advance(days=1)
+        repo.audit("other")
+        assert len(page) + sum(map(len, pages)) == count == 266
     assert repo.audit_count("probe") == 256
 
 

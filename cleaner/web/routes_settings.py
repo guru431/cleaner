@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import uuid
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import replace
 from cleaner.core.types import ChatState, CustomPattern
 from cleaner.core.pipeline import sanitize
@@ -15,7 +16,10 @@ from urllib.parse import urlencode, urlsplit
 
 import regex
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
+from starlette.concurrency import iterate_in_threadpool
+from starlette.types import Receive, Scope, Send
 
 from cleaner.core.detect.base import DetectorError, load_builtin
 from cleaner import settings_impact
@@ -987,6 +991,19 @@ def _cell(value: object) -> str:
     return "'" + text if text.startswith(_FORMULA) else text
 
 
+class _AuditExportResponse(StreamingResponse):
+    def __init__(self, prepare) -> None:
+        super().__init__((), media_type="text/csv; charset=utf-8",
+                         headers={"Content-Disposition": 'attachment; filename="cleaner-audit.csv"'})
+        self._prepare = prepare
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        with ExitStack() as resources:
+            content = await run_in_threadpool(self._prepare, resources)
+            self.body_iterator = iterate_in_threadpool(content)
+            await super().__call__(scope, receive, send)
+
+
 @router.get("/audit/export")
 def export_audit(
     request: Request, event: str = "", user: str = "", since: str = "", until: str = "",
@@ -995,35 +1012,33 @@ def export_audit(
     """Журнал с отбором страницы, без её предела в 500 строк, — файлом CSV (UTF-8 с BOM: его открывает Excel).
     Время — UTC, как хранится. Сама выгрузка — событие журнала с отбором и числом строк."""
     repo = repo_of(request)
-    count, batches = repo.audit_export(event or None, user or None, _day_start(request, since),
-                                       _day_start(request, until, 1))
-    logins = {u.id: u.login for u in repo.users()}
-    repo.audit(
-        "audit_export", viewer.user.id, rows=count, filter={"event": event, "user": user, "since": since, "until": until},
-    )
 
-    def stream():
+    def stream(batches, logins):
         out = io.StringIO()
         writer = csv.writer(out, lineterminator="\r\n")
         writer.writerow(["time_utc", "login", "user_id", "chat_id", "event", "details"])
         yield "﻿" + out.getvalue()
-        try:
-            for rows in batches:
-                out.seek(0)
-                out.truncate()
-                for row in rows:
-                    writer.writerow([_cell(value) for value in (
-                        row.ts, logins.get(row.user_id, ""), row.user_id, row.chat_id, row.event,
-                        json.dumps(row.details, ensure_ascii=False),
-                    )])
-                yield out.getvalue()
-        finally:
-            batches.close()
+        for rows in batches:
+            out.seek(0)
+            out.truncate()
+            for row in rows:
+                writer.writerow([_cell(value) for value in (
+                    row.ts, logins.get(row.user_id, ""), row.user_id, row.chat_id, row.event,
+                    json.dumps(row.details, ensure_ascii=False),
+                )])
+            yield out.getvalue()
 
-    return StreamingResponse(
-        stream(), media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="cleaner-audit.csv"'},
-    )
+    def prepare(resources):
+        count, batches = resources.enter_context(repo.audit_export(
+            event or None, user or None, _day_start(request, since), _day_start(request, until, 1),
+        ))
+        logins = {u.id: u.login for u in repo.users()}
+        repo.audit(
+            "audit_export", viewer.user.id, rows=count, filter={"event": event, "user": user, "since": since, "until": until},
+        )
+        return stream(batches, logins)
+
+    return _AuditExportResponse(prepare)
 
 
 # --- сохранность меток (FR-7.3, FR-7.5, FR-5.10; открытый вопрос ТЗ, раздел 14) ---------------------------------

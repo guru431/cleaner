@@ -750,7 +750,7 @@ def item_status(request: Request, chat_id: str, item_id: str, viewer: Viewer = D
 
 @router.post("/chats/{chat_id}/items/{item_id}/retry")
 def retry(request: Request, chat_id: str, item_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
-    own_chat(request, chat_id, viewer)
+    writable_chat(request, chat_id, viewer)
     try:
         service_of(request).retry(chat_id, viewer.user.id, item_id)
     except EditRefused as exc:
@@ -764,7 +764,7 @@ def retry(request: Request, chat_id: str, item_id: str, form: dict[str, str] = D
 def mark_reviewed(request: Request, chat_id: str, item_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     """«Отметить проверенным» на экране проверки: отметка показанного очищенного текста (поле digest). Возврат — с
     необязательным предложением сохранить текст как эталон (offer=gold — слово, не данные)."""
-    own_chat(request, chat_id, viewer)
+    writable_chat(request, chat_id, viewer)
     try:
         service_of(request).mark_reviewed(chat_id, viewer.user.id, item_id, form.get("digest", ""))
     except EditRefused as exc:

@@ -41,6 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 DROPPED = {"authorization", "x-api-key"}
+_MAX_BODY_BYTES = 64 * 1024 * 1024
 _JSON_STRINGS = ("partial_json", "arguments")      # строки JSON: подставленное в них экранируется
 
 
@@ -243,7 +244,15 @@ def make_handler(out: Path, steps: list[list[dict]], *, headers_only: bool = Fal
             self._send(404, "application/json", b'{"type":"error","error":{"type":"not_found_error","message":"capture"}}')
 
         def do_POST(self) -> None:
-            body = self.rfile.read(int(self.headers.get("content-length", "0") or 0))
+            length = self.headers.get("content-length", "0").strip(" \t")
+            if not length.isascii() or not length.isdigit() or len(length) > 18:
+                self._send(400, "application/json", b'{"error":{"message":"capture: invalid Content-Length"}}')
+                return
+            size = int(length)
+            if size > _MAX_BODY_BYTES:
+                self._send(413, "application/json", b'{"error":{"message":"capture: body is too large"}}')
+                return
+            body = self.rfile.read(size)
             protocol = _protocol(self.path.split("?")[0])
             encoding = self.headers.get("content-encoding", "").lower()
             raw = body

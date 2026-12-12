@@ -44,6 +44,7 @@ _INTERNAL = "Внутренняя ошибка очистки: текст не �
 _BUSY = "Чат меняли одновременно, текст не обработан — запустите его ещё раз"
 _IN_PROGRESS = "текст ещё обрабатывается"
 _CHANGED = "Чат изменился после предпросмотра: правка не применена — проверьте её последствия ещё раз"
+EDIT_PREVIEW_VERSION = re.compile(r"[0-9]{1,18}\.[a-f0-9]{64}")
 _NOTHING_TO_UNDO = "Отменять нечего: последнюю правку уже отменили или правок не было"
 # Чат шлюза (спецификация 2026-10-28, раздел 11): обе правки свели бы разные написания к одному, и агент записал бы в
 # файл не то, что там было.
@@ -221,6 +222,8 @@ def _model_spans(result: SanitizeResult) -> list[dict]:
 
 def _edit_version(version):
     if isinstance(version, str):
+        if not EDIT_PREVIEW_VERSION.fullmatch(version):
+            raise EditRefused(_CHANGED)
         number, digest = version.split(".")
         return int(number), digest
     return version, ""
@@ -718,8 +721,9 @@ class ChatService:
         kind = detect_kind(filename, data)
         if item.strict_config and kind != "text":
             raise ExtractError("Для строгой очистки .env нужен текстовый файл")
-        if kind == "text" and len(data) > 4 * self.max_text_chars + (4 if data.startswith((b"\xff\xfe\0\0", b"\0\0\xfe\xff")) else 0):
-            raise TextTooLong(f"текст длиннее {self.max_text_chars} знаков")
+        # A character occupies up to four bytes. UTF-8 can also have a BOM and up to three unused trailing bytes.
+        if kind == "text" and len(data) > 4 * self.max_text_chars + 6:
+            raise TextTooLong(f"Файл слишком большой для текста до {self.max_text_chars} знаков")
         extracted = self.engines.extractor().extract(
             filename, data, lambda done, total: self.repo.set_item_progress(chat_id, item.id, f"{done}/{total}"),
             ocr_all=ocr_all, **({"encoding": encoding} if encoding else {}),

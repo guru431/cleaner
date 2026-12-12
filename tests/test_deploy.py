@@ -407,6 +407,8 @@ def test_installer_copies_the_database_before_the_new_version_and_rollback_resto
     assert 'install -o cleaner -g cleaner -m 0600 "$DB_BACKUP" "$restored"' in rollback
     assert 'mv -T -- "$restored" "$DB"' in rollback
     assert text.index('DB_BACKUP="$DB.bak-$STAMP"') < text.index("systemctl restart cleaner.service\ncode=")
+    assert 'runuser -u cleaner -- python3.12 - "$DB" "$DB_BACKUP"' in text
+    assert 'runuser -u cleaner -- python3.12 -c' in text[text.index("schema_version() {"):text.index("login_status() {")]
 
 
 def test_check_compares_the_code_on_disk_with_the_code_the_service_started_with():

@@ -163,7 +163,7 @@ def test_two_processes_apply_a_migration_once(tmp_path, monkeypatch):
     db.migrate(first, migrations)
     (migrations / "0002_extra.sql").write_text(
         "-- столбец; с точкой с запятой в комментарии\nALTER TABLE items ADD COLUMN extra TEXT;\n"
-        "UPDATE settings SET value = value || 'x';\n",
+        "/* Another ; comment */ UPDATE settings SET value = value || 'x;y';\n",
         encoding="utf-8",
     )
     first.execute("INSERT INTO settings(key, value) VALUES ('a', '')")
@@ -177,7 +177,7 @@ def test_two_processes_apply_a_migration_once(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "_apply", race)
     db.migrate(second, migrations)
     assert second.execute("PRAGMA user_version").fetchone()[0] == 2
-    assert second.execute("SELECT value FROM settings").fetchone()[0] == "x"
+    assert second.execute("SELECT value FROM settings").fetchone()[0] == "x;y"
 
 
 def test_migration_numbers_must_follow_each_other(tmp_path):

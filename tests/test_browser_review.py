@@ -137,3 +137,49 @@ def test_chat_layout_and_delivery(boss, app, repo, tmp_path, monkeypatch):
             raise
         finally:
             browser.close()
+
+
+@pytest.mark.timeout(60)
+def test_jobs_poll_preserves_a_draft_and_ignores_failed_responses(ivan):
+    playwright = pytest.importorskip("playwright.sync_api")
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        response = ivan.get(path)
+        route.fulfill(status=response.status_code, content_type=response.headers.get("content-type", "text/plain"),
+                      body=response.content)
+
+    with playwright.sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, executable_path=os.getenv("CLEANER_TEST_CHROMIUM"))
+        try:
+            page = browser.new_page()
+            page.set_default_timeout(3000)
+            page.clock.install()
+            page.route("http://localhost/**", serve)
+            page.add_init_script("""window.jobPolls = [];
+                const fetchOriginal = window.fetch.bind(window);
+                window.fetch = (url, options) => url === '/jobs'
+                    ? new Promise(resolve => jobPolls.push(resolve)) : fetchOriginal(url, options);
+                window.finishJobPoll = async status => {
+                    jobPolls.shift()(new Response('<main><div data-job-batches>Updated jobs</div></main>', {status}));
+                    await new Promise(resolve => setTimeout(resolve, 0));
+                };""")
+            assert page.goto("http://localhost/jobs").ok
+            page.clock.run_for(4000)
+            assert page.evaluate("jobPolls.length") == 1
+            page.locator("main").evaluate("node => node.insertAdjacentHTML('beforeend', '<form method=post><input></form>')")
+            field = page.locator("main form input")
+            field.fill("draft")
+            field.blur()
+            page.evaluate("finishJobPoll(200)")
+            assert field.input_value() == "draft"
+            field.fill("")
+            field.blur()
+            page.clock.run_for(4000)
+            page.evaluate("finishJobPoll(503)")
+            assert page.locator("h1").inner_text() == "Мои задания"
+            page.clock.run_for(4000)
+            page.evaluate("finishJobPoll(200)")
+            assert page.locator("[data-job-batches]").inner_text() == "Updated jobs"
+        finally:
+            browser.close()

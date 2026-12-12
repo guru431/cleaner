@@ -6,10 +6,23 @@ import threading
 import urllib.request
 import urllib.error
 from http.server import ThreadingHTTPServer
+from io import BytesIO
 
 import pytest
 
 from scripts import agent_capture
+
+
+@pytest.mark.parametrize(("length", "status"), [("unknown", 400), ("-1", 400), ("100000000", 413)])
+def test_capture_rejects_an_invalid_size_before_reading(tmp_path, length, status):
+    handler = agent_capture.make_handler(tmp_path, [])
+    request = object.__new__(handler)
+    request.headers = {"content-length": length}
+    request.rfile = BytesIO(b"unused body")
+    replies = []
+    request._send = lambda code, *_: replies.append(code)
+    request.do_POST()
+    assert replies == [status] and request.rfile.tell() == 0
 
 
 @pytest.mark.parametrize("payload", [b"not gzip", b"\x1f\x8b\x08"])
@@ -31,7 +44,9 @@ def test_capture_decompresses_once(capture, monkeypatch, tmp_path):
         return decompress(raw)
 
     monkeypatch.setattr(gzip, "decompress", counted)
-    request = urllib.request.Request(f"{capture([])}/v1/messages", payload, {"Content-Encoding": "gzip"})
+    request = urllib.request.Request(f"{capture([])}/v1/messages", payload, {
+        "Content-Encoding": "gzip", "Content-Length": f"{len(payload)} \t",
+    })
     with urllib.request.urlopen(request, timeout=5) as response:
         assert response.status == 200
     assert calls == [payload]

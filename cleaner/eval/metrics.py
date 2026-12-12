@@ -69,8 +69,7 @@ def entity_classes(mentions: Iterable[tuple[EntityType, str, str]]) -> tuple[str
 
 _VERSION = re.compile(r"(?<![\w.])v?\d+\.\d+(?:\.\d+)?(?![\w.])")          # 2.4, 10.0.19045 — но не IPv4
 _ERROR = re.compile(
-    r"(?<![\w-])(?:0x[0-9A-Fa-f]{4,8}|[A-Z]{2,10}-\d{3,6}|(?:HTTP|код|code|error|ошибка)\s+\d{3,5})(?![\w-])",
-    re.IGNORECASE,
+    r"(?<![\w-])(?:0[xX][0-9A-Fa-f]{4,8}|[A-Z]{2,10}-\d{3,6}|(?i:HTTP|код|code|error|ошибка)\s+\d{3,5})(?![\w-])",
 )
 _DOTTED = re.compile(r"(?<![\w.-])[\w-]+(?:\.[\w-]+)+(?![\w-])")
 
