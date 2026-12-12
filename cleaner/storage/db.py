@@ -29,6 +29,17 @@ def migrations(directory: Path | None = None) -> list[tuple[int, Path]]:
 SCHEMA_VERSION = max((number for number, _ in migrations()), default=1)
 
 
+class SchemaError(RuntimeError):
+    """Базу нельзя открыть с этой версией приложения."""
+
+
+def schema_version(conn: sqlite3.Connection, latest: int = SCHEMA_VERSION) -> int:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version > latest:
+        raise SchemaError(f"база версии {version}, программа знает версию {latest}")
+    return version
+
+
 def connect(path: Path | str, *, read_only: bool = False) -> sqlite3.Connection:
     """Соединение без неявных транзакций: границы задаёт transaction()."""
     target = Path(path).absolute().as_uri() + "?mode=ro" if read_only else str(path)
@@ -72,19 +83,35 @@ def _apply(conn: sqlite3.Connection, script: str, version: int) -> None:
         conn.execute(f"PRAGMA user_version = {version}")
 
 
-def migrate(conn: sqlite3.Connection, directory: Path | None = None) -> None:
+def migrate(conn: sqlite3.Connection, directory: Path | None = None, *, target: int | None = None) -> None:
     """Пустая база получает схему версии 1, затем все миграции по порядку, каждую — своей транзакцией."""
     steps = migrations(directory)
     latest = max((number for number, _ in steps), default=1)
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version > latest:
-        raise RuntimeError(f"база версии {version}, программа знает версию {latest}")
+    if target is not None:
+        latest = target
+    version = schema_version(conn, latest)
     if version == 0:
         _apply(conn, _SCHEMA.read_text(encoding="utf-8"), 1)
         version = 1
     for number, path in steps:
-        if number > version:
+        if version < number <= latest:
             _apply(conn, path.read_text(encoding="utf-8"), number)
+
+
+
+def verify_structure(conn: sqlite3.Connection, version: int) -> None:
+    """Сверить обязательные столбцы с настоящими миграциями указанной версии."""
+    sql = """
+        SELECT schema.name, columns.name
+        FROM sqlite_schema AS schema, pragma_table_xinfo(schema.name) AS columns
+        WHERE schema.type = 'table' AND schema.name NOT LIKE 'sqlite_%'
+    """
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as expected:
+        migrate(expected, target=version)
+        missing = set(expected.execute(sql)) - set(map(tuple, conn.execute(sql)))
+    if missing:
+        detail = ", ".join(f"{table}.{column}" for table, column in sorted(missing))
+        raise SchemaError(f"в схеме копии отсутствуют столбцы: {detail}")
 
 
 @contextmanager

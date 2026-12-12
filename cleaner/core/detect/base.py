@@ -16,6 +16,10 @@ class DetectorError(Exception):
     """Слой не смог отработать; очистка должна быть прервана."""
 
 
+class StrictConfigError(DetectorError):
+    """Текущая конфигурация не позволяет безопасно очистить .env."""
+
+
 @dataclass(frozen=True)
 class Builtin:
     well_known_domains: frozenset[str]

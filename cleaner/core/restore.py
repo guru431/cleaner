@@ -329,27 +329,8 @@ _HOST_TYPES = frozenset({EntityType.IP, EntityType.HOST, EntityType.DOMAIN})
 # точку: без «-», «.» и «%» («%2e» браузер раскрывает в точку до разбора хоста). «/?#\:@» хост и так кончают.
 _UNRESOLVABLE_TAIL = re.compile(r"(?<=[^\W_])[!\"$&'()*+,;<=>^_`{|}~]+$")
 _IPV4 = re.compile(r"(?<![\w.])\d{1,3}(\\{0,2}\.)\d{1,3}\1\d{1,3}\1\d{1,3}(?!\w|\\{0,2}\.\d)")   # и через «\.», «\\.»
-_MAC = re.compile(
-    r"(?<![\w:.-])[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}(?![\w:-])"
-    r"|(?<![\w.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![\w.])"
-)
 
 
-def _tolerant_pattern() -> re.Pattern[str]:
-    """Метка с искажённым оформлением: тип и номер читаются как написаны, не угадываются. Без закрывающего
-    ограничителя метка — отдельное слово: «PERSON_1x», «person_1_name» в коде — не метки. Регистр не
-    важен только у латиницы: «İ» и «ſ» без учёта регистра совпали бы с «I» и «S»."""
-    types = "|".join(
-        t.value.replace("_", r"\\?_") for t in sorted(EntityType, key=lambda t: -len(t.value))
-    )
-    return re.compile(
-        r"(?:(?P<open>\\?<|&lt;|\\?\[\\?\[)\s*|(?<![\w<\[]))"
-        rf"(?P<type>(?ai:{types}))\s*\\?_\s*(?P<num>\d+)(?!\d)"
-        r"(?:\s*(?P<close>\\?>|&gt;|\\?\]\\?\])|(?!\w))"
-    )
-
-
-_TOLERANT = _tolerant_pattern()
 _PREFIX_AFTER = re.compile(r"/\d")
 _PREFIX_LENGTH = re.compile(r"/(\d{1,2})(?!\d)")
 # Рядом с заменой — точка (или «\.», «\\.») и часть имени или метка: замена — часть имени.
@@ -596,9 +577,11 @@ class _Restorer:
             pieces = _split(pieces, _WORD, self._prose)
         pieces = _split(pieces, self.exact, self._exact)
         if tolerant:
-            pieces = _split(pieces, _TOLERANT, self._label)
+            pieces = _split(pieces, labels.TOLERANT, self._label)
+            pieces = _split(pieces, labels.WRAPPED, self._unknown_label)
         pieces = _split(pieces, _IPV4, self._derived_ip)
-        pieces = _split(pieces, _MAC, self._mac)
+        if self.macs:
+            pieces = _split(pieces, macsid.MAC, self._mac)
         return self._fuzzy(pieces) if links else pieces
 
     def _inner(self, text: str) -> str:
@@ -1061,8 +1044,14 @@ class _Restorer:
         self.counters[kind] += 1
         return original, kind
 
+    def _unknown_label(self, m: re.Match[str]) -> Replaced | None:
+        if m.group().upper() in self.state.foreign_labels:
+            return None
+        self.counters["unknown"] += 1
+        return m.group(), "unknown"
+
     def _label(self, m: re.Match[str]) -> Replaced | None:
-        if m.group() in self.state.foreign_labels:
+        if m.group().upper() in self.state.foreign_labels:
             return None
         type_ = EntityType(m.group("type").replace("\\", "").upper())
         digits = m.group("num")
@@ -1332,7 +1321,7 @@ def originals(
 
 # Знаки, из которых состоит замена в любом допустимом виде записи: метки (в том числе «\<PERSON\_1\>»,
 # «&lt;PERSON_1&gt;», «[[PERSON_1]]»), адреса с длиной префикса, IPv6, MAC, имена узлов.
-_TOKEN_CHARS = r"\w.:/<>\[\]&;\\-"
+_TOKEN_CHARS = r"\w.:/<>\[\]&#;\\-"
 _TOKEN_CHAR = re.compile(rf"[{_TOKEN_CHARS}]")
 _LAST_SPLIT = re.compile(rf"(?s).*[^{_TOKEN_CHARS}]")         # до последнего знака не из _TOKEN_CHAR включительно
 _HOLD = 512

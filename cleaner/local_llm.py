@@ -142,11 +142,13 @@ class LocalLLM:
     def complete(self, messages: list[dict[str, str]], *, max_tokens: int, json_schema: dict | None = None) -> str:
         """Ответ модели одним текстом; температура 0; схема JSON — параметром response_format (раздел 11)."""
         content, truncated = self._chat(messages, max_tokens, json_schema)
+        if truncated == "content_filter":
+            raise LocalLLMError("content_filter", "Ответ ограничен фильтром провайдера")
         if truncated:
             raise LocalLLMError("length", "ответ локальной модели обрезан по длине")
         return content
 
-    def answer(self, messages: list[dict[str, str]], *, max_tokens: int) -> tuple[str, bool]:
+    def answer(self, messages: list[dict[str, str]], *, max_tokens: int) -> tuple[str, bool | str]:
         """Ответ на вопрос пользователя (FR-9.4) и признак обрезки по длине: обрезанный ответ полезнее отказа."""
         return self._chat(messages, max_tokens, None)
 
@@ -191,8 +193,12 @@ class LocalLLM:
                         return
                     if event is DONE or openai.finished(event):
                         ended = True
-                    if openai.stopped_by_length(event):
-                        outcome["truncated"] = True
+                    if event is not DONE:
+                        reason = openai.finish_reason(event)
+                        if reason == "length":
+                            outcome["truncated"] = True
+                        elif reason == "content_filter":
+                            outcome["incomplete"] = "Ответ ограничен фильтром провайдера"
                     if event is not DONE:
                         piece = openai.text(event)
                         if piece:
@@ -205,7 +211,7 @@ class LocalLLM:
         except ProviderError:
             raise LocalLLMError("bad_response", "локальная модель отказала или превысила предел ответа") from None
 
-    def _chat(self, messages: list[dict[str, str]], max_tokens: int, json_schema: dict | None) -> tuple[str, bool]:
+    def _chat(self, messages: list[dict[str, str]], max_tokens: int, json_schema: dict | None) -> tuple[str, bool | str]:
         body: dict = {"model": self.config.model, "messages": messages, "temperature": 0, "max_tokens": max_tokens}
         if json_schema is not None:
             body["response_format"] = {
@@ -215,10 +221,12 @@ class LocalLLM:
         _raise_for_status(response)
         content, finish = _message(response)
         if not isinstance(content, str) or not content.strip():
+            if finish == "content_filter":
+                raise LocalLLMError("content_filter", "Ответ ограничен фильтром провайдера")
             if finish == "length":
                 raise LocalLLMError("length", "ответ локальной модели обрезан по длине")
             raise LocalLLMError("empty", "локальная модель вернула пустой ответ")
-        return content, finish == "length"
+        return content, "content_filter" if finish == "content_filter" else finish == "length"
 
     def ocr_page(self, image: bytes, mime: str) -> str:
         """Markdown одной страницы: службой ocr-ru или, если задана модель распознавания, моделью зрения (_ocr_chat). Очередь
@@ -241,9 +249,11 @@ class LocalLLM:
             _raise_for_status(response)
             try:
                 markdown = response.json()["markdown"]
+                if not isinstance(markdown, str):
+                    raise TypeError("markdown")
             except (ValueError, KeyError, TypeError):
                 raise LocalLLMError("bad_response", "ответ распознавания не разбирается") from None
-            return markdown if isinstance(markdown, str) else ""
+            return markdown
         raise LocalLLMError("unavailable", "очередь распознавания занята слишком долго")
 
     def _ocr_chat(self, image: bytes, mime: str) -> str:
@@ -267,6 +277,8 @@ class LocalLLM:
         content, finish = _message(response)
         if finish == "length":
             raise LocalLLMError("ocr_truncated", "распознанный текст страницы обрезан по длине ответа модели")
+        if finish == "content_filter":
+            raise LocalLLMError("ocr_truncated", "фильтр модели прервал распознавание страницы")
         if not isinstance(content, str) or not content.strip() or _layout_only(content):
             raise LocalLLMError("ocr_empty", _OCR_MESSAGES["ocr_empty"])
         return content

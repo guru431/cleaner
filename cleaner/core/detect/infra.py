@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from functools import lru_cache
 
 from cleaner.core.detect.base import DetectContext, load_builtin
-from cleaner.core.entities import hostmap, netmap
+from cleaner.core.entities import hostmap, macsid, netmap
 from cleaner.core.entities.labels import SHAPE as _LABEL
 from cleaner.core.types import EntityType, Span
 
@@ -28,10 +28,6 @@ _IPV6 = re.compile(
 # Слово перед числом, по которому видно, что это номер версии; «ver» внутри «server» не считается.
 _VERSION_BEFORE = re.compile(
     r"(?<![^\W\d_])(?:version|верси[яию]|ver\.?|build|сборка|release|v)\s*[:=]?\s*$", re.IGNORECASE
-)
-_MAC = re.compile(
-    r"(?<![\w:.-])[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4}(?![\w:-])"
-    r"|(?<![\w.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![\w.])"
 )
 _MAC_KEEP = frozenset({"ffffffffffff", "000000000000"})
 
@@ -201,9 +197,14 @@ def _ipv6(text: str) -> Iterator[Span]:
 
 
 def _mac(text: str) -> Iterator[Span]:
-    for m in _MAC.finditer(text):
-        if re.sub(r"[^0-9A-Fa-f]", "", m.group()).lower() not in _MAC_KEEP:
-            yield Span(m.start(), m.end(), EntityType.MAC, name, validated=True)
+    allow_plain = "mac" in text.lower()
+    pattern = macsid.MAC_FIELD if allow_plain else macsid.MAC_SEPARATED
+    for m in pattern.finditer(text):
+        part = 0
+        if allow_plain:
+            part = "plain" if m.group("plain") is not None else "compact" if m.group("compact") is not None else 0
+        if macsid.mac_key(m.group(part)) not in _MAC_KEEP:
+            yield Span(m.start(part), m.end(part), EntityType.MAC, name, validated=True)
 
 
 def _is_address(value: str) -> bool:

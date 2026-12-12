@@ -448,8 +448,8 @@ def test_key_rotation_and_separate_checkpoint_with_an_external_reader(home, monk
     reader.execute("SELECT COUNT(*) FROM chats").fetchone()
     connect = db.connect
 
-    def impatient(path):
-        conn = connect(path)
+    def impatient(path, *, read_only=False):
+        conn = connect(path, read_only=read_only)
         conn.execute("PRAGMA busy_timeout = 0")        # без трёх ожиданий по 5 с
         return conn
 

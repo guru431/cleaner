@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from cleaner.egress import ProviderError
 from cleaner.egress.protocols import provider_error
 
 if TYPE_CHECKING:
@@ -25,19 +26,31 @@ def text(event: dict) -> str | None:
     """Фрагмент ответа. Рассуждения модели (reasoning_content у DeepSeek) не показываются."""
     if event.get("error") is not None:
         raise provider_error(event["error"])
-    choices = event.get("choices") or []
-    if not choices or not isinstance(choices[0], dict):
-        return None
-    content = (choices[0].get("delta") or {}).get("content")
+    choice = _choice(event)
+    content = (choice.get("delta") or {}).get("content")
     return content if isinstance(content, str) and content else None
 
 
 def finished(event: dict) -> bool:
     """Провайдер назвал причину остановки: ответ кончился, а не оборвался."""
-    choices = event.get("choices") or []
-    return bool(choices) and isinstance(choices[0], dict) and bool(choices[0].get("finish_reason"))
+    return bool(finish_reason(event))
+
+
+def _choice(event: dict) -> dict:
+    choices = event.get("choices")
+    if choices is None or choices == []:
+        return {}
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        raise ProviderError("провайдер вернул неверное число вариантов ответа")
+    choice = choices[0]
+    if type(choice.get("index", 0)) is not int or choice.get("index", 0) != 0:
+        raise ProviderError("провайдер вернул неожиданный индекс варианта ответа")
+    return choice
+
+
+def finish_reason(event: dict) -> str | None:
+    return _choice(event).get("finish_reason")
 
 
 def stopped_by_length(event: dict) -> bool:
-    choices = event.get("choices") or []
-    return bool(choices) and isinstance(choices[0], dict) and choices[0].get("finish_reason") == "length"
+    return finish_reason(event) == "length"

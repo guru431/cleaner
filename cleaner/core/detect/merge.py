@@ -56,11 +56,13 @@ def _rank(span: Span) -> int:
 # Шаг 3 (раздел 5.7): части имени рядом — фамилия, имя, отчество, инициалы — один PERSON. Имя — до четырёх слов
 # («Ильхам Гейдар оглы Алиев», «Иванов И. И.»); ряд длиннее — список людей через пробел, и части остаются как найдены.
 NAME_WORDS = 4
-_NAME_GAP = re.compile(r"[ \t]+")
-_INITIAL_GAP = re.compile(r"\.[ \t]*")
+_NAME_SPACE = r"[ \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
+_NAME_GAP = re.compile(rf"{_NAME_SPACE}+")
+_INITIAL_GAP = re.compile(rf"\.{_NAME_SPACE}*")
 _LONE_LETTER = re.compile(r"(?<![^\W\d_])[^\W\d_]$")
-_INITIALS_AFTER = re.compile(r"[ \t]+([А-ЯЁA-Z]\.(?:[ \t]?[А-ЯЁA-Z]\.)?)")
-_INITIALS_BEFORE = re.compile(r"(?<![^\W\d_])([А-ЯЁA-Z]\.(?:[ \t]?[А-ЯЁA-Z]\.)?)[ \t]*$")
+_INITIALS = rf"[А-ЯЁA-Z]\.(?:{_NAME_SPACE}?[А-ЯЁA-Z]\.)?"
+_INITIALS_AFTER = re.compile(rf"{_NAME_SPACE}+({_INITIALS})")
+_INITIALS_BEFORE = re.compile(rf"(?<![^\W\d_])({_INITIALS}){_NAME_SPACE}*$")
 
 
 def adjacent_name_parts(text: str, previous_start: int, previous_end: int, start: int) -> bool:

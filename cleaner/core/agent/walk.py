@@ -45,7 +45,10 @@ def is_media(block: object) -> bool:
     if not isinstance(block, dict):
         return False
     source = block.get("source")
-    return block.get("type") in MEDIA or (isinstance(source, dict) and source.get("type") in ("base64", "url"))
+    kind = block.get("type")
+    return (isinstance(kind, str) and kind in MEDIA) or (
+        isinstance(source, dict) and source.get("type") in ("base64", "url")
+    )
 
 
 # Изображение и файл на любой глубине (8.3, FR-8.8): части медиа всех трёх протоколов, строка data: с base64 и длинная
@@ -63,7 +66,8 @@ def hold_media(node: object, text_type: str = "text") -> tuple[object, bool]:
     if isinstance(node, str):
         return (text, True) if _DATA_URL.match(node) or _BASE64.fullmatch(node) else (node, False)
     if isinstance(node, dict):
-        if node.get("type") in _MEDIA_PARTS or is_media(node):
+        kind = node.get("type")
+        if (isinstance(kind, str) and kind in _MEDIA_PARTS) or is_media(node):
             return {"type": text_type, "text": text}, True
         out, held = {}, False
         for key, value in node.items():
@@ -87,7 +91,7 @@ def _kind(block: object) -> str:
         return "text"
     if type_ in ("tool_result", "tool_use"):
         return type_
-    return "opaque" if type_ in OPAQUE else "other"
+    return "opaque" if isinstance(type_, str) and type_ in OPAQUE else "other"
 
 
 def text_block(text: str) -> dict:

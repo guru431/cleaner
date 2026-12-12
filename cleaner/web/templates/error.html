@@ -7,6 +7,10 @@
   <header class="panel-head"><h1 class="title">{{ _("Ошибка {code}", code=code) }}</h1></header>
   <div class="panel-body">
     <p>{{ _(message) }}</p>
+    {% if action %}<form method="post" action="{{ action }}">{% include "_csrf.html" %}
+      {% for key, value in action_fields.items() %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
+      <button>{{ _(action_title) }}</button>
+    </form>{% endif %}
     <p>{% if back %}<a href="{{ back[0] }}">{{ _(back[1]) }}</a> · {% endif %}<a href="/chats">{{ _("К списку чатов") }}</a></p>
     {% if not viewer %}{{ language_switch() }}{% endif %}
   </div>

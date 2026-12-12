@@ -228,3 +228,53 @@ def test_scan_already_recognised_by_the_scanner_is_read_from_its_invisible_layer
 def test_damaged_office_file_is_refused(docling, no_network):
     with pytest.raises(ExtractError):
         docling.convert(b"PK\x03\x04broken", "docx")
+
+
+def test_independent_html_body_and_alternative_in_mixed_message(docling, no_network):
+    mixed = EmailMessage()
+    mixed.make_mixed()
+    alternative = EmailMessage()
+    alternative.set_content("First plain text")
+    alternative.add_alternative("<p>Excluded alternative</p>", subtype="html")
+    other = EmailMessage()
+    other.set_content("<p>Independent HTML with meeting time 13:15</p>", subtype="html")
+    mixed.attach(alternative)
+    mixed.attach(other)
+    result = Extractor(docling, lambda image, mime: "").extract("mixed.eml", mixed.as_bytes())
+    assert result.omitted_attachments == 0
+    assert "Excluded alternative" not in result.text
+    assert result.text.index("First plain text") < result.text.index("Independent HTML with meeting time 13:15")
+
+
+def test_uncached_formulas_and_excel_display_formats(docling, no_network):
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Number", "Rate", "Total"])
+    sheet.append([123, 0.7, "=A2*2"])
+    sheet["A2"].number_format = "000000"
+    sheet["B2"].number_format = "0.00%"
+    hidden = book.create_sheet()
+    hidden.sheet_state = "hidden"
+    hidden["A1"] = "=1+1"
+    output = io.BytesIO()
+    book.save(output)
+    result = Extractor(docling, lambda image, mime: "").extract("book.xlsx", output.getvalue())
+    assert result.uncached_formulas == 1
+    assert result.formatted_columns == (1, 2)
+
+
+def test_pdf_uses_ocr_without_repeating_continuation(docling, no_network):
+    data = make_pdf(["Order #989", "invoice", ("abcde", 601, "text")])
+    result = Extractor(docling, lambda image, mime: "abcde\ntext").extract("report.pdf", data)
+    assert result.text.count("abcde") == 1
+    assert all(value in result.text for value in ("Order #989", "invoice", "text"))
+
+
+def test_pdf_marks_disagreement_in_split_ocr_number(docling, no_network):
+    data = make_pdf(["Invoice 194", "Amount 12,50 USD"])
+    responses = iter(("Invoice 194", "Amount\n1250 USD"))
+    result = Extractor(docling, lambda image, mime: next(responses)).extract("report.pdf", data, ocr_all=True)
+    assert result.numeric_conflicts == (2,)
+    assert "12,50 USD" in result.text and "1250 USD" in result.text

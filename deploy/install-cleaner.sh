@@ -183,6 +183,12 @@ done
 id -u cleaner >/dev/null 2>&1 || useradd --system --no-create-home --home-dir "$DATA" --shell /usr/sbin/nologin cleaner
 install -d -o root -g cleaner -m 0750 "$APP" "$ETC" "$TLS"
 install -d -o cleaner -g cleaner -m 0700 "$DATA"
+DB_DIR=${DB%/*}
+if [[ ! -d "$DB_DIR" ]]; then
+    install -d -o cleaner -g cleaner -m 0700 "$DB_DIR"
+fi
+runuser -u cleaner -- test -w "$DB_DIR" && runuser -u cleaner -- test -x "$DB_DIR" \
+    || fail "службе недоступен каталог базы $DB_DIR"
 install -d -o cleaner -g cleaner -m 0750 "$APP/models"     # модели слоя 4 и Docling: пишет только models download
 
 # --- настройки: ставятся один раз, адрес службы — из профиля хоста -----------------
@@ -254,6 +260,7 @@ SCHEMA_BEFORE=""
 STOPPED=0
 INITIAL_STATE=""
 START_ATTEMPTED=0
+STARTUP_GATE="$ETC/.startup-check"
 # Работающая служба останавливается до замены окружения и кода: её путь к пакету — $APP/cleaner, и после замены
 # ленивые импорты брали бы новые модули вперемешку с уже загруженными старыми, до самого перезапуска.
 # Останавливается в любом состоянии, кроме inactive и failed: служба, падающая по кругу (Restart=always), между
@@ -336,6 +343,9 @@ rollback() {
             log "откат прерван: остановка cleaner.service не подтверждена; рабочие файлы и копия $DB_BACKUP сохранены"
             exit "${2:-1}"
         fi
+    fi
+    if [[ ${START_ATTEMPTED:-0} -eq 1 ]]; then
+        rm -f -- "$STARTUP_GATE" || failed=1
     fi
     if [[ -n "$PREV_CODE" && -d "$PREV_CODE" ]]; then
         if ! { rm -rf "$APP/cleaner" && mv -T -- "$PREV_CODE" "$APP/cleaner"; }; then
@@ -563,12 +573,17 @@ fi
 # --- самопроверка и запуск ------------------------------------------------------------
 ( cd "$APP" && runuser -u cleaner -- "$APP/.venv/bin/python" -m cleaner verify ) \
     || rollback "самопроверка на подложенных значениях не прошла"
-systemctl enable cleaner.service >/dev/null 2>&1
 START_ATTEMPTED=1
+install -o root -g cleaner -m 0640 /dev/null "$STARTUP_GATE"
 systemctl restart cleaner.service
 code=$(login_status)
 [[ "$code" == "200" ]] || rollback "служба не ответила по HTTPS (код ${code:-нет ответа})"
+if [[ $FIRST_INSTALL -eq 1 ]]; then
+    systemctl enable cleaner.service >/dev/null 2>&1
+fi
+# Сначала закрыть возможность отката, затем открыть приём запросов новой версии.
 trap - ERR INT TERM
+rm -f -- "$STARTUP_GATE" || fail "не удалось открыть приём запросов: $STARTUP_GATE"
 # Имя копии содержит время сохранения, mtime каталога принадлежит старому релизу.
 mapfile -t backups < <(compgen -G "$APP/cleaner.bak-*" | LC_ALL=C sort -r)
 for old in "${backups[@]:3}"; do

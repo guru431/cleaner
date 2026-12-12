@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlencode
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 
+from cleaner.core.detect import orgs
 from cleaner.core.detect.dictionary import INFLECTED_TYPES
 from cleaner.core.entities import ops
 from cleaner.core.match import find_forms
@@ -173,6 +174,16 @@ def _warnings(item: Item, *, tr=identity) -> list[str]:
     """Предупреждения экрана проверки о происхождении текста и о слоях (FR-2.5, FR-6.7). «Извлечено частично» —
     содержимое файла, которое не попало в текст или могло не попасть."""
     warnings = []
+    if count := item.meta.get("uncached_formulas"):
+        warnings.append(tr("Формул без сохранённого результата: {count}. Пересчитайте формулы, сохраните книгу в Excel и загрузите снова.", count=count))
+    if columns := item.meta.get("formatted_columns"):
+        from openpyxl.utils import get_column_letter
+        warnings.append(tr(
+            "Столбцы с процентами или ведущими нулями: {columns}. Сверьте отображаемые значения в Excel или выгрузите их в CSV.",
+            columns=", ".join(get_column_letter(column) for column in columns),
+        ))
+    if item.meta.get("ambiguous_encoding"):
+        warnings.append(tr("Кодировка определена неоднозначно. Сверьте текст с оригиналом и при необходимости загрузите файл с выбранной кодировкой."))
     if item.meta.get("truncated_utf8"):
         warnings.append(tr("Файл обрывается внутри символа UTF-8. Сверьте конец текста с оригиналом."))
     if item.meta.get("edited"):
@@ -193,11 +204,13 @@ def _warnings(item: Item, *, tr=identity) -> list[str]:
             "Извлечено частично. Страницы {pages} распознать не удалось: их содержимое в очищенный текст не попало. "
             "Загрузите файл ещё раз или сверьте эти страницы с файлом.", pages=_pages(item.meta["failed_pages"]),
         ))
+    if item.meta.get("numeric_conflicts"):
+        warnings.append(tr("Числа в распознавании и текстовом слое расходятся на страницах {pages}. Сверьте их с исходным PDF.",
+                           pages=_pages(item.meta["numeric_conflicts"])))
     if item.meta.get("doubtful_pages"):
         warnings.append(tr(
-            "Извлечено частично. На страницах {pages} изображение занимает большую часть "
-            "страницы, но распознать его не удалось: взят только слой текста, содержимое изображения могло не попасть "
-            "в очищенный текст. Загрузите файл ещё раз, когда распознавание будет доступно, или сверьте эти страницы с файлом.",
+            "Извлечено частично. Распознавание не дало текста на страницах {pages}. "
+            "Использован только текстовый слой. Сверьте эти страницы с файлом.",
             pages=_pages(item.meta["doubtful_pages"]),
         ))
     if item.meta.get("hidden_sheets"):          # только число: имена листов — данные пользователя, а meta не шифруется
@@ -352,10 +365,13 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
             if number in incomplete:
                 gaps.append(following)
             pdf_pages.append({"number": number, "offset": offset, "gap": number in incomplete, "ocr": number in ocr})
-    gold, contexts = service_of(request).gold_defaults(chat_id, item)
+    repo, service = repo_of(request), service_of(request)
+    with repo.lock:
+        gold, contexts = service.gold_defaults(chat_id, item)
+        revision = repo.gold_item_revision(chat_id, item.id, item.original)
     return page(
         request, "review.html", viewer, gold=gold, contexts=contexts,
-        gold_digest=service_of(request).gold_digest(item, state), chat=chat, item=item, deliverable=entry.deliverable,
+        gold_digest=service.gold_digest(item, state, revision), chat=chat, item=item, deliverable=entry.deliverable,
         leaks=len(entry.leaks), blocked=len(entry.blocked), opened=_opened(sanitized, state),
         layers_ran=layers_ran(item), readiness=entry.readiness, shown=shown_digest(item),
         original=render.highlight(item.original, original_marks + opened_marks[0]),
@@ -371,10 +387,13 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
         undo=repo_of(request).undo_action(chat_id), undo_names=UNDOABLE, next_review=next_review,
         transfer="send" if provider_id and not unavailable else "manual", transfer_note=unavailable,
         pdf_pages=pdf_pages[::-1], gap_offsets=list(dict.fromkeys(reversed(gaps))),
-        person_occurrences=[
+        split_occurrences=[
             (f"{span['start']}:{span['end']}", span["surrogate"], item.original[span["start"]:span["end"]], span["start"] + 1)
             for span in item.spans if not state.written and span["entity_id"] in state.entities
-            and state.entities[span["entity_id"]].type is EntityType.PERSON
+            and (state.entities[span["entity_id"]].type is EntityType.PERSON or (
+                state.entities[span["entity_id"]].type is EntityType.ORG
+                and orgs.legal_forms_differ(state.entities[span["entity_id"]].forms)
+            ))
         ],
         gold_secrets=[(entity.id, names.get(entity.id, [tr("Секрет")])[0]) for entity in state.entities.values()
                       if entity.type is EntityType.SECRET and any(s["entity_id"] == entity.id for s in item.spans)],
@@ -421,7 +440,7 @@ def split_person(request: Request, chat_id: str, form: dict[str, str] = Depends(
     value = form.get("value", "").strip()
     return _edit(request, chat_id, viewer, form, lambda service, **options: service.split_person(
         chat_id, viewer.user.id, form.get("item_id", ""), selected, value, **options,
-    ), lambda: for_request(request)("Отдельная замена человека: {name}", name=value))
+    ), lambda: for_request(request)("Отдельная замена: {name}", name=value))
 
 
 @router.post("/chats/{chat_id}/mask")
@@ -521,7 +540,7 @@ def entities(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer
         {
             "id": e.id, "type": e.type, "type_name": render.TYPE_NAMES[e.type], "surrogates": names.get(e.id, []),
             "restore_value": e.restore_value, "forms": [*e.forms, *split_forms.get(e.id, ())],
-            "count": counts[e.id], "peers": by_type[e.type] > 1,
+            "count": counts[e.id], "peers": by_type[e.type] > 1, "separated": e.key.startswith("occurrence:"),
         }
         for e in shown
     ]
@@ -584,6 +603,8 @@ def restore_value(request: Request, chat_id: str, entity_id: str, form: dict[str
 def unmask_entity(request: Request, chat_id: str, entity_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     def action(service: ChatService, **edit: object) -> EditPreview | None:
         entity = repo_of(request).load_state(chat_id)[0].entities[entity_id]        # KeyError — 404
+        if entity.key.startswith("occurrence:"):
+            raise EditRefused("Для отдельного вхождения снятие замены недоступно. Сначала отмените разделение или объедините его.")
         return service.unmask(chat_id, viewer.user.id, entity.forms or [entity.restore_value], **edit)
 
     tr = for_request(request)
@@ -602,12 +623,20 @@ def to_dictionary(request: Request, chat_id: str, form: dict[str, str] = Depends
     if repo.in_dictionary(list_, value):
         raise HTTPException(400, DUPLICATE)
     type_ = _type(form) if list_ == "always" else None
-    repo.add_dictionary(list_, value, type_, inflect=form.get("inflect") == "1" and type_ in INFLECTED_TYPES)
+    try:
+        repo.add_dictionary(list_, value, type_, inflect=form.get("inflect") == "1" and type_ in INFLECTED_TYPES)
+    except ValueError:
+        raise HTTPException(400, DUPLICATE) from None
     repo.audit("dictionary_changed", viewer.user.id, chat_id, action="add", list=list_)
     try:
         service_of(request).refresh(chat_id, viewer.user.id)
     except EditRefused as exc:
-        raise HTTPException(409, str(exc)) from None
+        tr = for_request(request)
+        message = tr("Запись добавлена в общий словарь. Чат не обновлён. {detail}", detail=error_text(tr, str(exc)))
+        return page(request, "error.html", viewer, status_code=409, code=409, message=message,
+                    back=(_back(chat_id, form), "К чату"), action=f"/chats/{chat_id}/refresh",
+                    action_title="Повторить обновление чата",
+                    action_fields={key: form[key] for key in ("item_id", "back") if key in form})
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     return RedirectResponse(_back(chat_id, form), status_code=303)

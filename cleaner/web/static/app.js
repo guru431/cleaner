@@ -283,10 +283,14 @@ document.querySelectorAll("[data-key-form]").forEach((form) => {
   update();
 });
 
+const editedDictionaryRow = document.querySelector("[data-dictionary-focus]");
+if (editedDictionaryRow) editedDictionaryRow.focus();
+
 // Предварительный список — имена и объём локально, содержимое читается лишь после явной отправки формы.
 document.querySelectorAll("[data-upload-batch]").forEach((field) => {
   const preview = field.form.querySelector("[data-upload-preview]");
   const options = new WeakMap();
+  const encodings = new WeakMap();
   const locale = document.documentElement.lang || "ru";
   const size = (bytes) => bytes < 1024 ? uiText("{size} Б", { size: bytes }) : bytes < 1048576
     ? uiText("{size} КБ", { size: (bytes / 1024).toLocaleString(locale, { maximumFractionDigits: 1 }) })
@@ -323,7 +327,9 @@ document.querySelectorAll("[data-upload-batch]").forEach((field) => {
       });
       row.append(" ", remove);
       const pdf = /\.pdf$/i.test(file.name);
-      if (pdf || file.type.startsWith("text/") || /\.(env|ini|txt|csv|conf|log|yaml|yml|json|cfg|toml)$/i.test(file.name)) {
+      // Как на сервере, произвольное расширение может принадлежать текстовому файлу.
+      const documentFormat = /\.(docx?|xlsx?|pptx?|png|jpe?g|html?|eml|msg|rtf)$/i.test(file.name);
+      if (pdf || !documentFormat) {
         const option = document.createElement("input");
         option.type = "checkbox";
         option.name = (pdf ? "ocr-" : "strict-") + index;
@@ -335,6 +341,37 @@ document.querySelectorAll("[data-upload-batch]").forEach((field) => {
         const label = document.createElement("label");
         label.append(option, pdf ? " OCR" : uiText(" Строгий режим"));
         row.append(" ", label);
+      }
+      if (!pdf && !documentFormat) {
+        const choices = { "": uiText("Автоматически"), "utf-8": "UTF-8", cp1251: "Windows-1251", cp866: "CP866" };
+        const selection = document.createElement("select");
+        selection.name = "encoding-" + index;
+        for (const [encoding, caption] of Object.entries(choices)) {
+          selection.add(new Option(caption, encoding));
+        }
+        selection.value = encodings.get(file) || "";
+        const label = document.createElement("label");
+        label.append(uiText("Кодировка файла"), " ", selection);
+        const sample = document.createElement("pre");
+        const showSample = async () => {
+          const encoding = selection.value;
+          sample.hidden = !encoding;
+          if (!encoding) { sample.textContent = ""; return; }
+          try {
+            const bytes = await file.slice(0, 2048).arrayBuffer();
+            if (selection.value !== encoding) return;
+            const decoded = new TextDecoder(encoding === "cp866" ? "ibm866" : encoding === "cp1251" ? "windows-1251" : encoding);
+            sample.textContent = decoded.decode(bytes).split(/\r?\n/, 4).join("\n");
+          } catch {
+            if (selection.value === encoding) sample.textContent = uiText("Не удалось показать файл.");
+          }
+        };
+        selection.addEventListener("change", () => {
+          encodings.set(file, selection.value);
+          showSample();
+        });
+        row.append(" ", label, sample);
+        showSample();
       }
       list.append(row);
     });

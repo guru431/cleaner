@@ -4,7 +4,6 @@ import io
 import json
 import sqlite3
 import threading
-import unicodedata
 import uuid
 from collections import Counter
 from dataclasses import replace
@@ -24,6 +23,7 @@ from cleaner.core import cache
 from cleaner.core.detect.dictionary import INFLECTED_TYPES, PATTERN_TIMEOUT, entry
 from cleaner.core.detect.llm import CompletionError
 from cleaner.core.entities import hostmap
+from cleaner.core.entities.resolve import validate_structured_aliases
 from cleaner.core.types import EntityType, Policy, default_policies
 from cleaner.egress import ProviderError, cloud
 from cleaner.engines import GATEWAY_KEY_ENV, LocalSettings, local_settings, save_local_settings
@@ -82,6 +82,21 @@ def _list(value: str) -> str:
     return value
 
 
+def _dictionary_return(form, entry_id=""):
+    if form.get("return_to") == "builtin" or form.get("back") == "builtin":
+        return {"builtin": True}
+    if "return_to" not in form:
+        return None
+    list_, type_ = form.get("return_list", ""), form.get("return_type", "")
+    if list_:
+        _list(list_)
+    if type_:
+        _type(type_)
+    nearby = form.get("return_nearby", "")
+    return {"list": list_, "type": type_, "page": form.get("return_page", "1"),
+            "q": form.get("return_q", ""), "focus": entry_id or nearby}
+
+
 def _impact(request, viewer, operation, **shown):
     try:
         result = settings_impact.preview(repo_of(request), viewer.user.id, operation)
@@ -97,9 +112,14 @@ def _impact(request, viewer, operation, **shown):
 @router.post("/impact/apply")
 def apply_impact(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     try:
-        settings_impact.apply(repo_of(request), viewer.user.id, form.get("receipt", ""))
+        destination = settings_impact.apply(repo_of(request), viewer.user.id, form.get("receipt", ""))
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
+    if destination:
+        if destination.get("builtin"):
+            return _redirect("/settings/builtin")
+        return _dictionary_page(request, viewer, destination["list"], destination["type"], destination["page"],
+                                destination["q"], focus=destination["focus"])
     return _redirect("/settings/policies")
 
 
@@ -334,7 +354,8 @@ def _folded(value: str) -> str:
     return value.casefold().replace("ё", "е")
 
 
-def _dictionary_page(request: Request, viewer: Viewer, list_: str, type_: str, raw_page: str, wanted: str = "") -> Response:
+def _dictionary_page(request: Request, viewer: Viewer, list_: str, type_: str, raw_page: str, wanted: str = "",
+                     *, focus: str = "") -> Response:
     """Словарь страницами по DICTIONARY_PAGE строк (выгрузка AD — тысячи строк): отбор по списку, типу и поиск по значению
     и вариантам без учёта регистра и «ё». Неизвестные список и тип — отказ, номер страницы — в пределах."""
     if list_:
@@ -352,13 +373,16 @@ def _dictionary_page(request: Request, viewer: Viewer, list_: str, type_: str, r
     ]
     pages = max(1, -(-len(chosen) // DICTIONARY_PAGE))
     number = min(pages, max(1, int(raw_page))) if raw_page.isascii() and raw_page.isdigit() and len(raw_page) < 7 else 1
+    focus_index = next((index for index, row in enumerate(chosen) if row.id == focus), None) if focus else None
+    if focus_index is not None:
+        number = focus_index // DICTIONARY_PAGE + 1
     return page(
         request, "dictionary.html", viewer, types=render.TYPE_NAMES, lists=LIST_NAMES,
         rows=chosen[(number - 1) * DICTIONARY_PAGE:number * DICTIONARY_PAGE], total=len(rows), chosen=len(chosen),
         by_list=by_list, present=[(t, render.TYPE_NAMES[t], by_type[t]) for t in EntityType if by_type[t]],
         shown_list=list_, shown_type=shown_type, q=wanted.strip(), first=(number - 1) * DICTIONARY_PAGE + 1,
         number=number, pages=pages, query=lambda target: _dictionary_query(list_, type_, target),
-        inflected=INFLECTED_TYPES,
+        inflected=INFLECTED_TYPES, focus=focus,
     )
 
 
@@ -390,6 +414,10 @@ def add_entry(request: Request, form: dict[str, str] = Depends(get_form), viewer
         raise HTTPException(400, "Укажите значение")
     type_ = _type(form.get("type", "")) if list_ == "always" else None
     aliases = tuple(alias.strip() for alias in form.get("aliases", "").splitlines() if alias.strip())
+    try:
+        validate_structured_aliases(type_, value, aliases)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     # Падежные формы — у людей, организаций, адресов и терминов списка «всегда скрывать»; у прочих отметка не хранится.
     inflect = form.get("inflect") == "1" and type_ in INFLECTED_TYPES
     repo = repo_of(request)
@@ -399,8 +427,11 @@ def add_entry(request: Request, form: dict[str, str] = Depends(get_form), viewer
         row = {"id": "", "list": list_, "value": value, "type": type_.value if type_ else None,
                "aliases": list(aliases), "comment": form.get("comment", "").strip(), "inflect": inflect}
         forms = [form for form in entry(type_, value, aliases, True).aliases if form not in aliases] if inflect else []
-        return _impact(request, viewer, {"kind": "add", "rows": [row]}, inflected_forms=forms)
-    repo.add_dictionary(list_, value, type_, aliases, form.get("comment", "").strip(), inflect)
+        return _impact(request, viewer, {"kind": "add", "rows": [row], "return": _dictionary_return(form)}, inflected_forms=forms)
+    try:
+        repo.add_dictionary(list_, value, type_, aliases, form.get("comment", "").strip(), inflect)
+    except ValueError:
+        raise HTTPException(400, DUPLICATE) from None
     repo.audit("dictionary_changed", viewer.user.id, action="add", list=list_)
     return _redirect("/settings/builtin" if form.get("back") == "builtin" else "/settings/dictionary")
 
@@ -412,7 +443,7 @@ def delete_entry(request: Request, entry_id: str, form: dict[str, str] = Depends
     if row is None:
         raise HTTPException(404, "Запись не найдена")
     if form.get("action") == "impact":
-        return _impact(request, viewer, {"kind": "delete", "id": entry_id})
+        return _impact(request, viewer, {"kind": "delete", "id": entry_id, "return": _dictionary_return(form)})
     repo.delete_dictionary(entry_id)
     repo.audit("dictionary_changed", viewer.user.id, action="delete", list=row.list)
     return _redirect("/settings/dictionary")
@@ -426,28 +457,54 @@ def edit_entry(request: Request, entry_id: str, form: dict[str, str] = Depends(g
     if row is None:
         raise HTTPException(404, "Запись не найдена")
     aliases = tuple(alias.strip() for alias in form.get("aliases", "").splitlines() if alias.strip())
+    try:
+        validate_structured_aliases(row.type, row.value, aliases)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     inflect = form.get("inflect") == "1" and row.list == "always" and row.type in INFLECTED_TYPES
     edited = {"id": row.id, "list": row.list, "value": row.value, "type": row.type.value if row.type else None,
               "aliases": list(aliases), "comment": form.get("comment", "").strip(), "inflect": inflect}
     forms = [form for form in entry(row.type, row.value, aliases, True).aliases if form not in aliases] if inflect else []
-    return _impact(request, viewer, {"kind": "edit", "row": edited}, inflected_forms=forms)
+    return _impact(request, viewer, {"kind": "edit", "row": edited, "return": _dictionary_return(form, entry_id)}, inflected_forms=forms)
 
 
-def _csv_column(text: str, delimiter: str, column: str) -> tuple[list[str], list[str]]:
-    """Заголовки и значения колонки: без пустых и повторов, в порядке файла."""
-    rows = list(csv.reader(io.StringIO(text.lstrip("﻿")), delimiter=delimiter))
-    headers = [header.strip() for header in rows[0]] if rows else []
-    if column not in headers:
-        return headers, []
-    index = headers.index(column)
-    seen: set[str] = set()
-    values: list[str] = []
-    for row in rows[1:]:
-        value = row[index].strip() if index < len(row) else ""
-        if value and value.lower() not in seen:
-            seen.add(value.lower())
-            values.append(value)
-    return headers, values
+def _csv_column(text: str, delimiter: str, selection: str, legacy_name: str, known: set[str]):
+    """Номер колонки задаётся формой. Старое имя принимается, если оно однозначно."""
+    rows = csv.reader(io.StringIO(text.lstrip("\ufeff"), newline=""), delimiter=delimiter, strict=True)
+    records, seen, skipped = [], set(), []
+    index = None
+    count = 0
+    try:
+        headers = [header.strip() for header in next(rows, [])]
+        if selection.isascii() and selection.isdecimal() and len(selection) < 7:
+            chosen = int(selection)
+            if chosen < len(headers):
+                index = chosen
+        elif legacy_name and headers.count(legacy_name) == 1:
+            index = headers.index(legacy_name)
+        for row in rows:
+            count += 1
+            if index is None:
+                continue
+            line = rows.line_num
+            if index >= len(row):
+                skipped.append((line, "Поле отсутствует"))
+                continue
+            value = row[index].strip()
+            key = value.lower()
+            if not key:
+                skipped.append((line, "Пустая ячейка"))
+            elif key in seen:
+                skipped.append((line, "Повтор в файле"))
+            else:
+                seen.add(key)
+                if key in known:
+                    skipped.append((line, "Уже в словаре"))
+                else:
+                    records.append(value)
+    except csv.Error:
+        raise ValueError(f"Файл CSV не разбирается, строка {rows.line_num}") from None
+    return headers, index, records, seen, skipped, count
 
 
 @router.post("/dictionary/import")
@@ -457,36 +514,40 @@ def import_csv(request: Request, form: dict[str, str] = Depends(get_form), viewe
     if delimiter is None:
         raise HTTPException(400, "Выберите разделитель")
     type_ = _type(form.get("type", "")) if list_ == "always" else None
-    inflect = form.get("inflect") == "1" and type_ in INFLECTED_TYPES      # как в ручной форме
-    text, column = form.get("csv", ""), form.get("column", "").strip()
-    try:
-        headers, values = _csv_column(text, delimiter, column)
-    except csv.Error:
-        raise HTTPException(400, "Файл CSV не разбирается") from None
+    inflect = form.get("inflect") == "1" and type_ in INFLECTED_TYPES
+    text = form.get("csv", "")
+    destination = _dictionary_return(form)
     repo = repo_of(request)
     known = {row.value.lower() for row in repo.dictionary() if row.list == list_}
-    new = [value for value in values if value.lower() not in known]
+    try:
+        headers, column, new, values, skipped, count = _csv_column(
+            text, delimiter, form.get("column_index", ""), form.get("column", "").strip(), known,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     if form.get("action") in ("save", "impact"):
-        if column not in headers:
+        if column is None:
             raise HTTPException(400, "Выберите колонку из первой строки файла")
         if form.get("action") == "impact":
-            return _impact(request, viewer, {"kind": "add", "import": True, "rows": [
+            return _impact(request, viewer, {"kind": "add", "import": True, "return": destination, "rows": [
                 {"id": "", "list": list_, "value": value, "type": type_.value if type_ else None, "aliases": [], "comment": "",
                  "inflect": inflect}
                 for value in new]})
-        repo.add_dictionary_many(list_, new, type_, inflect)
-        repo.audit("dictionary_import", viewer.user.id, list=list_, count=len(new))
+        added = repo.add_dictionary_many(list_, new, type_, inflect)
+        if added:
+            repo.audit("dictionary_import", viewer.user.id, list=list_, count=added)
         return _redirect("/settings/dictionary")
     return page(
         request, "import_preview.html", viewer, csv_text=text, headers=headers, column=column,
         delimiter=form.get("delimiter", ""), list_=list_, type_=type_, new=new, total=len(values), shown=new[:_SHOWN],
-        inflect=inflect,
+        inflect=inflect, records=count, skipped=skipped, counts=Counter(reason for _, reason in skipped),
+        destination=destination,
     )
 
 
 # --- шаблоны (FR-10.4) -----------------------------------------------------------
 
-def _try_pattern(request: Request, expression: str, sample: str) -> list[str]:
+def _try_pattern(request: Request, expression: str, sample: str) -> tuple[list[str], int]:
     """Совпадения на тестовой строке. Не разбирается, находит пустую строку, ищет слишком долго — отказ."""
     try:
         compiled = regex.compile(expression)
@@ -495,7 +556,9 @@ def _try_pattern(request: Request, expression: str, sample: str) -> list[str]:
     if compiled.match("") is not None:
         raise HTTPException(400, "Шаблон находит пустую строку")
     try:
-        return [m.group() for m in compiled.finditer(sample, timeout=PATTERN_TIMEOUT)]
+        matches = list(compiled.finditer(sample, timeout=PATTERN_TIMEOUT))
+        nonempty = [m.group() for m in matches if m.start() != m.end()]
+        return nonempty, len(matches) - len(nonempty)
     except TimeoutError:
         raise HTTPException(400, "Шаблон ищет слишком долго") from None
 
@@ -511,15 +574,18 @@ def save_pattern(request: Request, form: dict[str, str] = Depends(get_form), vie
     if not name or not expression:
         raise HTTPException(400, "Укажите название и выражение")
     type_ = _type(form.get("type", ""))
-    matches = _try_pattern(request, expression, form.get("sample", ""))
+    matches, empty_matches = _try_pattern(request, expression, form.get("sample", ""))
     repo = repo_of(request)
     if form.get("action") == "save":
+        if empty_matches and not matches:
+            raise HTTPException(400, "На образце шаблон находит только пустые совпадения: скрывать нечего")
         repo.add_pattern(name, expression, type_)
         repo.audit("pattern_changed", viewer.user.id, action="add")
         return _redirect("/settings/patterns")
     sample = form.get("sample", "")
     settings = repo.settings()
-    trial = replace(settings, patterns=(*settings.patterns, CustomPattern(name, expression, type_)))
+    candidates = (*settings.patterns, CustomPattern(name, expression, type_))
+    trial = replace(settings, patterns=tuple(sorted(candidates, key=lambda pattern: pattern.name)))
     results = []
     for options in (settings, trial):
         state = ChatState("sample", bytes(32))
@@ -530,7 +596,7 @@ def save_pattern(request: Request, form: dict[str, str] = Depends(get_form), vie
         results.append((result.sanitized, len(result.blocked) + len(result.blocked_surrogates),
                         [(s.start, s.end, state.entities[s.entity_id].type.value, s.sources) for s in result.spans]))
     return page(request, "patterns.html", viewer, rows=repo.patterns(), types=render.TYPE_NAMES, form=form,
-                matches=matches, results=results)
+                matches=matches, empty_matches=empty_matches, results=results)
 
 
 @router.post("/patterns/{pattern_id}/delete")
@@ -688,7 +754,7 @@ def _provider_form(request: Request, form: dict[str, str], provider_id: str = ""
         cloud.check_url(url)
         max_tokens = int(form.get("max_tokens", "") or 4096)
         extra = json.loads(form.get("extra_body", "").strip() or "{}")
-        cloud.check_extra_body(extra)
+        cloud.check_extra_body(extra, protocol)
     except ValueError as exc:
         _ = for_request(request)
         raise HTTPException(400, _("Подключение не сохранено: {detail}", detail=error_text(_, str(exc)))) from None
@@ -789,18 +855,14 @@ def users(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
 @router.post("/users")
 def create_user(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     raw, role = form.get("login", ""), form.get("role", "")
-    login = raw.strip()
-    if not login or role not in ("admin", "user"):
+    if role not in ("admin", "user"):
         raise HTTPException(400, "Укажите логин и роль")
-    if len(login) > 100 or any(unicodedata.category(char) == "Cc" for char in raw):
-        raise HTTPException(400, "Логин — не более 100 знаков без управляющих символов")
-    password_hash = _hash(form)
     repo = repo_of(request)
     try:
-        with repo.lock, transaction(repo.conn):
-            if any(user.login.lower() == login.lower() for user in repo.users()):
-                raise HTTPException(400, "Такой логин уже есть")
-            user_id = repo.create_user(login, password_hash, role)
+        login = auth.local_login(raw)
+        user_id = repo.create_local_user(login, _hash(form), role)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     except sqlite3.IntegrityError:
         raise HTTPException(400, "Такой логин уже есть") from None
     repo.audit("user_created", viewer.user.id, target=user_id, role=role)
@@ -1174,6 +1236,11 @@ def _passport_view(request: Request, dataset: str, entry: dict, current: str | N
         "variants": entry.get("variants", {}), "strict": entry.get("strict", 0), "unknown_mode": entry.get("unknown_mode", entry["examples"]),
         "controls": entry.get("controls", {}),
         "own": own, "source_digest": source_digest, "source_warnings": source_warnings,
+        "composition_changes": [
+            (runner.PARTITIONS.get(purpose, "Не назначено"), dict(coverage.SCENARIOS).get(scenario, "Не указан"),
+             added, removed, changed)
+            for purpose, scenario, added, removed, changed in entry.get("composition_changes", ())
+        ],
         "manifest_checked": manifest_status == "match",
         "drops": [_comparison_note(_, note) for note in entry["drops"]],
         "unchecked": [_comparison_note(_, note) for note in entry["unchecked"]],
@@ -1198,8 +1265,10 @@ def _measure(app, user_id: str, layers: list[str]) -> None:
         with repo.lock:
             rows = repo.gold()
             snapshot = {"id": uuid.uuid4().hex, "time": repo.clock.now().isoformat(timespec="seconds"),
-                        "settings": repo.settings(apply_suffixes=False), "baseline": runner.baselines(repo)}
+                        "settings": repo.settings(apply_suffixes=False), "baseline": runner.baselines(repo),
+                        "rows": rows, "passport": runner.passport(repo)}
         snapshot["layers"] = {name: runner.layers_for(name, engines) for name in layers}
+        snapshot["predictions"] = {}
         pending, parts = {}, {}
         datasets = [runner.GOLD] + [f"gold:{purpose}" for purpose in runner.PARTITIONS]
         for dataset in datasets:

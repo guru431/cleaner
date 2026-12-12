@@ -607,3 +607,124 @@ def test_oversized_provider_reply_records_delivery_once(gateway, repo, monkeypat
     assert event.details["reason"] == "response_limit" and event.details["status"] == 502
     receipt, = repo.agent_receipts(repo.api_key(call.key.id).chat_id)
     assert receipt["delivery"] == "responded" and receipt["reason"] == "response_limit"
+
+
+@pytest.mark.parametrize("protocol", tuple(PROTOCOLS))
+@pytest.mark.parametrize("split", [1, 7, 17])
+def test_stream_and_complete_agree_on_text_tools_and_ledger(protocol, split, state, settings):
+    sanitize(state, EMAIL, settings)
+    adapter = PROTOCOLS[protocol]
+    stream = adapter.stream(state, settings)
+    whole = adapter.stream(state, settings)
+    text = "Mail: <EMAIL_1>."
+    args = '{"mail":"<EMAIL_1>"}'
+    parts = [piece for piece in (text[:split], text[split:]) if piece]
+    chunks = [piece for piece in (args[:split], args[split:]) if piece]
+    if protocol == "anthropic":
+        call = {"type": "tool_use", "id": "call", "name": "lookup", "input": json.loads(args)}
+        complete = {"content": [{"type": "text", "text": text}, call]}
+        events = [{"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}]
+        events += [{"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": part}}
+                   for part in parts]
+        events += [{"type": "content_block_stop", "index": 0},
+                   {"type": "content_block_start", "index": 1, "content_block": dict(call, input={})}]
+        events += [{"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": part}}
+                   for part in chunks]
+        events += [{"type": "content_block_stop", "index": 1}, {"type": "message_stop"}]
+    elif protocol == "responses":
+        message = {"type": "message", "id": "msg", "content": [{"type": "output_text", "text": text}]}
+        call = {"type": "function_call", "id": "call", "call_id": "call", "name": "lookup", "arguments": args}
+        complete = {"output": [message, call]}
+        events = [{"type": "response.output_text.delta", "output_index": 0, "delta": part} for part in parts]
+        events += [{"type": "response.function_call_arguments.delta", "item_id": "call", "output_index": 1, "delta": part}
+                   for part in chunks]
+        events += [{"type": "response.completed", "response": complete}]
+    else:
+        call = {"id": "call", "type": "function", "function": {"name": "lookup", "arguments": args}}
+        complete = {"choices": [{"index": 0, "message": {"content": text, "tool_calls": [call]}, "finish_reason": "tool_calls"}]}
+        events = [{"choices": [{"index": 0, "delta": {"content": part}}]} for part in parts]
+        first = dict(call, index=0, function={"name": "lookup", "arguments": chunks[0]})
+        rest = [{"index": 0, "function": {"arguments": part}} for part in chunks[1:]]
+        events += [{"choices": [{"index": 0, "delta": {"tool_calls": [piece]}}]} for piece in [first, *rest]]
+        events += [{"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}]
+    emitted = [out for event in events for out in stream.feed(event)]
+    restored = whole.complete(complete)
+    assert stream.finished(events[-1])
+    assert sorted(map(repr, stream.pairs)) == sorted(map(repr, whole.pairs))
+    assert EMAIL in json.dumps(restored) and EMAIL in json.dumps(emitted)
+
+
+def test_receipt_keeps_exact_wire_variant_when_another_call_was_recorded_first(gateway, repo):
+    make, sent = gateway
+    service, call = make("chat", text="Project Quillberry")
+    initial = service._prepare
+    recorded = []
+
+    def competing(prepared, chat_id):
+        row, = prepared.pending
+        first = replace(row, wire=json.dumps({"type": "text", "text": "Other prepared variant"}))
+        repo.add_ledger(chat_id, [first])
+        recorded.append(first)
+        return row
+
+    def prepare(call, proto, chat_id, conversation, access, settings, layers):
+        result = initial(call, proto, chat_id, conversation, access, settings, layers)
+        competing(result, chat_id)
+        return result
+
+    service._prepare = prepare
+    reply = service.handle(call)
+    assert reply.status == 200 and len(sent) == 1
+    chat_id = repo.api_key(call.key.id).chat_id
+    receipt, = repo.agent_receipts(chat_id)
+    row = receipt["blocks"][0]
+    assert row["digest"] != recorded[0].digest
+    entry = repo.ledger_get(chat_id, receipt["conversation"], row["direction"], [row["digest"]])[row["digest"]]
+    assert json.loads(entry.wire)["text"] == "Project Quillberry"
+
+
+@pytest.mark.parametrize("fail_write", [1, 2])
+def test_ledger_write_failure_keeps_provider_result_and_receipt(gateway, repo, monkeypatch, fail_write):
+    make, sent = gateway
+    service, call = make("chat")
+    store = repo.add_ledger
+    writes = 0
+
+    def sometimes_fails(chat_id, entries):
+        nonlocal writes
+        writes += 1
+        if writes == fail_write:
+            raise OSError("synthetic disk error")
+        return store(chat_id, entries)
+
+    monkeypatch.setattr(repo, "add_ledger", sometimes_fails)
+    reply = service.handle(call)
+    assert reply.status == 200 and len(sent) == 1
+    assert reply.headers["x-cleaner-journal"] == "unavailable"
+    chat_id = repo.api_key(call.key.id).chat_id
+    receipt, = repo.agent_receipts(chat_id)
+    assert receipt["journal_error"] and receipt["delivery"] == "responded"
+    assert receipt["request_journal_error"] == (fail_write == 1)
+    assert repo.audit_events("agent_send", user_id=call.user.id)
+
+
+@pytest.mark.parametrize("protocol,event", [
+    ("anthropic", {"type": "message_stop"}),
+    ("responses", {"type": "response.completed", "response": {"output": [
+        {"type": "message", "id": "m", "content": [{"type": "output_text", "text": "answer"}]},
+    ]}}),
+])
+def test_close_after_terminal_event_records_success(protocol, event, state, settings):
+    from types import SimpleNamespace
+
+    proto = PROTOCOLS[protocol]
+    lines = ["data: " + json.dumps(event), ""]
+    upstream = SimpleNamespace(lines=lambda: iter(lines))
+    outcomes = []
+    reply = AgentService._events(proto, upstream, proto.stream(state, settings),
+                                 lambda finished, usage: outcomes.append(finished))
+    for chunk in reply:
+        if event["type"].encode() in chunk:
+            reply.close()
+            break
+    assert outcomes == [True]

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 from functools import lru_cache
+from os.path import commonprefix
 
 import regex
 
@@ -153,7 +154,8 @@ def inflected(type_: EntityType, value: str) -> tuple[str, ...]:
     pieces = _PIECE.findall(value)
     words = [
         i for i, piece in enumerate(pieces)
-        if _CYRILLIC.search(piece) and piece[0] not in "«“„\"" and not (len(piece) > 1 and piece.isupper())
+        if _CYRILLIC.search(piece) and piece[0] not in "«“„\""
+        and (type_ is EntityType.PERSON or len(piece) == 1 or not piece.isupper())
     ]
     person = type_ is EntityType.PERSON
     gender = None           # род фразы: у людей — по имени или отчеству, у прочих — по первому существительному
@@ -172,7 +174,17 @@ def inflected(type_: EntityType, value: str) -> tuple[str, ...]:
         for case in _CASES:
             changed = list(pieces)
             for i in chosen:
-                form = parses[i].inflect({case}) if parses[i] is not None else None
+                parsed = parses[i]
+                if parsed is None:
+                    continue
+                # Остаёмся в парадигме исходного написания, включая превосходную степень и род.
+                if parsed.tag.POS == "ADJF" and "Supr" in parsed.tag:
+                    base = pieces[i].lower()
+                    forms = (f for f in parsed.lexeme if f.tag.case == case and f.tag.gender == parsed.tag.gender
+                             and f.tag.number == parsed.tag.number and "Supr" in f.tag)
+                    form = max(forms, key=lambda candidate: len(commonprefix((base, candidate.word))), default=None)
+                else:
+                    form = parsed.inflect({case})
                 if form is not None:
                     changed[i] = _cased(pieces[i], form.word)
             out.setdefault("".join(changed), None)

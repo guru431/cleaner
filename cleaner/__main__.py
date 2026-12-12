@@ -98,10 +98,17 @@ def _secret(path: str | None, prompt: str) -> str:
 def _repository(cfg: Config, master: bytes | None = None, create: bool = False) -> Iterator[Repository]:
     if not create and not cfg.db_path.exists():
         raise ValueError(f"базы нет: {cfg.db_path}; сначала выполните init")
+    key = master if master is not None else crypto.master_key_from_env()
+    clock = SystemClock()
+    if not create:
+        with closing(db.connect(cfg.db_path, read_only=True)) as existing:
+            if db.schema_version(existing) == 0:
+                raise db.SchemaError("база пуста или не инициализирована; проверьте путь или восстановите копию")
+            Repository(existing, key, clock, read_only=True)
     conn = db.connect(cfg.db_path)
     try:
         db.migrate(conn)
-        yield Repository(conn, master if master is not None else crypto.master_key_from_env(), SystemClock())
+        yield Repository(conn, key, clock, create_key=create)
     finally:
         conn.close()
 
@@ -177,7 +184,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         raise ValueError(f"база уже есть: {cfg.db_path}")
     if env_file.exists():
         raise ValueError(f"файл ключа уже есть: {env_file}")
-    password_hash = auth.hash_password(_secret(args.password_file, f"Пароль администратора {args.admin}: "))
+    login = auth.local_login(args.admin)
+    password_hash = auth.hash_password(_secret(args.password_file, f"Пароль администратора {login}: "))
     cfg.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     key = crypto.new_key()
     _write_private(cfg.db_path, b"")     # резервирует общий путь даже при разных --env-file
@@ -191,7 +199,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         wrote_key = True
         opened_database = True
         with _repository(cfg, key, create=True) as repo:
-            user_id = repo.create_user(args.admin, password_hash, "admin")
+            user_id = repo.create_local_user(login, password_hash, "admin")
             repo.audit("user_created", target=user_id, role="admin", by="init")
     except BaseException:
         # База не создана — не остаётся ни её, ни ключа (оба файла создал этот вызов, данных в базе нет): иначе повторный
@@ -281,11 +289,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
 def cmd_user(args: argparse.Namespace) -> int:
     with _repository(_config(args)) as repo:
         if args.action == "add":
-            if repo.user_by_login(args.login) is not None:
-                raise ValueError(f"пользователь {args.login} уже есть")
-            password_hash = auth.hash_password(_secret(args.password_file, f"Пароль {args.login}: "))
+            login = auth.local_login(args.login)
+            password_hash = auth.hash_password(_secret(args.password_file, f"Пароль {login}: "))
             role = args.role or "user"
-            user_id = repo.create_user(args.login, password_hash, role)
+            user_id = repo.create_local_user(login, password_hash, role)
             repo.audit("user_created", target=user_id, role=role, by="cli")
             return 0
         user = repo.user_by_login(args.login)
@@ -511,18 +518,23 @@ def cmd_backup_verify(args: argparse.Namespace) -> int:
         if not 1 <= version <= db.SCHEMA_VERSION:
             raise ValueError(f"неподдерживаемая версия схемы копии: {version}")
         args.checks["schema"] = True
+        if args.full:
+            db.verify_structure(conn, version)
+            args.checks["structure"] = True
         global_key, chat_keys = _database_keys(conn, key)
         if args.full:
             from cleaner.storage.backup import verify_content
 
             chats = dict(chat_keys)
+            args.checks["keys"] = True
             checked = verify_content(conn, version, global_key, chats)
             count = len(chats)
         else:
             count = sum(1 for _ in chat_keys)
+            args.checks["keys"] = True
     if getattr(args, "json", False):
         print(json.dumps({"version": 1, "ok": True, "schema": version, "chats": count, "restore_rehearsal": False,
-                          "checks": args.checks | {"keys": True, "content": True if args.full else None},
+                          "checks": args.checks | {"content": True if args.full else None},
                           "fields": dict(checked or {}), "total": checked.total() if checked is not None else 0}))
         return 0
     if checked is not None:
@@ -706,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     try:
         return handlers[args.command](args)
-    except (ValueError, OSError, sqlite3.Error, crypto.CryptoError, DetectorError) as exc:
+    except (ValueError, OSError, sqlite3.Error, crypto.CryptoError, db.SchemaError, DetectorError) as exc:
         if args.command == "backup-verify" and args.json:
             print(json.dumps({"version": 1, "ok": False, "checks": args.checks, "restore_rehearsal": False}))
             return 1

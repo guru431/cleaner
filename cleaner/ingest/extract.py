@@ -106,9 +106,13 @@ class Extracted:
     unread_pages: tuple[int, ...] = ()     # на них распознавание не нашло ни одного знака
     failed_pages: tuple[int, ...] = ()     # страницы скана PDF, распознавание которых отказало: их текста нет
     hidden_sheets: int = 0                 # скрытые листы книги: Docling кладёт их в невидимый слой, их текста нет
-    doubtful_pages: tuple[int, ...] = ()   # крупное изображение не распознано: взят только слой текста страницы
+    doubtful_pages: tuple[int, ...] = ()   # распознавание не дало текста: взят только текстовый слой
     images: int = 0                        # встроенные изображения DOCX, XLSX и PPTX: их текст не распознаётся
     truncated_utf8: bool = False
+    ambiguous_encoding: bool = False
+    uncached_formulas: int = 0
+    formatted_columns: tuple[int, ...] = ()
+    numeric_conflicts: tuple[int, ...] = ()
     omitted_attachments: int = 0          # вложения письма: имена и содержимое не хранятся
     page_bounds: tuple[tuple[int, int, int], ...] = ()
 
@@ -118,7 +122,7 @@ class Documents(Protocol):
 
     def convert(self, data: bytes, kind: str) -> str: ...
 
-    def pdf_pages(self, data: bytes, pages: Sequence[int]) -> dict[int, str]: ...
+    def pdf_pages(self, data: bytes, pages: Sequence[int], *, ocr_pages: Sequence[int] = ()) -> dict[int, str]: ...
 
 
 Ocr = Callable[[bytes, str], str]          # изображение, MIME -> Markdown страницы
@@ -217,6 +221,9 @@ class _Cells:
         self.area = 0                                       # клетки областей прочитанных листов
         self.box: tuple[int, int, int, int] | None = None   # область текущего листа: верх, лево, низ, право
         self.hidden = 0         # листы hidden и veryHidden из каталога книги (workbook.xml)
+        self.uncached = 0
+        self.formatted_columns: set[int] = set()
+        self.formatted_styles: set[str] = set()
 
     def cells(self) -> int:
         if self.box is None:
@@ -237,6 +244,7 @@ class _Cells:
         self.visible = visible
         parser = expat.ParserCreate()
         parser.StartElementHandler, parser.EndElementHandler = self._start, self._end
+        parser.CharacterDataHandler = self._chars
         _parse(package, part, parser, self.full)
 
     def _cover(self, top: int, left: int, bottom: int, right: int) -> None:
@@ -262,8 +270,13 @@ class _Cells:
                 row, self.column = self.row, self.column + 1
             self._cover(row, self.column, row, self.column)
             self.cell_depth, self.has_value = self.depth, False
+            self.formula, self.cached, self.in_value = False, False, False
+            self.formatted = (attrs.get("t", "n") == "n" and attrs.get("s", "0") in self.formatted_styles)
+        elif self.cell_depth and local == "f":
+            self.formula = True
         elif self.cell_depth and local in ("v", "is"):
             self.has_value = True
+            self.in_value = local == "v"
         elif local == "row":
             self.row = int(float(attrs["r"])) if "r" in attrs else self.row + 1     # «5.0» openpyxl тоже читает
             self.column, self.row_depth = 0, self.depth
@@ -274,9 +287,19 @@ class _Cells:
             if self.visible and local == "mergeCell":    # Docling повторяет текст объединения в каждой клетке
                 self.shown += (bottom - top + 1) * (right - left + 1)
 
+    def _chars(self, text: str) -> None:
+        if self.cell_depth and self.in_value and text.strip():
+            self.cached = True
+
     def _end(self, name: str) -> None:
+        if self.cell_depth and name.rpartition(":")[2] == "v":
+            self.in_value = False
         if self.depth == self.cell_depth:
             self.shown += self.visible and self.has_value
+            if self.visible:
+                self.uncached += self.formula and not self.cached
+                if self.cached and self.formatted:
+                    self.formatted_columns.add(self.column)
             self.cell_depth = 0
         elif self.depth == self.row_depth:
             self.row_depth = 0
@@ -410,7 +433,44 @@ def _hidden_worksheets(package: zipfile.ZipFile) -> set[str]:
     return hidden - visible
 
 
-def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int]:
+def _number_styles(package: zipfile.ZipFile) -> set[str]:
+    """Индексы стилей ячеек с процентами и обязательными ведущими нулями."""
+    from openpyxl.styles.numbers import BUILTIN_FORMATS
+
+    styles = package.NameToInfo.get("xl/styles.xml")
+    if styles is None:
+        return set()
+    formats = {str(key): value for key, value in BUILTIN_FORMATS.items()}
+    cells = []
+    reading_cells = False
+
+    def start(name, attrs):
+        nonlocal reading_cells
+        local = name.rpartition(":")[2]
+        if local == "numFmt" and "numFmtId" in attrs:
+            formats[attrs["numFmtId"]] = attrs.get("formatCode", "")
+        elif local == "cellXfs":
+            reading_cells = True
+        elif local == "xf" and reading_cells:
+            cells.append(attrs.get("numFmtId", "0"))
+
+    def end(name):
+        nonlocal reading_cells
+        if name.rpartition(":")[2] == "cellXfs":
+            reading_cells = False
+
+    parser = expat.ParserCreate()
+    parser.StartElementHandler, parser.EndElementHandler = start, end
+    _parse(package, styles, parser, lambda: False)
+
+    def changes_display(code: str) -> bool:
+        bare = re.sub(r'"[^"]*"|\\.', "", code)
+        return "%" in bare or bool(re.search(r"(?:^|;|\])0{2,}", bare))
+
+    return {str(index) for index, key in enumerate(cells) if changes_display(formats.get(key, ""))}
+
+
+def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, int, tuple[int, ...]]:
     """Отказ до Docling, когда разбор не уместится в память службы (MemoryMax) или его текст всё равно будет
     отклонён: ZIP-бомба, слишком много XML, таблица с заведомо длинным текстом или огромной областью листов,
     документ или презентация с заведомо длинным текстом.
@@ -431,6 +491,7 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int]:
         markup = _check_parts(package, parts)
         if kind == "xlsx":             # таблица — точнее, по ячейкам: причина отказа понятнее пользователю
             hidden = _hidden_worksheets(package)
+            cells.formatted_styles = _number_styles(package)
             for part in parts:
                 if part.filename not in markup:
                     continue
@@ -454,7 +515,7 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int]:
                     raise ExtractError(
                         f"Документ слишком большой: его текст заведомо длиннее {max_chars} знаков. Разделите его на части"
                     )
-    return cells.hidden, images
+    return cells.hidden, images, cells.uncached, tuple(sorted(cells.formatted_columns))
 
 
 @contextmanager
@@ -600,6 +661,28 @@ def _alnum(text: str) -> str:
     return "".join(_WORDS.findall(text))
 
 
+def _numeric_conflicts(recognised: str, layer: str) -> bool:
+    def values(line):
+        key = _key(line)
+        words = "".join(ch for ch in key if ch.isalpha())
+        numbers = tuple(re.findall(r"\d+(?:[,.]\d+)*", key))
+        return words, numbers
+
+    lines = [line for line in recognised.splitlines() if line.strip()]
+    candidates: dict[str, set] = {}
+    for index in range(len(lines)):
+        for end in range(index + 1, min(index + 3, len(lines)) + 1):
+            words, numbers = values(" ".join(lines[index:end]))
+            if len(words) >= 3 and numbers:
+                candidates.setdefault(words, set()).add(numbers)
+    for line in layer.splitlines():
+        words, numbers = values(line)
+        matches = candidates.get(words)
+        if numbers and matches and numbers not in matches:
+            return True
+    return False
+
+
 def _merge(recognised: str, layer: str) -> str:
     """Сопоставить строки по вхождениям. Цифровой слой уточняет разделители чисел при однозначном совпадении."""
     if not layer.strip():
@@ -689,7 +772,7 @@ def _empty_email_body(message: Message) -> None:
     message.set_payload("")
 
 
-def _eml_without_attachments(data: bytes) -> tuple[bytes, int]:
+def _eml_without_attachments(data: bytes, html_to_text=None) -> tuple[bytes, int]:
     """Считаем и убираем вложения до Docling: mailparser иначе читает и тело вложенного письма."""
     message = message_from_bytes(data)
     if _is_email_attachment(message):
@@ -711,6 +794,35 @@ def _eml_without_attachments(data: bytes) -> tuple[bytes, int]:
             part.set_payload(kept)
         else:
             _empty_email_body(part)
+    if html_to_text is None:
+        return (message.as_bytes() if count else data), count
+
+    def leaves(part):
+        if not part.is_multipart():
+            return [part]
+        groups = [leaves(child) for child in part.get_payload()]
+        if part.get_content_subtype() == "alternative":
+            return next((group for group in groups if any(child.get_content_type() == "text/plain" for child in group)),
+                        groups[-1] if groups else [])
+        return [child for group in groups for child in group]
+
+    body = leaves(message)
+    html = [part for part in body if part.get_content_type() == "text/html"]
+    # Docling выбирает text/plain даже у mixed. Переводим независимые HTML-части в Markdown в порядке вложения.
+    if html and (len(body) > 1):
+        for part in html:
+            payload = part.get_payload(decode=True) or b""
+            try:
+                content = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+            except LookupError:
+                content = payload.decode("utf-8", errors="replace")
+            markdown = html_to_text(content.encode("utf-8"), "html")
+            _empty_email_body(part)
+            part.set_type("text/plain")
+            part.set_payload(markdown, charset="utf-8")
+        message.set_payload(body)
+        message.set_type("multipart/mixed")
+        return message.as_bytes(), count
     return (message.as_bytes() if count else data), count
 
 
@@ -734,11 +846,14 @@ class Extractor:
 
     def extract(
         self, filename: str, data: bytes, progress: Progress = lambda done, total: None, ocr_all: bool = False,
+        *, encoding: str = "",
     ) -> Extracted:
         """ocr_all — распознать каждую страницу PDF, и со слоем текста тоже (выбор пользователя при загрузке)."""
         if len(data) > self.max_file_mb * 2**20:
             raise ExtractError(f"Файл больше {self.max_file_mb} МБ")
         kind = detect_kind(filename, data)
+        if encoding and kind != "text":
+            raise ExtractError("Кодировку можно выбрать только для текстового файла")
         if kind == "pdf":
             result = self._pdf(data, progress, ocr_all)
         elif kind == "image":
@@ -746,19 +861,24 @@ class Extractor:
         elif kind == "text":
             try:
                 warnings = set()
-                result = Extracted(textfiles.decode(data, warnings=warnings), "text", truncated_utf8="truncated_utf8" in warnings)
+                text = textfiles.decode(data, warnings=warnings, encoding=encoding)
+                result = Extracted(text, "text", truncated_utf8="truncated_utf8" in warnings,
+                                   ambiguous_encoding="ambiguous_encoding" in warnings)
             except textfiles.NotText as exc:
                 raise ExtractError(f"Формат файла не поддерживается: {exc}") from None
         else:
-            hidden, images = _check_package(data, kind, self.max_chars) if kind in _OFFICE else (0, 0)
+            hidden, images, formulas, columns = _check_package(data, kind, self.max_chars) if kind in _OFFICE else (0, 0, 0, ())
             attachments = 0
             if kind == "eml":
-                data, attachments = _eml_without_attachments(data)
+                data, attachments = _eml_without_attachments(data, self.documents.convert)
             text = self.documents.convert(data, kind)
             if kind == "msg":
                 attachments = _msg_attachment_count(data)
-            result = Extracted(text, kind, hidden_sheets=hidden, images=images, omitted_attachments=attachments)
+            result = Extracted(text, kind, hidden_sheets=hidden, images=images, omitted_attachments=attachments,
+                               uncached_formulas=formulas, formatted_columns=columns)
         if not result.text.strip():
+            if result.uncached_formulas:
+                raise ExtractError("В книге нет извлекаемых значений. Пересчитайте формулы, сохраните книгу в Excel и загрузите снова.")
             raise ExtractError("В файле не найден текст" + (_HIDDEN_ONLY if result.hidden_sheets else ""))
         return result
 
@@ -792,13 +912,18 @@ class Extractor:
         try:
             return self.ocr(image, "image/png"), False
         except CompletionError as exc:
-            return None, exc.code in _OCR_DOWN
+            return ("", False) if exc.code == "ocr_empty" else (None, exc.code in _OCR_DOWN)
         except DetectorError:           # ключ шлюза не задан или адрес отклонён (engines.client)
             return None, True
 
+    @staticmethod
+    def _page_text(text: str) -> str:
+        return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
     def _too_long(self, texts: dict[int, str]) -> None:
         """Уже полученный текст страниц длиннее предела: дальше не распознавать — итог всё равно отклонили бы."""
-        if sum(len(text.strip()) for text in texts.values()) > self.max_chars:
+        lengths = [len(page) for text in texts.values() if (page := self._page_text(text))]
+        if sum(lengths) + 2 * max(0, len(lengths) - 1) > self.max_chars:
             raise ExtractError(_PDF_TOO_LONG.format(self.max_chars))
 
     def _pdf(self, data: bytes, progress: Progress, ocr_all: bool = False) -> Extracted:
@@ -813,18 +938,19 @@ class Extractor:
             kinds = ["scan" if kind == "scan" else "mixed" for kind in kinds]
         text_pages = [number for number, kind in enumerate(kinds, 1) if kind != "scan"]
         ocr_pages = [number for number, kind in enumerate(kinds, 1) if kind != "text"]
-        texts = self.documents.pdf_pages(data, text_pages) if text_pages else {}
+        texts = self.documents.pdf_pages(data, text_pages, ocr_pages=ocr_pages) if text_pages else {}
         self._too_long(texts)
         unread: list[int] = []
         doubtful: list[int] = []
         failed: list[int] = []
+        conflicts: list[int] = []
         refused: _PageRefused | None = None
         blank: list[int] = []           # распознавание не дало текста: страница не из распознанных
 
         down = False            # недоступно целиком — у остальных страниц со слоем его не ждать (тайм-аут на каждой)
         for done, number in enumerate(ocr_pages):
             progress(done, len(ocr_pages))
-            if kinds[number - 1] == "scan":
+            if kinds[number - 1] == "scan" and not texts.get(number, "").strip():
                 # Отказ одной страницы (ответ обрезан, изображение не принято) не теряет распознанные: страница — в
                 # failed_pages (решение владельца 25.10.2026). Недоступное целиком распознавание файл по-прежнему отклоняет.
                 try:
@@ -843,15 +969,17 @@ class Extractor:
                 # Сомнительна только страница с изображением: без него (отметка «на всех страницах») пустой итог —
                 # пустая страница, а отказ оставляет слой, как и без отметки.
                 blank.append(number)
-                if found[number - 1][1]:
+                if recognised is None or found[number - 1][1]:
                     doubtful.append(number)
             else:
-                texts[number] = _merge(recognised, texts.get(number, ""))
+                layer = texts.get(number, "")
+                if _numeric_conflicts(recognised, layer):
+                    conflicts.append(number)
+                texts[number] = _merge(recognised, layer)
                 self._too_long(texts)
         if ocr_pages:
             progress(len(ocr_pages), len(ocr_pages))
-        pages = [texts.get(number, "").replace("\r\n", "\n").replace("\r", "\n").strip()
-                 for number in range(1, len(kinds) + 1)]
+        pages = [self._page_text(texts.get(number, "")) for number in range(1, len(kinds) + 1)]
         text = "\n\n".join(page for page in pages if page)
         bounds = []
         offset = 0
@@ -864,4 +992,5 @@ class Extractor:
         return Extracted(
             text, "pdf", len(kinds), tuple(number for number in ocr_pages if number not in blank), tuple(unread),
             doubtful_pages=tuple(doubtful), failed_pages=tuple(failed), page_bounds=tuple(bounds),
+            numeric_conflicts=tuple(conflicts),
         )

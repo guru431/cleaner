@@ -41,6 +41,7 @@
     {% for start, end, kind, sources in spans %}<p>{{ start }}–{{ end }} · {{ kind }} · {{ sources|join(", ") }}</p>{% endfor %}
     {% endfor %}
     <p class="counters">{{ _("Совпадений: {matches_length}", matches_length=matches | length) }}</p>
+    {% if empty_matches %}<p class="warn">{{ _("Пустых совпадений: {count}. При очистке они пропускаются.", count=empty_matches) }}</p>{% endif %}
     <ul class="values">{% for m in matches %}<li>{{ m }}</li>{% endfor %}</ul>
     {% endif %}
   </div>

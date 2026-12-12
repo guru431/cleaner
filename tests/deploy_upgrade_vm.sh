@@ -98,16 +98,37 @@ for target in key.pem cert.pem; do
     check_chat
 done
 
-# Пробная версия поднимает схему и служит на динамическом порту: проверка HTTPS на 5464 запускает откат.
+# Новая версия поднимает схему. Между готовностью и откатом запрос записи обязан получить 503.
+# Прерывание установщика в этом интервале возвращает прежнюю схему.
+
 printf 'CREATE TABLE upgrade_test_marker (id INTEGER);\n' > \
     "$WORK/fail/cleaner/storage/migrations/$(printf '%04d' "$((new_schema + 1))")_vm_test.sql"
-sed -i 's/host=cfg.host, port=cfg.port,/host=cfg.host, port=0,/' "$WORK/fail/cleaner/__main__.py"
-if CLEANER_REISSUE_CERT=1 bash "$WORK/fail/deploy/install-cleaner.sh" "$WORK/fail" > "$WORK/rollback.log" 2>&1; then
+python3.12 - "$WORK/fail/deploy/install-cleaner.sh" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+script = path.read_text()
+needle = 'code=$(login_status)\n'
+assert script.count(needle) == 1
+script = script.replace(needle, needle + r'''
+[[ "$code" == "200" ]] || rollback "проверка HTTPS не прошла"
+write_code=$(curl --silent --show-error --max-time 10 --cacert "$TLS/cert.pem" -o /dev/null -w '%{http_code}' \
+    -H "X-Cleaner-Key: $CLEANER_DEPLOY_TEST_KEY" -H 'Content-Type: application/json' \
+    -d '{"title":"Synthetic request during upgrade"}' "https://$HOST_IP:$PORT/api/v1/chats")
+[[ "$write_code" == "503" ]] || rollback "приём записи открыт до конца проверки (код $write_code)"
+log "запись до конца проверки отклонена по HTTPS"
+kill -TERM "$$"
+''')
+path.write_text(script)
+PY
+if CLEANER_REISSUE_CERT=1 CLEANER_DEPLOY_TEST_KEY="$key" bash "$WORK/fail/deploy/install-cleaner.sh" "$WORK/fail" > "$WORK/rollback.log" 2>&1; then
     echo "Ожидался откат после отказа проверки готовности" >&2
     exit 1
 fi
 cat "$WORK/rollback.log"
-grep -q 'служба не ответила по HTTPS' "$WORK/rollback.log"
+grep -q 'запись до конца проверки отклонена по HTTPS' "$WORK/rollback.log"
+grep -q 'получен SIGTERM' "$WORK/rollback.log"
 grep -q 'новая версия успела изменить её схему' "$WORK/rollback.log"
 installed "$WORK/new"
 check_chat

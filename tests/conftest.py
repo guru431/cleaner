@@ -145,7 +145,7 @@ class FakeDocuments:
     def convert(self, data: bytes, kind: str) -> str:
         return self.text
 
-    def pdf_pages(self, data: bytes, pages) -> dict[int, str]:
+    def pdf_pages(self, data: bytes, pages, *, ocr_pages=()) -> dict[int, str]:
         return {number: self.text for number in pages}
 
 

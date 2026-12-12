@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import secrets
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 
@@ -13,8 +14,9 @@ from cleaner.core.pipeline import sanitize
 from cleaner.core.restore import restore
 from cleaner.core.match import normalize, digit_keys
 from cleaner.core.detect import dictionary
+from cleaner.core.detect.base import StrictConfigError
 from cleaner.core.entities import hostmap
-from cleaner.core.types import EntityType, Policy
+from cleaner.core.types import ChatState, EntityType, Policy
 from cleaner.eval import runner
 from cleaner.service import STUDIO_MANUAL, _cached_layers
 from cleaner.storage import crypto, db
@@ -110,7 +112,15 @@ def changed(repo, operation, before):
     if operation["kind"] == "policies":
         config["policies"].update(operation["policies"])
     elif operation["kind"] == "add":
-        config["dictionary"].extend(operation["rows"])
+        present = {(r["list"], r["value"].lower()) for r in config["dictionary"]}
+        for row in operation["rows"]:
+            key = row["list"], row["value"].lower()
+            if key in present:
+                if operation.get("import"):
+                    continue
+                raise ValueError("Такое значение уже есть в этом списке")
+            config["dictionary"].append(row)
+            present.add(key)
     elif operation["kind"] == "delete":
         config["dictionary"] = [r for r in config["dictionary"] if r["id"] != operation["id"]]
     elif operation["kind"] == "edit":
@@ -131,6 +141,7 @@ def changed(repo, operation, before):
         config["dictionary"].extend(r for r in undo["removed"] if (r["list"], r["value"].lower()) not in present)
         former = {r["id"]: r for r in undo.get("edited", ())}
         config["dictionary"] = [former.get(r["id"], r) for r in config["dictionary"]]
+        config["dictionary"].sort(key=lambda row: (not row.get("created_at"), row.get("created_at", ""), row["id"]))
         for type_, (was, applied) in undo["policies"].items():
             if config["policies"].get(type_) == applied:
                 config["policies"][type_] = was
@@ -182,37 +193,69 @@ def _changes(before, config, imported=False):
     return events
 
 
-def conflicts(config):
-    """Same forms (including inflections) and full numeric keys as the dictionary detector."""
-    index, seen, result = {}, set(), []
+def _intersection(config):
+    """Пересечения фактически проверяемых форм и цифровых ключей."""
+    index, result = {}, {}
     for number, row in enumerate(config["dictionary"]):
         kind = EntityType(row["type"]) if row["type"] else None
         aliases = tuple(row["aliases"])
         if kind:
             aliases = dictionary.entry(kind, row["value"], aliases, row.get("inflect", False)).aliases
-        values = (row["value"], *aliases)
-        for value in values:
+        for value in (row["value"], *aliases):
             keys = [("Написание", normalize(value))]
             if kind:
                 keys.extend(("Цифровой ключ", n) for n in digit_keys(kind, value))
-            for key in keys:
-                matches = index.setdefault(key, {})
-                for other, first in matches.items():
-                    pair = (other, number)
-                    if first is row or pair in seen:
+            for reason, key in keys:
+                matches = index.setdefault((reason, key), {})
+                for other, (first, original) in matches.items():
+                    if other == number:
                         continue
-                    seen.add(pair)
-                    policies = [config["policies"].get(r["type"], "mask") for r in (first, row)]
-                    policy = "off" if not (first["type"] and kind) else max(policies, key=("off", "mask", "hide", "block").index)
-                    result.append((first, row, key[0], policy))
-                    if len(result) >= 100:
-                        return result
-                matches[number] = row
+                    signature = tuple(sorted(
+                        (r["id"] or r["list"] + ":" + r["value"], spelling.lower())
+                        for r, spelling in ((first, original), (row, value))
+                    ))
+                    if signature in result:
+                        continue
+                    rank = ("off", "mask", "hide", "block")
+                    policies = [config["policies"].get(r["type"], "mask") if r["type"] else "off"
+                                for r in (first, row)]
+                    if first["type"] and kind:
+                        policy = max(policies, key=rank.index)
+                        decisions = [(original, policy)]
+                    elif not (first["type"] or kind) or original.lower() == value.lower():
+                        decisions = [(original, "off")]
+                    else:
+                        decisions = [(original, policies[0]), (value, policies[1])]
+                    result[signature] = (first, row, reason, decisions)
+                matches[number] = row, value
     return result
 
 
-def _unavailable(strict, settings):
-    return strict and settings.policies.get(EntityType.SECRET) is Policy.OFF
+def conflict_changes(before, after):
+    previous, current = _intersection(before), _intersection(after)
+    groups = (("Новые пересечения", [current[key] for key in current if key not in previous]),
+              ("Устранённые пересечения", [previous[key] for key in previous if key not in current]),
+              ("Сохранившиеся пересечения", [current[key] for key in current if key in previous]))
+    remaining = 100
+    shown = []
+    for title, rows in groups:
+        if rows:
+            displayed = rows[:remaining]
+            shown.append((title, displayed, len(rows) - len(displayed)))
+            remaining -= len(displayed)
+    return shown
+
+
+def _trial(state, text, settings, layers=None, **options):
+    original = state
+    if options["strict_config"]:
+        state = copy.deepcopy(state)
+    with hostmap.using_suffixes(settings.internal_suffixes):
+        try:
+            args = (layers,) if layers is not None else ()
+            return sanitize(state, text, settings, *args, **options), "", state
+        except StrictConfigError as exc:
+            return None, str(exc), original
 
 
 def preview(repo, user_id, operation):
@@ -221,7 +264,10 @@ def preview(repo, user_id, operation):
         config = changed(snap, operation, before_config)
         before = snap.settings(apply_suffixes=False)
         after = settings_for(before, config)
-        mine, others = (dict(chats=0, items=0, blocked=0, replacements=0, answers=0, snapshots=0, unavailable=[0, 0]) for _ in range(2))
+        mine, others = (
+            dict(chats=0, items=0, blocked=0, replacements=0, answers=0, snapshots=0,
+                 unavailable=[0, 0], reasons=[Counter(), Counter()]) for _ in range(2)
+        )
         owners, pending, frozen = set(), 0, 0
         own = []
         for user in snap.users():
@@ -248,20 +294,19 @@ def preview(repo, user_id, operation):
                     if item.status != "done":
                         pending += 1
                         continue
-                    unavailable = [_unavailable(item.strict_config, options) for options in (before, after)]
-                    if any(unavailable):
-                        for index, refused in enumerate(unavailable):
-                            counts["unavailable"][index] += int(refused)
-                        if unavailable[0] != unavailable[1]:
+                    layers, _ = _cached_layers(item, on)
+                    options = {"strict_config": item.strict_config, "item_id": item.id}
+                    a, was_refused, old = _trial(old, item.original, before, layers, **options)
+                    b, is_refused, new = _trial(new, item.original, after, layers, **options)
+                    if was_refused or is_refused:
+                        for index, reason in enumerate((was_refused, is_refused)):
+                            if reason:
+                                counts["unavailable"][index] += 1
+                                counts["reasons"][index][reason] += 1
+                        if was_refused != is_refused:
                             counts["items"] += 1
                             touched = True
                         continue
-                    layers, _ = _cached_layers(item, on)
-                    options = {"strict_config": item.strict_config, "item_id": item.id}
-                    with hostmap.using_suffixes(before.internal_suffixes):
-                        a = sanitize(old, item.original, before, layers, **options)
-                    with hostmap.using_suffixes(after.internal_suffixes):
-                        b = sanitize(new, item.original, after, layers, **options)
                     if (a.sanitized, bool(a.blocked), bool(a.blocked_surrogates)) != (b.sanitized, bool(b.blocked), bool(b.blocked_surrogates)):
                         touched = True
                         counts["items"] += 1
@@ -273,7 +318,12 @@ def preview(repo, user_id, operation):
                 if touched and user.id != user_id:
                     owners.add(user.id)
         examples = runner.gold_examples(snap, "tuning")
-        comparable = [e for e in examples if not any(_unavailable(e.strict_config, s) for s in (before, after))]
+        comparable = [
+            e for e in examples if not e.strict_config or all(
+                _trial(ChatState("eval", bytes(32)), e.text, s, strict_config=True)[0] is not None
+                for s in (before, after)
+            )
+        ]
         old = runner.run(comparable, before, ["1-3"], None)["1-3"]
         new = runner.run(comparable, after, ["1-3"], None)["1-3"]
         quality = [{"title": title, "before": runner.share(*old.classes.get(title, (0, 0))),
@@ -289,12 +339,13 @@ def preview(repo, user_id, operation):
                added=sum(1 for r in config["dictionary"] if r["id"] not in was),
                removed=sum(1 for r in before_config["dictionary"] if r["id"] not in will),
                edited=len(listed(before_config, config)["edited"]))
-    receipt = _issue(repo, user_id, binding, operation)
+    changes = listed(before_config, config)
+    receipt = _issue(repo, user_id, binding, operation) if any(changes.values()) else None
     shown = len(owners) >= MIN_OWNERS
     return {"mine": mine, "others": others if shown else None, "owners": len(owners) if shown else None,
             "min_owners": MIN_OWNERS, "pending": pending, "frozen": frozen, "own": own, "quality": quality,
-            "tuning_examples": len(comparable), "strict_skipped": len(examples) - len(comparable), "conflicts": conflicts(config),
-            "receipt": receipt, "kind": operation["kind"], "changes": listed(before_config, config), "former": former}
+            "tuning_examples": len(comparable), "strict_skipped": len(examples) - len(comparable), "conflicts": conflict_changes(before_config, config),
+            "receipt": receipt, "kind": operation["kind"], "changes": changes, "former": former}
 
 
 def apply(repo, user_id, receipt):
@@ -315,6 +366,9 @@ def apply(repo, user_id, receipt):
             operation = payload["operation"]
             config = changed(repo, operation, current)
             changes = listed(current, config)
+            if not any(changes.values()):
+                del repo.settings_previews[receipt]
+                return operation.get("return")
             repo.set_setting("settings.impact.version", str(int(repo.setting("settings.impact.version") or "0") + 1))
             repo.conn.execute("DELETE FROM policies")
             for type_, policy in config["policies"].items():
@@ -322,7 +376,8 @@ def apply(repo, user_id, receipt):
             for row in changes["removed"]:
                 repo.delete_dictionary(row["id"])
             added = [repo._insert_dictionary(row["list"], row["value"], EntityType(row["type"]) if row["type"] else None,
-                                             tuple(row["aliases"]), row["comment"], row.get("inflect", False))
+                                             tuple(row["aliases"]), row["comment"], row.get("inflect", False),
+                                              entry_id=row["id"], created_at=row.get("created_at", ""))
                      for row in changes["added"]]
             for _, row in changes["edited"]:
                 repo.update_dictionary(row["id"], tuple(row["aliases"]), row["comment"], row.get("inflect", False))
@@ -334,3 +389,7 @@ def apply(repo, user_id, receipt):
                 repo.audit(event, user_id, **details)
             repo.audit("settings_changed", user_id, section="shared", action="preview_applied")
         del repo.settings_previews[receipt]
+        destination = operation.get("return")
+        if destination and added and not destination.get("focus"):
+            destination["focus"] = added[0]
+        return destination

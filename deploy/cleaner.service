@@ -21,6 +21,7 @@ Environment="TOKENIZERS_PARALLELISM=false"
 RuntimeDirectory=cleaner
 RuntimeDirectoryMode=0700
 Environment="CLEANER_DRAIN_SOCKET=/run/cleaner/drain.sock"
+Environment="CLEANER_STARTUP_GATE=/etc/cleaner/.startup-check"
 # Без таблицы nftables cleaner_egress выход наружу не ограничен — тогда служба не стартует.
 # «+» — проверка от root: правила nftables учётной записи cleaner не видны.
 ExecStartPre=+/usr/local/sbin/cleaner-egress.sh check

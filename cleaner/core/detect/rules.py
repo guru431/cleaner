@@ -75,7 +75,7 @@ _PHONE_RU = re.compile(r"(?:(?<![\d+])\+7|(?<![\w+])8)(?:(?:(?:[^\S\r\n]|[()-]){
 # «8 2024-10-14 12:00» — дата в журнале, а не телефон.
 _DATE_INSIDE = re.compile(r"(?:19|20)\d\d-[01]\d-[0-3]\d")
 _PHONE_INTL = re.compile(
-    r"(?<![\d+])\+\d{1,3}(?:[^\S\r\n]|[(-]){0,2}\d{2,4}(?:[^\S\r\n]|[)-]){0,2}\d{2,4}"
+    r"(?<![\d+])\+\d{1,3}(?:[^\S\r\n]|[(-]){0,2}\d{1,4}(?:[^\S\r\n]|[)-]){0,2}\d{2,4}"
     r"(?:(?:[^\S\r\n]|-)?\d{2,4}){1,3}(?!\d)"
 )
 _PHONE_LOCAL = re.compile(
@@ -116,7 +116,9 @@ _PASSPORT_WORDS = re.compile(
 # и семь; водительское удостоверение и СТС — как паспорт или с серией буквами («77 АА 123456»), ПТС — серия буквами,
 # ЭПТС — пятнадцать цифр. Каждый — только при слове о своём документе рядом.
 _FOREIGN_PASSPORT = re.compile(r"(?<![\w-])\d{2} ?(?:№ ?)?\d{7}(?![\w-])")
-_DOCUMENT = re.compile(r"(?<![\w-])(?:\d{2} ?[АВЕКМНОРСТУХABEKMHOPCTXY]{2} ?(?:№ ?)?\d{6}|\d{15})(?![\w-])")
+_DOCUMENT = re.compile(
+    r"(?<![\w-])(?:(?:\d{2} ?)?[АВЕКМНОРСТУХABEKMHOPCTXY]{2} ?(?:№ ?)?\d{6}|\d{15})(?![\w-])", re.IGNORECASE,
+)
 _DOCUMENT_WORDS = re.compile(
     r"водительск|\bв/?у\b|\bвод\.\s*уд|\bстс\b|\bэ?птс\b|паспорт\w*\s+т/?с|регистрации\s+т/?с", re.IGNORECASE
 )
@@ -153,7 +155,15 @@ _PHONE_WORDS = re.compile(r"(?<!\w)(?:тел(?:еф|(?!\w))|моб|номер|te
 _ACCOUNT_WORDS = ("счёт", "счет", "р/с", "к/с", "account")
 _PASSPORT_CONTEXT = ("паспорт", "серия", "выдан")
 _OMS_WORDS = ("полис", "омс")
-_BIRTH_WORDS = ("дата рождения", "д.р.", "г.р.", "родил", "born", "dob", "date of birth", "birthday")
+_BIRTH_WORDS = re.compile(
+    r"(?<!\w)(?:дата рождения|д\.р\.|г\.р\.|родил(?:ся|ась|ись)|born|dob|date of birth|birthday)(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def _birth_near(text: str, start: int, end: int) -> bool:
+    around = text[max(0, start - _BEFORE):start] + " " + text[end:end + _AFTER]
+    return bool(_BIRTH_WORDS.search(around))
 
 Add = Callable[..., None]
 
@@ -395,14 +405,19 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
     if _TYPOGRAPHIC.search(text):
         # дальше — номера: та же длина, позиции те же (_PLAIN)
         text = _DASH_BETWEEN_DIGITS.sub(r"\1-", text).translate(_PLAIN)
+    russian_starts = set()
     for pattern in (_PHONE_RU, _PHONE_INTL):
         for m in pattern.finditer(text):
             if pattern is _PHONE_RU and not _phone_groups(m.group()):
+                continue
+            if pattern is _PHONE_INTL and m.start() in russian_starts:
                 continue
             if "." in m.group() and _decimal_part(text, m.start(), m.end()):
                 continue        # звено версии или адреса через точку
             if 8 <= len(_digits(m.group())) <= 15 and not _DATE_INSIDE.search(m.group()):
                 add(m.start(), m.end(), EntityType.PHONE)
+                if pattern is _PHONE_RU:
+                    russian_starts.add(m.start())
     for m in _PHONE_LOCAL.finditer(text):
         if _phone_near(text, m.start(), m.end()):
             add(m.start(), m.end(), EntityType.PHONE)
@@ -430,11 +445,10 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
     for m in _DOCUMENT.finditer(text):
         if _document_near(text, m.start(), m.end()):
             add(m.start(), m.end(), EntityType.PASSPORT)
-    for m in _DATE.finditer(text):
-        if _valid_date(m) and _near(text, m.start(), m.end(), _BIRTH_WORDS):
-            add(m.start(), m.end(), EntityType.BIRTHDATE)
-    lower = text.lower()        # месяцы словом проверяются на каждой букве — только если есть слово о рождении
-    for m in _DATE_WORDS.finditer(text) if any(word in lower for word in _BIRTH_WORDS) else ():
-        if _valid_date_words(m) and _near(text, m.start(), m.end(), _BIRTH_WORDS):
-            add(m.start(), m.end(), EntityType.BIRTHDATE)
+    lower = text.lower()
+    if any(word in lower for word in ("дата рождения", "д.р.", "г.р.", "родил", "born", "dob", "date of birth", "birthday")):
+        for pattern, valid in ((_DATE, _valid_date), (_DATE_WORDS, _valid_date_words)):
+            for m in pattern.finditer(text):
+                if valid(m) and _birth_near(text, m.start(), m.end()):
+                    add(m.start(), m.end(), EntityType.BIRTHDATE)
     return spans

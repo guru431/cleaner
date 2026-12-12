@@ -62,11 +62,15 @@
           <summary class="btn" aria-label="{{ _("Изменить замену {surrogates}", surrogates=r.surrogates | join(', ')) }}">{{ _("Изменить…") }}</summary>
           <div class="pop">
             <strong class="menu-group">{{ _("Изменение замены {surrogates}", surrogates=r.surrogates | join(", ")) }}</strong>
-            <form method="post" action="/chats/{{ chat.id }}/entities/{{ r.id }}/retype/preview">
+             {% if r.separated %}
+             <p>{{ _("Для отдельного вхождения смена типа и снятие замены недоступны.") }}</p>
+             {% else %}
+             <form method="post" action="/chats/{{ chat.id }}/entities/{{ r.id }}/retype/preview">
               {% include "_csrf.html" %}{{ back_field() }}
               <select name="type" aria-label="{{ _("Тип") }}">{% for code, name in types.items() %}<option value="{{ code.value }}"{% if code == r.type %} selected{% endif %}>{{ _(name) }}</option>{% endfor %}</select>
-              <button>{{ _("Сменить тип…") }}</button>
-            </form>
+               <button>{{ _("Сменить тип…") }}</button>
+             </form>
+             {% endif %}
             {% if chat.kind != "agent" %}
             <form method="post" action="/chats/{{ chat.id }}/entities/{{ r.id }}/restore-value/preview">
               {% include "_csrf.html" %}{{ back_field() }}
@@ -84,9 +88,11 @@
             {% endif %}
           </div>
         </details>
-        <form method="post" action="/chats/{{ chat.id }}/entities/{{ r.id }}/unmask/preview">
+         {% if not r.separated %}
+         <form method="post" action="/chats/{{ chat.id }}/entities/{{ r.id }}/unmask/preview">
           {% include "_csrf.html" %}{{ back_field() }}<button class="danger" title="{{ _("Открыть предпросмотр снятия {surrogates} во всём чате", surrogates=r.surrogates | join(', ')) }}">{{ _("Снять замену…") }}</button>
-        </form>
+         </form>
+         {% endif %}
       </td>
     </tr>
     {% else %}

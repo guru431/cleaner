@@ -161,6 +161,7 @@ class DictionaryRow:
     aliases: tuple[str, ...]
     comment: str
     inflect: bool = False         # искать во всех падежах (detect.dictionary.entry)
+    created_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -243,12 +244,15 @@ class ApiKey:
 
 
 class Repository:
-    def __init__(self, conn: sqlite3.Connection, master_key: bytes, clock: Clock, *, read_only: bool = False):
+    def __init__(
+        self, conn: sqlite3.Connection, master_key: bytes, clock: Clock, *, read_only: bool = False,
+        create_key: bool = True,
+    ):
         self.conn = conn
         self.master = master_key
         self.clock = clock
         self.lock = threading.RLock()            # одно соединение на процесс: доступ по очереди
-        self.global_key = self._load_global_key(create=not read_only)
+        self.global_key = self._load_global_key(create=create_key and not read_only)
         self._chat_delete_hooks: list[weakref.WeakMethod] = []
         self._readers = 0                         # открытые снимки reading()
         self._wal_due = False                     # усечение WAL отложено до закрытия снимков
@@ -289,7 +293,7 @@ class Repository:
         if row is not None:
             return crypto.unseal(self.master, base64.b64decode(row["value"]), "global-dek")
         if not create:
-            raise crypto.CryptoError("Ключ словаря отсутствует в снимке")
+            raise crypto.CryptoError("Ключ словаря отсутствует в базе")
         key = crypto.new_key()
         sealed = base64.b64encode(crypto.seal(self.master, key, "global-dek")).decode("ascii")
         self._run("INSERT INTO settings(key, value) VALUES ('global_dek', ?)", sealed)
@@ -359,6 +363,12 @@ class Repository:
             user_id, login, password_hash, role, self._now(), auth_source,
         )
         return user_id
+
+    def create_local_user(self, login: str, password_hash: str, role: str) -> str:
+        with self.lock, transaction(self.conn):
+            if any(user.login.strip().lower() == login.lower() for user in self.users()):
+                raise ValueError("Такой логин уже есть")
+            return self.create_user(login, password_hash, role)
 
     def user(self, user_id: str) -> User | None:
         return self._user(self._one("SELECT * FROM users WHERE id = ?", user_id))
@@ -637,10 +647,12 @@ class Repository:
         """
         return self.delete_chat_with_gold(chat_id, gold=None)[0]
 
-    def delete_chat_with_gold(self, chat_id: str, *, gold: bool | None) -> tuple[str, int]:
+    def delete_chat_with_gold(self, chat_id: str, *, gold: bool | None, shown: str | None = None) -> tuple[str, int]:
         """Под одним замком SQLite учитывает примеры, а при gold=True удаляет их вместе с чатом."""
         with self.lock, transaction(self.conn):
             examples = self.gold_links(chat_id)
+            if shown is not None and shown != self.gold_links_digest(examples):
+                raise StaleState(chat_id)
             if gold and examples:
                 self._gold_overview = None
                 self.conn.executemany("DELETE FROM gold WHERE id = ?", ((example,) for example in examples))
@@ -934,21 +946,34 @@ class Repository:
 
         self._update_meta(chat_id, item_id, change, status)
 
-    def recent_batches(self, user_id: str) -> list:
+    def recent_batches(self, user_id: str, batch: str | None = None) -> list:
         return self._all(
-            "SELECT i.chat_id, i.id, i.status, json_extract(i.meta,'$.error') AS error, json_extract(i.meta,'$.batch') AS batch, "
-            "json_extract(i.meta,'$.position') AS position FROM items i JOIN chats c ON c.id=i.chat_id "
-            "WHERE c.user_id=? AND i.source='file' AND json_extract(i.meta,'$.batch') IS NOT NULL "
-            "ORDER BY i.created_at DESC, i.rowid DESC LIMIT 100", user_id)
+            """WITH files AS (
+                 SELECT i.chat_id, i.id, i.status, json_extract(i.meta, '$.error') AS error,
+                        json_extract(i.meta, '$.batch') AS batch, json_extract(i.meta, '$.position') AS position,
+                        i.created_at, i.rowid AS ord
+                 FROM items i JOIN chats c ON c.id = i.chat_id
+                 WHERE c.user_id = ? AND i.source = 'file' AND json_extract(i.meta, '$.batch') IS NOT NULL
+               ), recent AS (
+                 SELECT batch FROM files WHERE (? IS NULL OR batch = ?)
+                 GROUP BY batch ORDER BY max(created_at) DESC, max(ord) DESC LIMIT 100
+               )
+               SELECT files.* FROM files JOIN recent USING (batch) ORDER BY created_at DESC, ord DESC""",
+            user_id, batch, batch,
+        )
 
     def queue_item(self, chat_id: str, item_id: str) -> bool:
         """Готовый или отказавший входной текст — снова в очередь, одним UPDATE. False — он уже в очереди
         или в работе: двойное нажатие «Повторить» не запускает модели дважды. Причина и ход стираются."""
-        return self._run(
-            "UPDATE items SET status = 'queued', meta = json_remove(meta, '$.error', '$.progress') "
-            "WHERE id = ? AND chat_id = ? AND kind = 'input' AND status IN ('done', 'failed')",
-            item_id, chat_id,
-        ) == 1
+        with self.lock, transaction(self.conn):
+            queued = self._run(
+                "UPDATE items SET status = 'queued', meta = json_remove(meta, '$.error', '$.progress') "
+                "WHERE id = ? AND chat_id = ? AND kind = 'input' AND status IN ('done', 'failed')",
+                item_id, chat_id,
+            ) == 1
+            if queued:
+                self._run("UPDATE chats SET version = version + 1 WHERE id = ?", chat_id)
+            return queued
 
     def set_item_progress(self, chat_id: str, item_id: str, progress: str) -> None:
         """Ход долгой обработки, например «3/12» страниц распознавания (NFR-4)."""
@@ -1297,11 +1322,12 @@ class Repository:
     def _ledger_aad(column: str, conversation: str, direction: str, digest: str) -> str:
         return f"agent_ledger.{column}:{conversation}:{direction}:{digest}"
 
-    def _insert_ledger(self, key: bytes, entries: Iterable[LedgerEntry], now: str) -> None:
+    def _insert_ledger(self, key: bytes, entries: Iterable[LedgerEntry], now: str) -> list[LedgerEntry]:
         """Под замком и в транзакции вызывающего. INSERT OR IGNORE: блок, записанный параллельным запросом, остаётся
         первым — его вид уже ушёл провайдеру."""
+        ignored = []
         for e in entries:
-            self.conn.execute(
+            cursor = self.conn.execute(
                 "INSERT OR IGNORE INTO agent_ledger(conversation, direction, digest, local_enc, wire_enc, withheld, counts, "
                 "first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
@@ -1312,11 +1338,15 @@ class Repository:
                 ),
             )
 
-    def add_ledger(self, chat_id: str, entries: Iterable[LedgerEntry]) -> None:
+            if cursor.rowcount == 0:
+                ignored.append(e)
+        return ignored
+
+    def add_ledger(self, chat_id: str, entries: Iterable[LedgerEntry]) -> list[LedgerEntry]:
         """Сохранить доставленные блоки или пары ответа без повторной записи состояния."""
         key = self._dek(chat_id)
         with self.lock, transaction(self.conn):
-            self._insert_ledger(key, entries, self._now())
+            return self._insert_ledger(key, entries, self._now())
 
     def _ledger_entry(self, row: sqlite3.Row, key: bytes) -> LedgerEntry:
         conversation, direction, digest = row["conversation"], row["direction"], row["digest"]
@@ -1451,7 +1481,7 @@ class Repository:
     # --- эталонный набор (FR-6.10, QA-1) -----------------------------------------------
 
     def add_gold(self, user_id: str | None, text: str, spans: list[dict], metadata: dict | None = None,
-                 *, source_item: tuple[str, str, int] | None = None) -> str:
+                 *, source_item: tuple[str, str, int] | None = None, shown: str | None = None) -> str:
         key = self.global_key
         metadata = metadata or {}
         with self.lock, transaction(self.conn):
@@ -1465,7 +1495,9 @@ class Repository:
                 ).fetchone()
                 if item is None:
                     raise KeyError(item_id)
-                if item["version"] != version:
+                if item["version"] != version or (
+                    shown is not None and shown != self.gold_item_revision(chat_id, item_id, text)
+                ):
                     raise StaleState(chat_id)
                 if any(not 0 <= span["start"] < span["end"] <= len(text) for span in spans):
                     raise ValueError("Разметка выходит за границы текста")
@@ -1475,8 +1507,11 @@ class Repository:
                 for row in self.conn.execute("SELECT id, text_enc, spans_enc, metadata_enc FROM gold WHERE metadata_enc IS NOT NULL"):
                     previous = json.loads(self._dec(key, row["metadata_enc"], f"gold.metadata:{row['id']}"))
                     purpose = previous.get("purpose") or ""
+                    same_item = source_item is not None and previous.get("chat") == chat_id and previous.get("item") == item_id
+                    if same_item and purpose and requested and purpose != requested:
+                        raise ValueError("Этот текст уже сохранён для другого назначения эталона")
                     if purpose == requested or not (purpose and requested):
-                        if source_item is not None and previous.get("chat") == chat_id and previous.get("item") == item_id:
+                        if same_item:
                             if existing is None or (purpose == requested if requested else bool(purpose)):
                                 existing, matched_purpose = row, purpose
                         elif source_item is not None and not previous.get("item") and (
@@ -1563,6 +1598,28 @@ class Repository:
             return meta["chat"] == chat_id
         return meta.get("source") == f"chat:{chat_id}"
 
+    def gold_item_revision(self, chat_id: str, item_id: str, text: str) -> str:
+        """Версия сохранённых полей для формы. Перешифрование при правке меняет отпечаток."""
+        digest = hashlib.sha256()
+        with self.lock:
+            for gold_id, meta in sorted(self.gold_links(chat_id).items()):
+                if meta.get("item") not in (item_id, None):
+                    continue
+                row = self._one("SELECT text_enc, spans_enc, metadata_enc FROM gold WHERE id = ?", gold_id)
+                if row is None or (not meta.get("item") and text != self._dec(
+                    self.global_key, row["text_enc"], f"gold.text:{gold_id}",
+                )):
+                    continue
+                digest.update(gold_id.encode())
+                for field in ("text_enc", "spans_enc", "metadata_enc"):
+                    digest.update(hashlib.sha256(row[field]).digest())
+        return digest.hexdigest()
+
+    @staticmethod
+    def gold_links_digest(examples: dict[str, dict]) -> str:
+        composition = sorted((key, meta.get("purpose") or "") for key, meta in examples.items())
+        return hashlib.sha256(json.dumps(composition).encode()).hexdigest()
+
     def chat_gold(self, chat_id: str) -> list[str]:
         return list(self.gold_links(chat_id))
 
@@ -1581,9 +1638,15 @@ class Repository:
 
     def _insert_dictionary(
         self, list_: str, value: str, type_: EntityType | None, aliases: tuple[str, ...], comment: str,
-        inflect: bool = False,
+        inflect: bool = False, *, entry_id: str = "", created_at: str = "",
     ) -> str:
-        entry_id = uuid.uuid4().hex
+        entry_id = entry_id or uuid.uuid4().hex
+        if not created_at:
+            last = self.conn.execute("SELECT max(created_at) FROM dictionary").fetchone()[0]
+            now = self.clock.now()
+            if last:
+                now = max(now, datetime.fromisoformat(last) + timedelta(microseconds=1))
+            created_at = now.isoformat(timespec="microseconds")
         key = self.global_key
         self.conn.execute(
             "INSERT INTO dictionary(id, list, type, value_enc, aliases_enc, comment_enc, created_at, inflect)"
@@ -1593,7 +1656,7 @@ class Repository:
                 self._enc(key, value, f"dictionary.value:{entry_id}"),
                 self._enc(key, json.dumps(list(aliases), ensure_ascii=False), f"dictionary.aliases:{entry_id}"),
                 self._enc(key, comment, f"dictionary.comment:{entry_id}"),
-                self._now(), int(inflect),
+                created_at, int(inflect),
             ),
         )
         return entry_id
@@ -1602,7 +1665,9 @@ class Repository:
         self, list_: str, value: str, type_: EntityType | None = None, aliases: tuple[str, ...] = (), comment: str = "",
         inflect: bool = False,
     ) -> str:
-        with self.lock:
+        with self.lock, transaction(self.conn):
+            if self.in_dictionary(list_, value):
+                raise ValueError("Такое значение уже есть в этом списке")
             return self._insert_dictionary(list_, value, type_, aliases, comment, inflect)
 
     def add_dictionary_many(
@@ -1610,9 +1675,16 @@ class Repository:
     ) -> int:
         """Импорт из CSV: тысячи строк одной транзакцией, а не по записи на диск каждая."""
         with self.lock, transaction(self.conn):
+            known = {row.value.lower() for row in self.dictionary() if row.list == list_}
+            count = 0
             for value in values:
+                norm = value.lower()
+                if norm in known:
+                    continue
                 self._insert_dictionary(list_, value, type_, (), "", inflect)
-        return len(values)
+                known.add(norm)
+                count += 1
+        return count
 
     def update_dictionary(self, entry_id: str, aliases: tuple[str, ...], comment: str, inflect: bool) -> None:
         """Правка записи: варианты, комментарий и отметка падежей; значение, список и тип не меняются."""
@@ -1630,7 +1702,7 @@ class Repository:
                 row["id"], row["list"], EntityType(row["type"]) if row["type"] else None,
                 self._dec(key, row["value_enc"], f"dictionary.value:{row['id']}"),
                 tuple(json.loads(self._dec(key, row["aliases_enc"], f"dictionary.aliases:{row['id']}"))),
-                self._dec(key, row["comment_enc"], f"dictionary.comment:{row['id']}"), bool(row["inflect"]),
+                self._dec(key, row["comment_enc"], f"dictionary.comment:{row['id']}"), bool(row["inflect"]), row["created_at"],
             )
             for row in self._all("SELECT * FROM dictionary ORDER BY created_at, id")
         ]
@@ -1655,7 +1727,7 @@ class Repository:
     def patterns(self) -> list[PatternRow]:
         return [
             PatternRow(row["id"], row["name"], row["regex"], EntityType(row["type"]), bool(row["enabled"]))
-            for row in self._all("SELECT * FROM patterns ORDER BY name")
+            for row in self._all("SELECT * FROM patterns ORDER BY name, rowid")
         ]
 
     def delete_pattern(self, pattern_id: str) -> bool:

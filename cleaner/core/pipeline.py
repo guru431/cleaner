@@ -15,7 +15,7 @@ from urllib.parse import parse_qsl, urlencode
 from cleaner.core import leakcheck, restore, surrogates
 from cleaner.core.detect import dictionary, infra, ner, orgs, rules, secrets
 from cleaner.core.detect import credentials
-from cleaner.core.detect.base import DetectContext, Detector, DetectorError
+from cleaner.core.detect.base import DetectContext, Detector, DetectorError, StrictConfigError
 from cleaner.core.detect.merge import MergedSpan, merge
 from cleaner.core.entities import hostmap, labels, netmap, ops
 from cleaner.core.entities.resolve import ResolvedSpan, Resolver, name_parts, name_rules
@@ -284,7 +284,7 @@ def _passes(
         if not merged:
             return [], found
         before = _forms(state)
-        resolved = Resolver(state, settings, text, ctx.builtin.generic_labels).run(text, merged, people)
+        resolved = Resolver(state, settings, text, ctx.builtin.generic_labels, reserve_text_labels=False).run(text, merged, people)
         if _forms(state) == before:
             break
     return resolved, found
@@ -402,7 +402,7 @@ def _check_config_coverage(values: list[Span], resolved: list[ResolvedSpan]) -> 
         while replacement is not None and replacement.end <= value.start:
             replacement = next(replacements, None)
         if replacement is None or replacement.start > value.start or replacement.end < value.end:
-            raise DetectorError("Исключение из очистки оставляет значение .env открытым")
+            raise StrictConfigError("Исключение из очистки оставляет значение .env открытым")
 
 
 def sanitize(
@@ -413,12 +413,14 @@ def sanitize(
     """Заменяет чувствительные фрагменты и обновляет state. Исключения слоёв не перехватываются (FR-3.7).
     detectors — слои 1–3; у ответа модели в исходящем запросе — только известные значения (FR-8.11)."""
     if strict_config and settings.policies.get(EntityType.SECRET) is Policy.OFF:
-        raise DetectorError("Для строгой очистки .env включите скрытие секретов")
+        raise StrictConfigError("Для строгой очистки .env включите скрытие секретов")
     config_spans = secrets.detect_config(text) if strict_config else []
     people = state.person_splits.get(item_id)
-    split_spans = [Span(int(start), int(end), EntityType.PERSON, "dict", 1.0)
-                   for start, end in (key.split(":") for key in people or ())
-                   if 0 <= int(start) < int(end) <= len(text)]
+    split_spans = [
+        Span(int(start), int(end), state.entities[identifier].type, "dict", 1.0)
+        for key, identifier in (people or {}).items() for start, end in (key.split(":"),)
+        if identifier in state.entities and 0 <= int(start) < int(end) <= len(text)
+    ]
     if strict_config:
         hits = []
         pending = []
@@ -435,7 +437,12 @@ def sanitize(
     protected = [hit.span() for hit in hits]
     notices = pasted_notices(state, settings, hits)
     Resolver.reserve_names(state, text)
-    for m in () if strict_config else labels.SHAPE.finditer(text):
+    for match in labels.TOLERANT.finditer(text) if "_" in text else ():
+        bare = labels.bare_label(match)
+        candidates = f"<{bare}>", f"[[{bare}]]"
+        if not any(candidate in state.surrogates for candidate in candidates):
+            state.reserved_names.update(candidates)
+    for m in () if strict_config or "_" not in text else labels.WRAPPED.finditer(text):
         if m.group() not in state.surrogates:
             if answer:
                 state.reserved_names.add(m.group().upper())

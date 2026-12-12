@@ -9,18 +9,26 @@
   <textarea name="csv" hidden>
 {{ csv_text }}</textarea>
   <input type="hidden" name="delimiter" value="{{ delimiter }}">
+  {% if destination %}
+  <input type="hidden" name="return_to" value="dictionary">
+  {% for name in ("list", "type", "page", "q") %}<input type="hidden" name="return_{{ name }}" value="{{ destination[name] }}">{% endfor %}
+  {% endif %}
   <input type="hidden" name="list" value="{{ list_ }}">
   <input type="hidden" name="type" value="{{ type_.value if type_ else '' }}">
   {% if inflect %}<input type="hidden" name="inflect" value="1">{% endif %}
   <label for="column">{{ _("Колонка") }}</label>
-  <select id="column" name="column">{% for h in headers %}<option{% if h == column %} selected{% endif %}>{{ h }}</option>{% endfor %}</select>
+  <select id="column" name="column_index">{% for h in headers %}<option value="{{ loop.index0 }}"{% if loop.index0 == column %} selected{% endif %}>{{ loop.index }}. {{ h }}</option>{% endfor %}</select>
   <button name="action" value="preview">{{ _("Показать") }}</button>
-  {% if column in headers %}<button name="action" value="impact" class="primary">{{ _("Оценить влияние новых ({new_length})", new_length=new | length) }}</button>{% endif %}
+  {% if column is not none and new %}<button name="action" value="impact" class="primary">{{ _("Оценить влияние новых ({new_length})", new_length=new | length) }}</button>{% endif %}
 </form>
-{% if column in headers %}
+{% if column is not none %}
 <section class="panel">
   <header class="panel-head"><h2 class="title">{{ _("Новые значения") }}</h2><span class="state">{{ _("В колонке значений: {total}, новых для списка: {new_length}", total=total, new_length=new | length) }}{% if new | length > shown | length %}{{ _("; показаны первые {shown_length}", shown_length=shown | length) }}{% endif %}.{% if inflect %} {{ _("Ищутся во всех падежах.") }}{% endif %}</span></header>
   <div class="panel-body">
+    <p>{{ _("Строк CSV") }} {{ records }}{% for reason, count in counts.items() %} · {{ _(reason) }} {{ count }}{% endfor %}</p>
+    {% if skipped %}<details><summary>{{ _("Пропущенные строки") }}</summary><ul class="values">
+      {% for line, reason in skipped %}<li>{{ line }} · {{ _(reason) }}</li>{% endfor %}
+    </ul></details>{% endif %}
     <ul class="values">{% for v in shown %}<li>{{ v }}</li>{% endfor %}</ul>
   </div>
 </section>

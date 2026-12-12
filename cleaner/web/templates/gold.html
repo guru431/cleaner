@@ -17,6 +17,13 @@
   {% for layer, changes in p.changes.items() %}{% for title, row in changes.items() %}
   <p>{{ layer }} · {{ _(title) }} · {{ _("Исправлено") }} {{ row.gained }} · {{ _("Новые пропуски") }} {{ row.lost }}</p>
   {% endfor %}{% endfor %}
+  {% if p.composition_changes %}
+  <details><summary>{{ _("Изменения эталона с предыдущего замера") }}</summary>
+  {% for purpose, scenario, added, removed, changed in p.composition_changes %}
+  <p>{{ _(purpose) }} · {{ _(scenario) }} · {{ _("Добавлено: {count}", count=added) }} · {{ _("Удалено: {count}", count=removed) }} · {{ _("Изменено: {count}", count=changed) }}</p>
+  {% endfor %}
+  </details>
+  {% endif %}
   {% if p.misses %}
   <details><summary>{{ _("Пропуски на контроле по слоям") }}</summary>
   {% for layer, title, misses, interval in p.misses %}<p>{{ layer }} · {{ _(title) }} · {{ _("Пропуски") }} {{ misses }} · {{ interval }}</p>{% endfor %}

@@ -88,9 +88,11 @@ def check_url(url: str) -> None:
         raise ValueError("без TLS (http://) допускается только петлевой адрес")
 
 
-def check_extra_body(extra: object) -> None:
+def check_extra_body(extra: object, protocol: str = "") -> None:
     if not isinstance(extra, dict):
         raise ValueError("дополнительные параметры — объект JSON")
+    if protocol == "openai" and "n" in extra and (type(extra["n"]) is not int or extra["n"] != 1):
+        raise ValueError("обычный чат поддерживает только один вариант ответа (n=1)")
     forbidden = sorted(set(extra) & FORBIDDEN_EXTRA)
     if forbidden:
         raise ValueError(f"эти поля задаёт сам Cleaner или они запрещены: {', '.join(forbidden)}")
@@ -175,7 +177,10 @@ def send(
         if leaks:
             raise LeakDetected(leaks)
     check_url(connection.base_url)
-    check_extra_body(dict(connection.extra_body))
+    try:
+        check_extra_body(dict(connection.extra_body), connection.protocol)
+    except ValueError as exc:
+        raise ProviderError(str(exc)) from None
     protocol = PROTOCOLS[connection.protocol]
     url, headers, body = protocol.request(ctx, connection)
     # Пустой chat_id — у проверки подключения: сессия на один запрос.
@@ -198,6 +203,7 @@ def send(
                     raise _error(response, key)
                 ended = False
                 pending = ""
+                read_text = responses.TextStream().text if protocol is responses else protocol.text
                 for event in _events(_lines(response.iter_bytes())):
                     if cancel is not None and cancel.is_set():
                         return
@@ -206,16 +212,18 @@ def send(
                     if event is DONE or protocol.finished(event):
                         ended = True
                     if outcome is not None and event is not DONE:
+                        if protocol is openai and openai.finish_reason(event) == "content_filter":
+                            outcome["incomplete"] = "Ответ ограничен фильтром провайдера"
                         if event.get("type") == "response.incomplete" and not protocol.stopped_by_length(event):
                             details = (event.get("response") or {}).get("incomplete_details") or {}
                             outcome["incomplete"] = ("Ответ ограничен фильтром провайдера" if details.get("reason") == "content_filter"
                                                      else "Провайдер вернул неполный ответ")
                         if event.get("type") in ("response.refusal.delta", "response.refusal.done"):
                             outcome["incomplete"] = "Модель отказалась отвечать"
-                    if outcome is not None and protocol.stopped_by_length(event):
+                    if outcome is not None and event is not DONE and protocol.stopped_by_length(event):
                         outcome["truncated"] = True
                     try:
-                        piece = protocol.text(event) if event is not DONE else None
+                        piece = read_text(event) if event is not DONE else None
                     except StreamEnd:
                         if pending:
                             yield pending

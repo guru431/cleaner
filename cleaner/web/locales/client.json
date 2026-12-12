@@ -45,5 +45,8 @@
   "выбирает Studio у провайдера из запроса": "selected by Studio from the provider in the request",
   "обработка текста": "text processing",
   "проверка остаточного риска": "residual risk check",
-  "{index} из {count} (переходы по первым совпадениям каждой панели) · {panes}": "{index} of {count} (navigation covers the first matches in each pane) · {panes}"
+  "{index} из {count} (переходы по первым совпадениям каждой панели) · {panes}": "{index} of {count} (navigation covers the first matches in each pane) · {panes}",
+  "Автоматически": "Automatic",
+  "Кодировка файла": "File encoding",
+  "Не удалось показать файл.": "The file preview could not be displayed."
 }

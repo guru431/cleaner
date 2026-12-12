@@ -54,8 +54,9 @@ async def login(request: Request, form: dict[str, str] = Depends(_login_fields))
     expected = request.cookies.get(LOGIN_COOKIE, "")
     if not expected or not hmac.compare_digest(str(form.get("csrf", "")).encode("utf-8"), expected.encode("utf-8")):
         return _login_page(request, auth.new_token(), 403, "Форма устарела — попробуйте ещё раз")
-    name = str(form.get("login", "")).strip()
-    wait, user = await run_in_threadpool(_account, request, name)
+    raw_name = str(form.get("login", ""))
+    name = raw_name.strip()
+    wait, user = await run_in_threadpool(_account, request, name, raw_name)
     if wait:
         error = _retry_error(request, wait)
         return _login_page(request, expected, 429, error)
@@ -67,10 +68,16 @@ async def login(request: Request, form: dict[str, str] = Depends(_login_fields))
     return await run_in_threadpool(_logged_in, request, expected, name, user, password_ok)
 
 
-def _account(request: Request, name: str) -> tuple[float, User | None]:
+def _account(request: Request, name: str, raw_name: str) -> tuple[float, User | None]:
     """Пауза логина после неудач, а без паузы — попытка в счёт паузы (Throttle.attempt) и учётная запись."""
     wait = request.app.state.throttle.attempt(name)
-    return wait, None if wait else repo_of(request).user_by_login(name)
+    if wait:
+        return wait, None
+    repo = repo_of(request)
+    user = repo.user_by_login(name)
+    if user is None and raw_name != name:
+        user = repo.user_by_login(raw_name)  # вход со старым логином, созданным CLI до проверки имён
+    return wait, user
 
 
 def _logged_in(request: Request, expected: str, name: str, user: User | None, password_ok: bool) -> Response:

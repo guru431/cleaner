@@ -833,6 +833,7 @@ APP="$TEST_DIR/app" TLS="$TEST_DIR" AUX_PREV="$TEST_DIR/saved" HOST_ENV="$TEST_D
 CONF="$TEST_DIR/cleaner.toml" conf_host=127.0.0.1 HOST_IP=127.0.0.2
 PREV_CODE="" PREV_VENV="" PREV_UNIT="" EGRESS_UNIT=""
 DB_BACKUP="" START_ATTEMPTED=1 TLS_SWAP=1 STOPPED=1 FIRST_INSTALL=0 INITIAL_STATE=active
+STARTUP_GATE="$TEST_DIR/.startup-check"
 log() { :; }
 restore_aux() { return 1; }
 journalctl() { :; }
@@ -846,3 +847,23 @@ systemctl() {
 """ + rollback + "rollback interrupted 143\n", tmp_path)
     assert result.returncode == 143 and result.stdout.strip() == "127.0.0.1", result.stderr
     assert all((tmp_path / name).read_bytes() == b"old" for name in names)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("first, expected", [("0", ["restart"]), ("1", ["restart", "enable"])])
+def test_probe_gates_service_and_only_enables_new_installations(tmp_path, first, expected):
+    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    startup = text[text.index("# --- самопроверка и запуск"):text.index("# Имя копии")]
+    result = _run_bash(r'''
+set -euo pipefail
+APP="$TEST_DIR"
+STARTUP_GATE="$TEST_DIR/.startup-check"
+runuser() { :; }
+install() { : > "${@: -1}"; }
+systemctl() { [[ -f "$STARTUP_GATE" ]]; printf '%s\n' "$1" >> "$TEST_DIR/systemctl.log"; }
+login_status() { test -f "$STARTUP_GATE" && printf '%s' 200; }
+rollback() { exit 3; }
+fail() { exit 4; }
+''' + startup + '[[ ! -e "$STARTUP_GATE" ]]\n', tmp_path, FIRST_INSTALL=first)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "systemctl.log").read_text(encoding="utf-8").splitlines() == expected

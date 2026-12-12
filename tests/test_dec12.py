@@ -196,7 +196,8 @@ def test_dictionary_conflicts_without_chats(repo):
     rows = [{"id": "", "list": "always", "type": t, "value": v, "aliases": [], "comment": ""}
             for t, v in (("PASSPORT", "4512123456"), ("PHONE", "4512 123456"), ("PASSPORT", "4512-123456"))]
     result = settings_impact.preview(repo, uid, {"kind": "add", "rows": rows})
-    assert len(result["conflicts"]) == 3 and not repo.dictionary()
+    title, pairs, hidden = result["conflicts"][0]
+    assert title == "Новые пересечения" and len(pairs) == 3 and hidden == 0 and not repo.dictionary()
 
 
 def test_browser_upload_accounts_only_for_actual_parts(ivan, repo, app):

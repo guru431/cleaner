@@ -332,7 +332,7 @@ def test_partial_extraction_is_shown_in_the_feed_and_on_the_review(ivan, repo):
     assert "PDF, страниц — 7: распознаванием — 1, 3, 4; из слоя текста файла — 5, 6; не распознаны — 2, 7." in review
     assert "Извлечено частично. На страницах 2 распознавание не нашло текста" in review
     assert "Извлечено частично. Страницы 7 распознать не удалось: их содержимое в очищенный текст не попало" in review
-    assert "Извлечено частично. На страницах 5 изображение занимает большую часть страницы" in review
+    assert "Извлечено частично. Распознавание не дало текста на страницах 5" in review
     review = ivan.get(f"/chats/{chat_id}/items/{deck.id}").text
     assert "Встроенных изображений в документе — 3: текст на них не распознаётся" in review
     assert "Извлечено частично" not in review and "PDF, страниц" not in review

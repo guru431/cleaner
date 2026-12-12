@@ -231,7 +231,7 @@ def test_cloud_answer_counts_the_replacements_since_the_previous_answer(repo, ch
     send(service_with(repo, FakeCloud("Ответ <EMAIL_4>")), chat)
     answers = [e for e in service.view(chat_id).items if isinstance(e, AnswerView)]
     assert [(e.item.source, e.result.counters.get("in_request")) for e in answers] == [
-        ("api", 2), ("local", None), ("api", 1), ("api", 1),
+        ("api", 2), ("local", None), ("api", 2), ("api", 2),
     ]
 
 

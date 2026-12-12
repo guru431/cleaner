@@ -5,7 +5,7 @@
       <a class="btn" data-mode-link {% if advanced %}aria-current="page"{% endif %} href="/chats/{{ chat.id }}/advanced">{{ _("Расширенный режим") }}</a>
     </nav>
     <span class="spacer"></span>
-    <details class="menu">
+    <details class="menu"{% if gold_changed %} open{% endif %}>
       <summary class="btn" title="{{ _("Ещё") }}" aria-label="{{ _("Ещё") }}">{{ icon("more") }}</summary>
       <div class="pop">
         <a href="/chats/{{ chat.id }}/demo">{{ _("Показывать только очищенное") }}</a>
@@ -19,8 +19,11 @@
         </form>
         <hr>
         <strong class="menu-group">{{ _("Удаление чата «{title}»", title=chat.title) }}</strong>
-        <form method="post" action="/chats/{{ chat.id }}/delete">
+        <form id="delete-chat" method="post" action="/chats/{{ chat.id }}/delete">
           {% include "_csrf.html" %}
+          <input type="hidden" name="back" value="{{ 'advanced' if advanced else 'conversation' }}">
+          <input type="hidden" name="gold_revision" value="{{ gold_revision }}">
+          {% if gold_changed %}<p class="flash warn">{{ _("Состав эталона изменился. Проверьте числа и снова подтвердите удаление.") }}</p>{% endif %}
           <label class="check"><input type="checkbox" name="confirm" value="yes" required> {{ _("Удалить чат безвозвратно, вместе с таблицей замен и ключом") }}</label>
           {% if gold_count %}
           <p>{{ _("После удаления потребуется повторный замер общего набора и затронутых частей. Для настройки — {train}, контроль — {test}, без назначения — {other}.", train=gold_purposes.count("tuning"), test=gold_purposes.count("control"), other=gold_purposes.count(none)) }}</p>

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from cleaner.egress import ProviderError
 from cleaner.egress.protocols import provider_error
 
 if TYPE_CHECKING:
@@ -21,17 +22,62 @@ def request(ctx: OutgoingContext, connection: Connection) -> tuple[str, dict[str
     return f"{connection.base_url.rstrip('/')}/responses", {}, body
 
 
-def text(event: dict) -> str | None:
-    """Фрагмент ответа. Рассуждения (reasoning_*) не показываются."""
-    kind = event.get("type")
-    if kind == "error":
-        raise provider_error({"code": event.get("code"), "message": event.get("message")})
-    if kind == "response.failed":
-        raise provider_error((event.get("response") or {}).get("error"))
-    if kind == "response.output_text.delta":
-        delta = event.get("delta")
-        return delta if isinstance(delta, str) and delta else None
-    return None
+class TextStream:
+    """Сверяет дельты с итогами частей, сообщений и ответа."""
+
+    def __init__(self) -> None:
+        self.parts: dict[tuple[int, int], list[str]] = {}
+        self.indices: dict[str, int] = {}
+
+    def _index(self, event: dict, item_id: str | None) -> int:
+        index = event.get("output_index", self.indices.get(item_id, 0))
+        if item_id:
+            old = self.indices.setdefault(item_id, index)
+            if old != index:
+                raise ProviderError("провайдер изменил индекс сообщения")
+        return index
+
+    def _full(self, key: tuple[int, int], value: str) -> str:
+        partial = "".join(self.parts.get(key, ()))
+        if not isinstance(value, str) or not value.startswith(partial):
+            raise ProviderError("итоговый текст провайдера расходится с потоком")
+        self.parts[key] = [value]
+        return value[len(partial):]
+
+    def _item(self, index: int, item: dict) -> str:
+        if item.get("type") != "message":
+            return ""
+        return "".join(self._full((index, number), part.get("text"))
+                       for number, part in enumerate(item.get("content") or [])
+                       if part.get("type") == "output_text")
+
+    def text(self, event: dict) -> str | None:
+        kind = event.get("type")
+        if kind == "error":
+            raise provider_error({"code": event.get("code"), "message": event.get("message")})
+        if kind == "response.failed":
+            raise provider_error((event.get("response") or {}).get("error"))
+        if kind in ("response.output_text.delta", "response.output_text.done", "response.content_part.done"):
+            key = self._index(event, event.get("item_id")), event.get("content_index", 0)
+            if kind == "response.output_text.delta":
+                delta = event.get("delta")
+                if not isinstance(delta, str):
+                    raise ProviderError("провайдер вернул неверный фрагмент текста")
+                self.parts.setdefault(key, []).append(delta)
+                return delta
+            if kind == "response.output_text.done":
+                return self._full(key, event.get("text"))
+            part = event.get("part") or {}
+            if part.get("type") == "output_text":
+                return self._full(key, part.get("text"))
+        if kind in ("response.output_item.added", "response.output_item.done"):
+            item = event.get("item") or {}
+            return self._item(self._index(event, item.get("id")), item)
+        if finished(event):
+            output = (event.get("response") or {}).get("output") or []
+            return "".join(self._item(self._index({"output_index": index}, item.get("id")), item)
+                           for index, item in enumerate(output))
+        return None
 
 
 def finished(event: dict) -> bool:

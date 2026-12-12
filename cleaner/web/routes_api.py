@@ -278,7 +278,8 @@ def replacements(item, state: ChatState) -> list[dict]:
 def extraction_fields(item) -> dict:
     result = {}
     for field in ("kind", "pages", "unread_pages", "failed_pages", "doubtful_pages", "hidden_sheets",
-                  "images", "omitted_attachments", "edited", "truncated_utf8"):
+                  "images", "omitted_attachments", "edited", "truncated_utf8", "ambiguous_encoding",
+                  "uncached_formulas", "formatted_columns", "numeric_conflicts"):
         if value := item.meta.get(field):
             result[field] = value
     if pages := extraction_ocr_pages(item.meta):
@@ -405,7 +406,7 @@ def add_file(
             raise HTTPException(400, str(exc)) from None
     try:
         item = service_of(request).add_file(chat_id, caller.user.id, upload.filename, upload.data, upload.ocr_all,
-                                            strict_config=upload.strict_config, reservation=upload.reservation)
+                                            strict_config=upload.strict_config, reservation=upload.reservation, encoding=upload.encoding)
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     estimate = {"estimate": item.meta["estimate"]} if "estimate" in item.meta else {}

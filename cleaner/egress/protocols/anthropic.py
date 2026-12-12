@@ -31,6 +31,10 @@ def text(event: dict) -> str | None:
         raise provider_error(event.get("error"))
     if kind == "message_stop":
         raise StreamEnd()
+    if kind == "content_block_start":
+        block = event.get("content_block") or {}
+        if block.get("type") == "text" and isinstance(block.get("text"), str):
+            return block["text"] or None
     if kind == "content_block_delta":
         delta = event.get("delta") or {}
         if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):

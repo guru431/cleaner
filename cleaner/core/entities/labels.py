@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from functools import lru_cache
 
 from cleaner.core.detect.base import load_builtin
@@ -12,12 +13,30 @@ _STYLES = {"angle": ("<", ">"), "square": ("[[", "]]")}
 
 # Любая строка, оформленная как метка, — в том числе пришедшая извне.
 SHAPE = re.compile(r"<[A-Z]+(?:_[A-Z]+)*_\d+>|\[\[[A-Z]+(?:_[A-Z]+)*_\d+\]\]", re.IGNORECASE)
+_HTML_OPEN = r"(?i:&lt;|&#0*60;|&#x0*3c;)"
+_HTML_CLOSE = r"(?i:&gt;|&#0*62;|&#x0*3e;)"
+_WRAPPED_TYPE = r"(?P<type>[a-zA-Z]+(?:_[a-zA-Z]+)*)_(?P<num>\d+)"
+WRAPPED = re.compile(rf"(?:<|{_HTML_OPEN}|\[\[){_WRAPPED_TYPE}(?:>|{_HTML_CLOSE}|\]\])")
+_TYPES = "|".join(t.value.replace("_", r"\\?_") for t in sorted(EntityType, key=lambda t: -len(t.value)))
+TOLERANT = re.compile(
+    rf"(?:(?P<open>\\?<|{_HTML_OPEN}|\\?\[\\?\[)\s*|(?<![\w<\[]))"
+    rf"(?P<type>(?ai:{_TYPES}))\s*\\?_\s*(?P<num>\d+)(?!\d)"
+    rf"(?:\s*(?P<close>\\?>|{_HTML_CLOSE}|\\?\]\\?\])|(?!\w))"
+)
 _DOMAIN_NAME = re.compile(r"[\w-]+(?:\.[\w-]+)+")
 
 
 def format_label(style: str, type_: EntityType, number: int | str) -> str:
     left, right = _STYLES[style]
     return f"{left}{type_.value}_{number}{right}"
+
+
+def bare_label(match: re.Match[str]) -> str:
+    digits = match.group("num")
+    if not digits.isascii():
+        digits = "".join(str(unicodedata.decimal(c)) for c in digits)
+    kind = match.group("type").replace("\\", "").upper()
+    return f"{kind}_{digits.lstrip('0') or '0'}"
 
 
 @lru_cache(maxsize=65536)

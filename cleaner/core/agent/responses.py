@@ -310,6 +310,8 @@ class ResponsesStream:
         self.items: dict[tuple, dict] = {}              # id или output_index → восстановленный элемент
         self.inputs: dict[tuple, list[str]] = {}        # id или output_index → части arguments или input
         self.restored_inputs: dict[tuple, tuple[str, str]] = {}
+        self.item_keys: dict[tuple, tuple] = {}
+        self.item_ids: dict[tuple, str] = {}
         self.pairs: list[tuple[dict, dict]] = []
         self.budget = RestorationBudget()
         self._text: Callable[[str], str] | None = None
@@ -336,7 +338,14 @@ class ResponsesStream:
         """Итоговые события повторяют аргументы одного вызова: восстановление и расход бюджета считаются один раз."""
         slot = (*key, name)
         cached = self.restored_inputs.get(slot)
-        if cached is not None and cached[0] == raw:
+        if cached is not None:
+            if cached[0] != raw:
+                if name != "arguments":
+                    raise ValueError("conflicting tool input")
+                old = json.dumps(json.loads(cached[0]), sort_keys=True)
+                new = json.dumps(json.loads(raw), sort_keys=True)
+                if old != new:
+                    raise ValueError("conflicting tool arguments")
             return cached[1]
         restored = self._arguments(raw) if name == "arguments" else self._restore_exact(raw)
         self.restored_inputs[slot] = (raw, restored)
@@ -356,20 +365,21 @@ class ResponsesStream:
         if not text:
             return []
         part.shown.append(text)
-        return [{"type": "response.output_text.delta", "item_id": key[0][0], "output_index": part.output_index,
+        return [{"type": "response.output_text.delta", "item_id": self.item_ids.get(key[0]), "output_index": part.output_index,
                  "content_index": key[1], "delta": text}]
 
     def _whole(self, event: dict, text: object) -> list[dict]:
         """Итоговый текст части: остаток после дельт; без дельт — весь текст одной дельтой."""
         key, part = self._slot(event)
         out = []
-        if isinstance(text, str):
-            prefix = "".join(part.parts)
-            if not text.startswith(prefix) or (part.done and text != prefix):
-                raise ValueError("conflicting final text")
-            if tail := text[len(prefix):]:
-                part.parts.append(tail)
-                out += self._delta(key, part, part.restorer.feed(tail))
+        if not isinstance(text, str):
+            raise ValueError("invalid output text")
+        prefix = "".join(part.parts)
+        if not text.startswith(prefix) or (part.done and text != prefix):
+            raise ValueError("conflicting final text")
+        if tail := text[len(prefix):]:
+            part.parts.append(tail)
+            out += self._delta(key, part, part.restorer.feed(tail))
         if not part.done:
             part.done = True
             out += self._delta(key, part, part.restorer.finish())
@@ -396,22 +406,44 @@ class ResponsesStream:
     def _pair(self, item: dict, restored: dict) -> None:
         self.pairs.append((_call_node(restored), _item_node(item)))
 
-    @staticmethod
-    def _item_key(item_id: object, output_index: object) -> tuple:
-        return (item_id, None if item_id is not None else output_index)
+    def _item_key(self, item_id: object, output_index: object) -> tuple:
+        ref, idx = (item_id, None), (None, output_index)
+        by_id = self.item_keys.get(ref) if item_id is not None else None
+        by_index = self.item_keys.get(idx) if output_index is not None else None
+        if by_id is not None and by_index is not None and by_id != by_index:
+            raise ValueError("conflicting output item")
+        key = by_id or by_index or (ref if item_id is not None else idx)
+        if item_id is not None:
+            if self.item_ids.setdefault(key, item_id) != item_id:
+                raise ValueError("conflicting output item id")
+            self.item_keys[ref] = key
+        if output_index is not None:
+            self.item_keys[idx] = key
+        return key
 
     def _item(self, item: dict, output_index: object = None) -> dict:
         """Элемент ответа с восстановленным текстом, аргументами, патчем, командой; пары — в pairs, один раз."""
         item_id = item.get("id")
         key = self._item_key(item_id, output_index)
+        kind = item.get("type")
+        if not isinstance(kind, str):
+            raise ValueError("output item type")
+        if kind == "message" and not isinstance(item.get("content"), list):
+            raise ValueError("output content")
+        for tool, field_name in (("function_call", "arguments"), ("custom_tool_call", "input")):
+            if kind == tool and not isinstance(item.get(field_name), str):
+                raise ValueError("tool input")
+            if kind == tool and key in self.items:
+                self._tool_input(key, field_name, item[field_name])
         if key in self.items:
             return self.items[key]
-        kind = item.get("type")
         restored = item
         if kind == "message" and isinstance(item.get("content"), list):
             content = []
             for j, part in enumerate(item["content"]):
-                if _part_kind(part) == "text" and part["type"] == "output_text":
+                if not isinstance(part, dict) or (part.get("type") == "output_text" and not isinstance(part.get("text"), str)):
+                    raise ValueError("output content part")
+                if part.get("type") == "output_text":
                     streamed = self.texts.get((key, j))
                     text = "".join(streamed.shown) if streamed is not None else self._restore_text(part["text"])
                     content.append(dict(part, text=text))
@@ -441,7 +473,9 @@ class ResponsesStream:
         key = self._item_key(item_id, event.get("output_index"))
         if type_ == "response.output_text.delta":
             key, part = self._slot(event)
-            text = event.get("delta") or ""
+            text = event.get("delta")
+            if not isinstance(text, str):
+                raise ValueError("output delta")
             part.parts.append(text)
             return self._delta(key, part, part.restorer.feed(text))
         if type_ == "response.output_text.done":
@@ -499,6 +533,6 @@ class ResponsesStream:
     def complete(self, body: dict) -> dict:
         """Ответ без потока: те же тексты и аргументы, что дал бы поток."""
         output = body.get("output")
-        if not isinstance(output, list):
-            return body
-        return dict(body, output=[self._item(item, i) if isinstance(item, dict) else item for i, item in enumerate(output)])
+        if not isinstance(output, list) or not output or any(not isinstance(item, dict) for item in output):
+            raise ValueError("output")
+        return dict(body, output=[self._item(item, i) for i, item in enumerate(output)])

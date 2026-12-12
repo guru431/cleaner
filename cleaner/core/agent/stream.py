@@ -318,7 +318,9 @@ class AnthropicStream:
             if block.get("type") == "text":
                 opened = _Block("text", block, restorer=DeltaRestorer(self.state, self.settings, self._restore_text))
                 self.blocks[index] = opened
-                initial = block.get("text") or ""
+                initial = block.get("text", "")
+                if not isinstance(initial, str):
+                    raise ValueError("text block")
                 start = dict(event, content_block=dict(block, text="")) if initial else event
                 opened.parts.append(initial)
                 return [start, *self._text_delta(opened, index, opened.restorer.feed(initial))]
@@ -343,8 +345,11 @@ class AnthropicStream:
                     block.parts.append(delta["partial_json"])
                 return [event]
             if block.kind == "text" and delta.get("type") == "text_delta":
-                block.parts.append(delta.get("text", ""))
-                return self._text_delta(block, index, block.restorer.feed(delta.get("text", "")))
+                text = delta.get("text")
+                if not isinstance(text, str):
+                    raise ValueError("text delta")
+                block.parts.append(text)
+                return self._text_delta(block, index, block.restorer.feed(text))
             if block.kind == "tool_use" and delta.get("type") == "input_json_delta":
                 block.parts.append(delta.get("partial_json", ""))
                 return []
@@ -406,9 +411,16 @@ class AnthropicStream:
     def complete(self, message: dict) -> dict:
         """Ответ без потока: тот же текст, что дала бы склейка дельт, и те же аргументы."""
         content = []
-        for block in message.get("content") or ():
-            kind = block.get("type") if isinstance(block, dict) else None
+        rows = message.get("content")
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("content")
+        for block in rows:
+            if not isinstance(block, dict) or not isinstance(block.get("type"), str):
+                raise ValueError("content block")
+            kind = block["type"]
             if kind == "text":
+                if not isinstance(block.get("text"), str):
+                    raise ValueError("text block")
                 restored = dict(block, text=self._restore_text(block.get("text", "")))
                 self.pairs.append(({"type": "text", "text": restored["text"]}, {"type": "text", "text": block.get("text", "")}))
             elif kind == "tool_use":

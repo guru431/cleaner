@@ -321,12 +321,21 @@ class UpdateAdmission:
 
     def __init__(self, app: ASGIApp, drain: UpdateDrain, secure: bool):
         self.app, self.drain, self.secure = app, drain, secure
+        gate = os.environ.get("CLEANER_STARTUP_GATE")
+        self.startup_gate = Path(gate) if gate else None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["path"].startswith("/static/"):
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        if self.drain.client is not None:
+        checking_startup = (
+            self.startup_gate is not None and self.startup_gate.exists()
+            and (scope["method"], scope["path"]) != ("GET", "/login")
+        )
+        if scope["path"].startswith("/static/") and not checking_startup:
+            await self.app(scope, receive, send)
+            return
+        if self.drain.client is not None or checking_startup:
             request = Request(scope)
             message = "Служба готовится к обновлению. Повторите запрос позже."
             if _for_openai_agent(request):

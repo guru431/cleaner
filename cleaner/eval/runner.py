@@ -120,7 +120,7 @@ def predictor(settings: Settings, layers: Layers, *, strict=False) -> Predict:
 def run(
     examples: Sequence[Example], settings: Settings, layer_sets: Sequence[str], engines: Any,
     *, transitions: list[dict] | None = None, versions: dict | None = None, negative_controls: dict | None = None,
-    identifiers=(), prepared_layers=None,
+    identifiers=(), prepared_layers=None, predictions=None,
 ) -> dict[str, Report]:
     results = {}
     previous: list[bool] = []
@@ -147,8 +147,17 @@ def run(
                     versions["local_model"] = config.model
                     versions["local_schema"] = "response_format" if layer.send_schema else "prompt"
             predict = predictor(settings, layers)
-            results[name] = evaluate(examples, predict, observe if transitions is not None else None,
-                                     strict_predict=lambda text: predictor(settings, layers, strict=True)(text), identifiers=identifiers)
+            def cached(text: str, strict: bool = False):
+                key = (name, strict, text)
+                if predictions is not None and key in predictions:
+                    return predictions[key]
+                found = (predictor(settings, layers, strict=True) if strict else predict)(text)
+                if predictions is not None:
+                    predictions[key] = found
+                return found
+
+            results[name] = evaluate(examples, cached, observe if transitions is not None else None,
+                                     strict_predict=lambda text: cached(text, True), identifiers=identifiers)
             if negative_controls is not None:
                 negative_controls[name] = controls.negatives(predict)
             if transitions is not None and preceding is not None:
@@ -238,6 +247,37 @@ def fingerprint(examples: Sequence[Example], key: bytes) -> str:
     return _keyed(key, "\n".join(digests).encode("ascii"))
 
 
+def composition(rows, key: bytes, purpose: str) -> dict:
+    entries = {}
+    for row in rows:
+        meta = row.metadata
+        assignment = meta.get("purpose") or ""
+        if purpose and purpose != assignment:
+            continue
+        identity = _keyed(key, ("gold-row:" + row.id).encode())
+        example = example_from(row.text, row.spans, meta)
+        entries[identity] = [assignment, example.scenario, fingerprint([example], key)]
+    return entries
+
+
+def composition_changes(previous, current) -> list:
+    counts = {}
+    for identity in previous.keys() | current.keys():
+        was, now = previous.get(identity), current.get(identity)
+        if was == now:
+            continue
+        if was is None:
+            counts.setdefault(tuple(now[:2]), [0, 0, 0])[0] += 1
+        elif now is None:
+            counts.setdefault(tuple(was[:2]), [0, 0, 0])[1] += 1
+        elif now[:2] == was[:2]:
+            counts.setdefault(tuple(now[:2]), [0, 0, 0])[2] += 1
+        else:
+            counts.setdefault(tuple(was[:2]), [0, 0, 0])[1] += 1
+            counts.setdefault(tuple(now[:2]), [0, 0, 0])[0] += 1
+    return [(*group, *numbers) for group, numbers in sorted(counts.items())]
+
+
 def file_label(path: Path, key: bytes) -> str:
     """Стабильный идентификатор пользовательского набора без сохранения пути в настройках."""
     return "file-" + _keyed(key, str(path.resolve()).encode("utf-8"))[:24]
@@ -246,9 +286,9 @@ def file_label(path: Path, key: bytes) -> str:
 def settings_fingerprint(settings: Settings, key: bytes) -> str:
     """Словарь, шаблоны, политики и дополнения внутренних суффиксов — отпечатком, без значений."""
     canonical = {
-        "always": sorted([entry.type.value, entry.value, sorted(entry.aliases)] for entry in settings.always),
+        "always": [[entry.type.value, entry.value, list(entry.aliases)] for entry in settings.always],
         "never": sorted(settings.never),
-        "patterns": sorted([pattern.name, pattern.regex, pattern.type.value] for pattern in settings.patterns),
+        "patterns": [[pattern.name, pattern.regex, pattern.type.value] for pattern in settings.patterns],
         "policies": {type_.value: policy.value for type_, policy in settings.policies.items()},
         "internal_suffixes": list(settings.internal_suffixes),
     }
@@ -494,6 +534,7 @@ def measure(
     negative_controls = {} if dataset == GOLD else None
     results = run(examples, settings, layer_sets, engines, transitions=transitions, versions=versions,
                   negative_controls=negative_controls, prepared_layers=snapshot["layers"] if snapshot else None,
+                  predictions=snapshot.get("predictions") if snapshot else None,
                   identifiers=[fingerprint([ex], repo.global_key) for ex in examples])
     synthetic = {} if negative_controls is None else {
         "negatives": negative_controls.get("1-3", {}),
@@ -509,6 +550,12 @@ def measure(
         "transitions": transitions,
         "controls": synthetic, "variants": controls.variants() if dataset == GOLD else {},
     }
+    if snapshot and "rows" in snapshot:
+        purpose = dataset.partition(":")[2]
+        current = composition(snapshot["rows"], repo.global_key, purpose)
+        previous = snapshot["passport"].get(dataset, {}).get("composition")
+        entry["composition"] = current
+        entry["composition_changes"] = composition_changes(previous, current) if previous is not None else []
     def record(baseline, stored):
         comparison = compare(results, baseline.get(dataset, {}), fp, len(examples))
         stored[dataset] = entry | {"drops": comparison.drops, "unchecked": comparison.unchecked,

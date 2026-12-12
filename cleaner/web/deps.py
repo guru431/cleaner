@@ -319,6 +319,7 @@ class Upload:
     ocr_all: bool = False       # отметка «Распознать текст на всех страницах PDF»
     reservation: Reservation | None = None
     strict_config: bool = False
+    encoding: str = ""
 
 
 async def _read_upload(request: Request, csrf: str | None, user_id: str = "", multiple: bool = False) -> list[Upload]:
@@ -364,7 +365,7 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
 
         if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
             raise HTTPException(400, "Выберите файл")
-        parser = MemoryMultipart(request.headers, bounded_stream(), max_files=count, max_fields=4 + 2 * count,
+        parser = MemoryMultipart(request.headers, bounded_stream(), max_files=count, max_fields=4 + 3 * count,
                                  max_part_size=_UPLOAD_OVERHEAD)
         parser.reserve_file = reserve_file
         form = await parser.parse()
@@ -382,9 +383,10 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
             if total > limit:
                 raise HTTPException(413, too_large)
             uploads.append(Upload(upload.filename, data, form.get(f"ocr-{number}", form.get("ocr")) == "all",
-                                  strict_config=form.get(f"strict-{number}", form.get("strict_config")) == "yes"))
+                                  strict_config=form.get(f"strict-{number}", form.get("strict_config")) == "yes",
+                                  encoding=str(form.get(f"encoding-{number}", ""))))
         reservations = reserve.split([len(upload.data) * 2 + text_memory for upload in uploads])
-        return [Upload(upload.filename, upload.data, upload.ocr_all, ticket, upload.strict_config)
+        return [Upload(upload.filename, upload.data, upload.ocr_all, ticket, upload.strict_config, upload.encoding)
                 for upload, ticket in zip(uploads, reservations)]
     except MultiPartException:
         raise HTTPException(400, translate("Неверная форма загрузки (не больше {count} файлов)", count=count)) from None

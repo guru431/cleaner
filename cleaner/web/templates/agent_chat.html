@@ -31,7 +31,9 @@
       <p class="sub">{{ _("Один запрос объединяет новые и повторённые блоки. Содержимое доступно владельцу чата; значения ключей доступа и токенов в квитанцию не записываются.") }}</p>
       {% if changes is not none %}
       <p>{{ compare.model }} → {{ selected_request.model }} · {{ compare.layers|join(",") }} → {{ selected_request.layers|join(",") }}</p>
-      <p>{{ _("Добавленные блоки") }} {{ changes|join(", ") or "—" }} · {{ _("Удержанные блоки") }}
+      <p>{% for field, title in [("input", "Входные токены"), ("output", "Выходные токены"), ("cache_read", "Токены из кэша")] %}
+       {{ _(title) }} {{ compare.get("usage", {}).get(field, "—") }} → {{ selected_request.get("usage", {}).get(field, "—") }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
+       <p>{{ _("Добавленные блоки") }} {{ changes|join(", ") or "—" }} · {{ _("Удержанные блоки") }}
       {% for block in selected_request.blocks %}{% if block.status == "удержан" %}#{{ loop.index }} {% endif %}{% endfor %}</p>
       {% endif %}
       {% for receipt in receipts %}

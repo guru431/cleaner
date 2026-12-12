@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import codecs
 import re
+from unicodedata import category
 
 _BOMS = (
     (codecs.BOM_UTF8, "utf-8-sig"),
@@ -11,6 +12,9 @@ _BOMS = (
 )
 _RUSSIAN = re.compile(r"[А-Яа-яЁё]")
 _SAMPLE = 4096
+ENCODINGS = frozenset({"utf-8", "cp1251", "cp866"})
+_RUSSIAN_WORD = re.compile(r"[А-Яа-яЁё]+")
+_VOWELS = frozenset("аеёиоуыэюя")
 
 
 class NotText(ValueError):
@@ -40,7 +44,9 @@ def _utf16_without_bom(data: bytes) -> str | None:
 
 def _printable(text: str) -> bool:
     sample = text[:_SAMPLE]
-    return "\x00" not in text and sum(ch.isprintable() or ch in "\r\n\t\v\f\x1b" for ch in sample) >= 0.95 * len(sample)
+    return "\x00" not in text and sum(
+        ch.isprintable() or ch in "\r\n\t\v\f\x1b" or category(ch) == "Zs" for ch in sample
+    ) >= 0.95 * len(sample)
 
 
 def _checked(text: str) -> str:
@@ -54,32 +60,45 @@ def _russian_share(text: str) -> float:
     return sum(1 for ch in rare if _RUSSIAN.match(ch)) / len(rare) if rare else 1.0
 
 
-def decode(data: bytes, *, warnings: set[str] | None = None) -> str:
+def decode(data: bytes, *, warnings: set[str] | None = None, encoding: str = "") -> str:
     """Текст файла. NotText — для двоичного файла."""
-    for bom, codec in _BOMS:
+    if encoding and encoding not in ENCODINGS:
+        raise NotText("неизвестная кодировка")
+    if encoding and encoding != "utf-8":
+        try:
+            return _checked(data.decode(encoding))
+        except UnicodeDecodeError:
+            raise NotText("файл не декодируется в выбранной кодировке") from None
+    for bom, codec in _BOMS if not encoding else _BOMS[:1]:
         if data.startswith(bom):
             try:
                 return _checked(data.decode(codec))
-            except UnicodeDecodeError:
+            except UnicodeDecodeError as exc:
+                if codec == "utf-8-sig" and exc.reason == "unexpected end of data":
+                    if warnings is not None:
+                        warnings.add("truncated_utf8")
+                    return _checked(exc.object[:exc.start].decode("utf-8"))
                 raise NotText("файл с меткой кодировки не декодируется") from None
-    if (text := _utf16_without_bom(data)) is not None:
+    if not encoding and (text := _utf16_without_bom(data)) is not None:
         return text
     if b"\x00" in data[:_SAMPLE]:
         raise NotText("это двоичный файл")
     try:
         return _checked(data.decode("utf-8"))
     except UnicodeDecodeError as exc:
-        if exc.reason == "unexpected end of data" and not data[:exc.start].isascii():
+        if exc.reason == "unexpected end of data" and (encoding or not data[:exc.start].isascii()):
             if warnings is not None:
                 warnings.add("truncated_utf8")
             return _checked(data[:exc.start].decode("utf-8"))   # файл обрезан посреди знака: последний знак неполный
-    mixed = _utf8_with_foreign_lines(data)
+    if encoding:
+        raise NotText("файл не декодируется в выбранной кодировке")
+    mixed = _utf8_with_foreign_lines(data, warnings=warnings)
     if mixed is not None:
         return _checked(mixed)
-    return _checked(_single_byte(data)[1])
+    return _checked(_single_byte(data, warnings=warnings)[1])
 
 
-def _single_byte(data: bytes, preferred: str = "cp1251") -> tuple[str, str]:
+def _single_byte(data: bytes, preferred: str = "cp1251", *, warnings: set[str] | None = None) -> tuple[str, str]:
     """Однобайтовые кодировки декодируют любой файл: выбирает доля русских букв среди не-ASCII знаков."""
     candidates = []
     for codec in ("cp1251", "cp866"):
@@ -87,14 +106,19 @@ def _single_byte(data: bytes, preferred: str = "cp1251") -> tuple[str, str]:
             text = data.decode(codec)
         except UnicodeDecodeError:
             continue
-        candidates.append((_russian_share(text), codec == preferred, codec, text))
+        sample = text[:_SAMPLE]
+        words = _RUSSIAN_WORD.findall(sample.lower())
+        readable = sum(len(word) for word in words if len(word) > 2 and not _VOWELS.isdisjoint(word))
+        candidates.append(((_russian_share(sample), readable), codec == preferred, codec, text))
     if not candidates:
         raise NotText("кодировку определить не удалось")
-    _, _, codec, text = max(candidates)
+    score, _, codec, text = max(candidates)
+    if warnings is not None and any(other == score and value != text for other, _, _, value in candidates):
+        warnings.add("ambiguous_encoding")
     return codec, text
 
 
-def _utf8_with_foreign_lines(data: bytes) -> str | None:
+def _utf8_with_foreign_lines(data: bytes, *, warnings: set[str] | None = None) -> str | None:
     """Журнал в UTF-8, в который дописаны строки в Windows-1251 или CP866: каждая такая строка — своей кодировкой.
 
     Иначе одна чужая строка сделала бы однобайтовым весь файл, и русские слова остальных строк стали бы
@@ -112,5 +136,5 @@ def _utf8_with_foreign_lines(data: bytes) -> str | None:
         utf8_seen = utf8_seen or not line.isascii()
     if not utf8_seen:
         return None
-    codec, _ = _single_byte(b"".join(line for line, text in zip(lines, decoded) if text is None))
+    codec, _ = _single_byte(b"".join(line for line, text in zip(lines, decoded) if text is None), warnings=warnings)
     return "".join(text if text is not None else _single_byte(line, codec)[1] for line, text in zip(lines, decoded))

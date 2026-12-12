@@ -81,14 +81,33 @@ class Docling:
                                                **_EXPORT)
         return document.export_to_markdown(**_EXPORT)
 
-    def pdf_pages(self, data: bytes, pages: Sequence[int]) -> dict[int, str]:
-        """Markdown страниц с текстом. Абзац, продолженный на следующей странице (даже через страницу-скан),
-        Docling относит к первой: текст не теряется и не повторяется, но может встать перед распознанной страницей."""
+    def pdf_pages(self, data: bytes, pages: Sequence[int], *, ocr_pages: Sequence[int] = ()) -> dict[int, str]:
+        """Перенести продолжения на их физические страницы, если рядом с ними используется OCR."""
         document = self._document(data, "pdf")
-        from docling_core.types.doc import ContentLayer
+        from docling_core.types.doc import ContentLayer, TextItem
 
         # PDFium и нативный renderer по-разному относят цифровой заголовок к BODY/FURNITURE. Колонтитулы PDF —
         # видимый текст документа: не теряем их при экспорте даже тогда, когда layout-модель считает их оформлением.
         layers = {ContentLayer.BODY, ContentLayer.FURNITURE}
-        return {number: document.export_to_markdown(page_no=number, included_content_layers=layers, **_EXPORT)
-                for number in pages}
+        selected, ocr = set(pages), set(ocr_pages)
+        splits = []
+        if ocr:
+            for item, _level in document.iterate_items(included_content_layers=layers):
+                if not isinstance(item, TextItem) or not item.prov:
+                    continue
+                referenced = {ref.page_no for ref in item.prov}
+                if len(referenced) < 2 or not (referenced & ocr):
+                    continue
+                if any(not 0 <= ref.charspan[0] < ref.charspan[1] <= len(item.text) for ref in item.prov):
+                    continue
+                splits.append((item, item.text, item.prov))
+                selected |= referenced
+
+        result = {}
+        for page in sorted(selected):
+            for item, text, provenance in splits:
+                refs = [ref for ref in provenance if ref.page_no == page]
+                item.prov = refs or provenance[:1]
+                item.text = " ".join(text[ref.charspan[0]:ref.charspan[1]] for ref in refs)
+            result[page] = document.export_to_markdown(page_no=page, included_content_layers=layers, **_EXPORT)
+        return result

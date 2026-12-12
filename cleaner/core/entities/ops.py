@@ -40,10 +40,9 @@ def set_restore_value(state: ChatState, entity_id: str, value: str) -> None:
     entity.restore_rank = FIXED_RANK        # разбор имён больше не меняет значение, заданное пользователем
 
 
-def split_person(state: ChatState, item_id: str, occurrences: set[str], value: str) -> None:
-    """Assign selected occurrences to their own person without modifying earlier labels."""
+def split_person(state: ChatState, item_id: str, occurrences: set[str], value: str, type_: EntityType = EntityType.PERSON) -> None:
+    """Assign selected occurrences to a separate entity without modifying earlier labels."""
     identifier = uuid4().hex
-    type_ = EntityType.PERSON
     number = state.counters.get(type_.value, 0) + 1
     state.counters[type_.value] = number
     state.entities[identifier] = Entity(identifier, type_, number, f"occurrence:{identifier}", value, "manual",

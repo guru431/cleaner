@@ -3,12 +3,19 @@
 {% block content %}
 <h1>{{ _("Словарь организации") }}</h1>
 <p class="lead">{{ _("Значения из списка «всегда скрывать» скрываются в каждом чате, из списка «никогда не скрывать» — остаются открытыми.") }}</p>
+{% macro return_fields() %}
+  <input type="hidden" name="return_to" value="dictionary">
+  <input type="hidden" name="return_list" value="{{ shown_list }}">
+  <input type="hidden" name="return_type" value="{{ shown_type.value if shown_type else '' }}">
+  <input type="hidden" name="return_page" value="{{ number }}">
+  <input type="hidden" name="return_q" value="{{ q }}">
+{% endmacro %}
 
 <section class="panel">
   <header class="panel-head"><h2 class="title">{{ _("Добавить") }}</h2></header>
   <div class="panel-body">
     <form method="post" action="/settings/dictionary" class="form">
-      {% include "_csrf.html" %}
+      {% include "_csrf.html" %}{{ return_fields() }}
       <label class="field"><span>{{ _("Список") }}</span><select name="list"><option value="always">{{ _("всегда скрывать") }}</option><option value="never">{{ _("никогда не скрывать") }}</option></select></label>
       <label class="field"><span>{{ _("Значение") }}</span><input name="value" required></label>
       <label class="field"><span>{{ _("Тип") }}</span><select name="type">{% for code, name in types.items() %}<option value="{{ code.value }}">{{ _(name) }}</option>{% endfor %}</select></label>
@@ -61,7 +68,7 @@
     <thead><tr><th>{{ _("Значение") }}</th><th>{{ _("Список") }}</th><th>{{ _("Тип") }}</th><th>{{ _("Варианты") }}</th><th>{{ _("Комментарий") }}</th><th></th></tr></thead>
     <tbody>
     {% for r in rows %}
-    <tr>
+    <tr id="dictionary-{{ r.id }}"{% if r.id == focus %} data-dictionary-focus tabindex="-1"{% endif %}>
       <td class="mono">{{ r.value }}</td><td class="nowrap">{{ _(lists[r.list]) }}</td><td class="nowrap">{{ _(types[r.type]) if r.type else "" }}</td>
       <td class="mono">{{ r.aliases | join(", ") }}{% if r.inflect %}<div class="sub">{{ _("во всех падежах") }}</div>{% endif %}</td><td>{{ r.comment }}</td>
       <td class="actions">
@@ -69,7 +76,7 @@
           <summary class="btn">{{ _("Изменить") }}</summary>
           <div class="pop">
             <form method="post" action="/settings/dictionary/{{ r.id }}/edit" class="form">
-              {% include "_csrf.html" %}
+              {% include "_csrf.html" %}{{ return_fields() }}
               <label class="field"><span>{{ _("Варианты написания") }}</span><textarea name="aliases" rows="2">{{ r.aliases | join("\n") }}</textarea></label>
               {% if r.list == "always" and r.type in inflected %}<label class="check"><input type="checkbox" name="inflect" value="1"{% if r.inflect %} checked{% endif %}> {{ _("Искать во всех падежах") }}</label>{% endif %}
               <label class="field"><span>{{ _("Комментарий") }}</span><input name="comment" value="{{ r.comment }}"></label>
@@ -77,7 +84,7 @@
             </form>
           </div>
         </details>
-        <form method="post" action="/settings/dictionary/{{ r.id }}/delete">{% include "_csrf.html" %}<button class="danger" name="action" value="impact">{{ _("Оценить удаление") }}</button></form></td>
+        <form method="post" action="/settings/dictionary/{{ r.id }}/delete">{% include "_csrf.html" %}{{ return_fields() }}{% set neighbor = loop.nextitem if loop.nextitem else loop.previtem %}{% if neighbor %}<input type="hidden" name="return_nearby" value="{{ neighbor.id }}">{% endif %}<button class="danger" name="action" value="impact">{{ _("Оценить удаление") }}</button></form></td>
     </tr>
     {% else %}
     <tr><td colspan="6" class="empty">{% if total %}{{ _("Ничего не найдено") }}{% else %}{{ _("Пусто") }}{% endif %}</td></tr>
@@ -90,7 +97,7 @@
   <header class="panel-head"><h2 class="title">{{ _("Импорт из CSV") }}</h2><span class="state">{{ _("выгрузка AD или DNS; сначала предпросмотр") }}</span></header>
   <div class="panel-body">
     <form method="post" action="/settings/dictionary/import" class="form">
-      {% include "_csrf.html" %}
+      {% include "_csrf.html" %}{{ return_fields() }}
       <label class="field"><span>{{ _("Содержимое файла CSV") }}</span><textarea name="csv" rows="8" class="mono" required></textarea></label>
       <label class="field"><span>{{ _("Колонка") }}</span><input name="column" placeholder="{{ _("Имя колонки из первой строки") }}"></label>
       <label class="field"><span>{{ _("Разделитель") }}</span><select name="delimiter"><option value="comma">{{ _("запятая") }}</option><option value="semicolon">{{ _("точка с запятой") }}</option><option value="tab">{{ _("табуляция") }}</option></select></label>

@@ -308,7 +308,14 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
         raise _client_refused(404, "chat", "контекст не найден")
     receipt = repo.agent_receipt(chat_id, request_id)
     if receipt is None:
-        raise _client_refused(404, "journal_gone", "журнал Cleaner удалён за давностью")
+        if request.app.state.agent.receipt_pending(chat_id, request_id, caller.key.id):
+            return JSONResponse({"status": "pending"}, status_code=202,
+                                headers={"retry-after": "1", "cache-control": "no-store"})
+        receipt = repo.agent_receipt(chat_id, request_id)
+        if receipt is None:
+            raise _client_refused(404, "journal_gone", "журнал Cleaner удалён за давностью")
+    if receipt.get("request_journal_error") and receipt.get("sent") is not None:
+        raise _client_refused(503, "journal_unavailable", "квитанция сохранена, но запись блоков не завершилась")
     outline = receipt.get("sent")
     delivery = receipt.get("delivery", "responded" if isinstance(outline, dict) else "not_sent")
     if not isinstance(outline, dict):

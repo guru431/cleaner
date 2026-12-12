@@ -27,6 +27,15 @@ def set_workspace_cookie(response: Response, key: str, value: str, *, max_age: i
     response.raw_headers[-1] = (name, cookie + b"; Partitioned")
 
 
+def local_login(value: str) -> str:
+    login = value.strip()
+    if not login:
+        raise ValueError("Укажите логин и роль")
+    if len(login) > 100 or any(unicodedata.category(char) == "Cc" for char in value):
+        raise ValueError("Логин — не более 100 знаков без управляющих символов")
+    return login
+
+
 def api_key_name(value: str) -> str:
     """Имя ключа пригодно для формы и табличного вывода CLI."""
     if any(unicodedata.category(char) == "Cc" for char in value):

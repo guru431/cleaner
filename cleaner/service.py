@@ -17,6 +17,7 @@ from functools import wraps
 from typing import Any
 
 from cleaner.core import leakcheck, risk, surrogates
+from cleaner.core.detect import orgs
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError
 from cleaner.core.entities import hostmap, labels, ops, resolve
@@ -247,14 +248,15 @@ def _in_request(items: list[Item], exclude: frozenset[int] = frozenset(), replac
             continue
         if item.kind == "input" and item.status == "done":
             count += len(item.spans) if replacements is None else replacements.get(item.seq, 0)
-        elif item.kind == "answer" and item.original and not item.meta.get("aborted"):
+        elif item.kind == "answer" and item.source != "local" and item.original and not item.meta.get("aborted"):
             count = 0
     return [*counts, count]
 
 
 def manual_turn(items: Iterable[Item]) -> str:
     """Последний ответ отделяет переносы, сделанные до него, от следующего ручного запроса."""
-    return next((item.id for item in reversed(list(items)) if item.kind == "answer"), "")
+    return next((item.id for item in reversed(list(items))
+                 if item.kind == "answer" and item.source != "local" and not item.meta.get("aborted")), "")
 
 
 LOCAL_PENDING = "Предыдущий ответ локальной модели ещё идёт: дождитесь его"
@@ -638,6 +640,8 @@ class ChatService:
                     sanitize(state, text, self.repo.settings(), answer=True)
                 updated = replace(item, sanitized=text, meta=item.meta | {
                     "restored_edited": True, "unknown": sum(mark.kind == "unknown" for mark in segments),
+                    "received_counts": item.meta.get("received_counts", entry.result.counters),
+                    "edited_labels": sum(1 for _ in labels.WRAPPED.finditer(text)),
                     "restored_segments": [asdict(mark) for mark in segments],
                     "raw_segments": [asdict(mark) for mark in entry.result.raw_segments],
                 })
@@ -647,7 +651,7 @@ class ChatService:
 
     @admitted("file")
     def add_file(self, chat_id: str, user_id: str, filename: str, data: bytes, ocr_all: bool = False,
-                 *, strict_config: bool = False, batch: str = "", position: int = 0) -> Item:
+                 *, strict_config: bool = False, batch: str = "", position: int = 0, encoding: str = "") -> Item:
         """Файл — в очередь. Его байты живут только в памяти задания; имя нужно лишь для расширения (FR-2.7).
         ocr_all — распознать каждую страницу PDF: выбор пользователя, когда слой текста неполон или нечитаем.
         У PDF до очереди — оценка (страниц, сканов, минут распознавания) в ходе обработки, а текст заведомо длиннее
@@ -676,11 +680,12 @@ class ChatService:
         if refused is not None:
             self._failed(chat_id, item.id, user_id, refused)
         else:
-            self._submit(self.file_submit, self.process, chat_id, item.id, user_id, data, filename, ocr_all)
+            self._submit(self.file_submit, self.process, chat_id, item.id, user_id, data, filename, ocr_all, encoding)
         return self.repo.item(chat_id, item.id) or item
 
     def process(
         self, chat_id: str, item_id: str, user_id: str, data: bytes | None = None, filename: str = "", ocr_all: bool = False,
+        encoding: str = "",
     ) -> None:
         """Задание: извлечь текст файла, очистить всеми включёнными слоями, записать. Отказ — элемент failed."""
         try:
@@ -689,7 +694,7 @@ class ChatService:
                 return                                  # чат удалили, пока задание ждало очереди
             self.repo.set_item_status(chat_id, item_id, "running")
             if data is not None:
-                item = self._extract(chat_id, item, data, filename, ocr_all)
+                item = self._extract(chat_id, item, data, filename, ocr_all, encoding)
             self._check_length(item.original)
             layers, ran = self._live_layers(chat_id)
             report = self._sanitize_item(chat_id, item, layers, ran)
@@ -704,7 +709,7 @@ class ChatService:
         if report["leaks"]:
             self.repo.audit("leak", user_id, chat_id, count=report["leaks"])
 
-    def _extract(self, chat_id: str, item: Item, data: bytes, filename: str, ocr_all: bool = False) -> Item:
+    def _extract(self, chat_id: str, item: Item, data: bytes, filename: str, ocr_all: bool = False, encoding: str = "") -> Item:
         """Текст из файла записывается сразу: если очистка не удастся, его можно очистить заново без файла."""
         from cleaner.ingest.extract import ExtractError, detect_kind
 
@@ -713,11 +718,11 @@ class ChatService:
         kind = detect_kind(filename, data)
         if item.strict_config and kind != "text":
             raise ExtractError("Для строгой очистки .env нужен текстовый файл")
-        if kind == "text" and len(data) > 4 * self.max_text_chars:
+        if kind == "text" and len(data) > 4 * self.max_text_chars + (4 if data.startswith((b"\xff\xfe\0\0", b"\0\0\xfe\xff")) else 0):
             raise TextTooLong(f"текст длиннее {self.max_text_chars} знаков")
         extracted = self.engines.extractor().extract(
             filename, data, lambda done, total: self.repo.set_item_progress(chat_id, item.id, f"{done}/{total}"),
-            ocr_all=ocr_all,
+            ocr_all=ocr_all, **({"encoding": encoding} if encoding else {}),
         )
         # До записи: текст, который всё равно не очистить, не хранится, и повторить нечего (файл не хранится).
         self._check_length(extracted.text)
@@ -730,6 +735,14 @@ class ChatService:
             meta["estimate"] = item.meta["estimate"]        # оценка при загрузке (add_file): её видит и программа
         if extracted.truncated_utf8:
             meta["truncated_utf8"] = True
+        if extracted.ambiguous_encoding:
+            meta["ambiguous_encoding"] = True
+        if extracted.uncached_formulas:
+            meta["uncached_formulas"] = extracted.uncached_formulas
+        if extracted.formatted_columns:
+            meta["formatted_columns"] = list(extracted.formatted_columns)
+        if extracted.numeric_conflicts:
+            meta["numeric_conflicts"] = list(extracted.numeric_conflicts)
         if extracted.pages:
             meta["pages"] = extracted.pages
         if extracted.page_bounds:
@@ -1399,18 +1412,22 @@ class ChatService:
             if live is not None:
                 live.stop("Чат удалён")
 
-    def delete_chat(self, chat_id: str, user_id: str, via: str | None = None, gold: bool = True) -> None:
+    def delete_chat(self, chat_id: str, user_id: str, via: str | None = None, gold: bool = True, *,
+                    shown: str | None = None) -> None:
         """FR-1.4: идущие ответы облака прерываются, чтобы поток провайдера не читался впустую, затем чат удаляется.
         via — откуда удалён (api), для журнала. gold — удалить и примеры эталона из этого чата (по умолчанию): без него
         они остаются в наборе под общим ключом, и удаляет их администратор."""
-        self.stop_chat(chat_id)
-        for submit in (self.submit, self.file_submit, self.send_submit):
-            pool = getattr(submit, "__self__", None)
-            if hasattr(pool, "cancel_chat"):
-                pool.cancel_chat(chat_id)
         wal = "truncated"
         try:
-            wal, count = self.repo.delete_chat_with_gold(chat_id, gold=gold)
+            with self.repo.lock:
+                if shown is not None and shown != self.repo.gold_links_digest(self.repo.gold_links(chat_id)):
+                    raise StaleState(chat_id)
+                self.stop_chat(chat_id)
+                for submit in (self.submit, self.file_submit, self.send_submit):
+                    pool = getattr(submit, "__self__", None)
+                    if hasattr(pool, "cancel_chat"):
+                        pool.cancel_chat(chat_id)
+                wal, count = self.repo.delete_chat_with_gold(chat_id, gold=gold, shown=shown)
         except CheckpointBusy as exc:
             count = exc.gold_count
             # Удаление состоялось; копии страниц в журнале WAL сотрёт следующая контрольная точка — администратору в журнал.
@@ -1427,21 +1444,26 @@ class ChatService:
         return "".join(self.cloud_send(context, link(provider), None, None))[:500]
 
     @staticmethod
-    def _local_messages(state: ChatState, settings: Settings, items: list[Item]) -> list[dict[str, str]]:
+    def _local_messages(
+        state: ChatState, settings: Settings, items: list[Item], *, seqs: list[int] | None = None,
+        require_question: bool = True,
+    ) -> list[dict[str, str]]:
         """FR-9.4: локальной модели — оригиналы; ответы облака — восстановленными, локальные — как есть."""
         system, messages = [], []
         restore_answer = restore_answers(state, settings)
         for item in items:
-            if item.excluded:
+            if item.excluded or item.meta.get("aborted"):
                 continue
             if item.kind == "input":
                 if not item.original:
                     continue
                 if item.source == "instruction":
                     system.append(item.original)
+                    if seqs is not None:
+                        seqs.append(item.seq)
                     continue
                 role, text = "user", item.original
-            elif item.original and item.status in ("done", "partial"):
+            elif messages and item.original and item.status in ("done", "partial"):
                 if item.meta.get("restored_edited") or item.source == STUDIO_MANUAL:
                     text = item.sanitized or ""
                 else:
@@ -1451,29 +1473,23 @@ class ChatService:
                 continue
             if messages and messages[-1]["role"] == role:
                 messages[-1]["content"] += "\n\n" + text
-            elif messages or role == "user":
+            else:
                 messages.append({"role": role, "content": text})
-        if not messages or messages[-1]["role"] != "user":
+            if seqs is not None:
+                seqs.append(item.seq)
+        if require_question and (not messages or messages[-1]["role"] != "user"):
             raise SendRefused("Последним в чате должен быть вопрос: вставьте текст")
         return ([{"role": "system", "content": "\n\n".join(system)}] if system else []) + messages
 
     @staticmethod
-    def local_selection(target, items):
+    def _local_digest(target, messages):
+        return hashlib.sha256(json.dumps([target.url, target.model, messages]).encode()).hexdigest()
+
+    def local_selection(self, target, view: ChatView):
         seqs = []
-        started = False
-        for item in items:
-            if item.excluded or not item.original:
-                continue
-            if item.kind == "input":
-                started |= item.source != "instruction"
-            elif not started or item.status not in ("done", "partial"):
-                continue
-            seqs.append(item.seq)
-        included = set(seqs)
-        digest = hashlib.sha256(json.dumps([target.url, target.model,
-                                [(item.id, item.original, item.sanitized) for item in items if item.seq in included]]
-                                ).encode()).hexdigest()
-        return digest, seqs
+        messages = self._local_messages(view.state, view.settings, [entry.item for entry in view.items],
+                                        seqs=seqs, require_question=False)
+        return self._local_digest(target, messages), seqs
 
     @admitted("local")
     def ask_local(self, chat_id: str, user_id: str, shown: str | None = None) -> Item:
@@ -1492,9 +1508,10 @@ class ChatService:
             if local_pending(items):
                 # Двойная отправка формы заняла бы оба потока общего пула одной генерацией, а очистка ждала бы.
                 raise SendRefused(LOCAL_PENDING)
-            if shown is not None and shown != self.local_selection(target, items)[0]:
+            messages = self._local_messages(state, settings, items)
+            if shown is not None and shown != self._local_digest(target, messages):
                 raise SendRefused(_CHANGED)
-            built["messages"] = self._local_messages(state, settings, items)
+            built["messages"] = messages
             return [Item(uuid.uuid4().hex, 0, "answer", "", None, source="local", status="queued")], []
 
         [item] = self._apply(chat_id, work, validate=lambda: self.require_no_transfer(chat_id))
@@ -1512,7 +1529,11 @@ class ChatService:
                 client = self.engines.client()
             self.repo.audit("local_answer", user_id, chat_id, messages=len(messages))
             text, truncated = client.answer(messages, max_tokens=LOCAL_ANSWER_TOKENS)
-            if truncated:
+            if truncated == "content_filter":
+                self.repo.finish_answer(chat_id, item_id, text, "partial", {
+                    "error": "Ответ ограничен фильтром провайдера", "aborted": True,
+                })
+            elif truncated:
                 self.repo.finish_answer(chat_id, item_id, text, "partial", {"error": "Ответ обрезан пределом длины"})
             else:
                 self.repo.finish_answer(chat_id, item_id, text, "done", {})
@@ -1737,7 +1758,12 @@ class ChatService:
     def retype(
         self, chat_id: str, user_id: str, entity_id: str, type_: EntityType, version: int | None = None, dry: bool = False,
     ) -> EditPreview | None:
-        return self._edit(chat_id, user_id, "retype", lambda state, items: ops.retype(state, entity_id, type_), version, dry)
+        def change(state, items):
+            if state.entities[entity_id].key.startswith("occurrence:"):
+                raise EditRefused("Для отдельного вхождения смена типа недоступна. Сначала отмените разделение или объедините его.")
+            ops.retype(state, entity_id, type_)
+
+        return self._edit(chat_id, user_id, "retype", change, version, dry)
 
     @admitted("rule")
     def split_person(self, chat_id: str, user_id: str, item_id: str, selected: set[str], value: str,
@@ -1752,12 +1778,17 @@ class ChatService:
             if not selected or not selected <= spans.keys() or not 1 <= len(value) <= 200:
                 raise EditRefused("Выберите вхождения и укажите имя для восстановления")
             owners = {spans[key] for key in selected}
-            if len(owners) != 1 or state.entities[next(iter(owners))].type is not EntityType.PERSON:
-                raise EditRefused("Выберите вхождения одной замены человека")
+            if len(owners) != 1:
+                raise EditRefused("Выберите вхождения одной замены")
+            entity = state.entities[next(iter(owners))]
+            if entity.type is not EntityType.PERSON and not (
+                entity.type is EntityType.ORG and orgs.legal_forms_differ(entity.forms)
+            ):
+                raise EditRefused("Выберите вхождения человека или организации с разными правовыми формами")
             count = sum(span["entity_id"] in owners for i in items if i.kind == "input" for span in i.spans)
             if len(selected) >= count:
                 raise EditRefused("Оставьте хотя бы одно вхождение под прежней заменой")
-            ops.split_person(state, item_id, selected, value)
+            ops.split_person(state, item_id, selected, value, entity.type)
 
         return self._edit(chat_id, user_id, "split", change, version, dry)
 
@@ -1794,20 +1825,22 @@ class ChatService:
     # --- эталонный набор (FR-6.10, QA-1) --------------------------------------------------
 
     @staticmethod
-    def gold_digest(item: Item, state: ChatState) -> str:
+    def gold_digest(item: Item, state: ChatState, revision: str) -> str:
         kinds = [state.entities[span["entity_id"]].type.value for span in item.spans]
-        return hashlib.sha256(json.dumps([item.original, item.spans, kinds, item.strict_config],
+        return hashlib.sha256(json.dumps([item.original, item.spans, kinds, item.strict_config, revision],
                                          sort_keys=True).encode()).hexdigest()
 
     def gold_defaults(self, chat_id: str, item: Item) -> tuple[dict, dict]:
+        previous = {}
         for gold_id, meta in self.repo.gold_links(chat_id).items():
             if meta.get("item") == item.id:
                 row = self.repo.gold_annotation(gold_id)
                 if row is None or row[0] != item.original:
-                    return meta | {"checks": []}, {}
+                    previous = meta | {"checks": []}
+                    continue
                 contexts = {(span["start"], span["end"]): span.get("secret_context", "") for span in row[1]}
                 return meta, {sp["entity_id"]: contexts.get((sp["start"], sp["end"]), "") for sp in item.spans}
-        return {}, {}
+        return previous, {}
 
     def save_gold(self, chat_id: str, user_id: str, item_id: str, *, scenario: str | None = None,
                   checks: tuple[str, ...] | None = None, purpose: str = "", source: str | None = None,
@@ -1821,7 +1854,8 @@ class ChatService:
             raise KeyError(item_id)
         if item.status != "done":
             raise EditRefused("текст ещё не очищен")
-        if shown is not None and shown != self.gold_digest(item, state):
+        revision = self.repo.gold_item_revision(chat_id, item_id, item.original) if shown is not None else None
+        if shown is not None and shown != self.gold_digest(item, state, revision):
             raise EditRefused(_CHANGED)
         previous, contexts = self.gold_defaults(chat_id, item)
         try:
@@ -1850,7 +1884,9 @@ class ChatService:
             if entity.type is EntityType.SECRET:
                 spans[-1]["secret_context"] = secret_contexts.get(entity.id, "")
         try:
-            gold_id = self.repo.add_gold(user_id, item.original, spans, reviewed, source_item=(chat_id, item_id, version))
+            gold_id = self.repo.add_gold(
+                user_id, item.original, spans, reviewed, source_item=(chat_id, item_id, version), shown=revision,
+            )
         except StaleState:
             raise EditRefused(_CHANGED) from None
         except ValueError as exc:

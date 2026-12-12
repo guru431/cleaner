@@ -316,7 +316,6 @@ _NOT_DIGIT = re.compile(r"[^0-9]")
 _DIGIT_SEPARATORS = r"[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000.()\-\u2010-\u2015\u2212]"
 _DIGIT_CHAIN = re.compile(rf"(?<![0-9])[0-9](?:{_DIGIT_SEPARATORS}{{0,3}}[0-9]){{{_DIGITS_MIN - 1},}}")
 _DIGIT_RUN = re.compile(r"[0-9]+")
-_LATIN = re.compile(r"[A-Za-z]")
 
 
 def digit_keys(type_: EntityType, form: str) -> tuple[str, ...]:
@@ -326,13 +325,16 @@ def digit_keys(type_: EntityType, form: str) -> tuple[str, ...]:
         if len(digits) < _PHONE_TAIL:
             return (digits,) if len(digits) >= _DIGITS_MIN else ()
         tail = digits[-_PHONE_TAIL:]
-        keys = {digits, tail}
-        domestic = len(digits) == _PHONE_TAIL and not form.lstrip().startswith("+")
-        with_prefix = len(digits) == _PHONE_TAIL + 1 and digits[0] in "78"
+        keys = {digits}
+        international = form.lstrip().startswith("+")
+        domestic = not international and len(digits) == _PHONE_TAIL
+        with_prefix = len(digits) == _PHONE_TAIL + 1 and (digits[0] == "7" or (digits[0] == "8" and not international))
         if domestic or with_prefix:
-            keys |= {"7" + tail, "8" + tail}        # «+7 903…» и «8 903…» — один номер
+            keys |= {tail, "7" + tail, "8" + tail}        # «+7 903…» и «8 903…» — один номер
         return tuple(sorted(keys))
-    if type_ not in _DIGIT_KEY_TYPES or (type_ is EntityType.BANK_ACCOUNT and _LATIN.search(form)):
+    if type_ not in _DIGIT_KEY_TYPES or (
+        type_ in (EntityType.BANK_ACCOUNT, EntityType.PASSPORT) and any(ch.isalpha() for ch in form)
+    ):
         return ()           # IBAN с буквами ищется по написанию
     digits = _NOT_DIGIT.sub("", form)
     return (digits,) if len(digits) >= _DIGITS_MIN else ()

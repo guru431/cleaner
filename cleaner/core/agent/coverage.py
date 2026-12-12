@@ -19,18 +19,24 @@ def identity(unit: walk.Unit) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def validate(body: object) -> None:
+def validate(body: object, path=(), *, schema: bool = False, names: bool = False) -> None:
     """Cache hints are movable protocol data, never an arbitrary side channel."""
     if isinstance(body, list):
-        for item in body:
-            validate(item)
+        for index, item in enumerate(body):
+            validate(item, (*path, index), schema=schema)
     elif isinstance(body, dict):
         for key, value in body.items():
-            if key == "cache_control":
+            if key == "cache_control" and not names:
                 if (not isinstance(value, dict) or set(value) - {"type", "ttl"}
                         or value.get("type") != "ephemeral" or value.get("ttl", "5m") not in ("5m", "1h")):
                     raise ValueError("invalid_cache_control")
-            validate(value)
+            child_path = (*path, key)
+            tool_schema = len(path) in (2, 3) and path[0] == "tools" and (
+                key in ("input_schema", "parameters") and (len(path) == 2 or path[2] == "function")
+            )
+            root_schema = child_path in (("text", "format", "schema"), ("response_format", "json_schema", "schema"))
+            validate(value, child_path, schema=schema or tool_schema or root_schema,
+                     names=schema and not names and key in walk._SCHEMA_MAPS)
 
 
 def validate_opaque(unit: walk.Unit) -> None:

@@ -148,17 +148,17 @@
     <header class="panel-head"><h2 class="title">{{ _("Оригинал") }}</h2><span class="state">{{ _("выделите фрагмент, чтобы скрыть его") }}</span></header>
     <pre class="text" id="original" tabindex="0" role="region" aria-label="{{ _("Оригинал") }}" aria-describedby="review-keys">
 {{ original }}</pre>
-    {% if person_occurrences %}
+    {% if split_occurrences %}
     <details class="person-split" data-review-tools>
-      <summary>{{ _("Разделить человека по вхождениям") }}</summary>
+      <summary>{{ _("Разделить вхождения человека или одноимённых организаций") }}</summary>
       <form method="post" action="/chats/{{ chat.id }}/entities/split/preview">
         {% include "_csrf.html" %}
         <input type="hidden" name="item_id" value="{{ item.id }}">
-        <ul>{% for occurrence, surrogate, value, position in person_occurrences %}
+        <ul>{% for occurrence, surrogate, value, position in split_occurrences %}
           <li><label><input type="checkbox" name="at:{{ occurrence }}" value="1"> <span class="mono">{{ surrogate }}</span>
             {{ _("«{value}», позиция {position}", value=value, position=position) }}</label></li>
         {% endfor %}</ul>
-        <label>{{ _("Имя для новой замены") }} <input name="value" maxlength="200" required></label>
+        <label>{{ _("Значение для восстановления после разделения") }} <input name="value" maxlength="200" required></label>
         <button>{{ _("Проверить изменения…") }}</button>
       </form>
     </details>

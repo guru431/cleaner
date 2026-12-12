@@ -18,7 +18,7 @@ from cleaner.core.agent import walk
 from cleaner.core.types import ChatState, EntityType, Settings
 from cleaner.engines import local_settings
 from cleaner.service import LOCAL_PENDING, AnswerView, ChatView, EditRefused, InputView, TextTooLong, last_included, local_pending
-from cleaner.storage.repo import Chat, Item
+from cleaner.storage.repo import Chat, Item, StaleState
 from cleaner.web import auth, render
 from cleaner.web.deps import (
     Upload, Viewer, display_chat, get_form, get_upload, get_viewer, is_workspace, own_chat, page, repo_of, service_of, templates,
@@ -49,6 +49,14 @@ def partial_extraction(meta: dict[str, object], *, tr=identity) -> str:
             parts.append(tr("страница {pages}" if len(pages) == 1 else "страницы {pages}", pages=listed))
     if meta.get("hidden_sheets"):
         parts.append(tr("скрытых листов — {count}", count=meta["hidden_sheets"]))
+    if meta.get("numeric_conflicts"):
+        parts.append(tr("расхождения чисел в PDF"))
+    if meta.get("uncached_formulas"):
+        parts.append(tr("формул без сохранённого результата — {count}", count=meta["uncached_formulas"]))
+    if meta.get("formatted_columns"):
+        parts.append(tr("форматы чисел Excel"))
+    if meta.get("ambiguous_encoding"):
+        parts.append(tr("неоднозначная кодировка"))
     if meta.get("truncated_utf8"):
         parts.append(tr("Неполный символ UTF-8"))
     if meta.get("omitted_attachments"):
@@ -273,6 +281,7 @@ def _entries(view: ChatView, *, tr=identity) -> list[dict[str, object]]:
                 "status": item.status, "error": error_text(tr, item.meta.get("error", "")), "model": item.meta.get("model", ""),
                 "provider": item.meta.get("provider", ""), "counters": entry.result.counters,
                 "edited": item.meta.get("restored_edited", False), "received_counts": item.meta.get("received_counts"),
+                "edited_labels": item.meta.get("edited_labels"),
                 "html": render.highlight(entry.result.text, render.restored_marks(entry.result.segments, tr=tr)),
                 "raw_html": render.highlight(item.original, render.restored_marks(entry.result.raw_segments, tr=tr)),
                 # Переключатель «не входит в запросы» — у ответа, который может стать ходом запроса (ChatService._turns).
@@ -494,7 +503,9 @@ def chat_page(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewe
     return page(request, "conversation.html", viewer, chat=chat, chats=chat_list(request, viewer),
                 entries=_entries(view, tr=for_request(request)), transfer=repo_of(request).manual_transfer(chat_id),
                 gold_count=len(links := repo_of(request).gold_links(chat_id)),
-                gold_purposes=[meta.get("purpose") for meta in links.values()])
+                gold_purposes=[meta.get("purpose") or None for meta in links.values()],
+                 gold_revision=repo_of(request).gold_links_digest(links),
+                 gold_changed=request.query_params.get("gold_changed") == "1")
 
 
 @router.get("/chats/{chat_id}/demo")
@@ -524,7 +535,7 @@ def advanced_chat(request: Request, chat_id: str, viewer: Viewer = Depends(get_v
     off = _unavailable(request, provider_id, model)
     transfer = repo_of(request).manual_transfer(chat_id)
     target = local_settings(repo_of(request))
-    selection, numbers = service_of(request).local_selection(target, [e.item for e in view.items])
+    selection, numbers = service_of(request).local_selection(target, view)
     progress = route(view, chat_id, bool(provider_id) and not off, off)
     if transfer and progress["action"] and progress["action"][1].endswith(("/manual", "/send")):
         progress["action"] = None
@@ -540,7 +551,8 @@ def advanced_chat(request: Request, chat_id: str, viewer: Viewer = Depends(get_v
         local_hint=_local_hint(request, target) if request.app.state.engines is not None else "",
         local_pending=LOCAL_PENDING if local_pending(entry.item for entry in view.items) else "",
         gold_count=len(links := repo_of(request).gold_links(chat_id)),
-        gold_purposes=[meta.get("purpose") for meta in links.values()], no_question=no_question(view),
+        gold_purposes=[meta.get("purpose") or None for meta in links.values()], no_question=no_question(view),
+        gold_revision=repo_of(request).gold_links_digest(links), gold_changed=request.query_params.get("gold_changed") == "1",
     )
 
 
@@ -569,7 +581,11 @@ def delete(request: Request, chat_id: str, form: dict[str, str] = Depends(get_fo
     # Отметка «и примеры эталона» включена по умолчанию; снятой её видно только по полю gold_shown: форма без отметки
     # (примеров не было при показе, прежние формы) удаляет и примеры, появившиеся с тех пор.
     keep = form.get("gold_shown") == "yes" and form.get("gold") != "yes"
-    service_of(request).delete_chat(chat_id, viewer.user.id, gold=not keep)
+    try:
+        service_of(request).delete_chat(chat_id, viewer.user.id, gold=not keep, shown=form.get("gold_revision"))
+    except StaleState:
+        mode = "/advanced" if form.get("back") == "advanced" else ""
+        return RedirectResponse(f"/chats/{chat_id}{mode}?gold_changed=1#delete-chat", status_code=303)
     return RedirectResponse("/chats", status_code=303)
 
 
@@ -603,7 +619,7 @@ def upload(request: Request, chat_id: str, upload: list[Upload] = Depends(get_up
             file = upload[0]
             items.append(service_of(request).add_file(chat_id, viewer.user.id, file.filename, file.data, file.ocr_all,
                                                     strict_config=file.strict_config, reservation=file.reservation,
-                                                    batch=batch, position=len(items) + 1))
+                                                    batch=batch, position=len(items) + 1, encoding=file.encoding))
             upload.pop(0)                # зависимости больше не держат копию исходных bytes принятого задания
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
@@ -648,11 +664,11 @@ def my_jobs(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
 
 @router.post("/jobs/batch/{batch}/cancel")
 def cancel_batch(request: Request, batch: str, form=Depends(get_form), viewer: Viewer = Depends(get_viewer)):
-    rows = repo_of(request).recent_batches(viewer.user.id)
-    ids = {row["id"] for row in rows if row["batch"] == batch}
+    rows = repo_of(request).recent_batches(viewer.user.id, batch)
+    ids = {row["id"] for row in rows if row["status"] == "queued"}
     for pool in request.app.state.job_pools:
         for job in pool.owned(viewer.user.id):
-            if job["kind"] == "file" and job["item_id"] in ids:
+            if job["kind"] in ("file", "text") and job["item_id"] in ids:
                 pool.cancel(job["id"], viewer.user.id)
     return RedirectResponse(f"/jobs#batch-{batch}", status_code=303)
 

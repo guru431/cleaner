@@ -41,7 +41,7 @@ class Documents:
         self.calls.append(kind)
         return f"# {kind}\n\nпочта doc@x.example"
 
-    def pdf_pages(self, data, pages):
+    def pdf_pages(self, data, pages, *, ocr_pages=()):
         self.calls.append(("pdf", list(pages)))
         return {number: f"страница {number}: почта doc@x.example" for number in pages}
 
@@ -163,7 +163,7 @@ HEADER = "Visible header for the financial report"
 class LayerDocuments(Documents):
     """Docling для страниц со слоем текста: Markdown — заголовок страницы."""
 
-    def pdf_pages(self, data, pages):
+    def pdf_pages(self, data, pages, *, ocr_pages=()):
         self.calls.append(("pdf", list(pages)))
         return {number: f"## {HEADER}" for number in pages}
 

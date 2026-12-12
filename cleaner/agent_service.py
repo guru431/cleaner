@@ -136,6 +136,9 @@ class _Prepared:
     sent: dict | None = None            # ключ client: «что ушло» — роли и номера блоков квитанции (_outline)
     delivery: str = "not_sent"
     pending: list[LedgerEntry] = field(default_factory=list)
+    journal_error: bool = False
+    request_journal_error: bool = False
+    usage: dict = field(default_factory=dict)
 
 
 # Роли, текст которых дали пользователь и оператор агента (сообщения и системные инструкции): узлы в нём известны
@@ -284,6 +287,7 @@ class AgentService:
         self._guard = threading.Lock()
         self._locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._states: OrderedDict[str, tuple[int, ChatState]] = OrderedDict()
+        self._active_receipts: set[tuple[str, str, str]] = set()
         repo.on_chat_deleted(self.forget_chat)
         self._pruned: datetime | None = None
         self._pruning = False
@@ -296,6 +300,10 @@ class AgentService:
     def _lock(self, name: str) -> threading.Lock:
         with self._guard:
             return self._locks.setdefault(name, threading.Lock())
+
+    def receipt_pending(self, chat_id: str, request_id: str, key_id: str) -> bool:
+        with self._guard:
+            return (chat_id, request_id, key_id) in self._active_receipts
 
     def _now(self) -> datetime:
         return self.clock.now()
@@ -721,6 +729,9 @@ class AgentService:
         out = prepared.out if prepared else None
         delivery = prepared.delivery if prepared else "not_sent"
         extra = {"delivery": delivery}
+        if prepared:
+            extra.update(journal_error=prepared.journal_error, request_journal_error=prepared.request_journal_error,
+                         usage=prepared.usage)
         if access.id == CLIENT and prepared and delivery != "not_sent":
             extra["sent"] = prepared.sent
         self.repo.add_agent_receipt(chat_id, conv_id, extra | {
@@ -812,6 +823,7 @@ class AgentService:
             for direction, group in groups.items()
         }
         repeated: dict[walk.Path, object] = {}
+        matched: dict[walk.Path, str] = {}
         fresh: list[tuple[str, walk.Unit]] = []
         # X-Cleaner-Hold-Tools ключа client — служебная строка запроса: входит в проверку утечек (спецификация Studio 6.2 п. 6).
         structural = [*proto.structural(call.body), *sorted(access.hold)]
@@ -827,6 +839,7 @@ class AgentService:
                     wire = known[direction].get(digest)
                 if wire is not None:
                     repeated[unit.path] = json.loads(wire)
+                    matched[unit.path] = digest
                     result.repeated[direction].append(digest)
                 else:
                     fresh.append((direction, unit))
@@ -899,7 +912,7 @@ class AgentService:
         held = {entry.digest for entry in entries if entry.withheld}
         order = [(direction, unit) for direction, group in groups.items() for unit in group]
         result.blocks = [
-            {"direction": direction, "digest": digests[unit.path], "kind": unit.kind,
+            {"direction": direction, "digest": matched.get(unit.path, digests[unit.path]), "kind": unit.kind,
              "status": "повторён" if unit.path in repeated else "удержан" if digests[unit.path] in held else "новый"}
             for direction, unit in order
         ]
@@ -966,6 +979,26 @@ class AgentService:
 
     # --- отправка и ответ ---------------------------------------------------------------
 
+    def _remember_sent(self, prepared: _Prepared, chat_id: str) -> None:
+        if not prepared.pending:
+            return
+        try:
+            ignored = self.repo.add_ledger(chat_id, prepared.pending) or ()
+            versions = {}
+            for entry in ignored:
+                digest = ledger.block_digest(prepared.secret, "receipt", entry.direction, "wire", [entry.digest, entry.wire])
+                versions[entry.direction, entry.digest] = replace(entry, digest=digest)
+            if versions:
+                self.repo.add_ledger(chat_id, versions.values())
+                for block in prepared.blocks:
+                    if block["status"] != "повторён" and (entry := versions.get((block["direction"], block["digest"]))):
+                        block["digest"] = entry.digest
+            prepared.pending.clear()
+        except Exception as exc:
+            prepared.journal_error = True
+            prepared.request_journal_error = True
+            logging.getLogger(__name__).error("Agent request ledger failed: kind=%s", type(exc).__name__)
+
     def _send(
         self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access, prepared: _Prepared,
         started: float, request_id: str,
@@ -982,13 +1015,7 @@ class AgentService:
             upstream = self.forward(prepared.out, connection, prepared.state, prepared.settings, passed=proto.passed_back,
                                     **pinned_to)
             prepared.delivery = "responded"
-            if prepared.pending:
-                try:
-                    self.repo.add_ledger(chat_id, prepared.pending)
-                    prepared.pending.clear()
-                except Exception:
-                    upstream.close()
-                    raise
+            self._remember_sent(prepared, chat_id)
             audit["ms_upstream"] = _ms(sent)
             passthrough = upstream.status >= 300 or call.path.endswith("/count_tokens")
             raw = None
@@ -1011,16 +1038,16 @@ class AgentService:
         except egress.ProviderTimeout as exc:
             if prepared.delivery == "not_sent":
                 prepared.delivery = exc.delivery
-            if prepared.delivery != "not_sent" and prepared.pending:
-                self.repo.add_ledger(chat_id, prepared.pending)
+            if prepared.delivery != "not_sent":
+                self._remember_sent(prepared, chat_id)
             audit["ms_upstream"] = _ms(sent)
             self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=504)
             raise AgentRefused(504, "api_error", "Cleaner: провайдер не ответил вовремя", reason="provider_timeout") from None
         except (ProviderError, ValueError) as exc:
             if isinstance(exc, ProviderError) and prepared.delivery == "not_sent":
                 prepared.delivery = exc.delivery
-            if prepared.delivery != "not_sent" and prepared.pending:
-                self.repo.add_ledger(chat_id, prepared.pending)
+            if prepared.delivery != "not_sent":
+                self._remember_sent(prepared, chat_id)
             audit["ms_upstream"] = _ms(sent)
             self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=502)
             raise AgentRefused(502, "api_error", "Cleaner: провайдер недоступен", reason="provider_unavailable") from None
@@ -1032,6 +1059,11 @@ class AgentService:
             n = call.body.get("n")
             if type(n) is int and n > 0:
                 stream.expected_choices = n
+            stream.tool_names = frozenset(
+                unit.node["function"]["name"] for unit in proto.units(call.body)
+                if unit.kind == "tool_def" and isinstance(unit.node, dict)
+                and isinstance(unit.node.get("function"), dict) and isinstance(unit.node["function"].get("name"), str)
+            )
         if access.id == CLIENT:
             # Studio (спецификация Studio 6.2 п. 5–6): веб-инструменты получают аргументы с заменами, текст — браузеру.
             stream.hold, stream.links = access.hold, True
@@ -1049,13 +1081,29 @@ class AgentService:
                 self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=502)
                 raise AgentRefused(502, "api_error", "Cleaner: провайдер прислал не JSON",
                                    reason="provider_response") from None
-            self._record(proto, chat_id, conv_id, prepared, stream)
-            self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=upstream.status, usage=proto.usage(reply))
-            self._restored(call, chat_id, audit["model"], access, prepared, stream)
+            prepared.usage = proto.usage(reply)
             headers = dict(upstream.headers, **{"content-type": "application/json"})
+            try:
+                self._record(proto, chat_id, conv_id, prepared, stream)
+            except Exception as exc:
+                prepared.journal_error = True
+                logging.getLogger(__name__).error("Agent response ledger failed: kind=%s", type(exc).__name__)
+            try:
+                self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=upstream.status, usage=prepared.usage)
+                self._restored(call, chat_id, audit["model"], access, prepared, stream)
+            except Exception as exc:
+                prepared.journal_error = True
+                logging.getLogger(__name__).error("Agent response audit failed: kind=%s", type(exc).__name__)
+            if prepared.journal_error:
+                headers["x-cleaner-journal"] = "unavailable"
             return AgentReply(upstream.status, headers, body=_json(message).encode("utf-8"))
         headers = {"content-type": "text/event-stream", "cache-control": "no-cache"}
         headers.update((name, value) for name, value in upstream.headers.items() if name not in ("content-type", "retry-after"))
+        if prepared.journal_error:
+            headers["x-cleaner-journal"] = "unavailable"
+        active = (chat_id, request_id, call.key.id)
+        with self._guard:
+            self._active_receipts.add(active)
         once = threading.Lock()         # не отпускается: конец ответа — один раз, из какого бы потока его ни позвали
 
         def end(finished: bool, usage: dict[str, int]) -> None:
@@ -1076,6 +1124,8 @@ class AgentService:
                 attempt("close", upstream.close)
                 recorded = attempt("ledger", lambda: self._record(proto, chat_id, conv_id, prepared, stream))
                 reason = "" if finished else getattr(stream, "failure_reason", "stream_interrupted")
+                prepared.usage = usage
+                prepared.journal_error |= not recorded
                 if not recorded:
                     reason = "stream_record_failed"
                 audited = attempt("audit", lambda: self.repo.audit(
@@ -1090,6 +1140,8 @@ class AgentService:
                 ))
                 attempt("restore", lambda: self._restored(call, chat_id, audit["model"], access, prepared, stream))
             finally:
+                with self._guard:
+                    self._active_receipts.discard(active)
                 # close живёт до уничтожения HTTP-ответа: после записи он не должен держать тело запроса и снимок
                 # из 20 000 сущностей (и заставлять GC обходить их на следующих запросах).
                 del upstream, prepared, stream, call
@@ -1141,7 +1193,7 @@ class AgentService:
     ) -> Iterator[bytes]:
         """События агенту по мере прихода; обрыв — уже восстановленная часть и событие error (раздел 12). usage —
         последние числа провайдера по каждому имени: у Anthropic message_delta несёт нарастающий итог."""
-        finished = done = failed = False
+        finished = done = failed = error_sent = False
         limited = False
         tail: list[dict] = []
         usage: dict[str, int] = {}
@@ -1155,9 +1207,13 @@ class AgentService:
                         failed = True
                         stream.failure_reason = "provider_stream_error"
                     usage.update(proto.usage(event))
-                    for out in stream.feed(event):
-                        yield proto.sse(out)
-                    finished = stream.finished(event)
+                    outgoing = stream.feed(event)
+                    for index, out in enumerate(outgoing, 1):
+                        frame = proto.sse(out)
+                        if index == len(outgoing):
+                            finished = stream.finished(event)
+                            error_sent = failed
+                        yield frame
                     if failed or (finished and not isinstance(stream, chat.ChatStream)):
                         break
             except (RestoreLimit, ResponseLimit, egress.ProviderLimit):
@@ -1166,7 +1222,7 @@ class AgentService:
                 finished = False
             if done and not failed and isinstance(stream, chat.ChatStream):
                 tail = stream.finish()
-            elif not finished and not failed:
+            elif not finished and not error_sent:
                 tail = stream.cut()
         except (RestoreLimit, ResponseLimit, egress.ProviderLimit):
             limited = True
@@ -1183,5 +1239,5 @@ class AgentService:
             if end := proto.end():
                 yield end
             return
-        if not failed:
+        if not error_sent:
             yield proto.sse(proto.error_event("Cleaner: поток ответа провайдера оборвался"))

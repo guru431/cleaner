@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from uuid import uuid4
 
-from cleaner.core.detect import infra
+from cleaner.core.detect import infra, orgs
 from cleaner.core.detect.merge import NAME_WORDS, MergedSpan
 from cleaner.core.entities import hostmap, labels, macsid, names, netmap, ops
 from cleaner.core.match import has_invisible, normalize
@@ -23,10 +23,6 @@ _ADDRESS_TOKEN = re.compile(
     r"(?P<v6>(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?![\w:])"
 )
 # Записи MAC в тексте — как их находит восстановление.
-_MAC_TOKEN = re.compile(
-    r"(?<![\w:.-])[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}(?![\w:-])"
-    r"|(?<![\w.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![\w.])"
-)
 _LEGAL_FORMS = frozenset(
     {"ооо", "зао", "оао", "пао", "ао", "ип", "нко", "гуп", "муп", "фгуп", "llc", "inc", "ltd", "gmbh", "corp", "co"}
 )
@@ -60,9 +56,11 @@ def canonical_key(type_: EntityType, value: str) -> str:
         # «8 …» и десять цифр без кода страны («903 111-22-33») — российский номер, как «+7 …» (у поиска по цифрам —
         # последние десять, match.digit_keys). Номер с «+» и другим кодом страны остаётся своими цифрами.
         digits = re.sub(r"\D", "", value)
-        if len(digits) == 11 and digits[0] == "8":
+        if len(digits) == 11 and digits[0] == "8" and not value.lstrip().startswith("+"):
             return "7" + digits[1:]
         return "7" + digits if len(digits) == 10 and not value.lstrip().startswith("+") else digits
+    if type_ is T.PASSPORT:
+        return re.sub(r"[^\w]|_|серия|номер", "", value, flags=re.IGNORECASE).upper().translate(str.maketrans("ABEKMHOPCTXY", "АВЕКМНОРСТХУ"))
     if type_ in _DIGIT_TYPES:
         return re.sub(r"\D", "", value)
     if type_ is T.BANK_ACCOUNT:
@@ -74,6 +72,9 @@ def canonical_key(type_: EntityType, value: str) -> str:
     if type_ is T.MAC:
         return macsid.mac_key(value)
     if type_ is T.ORG:
+        prefix = orgs.LEGAL_PREFIX.match(value)
+        if prefix:
+            return normalize(value[prefix.end():].strip("\"'«»“”„\\")).strip()
         words = re.sub(r"[\"'«»“”„.]", " ", normalize(value)).split()
         return " ".join(w for w in words if w not in _LEGAL_FORMS) or " ".join(words)
     if type_ is T.ADDRESS:
@@ -94,6 +95,26 @@ def _ip_text(value: str) -> str:
     if not 0 <= prefix <= ip.max_prefixlen:
         raise ValueError(value)         # «10.0.0.0/40» — не сеть: перестановка споткнулась бы о длину
     return f"{ip}/{prefix}"
+
+
+def validate_structured_aliases(type_: EntityType | None, value: str, aliases: tuple[str, ...]) -> None:
+    if not aliases:
+        return
+    forms = (value, *aliases)
+    if type_ is T.IP:
+        try:
+            addresses = [netmap.parse(_ip_text(form)) for form in forms]
+            valid = len({(ip.version, prefix) for ip, prefix in addresses}) == 1
+        except ValueError:
+            valid = False
+    elif type_ is T.MAC:
+        valid = all(macsid.MAC.fullmatch(form) for form in forms)
+    elif type_ is T.SID:
+        valid = all((match := macsid.SID.fullmatch(form.upper())) and not match.group(2) for form in forms)
+    else:
+        return
+    if not valid:
+        raise ValueError("Варианты должны иметь тот же формат. Для IP нужна та же версия и длина префикса, для SID — префикс без RID.")
 
 
 def name_parts(value: str, precedes: bool, ruled: Iterable[str] = ()) -> tuple[list[str], str]:
@@ -126,7 +147,8 @@ def _fake_forms(fake: str) -> set[str]:
 class Resolver:
     """Один проход по тексту: находит или создаёт сущности и выдаёт им замены."""
 
-    def __init__(self, state: ChatState, settings: Settings, text: str, generic_labels: frozenset[str]):
+    def __init__(self, state: ChatState, settings: Settings, text: str, generic_labels: frozenset[str], *,
+                 reserve_text_labels: bool = True):
         self.state = state
         self.settings = settings
         self.text = text
@@ -153,9 +175,13 @@ class Resolver:
                     self.index[entity.type].setdefault(canonical_key(entity.type, form), entity)
         self.alias: dict[tuple[EntityType, str], str] = {}
         for entry in () if self.written else settings.always:
+            try:
+                validate_structured_aliases(entry.type, entry.value, entry.aliases)
+            except ValueError:
+                continue   # сохранённые старые несовместимые варианты всё ещё распознаются по отдельности
             key = self._dictionary_key(entry.type, entry.value)
             for form in (entry.value, *entry.aliases):
-                self.alias[(entry.type, normalize(form))] = key
+                self.alias[(entry.type, self._dictionary_key(entry.type, form))] = key
             lead = self._lead(entry.type, entry.value) if entry.aliases and entry.type in (T.HOST, T.DOMAIN) else None
             for form in entry.aliases if lead else ():
                 # Варианты одной записи — одна замена (5.4): у имени с точками её задаёт первая часть,
@@ -177,7 +203,7 @@ class Resolver:
         self._sids: set[str] | None = None
         self._macs: set[str] | None = None          # ключи открытых MAC и MAC текста (_mac_taken)
         self._text_names: set[str] | None = None
-        self._text_labels: set[str] | None = None
+        self._text_labels: set[str] | frozenset[str] | None = None if reserve_text_labels and "_" in text else frozenset()
         self._searched: set[str] | None = None      # написания сущностей чата — при первом слиянии находок (_remember)
         self._spellings: dict[str, list[Entity]] | None = None      # написания людей — при первом новом имени (_spelled)
         self._name_keys: dict[str, dict[str, Entity]] | None = None     # части имён людей — так же (_fitting)
@@ -187,6 +213,8 @@ class Resolver:
     def _dictionary_key(type_: EntityType, value: str) -> str:
         if type_ in (T.HOST, T.DOMAIN):
             return value.lower()
+        if type_ is T.SID and (match := macsid.SID.fullmatch(value.upper())):
+            return match.group(1)
         if type_ is T.IP:
             try:
                 return _ip_text(value)
@@ -206,12 +234,13 @@ class Resolver:
         ]
 
     def _resolve(self, span: MergedSpan, value: str, people: dict[str, str] | None = None) -> ResolvedSpan:
-        if people and span.type is T.PERSON:
+        if people and span.type in (T.PERSON, T.ORG):
             target = people.get(f"{span.start}:{span.end}")
             if target:
                 entity = self.state.entities[target]
-                entity = self._known(T.PERSON, entity.key) or entity
-                return ResolvedSpan(span.start, span.end, entity.id, self._label(entity), span.sources, span.validated)
+                if entity.type is span.type:
+                    entity = self._known(entity.type, entity.key) or entity
+                    return ResolvedSpan(span.start, span.end, entity.id, self._label(entity), span.sources, span.validated)
         origin = "manual" if "manual" in span.sources else "dictionary" if "dict" in span.sources else "detector"
         name = partial(self._name, follows=span.follows, precedes=span.precedes)
         special = {T.IP: self._ip, T.MAC: self._mac, T.SID: self._sid, T.HOST: name, T.DOMAIN: name}.get(span.type)
@@ -234,7 +263,9 @@ class Resolver:
         entity = self._known(type_, key)
         legacy = _legacy(type_, key) if entity is None and not self.written else None
         if legacy is not None:
-            entity = self._known(type_, legacy)
+            prior = self._known(type_, legacy)
+            if prior is not None and canonical_key(type_, prior.restore_value) == key:
+                entity = prior
         if entity is None:
             entity = Entity(uuid4().hex, type_, self._next(type_), key, value, origin)
             self.state.entities[entity.id] = entity
@@ -319,10 +350,10 @@ class Resolver:
     def _label_taken(self, type_: EntityType, number: int) -> bool:
         """Метка с этим номером уже встречалась как посторонняя или стоит в тексте (в любом виде)."""
         if self._text_labels is None:      # один раз на текст, как и подмены имён (_taken)
-            self._text_labels = {m.group().upper() for m in labels.SHAPE.finditer(self.text)}
+            self._text_labels = {labels.bare_label(m) for m in labels.TOLERANT.finditer(self.text)}
         for style in ("angle", "square"):
             label = labels.format_label(style, type_, number)
-            if label in self.state.foreign_labels or label in self.state.reserved_names or label in self._text_labels:
+            if label in self.state.foreign_labels or label in self.state.reserved_names or f"{type_.value}_{number}" in self._text_labels:
                 return True
         return False
 
@@ -342,7 +373,9 @@ class Resolver:
         if self.written:
             # Имя человека тоже не сводится с другими упоминаниями: каждая форма — своя метка.
             return (entity := self._entity(type_, value, value, origin, searchable, forms)), self._label(entity)
-        key = self.alias.get((type_, normalize(value))) or canonical_key(type_, value)
+        canonical = canonical_key(type_, value)
+        alias = self._dictionary_key(type_, value) if type_ in (T.IP, T.HOST, T.DOMAIN, T.SID) else canonical
+        key = self.alias.get((type_, alias), canonical)
         if type_ is T.PERSON:
             entity = self._person(key, value, origin, searchable, forms)
         else:
@@ -428,16 +461,17 @@ class Resolver:
         # Адрес через «\.» («\\.») получает ту же подмену через тот же разделитель, и восстановление пишет оригинал так же
         # (раздел 7, шаг 2).
         written = value if ip.version == 6 else canonical
-        entity = self._entity(T.IP, canonical, written, origin)
+        key = self.alias.get((T.IP, canonical), canonical)
+        entity = self._entity(T.IP, key, written, origin)
         if canonical not in entity.forms:
             entity.forms.append(canonical)
 
         def make() -> str:
-            fake = netmap.fake_ip(canonical, self.state)
+            fake = netmap.fake_ip(key, self.state)
             # Публичным адресам и IPv6 подмены выдаются по порядку: занятую текстом можно пропустить.
             # Частный адрес переставляется однозначно — при совпадении остаётся только метка.
-            while fake is not None and self._address_in_text(fake) and netmap.private_bits(ip) is None:
-                fake = netmap.fake_ip(canonical, self.state)
+            while fake is not None and self._address_in_text(fake) and netmap.private_bits(netmap.parse(key)[0]) is None:
+                fake = netmap.fake_ip(key, self.state)
             collides = fake is not None and (
                 fake in self.real_ips or fake in self.index[T.IP] or self._address_open(fake)
                 or self._address_in_text(fake) or self._claimed(fake, ip)
@@ -498,7 +532,8 @@ class Resolver:
         key = macsid.mac_key(value)
         if len(key) != 12:
             return None
-        entity = self._entity(T.MAC, f"written:{value}" if self.written else key, value, origin)
+        entity_key = f"written:{value}" if self.written else self.alias.get((T.MAC, key), key)
+        entity = self._entity(T.MAC, entity_key, value, origin)
         style = macsid.style_of(value)
 
         def make() -> str:
@@ -519,7 +554,7 @@ class Resolver:
         текстовые собираются при первой подмене MAC."""
         if self._macs is None:
             self._macs = {macsid.mac_key(value) for value in self.open_values}
-            self._macs |= {macsid.mac_key(m.group()) for m in _MAC_TOKEN.finditer(self.text)}
+            self._macs |= {macsid.mac_key(m.group()) for m in macsid.MAC.finditer(self.text)}
             if self.written:
                 self._macs.update(macsid.mac_key(fake) for fake, entry in self.state.surrogates.items() if entry.kind == "mac")
                 self._macs.update(macsid.mac_key(e.restore_value) for e in self.state.entities.values() if e.type is T.MAC)
@@ -531,7 +566,7 @@ class Resolver:
             return None
         domain_id, rid = m.group(1), m.group(2)
         original = f"S-1-5-21-{domain_id}"
-        entity = self._entity(T.SID, domain_id, original, origin)
+        entity = self._entity(T.SID, self.alias.get((T.SID, domain_id), domain_id), original, origin)
 
         def make() -> str:
             if self._sids is None:

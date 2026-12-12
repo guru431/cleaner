@@ -22,10 +22,6 @@ _IPV6 = re.compile(
     r"(?<![\w:.])(?:(?=\w*[^\W\dA-Fa-f])\w+:|\w{5,}:)?"
     r"(?P<addr>(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?P<prefix>/[0-9]{1,3})?(?![\w:])"
 )
-_MAC = re.compile(
-    r"(?<![\w:.-])[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}(?![\w:-])"
-    r"|(?<![\w.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?![\w.])"
-)
 _SID = re.compile(r"(?<![\w-])(?P<prefix>S-1-5-21-\d+-\d+-\d+)(?:-\d+)?(?![\w-])")
 # Часть имени бывает меткой: части, которой пользователь дал другой тип, выдана метка (<TERM_1>.domain-1.example).
 # Имя начинается и после «%40» — «@» адреса в ссылке и журнале веб-сервера («?email=ivanov%40domain-1.example»), но не
@@ -190,7 +186,7 @@ class Finder:
 
     def _macs(self, text: str) -> list[Hit]:
         hits = []
-        for m in _MAC.finditer(text):
+        for m in macsid.MAC.finditer(text):
             key = self.macs.get(m.group().lower())
             if key is None and self.loose:
                 key = self.macs_by_digits.get(macsid.mac_key(m.group()))

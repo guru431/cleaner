@@ -5,6 +5,19 @@ import re
 
 SID = re.compile(r"S-1-5-21-(\d+-\d+-\d+)(?:-(\d+))?")
 
+_MAC_SEPARATED = (
+    r"(?<![\w:.-])[0-9A-Fa-f]{2}(?P<separator>[:-])[0-9A-Fa-f]{2}"
+    r"(?:(?P=separator)[0-9A-Fa-f]{2}){4}(?!\w|[:-]\w)"
+    r"|(?<![\w.])[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}(?!\w|\.\w)"
+)
+_MAC_PLAIN = r"(?<!\w)[0-9A-Fa-f]{12}(?!\w)"
+MAC_SEPARATED = re.compile(_MAC_SEPARATED)
+MAC = re.compile(_MAC_SEPARATED + "|" + _MAC_PLAIN)
+MAC_FIELD = re.compile(
+    _MAC_SEPARATED + r"|(?<!\w)(?i:MAC(?:[- ]адрес)?)[ \t]*[:=]?[ \t]+(?P<plain>" + _MAC_PLAIN + ")"
+    r"|(?<!\w)(?i:MAC(?:[- ]адрес)?)[ \t]*[:=](?P<compact>" + _MAC_PLAIN + ")"
+)
+
 
 def mac_key(value: str) -> str:
     return re.sub(r"[^0-9A-Fa-f]", "", value).lower()

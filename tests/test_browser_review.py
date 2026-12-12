@@ -116,6 +116,21 @@ def test_chat_layout_and_delivery(boss, app, repo, tmp_path, monkeypatch):
             assert page.locator("[data-deliver]").count(), (page.url, page.content()[:450])
             page.locator("[data-deliver]").click()
             assert len(sent) == 1 and [m.text for m in sent[0].messages] == ["Second question 🌱"]
+            upload = boss.chat("Synthetic strict uploads")
+            visit(f"/chats/{upload}/advanced")
+            page.locator('[data-tab="file"]').click()
+            form = page.locator(".upload-compose")
+            form.locator('[name="strict_config"]').check()
+            form.locator('input[type="file"]').set_input_files([
+                {"name": ".env.production", "mimeType": "application/octet-stream", "buffer": b"MODE=demo"},
+                {"name": ".env.local", "mimeType": "", "buffer": b"FLAG=on"},
+            ])
+            assert form.locator('[name="strict-0"]').is_checked()
+            assert form.locator('[name="strict-1"]').is_checked()
+            form.locator('button.primary').click()
+            page.wait_for_load_state()
+            assert all(item.strict_config and "<SECRET_" in item.sanitized for item in repo.items(upload))
+            assert len(repo.items(upload)) == 2
             assert not errors
         except Exception:
             page.screenshot(path=str(tmp_path / "synthetic-failure.png"))

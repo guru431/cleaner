@@ -234,6 +234,7 @@ class ChatStream:
         self.state = state
         self.settings = settings
         self.hold: frozenset[str] = frozenset()
+        self.tool_names: frozenset[str] = frozenset()
         self.links = False
         self.choices: dict[int, _Choice] = {}
         self.expected_choices = 1
@@ -307,7 +308,7 @@ class ChatStream:
             slot.calls[index].parts.append(arguments if isinstance(arguments, str) else "")
         return heads
 
-    def _close(self, slot: _Choice) -> list[dict]:
+    def _close(self, slot: _Choice, *, complete: bool = False) -> list[dict]:
         """Конец ответа: аргументы каждого вызова целиком, восстановленные точно (инструмент из hold — как прислала
         модель); пары — в pairs."""
         out = []
@@ -320,7 +321,10 @@ class ChatStream:
                 out.append({"index": index, "function": {"arguments": raw}})       # незаконченный JSON — как пришёл
                 continue
             name = (call.head.get("function") or {}).get("name")
-            if self.hold and (not name or any(tool.startswith(name) for tool in self.hold)):
+            if self.hold and (
+                not name or name in self.hold
+                or (not complete and name not in self.tool_names and any(tool.startswith(name) for tool in self.hold))
+            ):
                 restored = arguments
                 out.append({"index": index, "function": {"arguments": raw}})
             else:
@@ -337,8 +341,9 @@ class ChatStream:
         return out
 
     def feed(self, event: dict) -> list[dict]:
-        if event.get("error") is not None:
-            return self.cut() + [event]
+        if event.get("error") is not None or event.get("type") == "error":
+            failure = event if isinstance(event.get("error"), dict) else error_event("Cleaner: провайдер прервал поток")
+            return self.cut() + [failure]
         choices = event.get("choices")
         if not isinstance(choices, list):
             raise ValueError("choices")
@@ -360,6 +365,8 @@ class ChatStream:
             slot = self._slot(index)
             delta = dict(choice.get("delta") or {})
             text = delta.pop("content", None)
+            if text is not None and not isinstance(text, str):
+                raise ValueError("content")
             heads = self._heads(slot, delta.pop("tool_calls", None))
             shown = ""
             if isinstance(text, str) and text:
@@ -428,7 +435,8 @@ class ChatStream:
         rows = body.get("choices")
         if not isinstance(rows, list) or not rows or body.get("error"):
             raise ValueError("choices")
-        if len(rows) != self.expected_choices or {row.get("index", i) for i, row in enumerate(rows)} != set(range(len(rows))):
+        if (len(rows) != self.expected_choices or any(not isinstance(row, dict) for row in rows)
+                or {row.get("index", i) for i, row in enumerate(rows)} != set(range(len(rows)))):
             raise ValueError("choice count")
         for choice in rows:
             message = choice.get("message") if isinstance(choice, dict) else None
@@ -436,6 +444,10 @@ class ChatStream:
                 raise ValueError("message")
             message = dict(message)
             text = message.get("content")
+            if text is not None and not isinstance(text, str):
+                raise ValueError("content")
+            if text is None and not (message.get("tool_calls") or isinstance(message.get("refusal"), str)):
+                raise ValueError("content missing")
             if isinstance(text, str):
                 message["content"] = self._restore_text(text)
                 self.pairs.append(({"type": "text", "text": message["content"]}, {"type": "text", "text": text}))
@@ -445,7 +457,7 @@ class ChatStream:
                     function = call.get("function") if isinstance(call, dict) else None
                     if isinstance(function, dict):
                         slot.calls[index] = _Call(dict(call, function=dict(function, arguments="")), [function.get("arguments") or ""])
-                restored = {part["index"]: part["function"]["arguments"] for part in self._close(slot)}
+                restored = {part["index"]: part["function"]["arguments"] for part in self._close(slot, complete=True)}
                 message["tool_calls"] = [
                     dict(call, function=dict(call["function"], arguments=restored[index])) if index in restored else call
                     for index, call in enumerate(message["tool_calls"])
