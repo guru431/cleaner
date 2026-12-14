@@ -247,7 +247,7 @@ def _unavailable(request: Request, provider_id: str | None, model: str) -> str:
     return ""
 
 
-def _entries(view: ChatView, *, tr=identity) -> list[dict[str, object]]:
+def _entries(view: ChatView, *, tr=identity, editing: bool = False) -> list[dict[str, object]]:
     names = render.surrogates_by_entity(view.state)
     entries: list[dict[str, object]] = []
     for entry in view.items:
@@ -258,6 +258,8 @@ def _entries(view: ChatView, *, tr=identity) -> list[dict[str, object]]:
                 "readiness": entry.readiness, "original": item.original,
                 "batch": item.meta.get("batch"), "position": item.meta.get("position"),
             }
+            if editing and item.original and item.status in ("done", "failed"):
+                common["edit_digest"] = hashlib.sha256(item.original.encode()).hexdigest()
             if item.status != "done":
                 entries.append(common | {
                     "error": error_text(tr, item.meta.get("error", "")), "progress": progress_text(tr, item.meta),
@@ -276,18 +278,24 @@ def _entries(view: ChatView, *, tr=identity) -> list[dict[str, object]]:
                 "pickable": True, "excluded": item.excluded,
             })
         else:
-            entries.append({
+            answer = {
                 "kind": "answer", "id": item.id, "seq": item.seq, "raw": item.original, "source": item.source,
                 "status": item.status, "error": error_text(tr, item.meta.get("error", "")), "model": item.meta.get("model", ""),
                 "provider": item.meta.get("provider", ""), "counters": entry.result.counters,
                 "edited": item.meta.get("restored_edited", False), "received_counts": item.meta.get("received_counts"),
                 "edited_labels": item.meta.get("edited_labels"),
+                "raw_edited": "revised_counts" in item.meta,
                 "html": render.highlight(entry.result.text, render.restored_marks(entry.result.segments, tr=tr)),
                 "raw_html": render.highlight(item.original, render.restored_marks(entry.result.raw_segments, tr=tr)),
                 # Переключатель «не входит в запросы» — у ответа, который может стать ходом запроса (ChatService._turns).
                 "pickable": item.source != "local" and item.status in ("done", "partial") and bool(item.original)
                 and not item.meta.get("aborted"), "excluded": item.excluded,
-            })
+            }
+            if editing and item.status in ("done", "partial"):
+                answer["edit_digest"] = hashlib.sha256(entry.result.text.encode()).hexdigest()
+                if item.source != "local" and item.original:
+                    answer["raw_digest"] = hashlib.sha256(item.original.encode()).hexdigest()
+            entries.append(answer)
     return entries
 
 
@@ -501,7 +509,7 @@ def chat_page(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewe
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     return page(request, "conversation.html", viewer, chat=chat, chats=chat_list(request, viewer),
-                entries=_entries(view, tr=for_request(request)), transfer=repo_of(request).manual_transfer(chat_id),
+                entries=_entries(view, tr=for_request(request), editing=True), transfer=repo_of(request).manual_transfer(chat_id),
                 gold_count=len(links := repo_of(request).gold_links(chat_id)),
                 gold_purposes=[meta.get("purpose") or None for meta in links.values()],
                  gold_revision=repo_of(request).gold_links_digest(links),
@@ -758,6 +766,26 @@ def retry(request: Request, chat_id: str, item_id: str, form: dict[str, str] = D
     except KeyError:
         raise HTTPException(404, "Текст не найден") from None
     return RedirectResponse(f"/chats/{chat_id}/items/{item_id}", status_code=303)
+
+
+@router.post("/chats/{chat_id}/items/{item_id}/edit")
+def edit_text(request: Request, chat_id: str, item_id: str, form: dict[str, str] = Depends(get_form),
+              viewer: Viewer = Depends(get_viewer)) -> Response:
+    writable_chat(request, chat_id, viewer)
+    text = form.get("text", "")
+    if not text.strip():
+        raise HTTPException(422, "Вставьте текст")
+    try:
+        service_of(request).replace_manual_text(chat_id, viewer.user.id, item_id, text, form.get("digest", ""),
+                                                raw_digest=form.get("raw_digest") or None)
+    except KeyError:
+        raise HTTPException(404, "Текст не найден") from None
+    except TextTooLong as exc:
+        raise HTTPException(413, str(exc)) from None
+    except (EditRefused, StaleState) as exc:
+        detail = str(exc) if isinstance(exc, EditRefused) else "Запрос изменился: проверьте его ещё раз"
+        raise HTTPException(409, detail) from None
+    return RedirectResponse(f"/chats/{chat_id}#item-{item_id}", status_code=303)
 
 
 @router.post("/chats/{chat_id}/items/{item_id}/reviewed")

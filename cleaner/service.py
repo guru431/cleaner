@@ -612,7 +612,8 @@ class ChatService:
         return self.repo.item(chat_id, item.id) or item
 
     @admitted("text")
-    def replace_manual_text(self, chat_id: str, user_id: str, item_id: str, text: str, digest: str) -> None:
+    def replace_manual_text(self, chat_id: str, user_id: str, item_id: str, text: str, digest: str, *,
+                            raw_digest: str | None = None) -> None:
         self._check_length(text)
         with self.repo.lock:
             entries = self.view(chat_id, item_id).items
@@ -625,6 +626,11 @@ class ChatService:
             previous = item.original if is_input else entry.result.text
             if item.status not in editable or hashlib.sha256(previous.encode()).hexdigest() != digest:
                 raise EditRefused(_CHANGED)
+            if raw_digest is not None:
+                if is_input or item.source == "local" or hashlib.sha256(item.original.encode()).hexdigest() != raw_digest:
+                    raise EditRefused(_CHANGED)
+                if text == item.original:
+                    return
             state, version = self.repo.load_state(chat_id)
             if is_input:
                 length = sum(len(row.original) for row in self.repo.items(chat_id)) - len(previous) + len(text)
@@ -638,15 +644,27 @@ class ChatService:
                 updated = replace(item, original=text, sanitized=None, spans=[], notices=[], model_spans=[],
                                   status="queued", meta=meta)
             else:
-                segments = retained_segments(previous, text, entry.result.segments)
+                settings = self.repo.settings()
+                original, restored = item.original, text
+                raw_segments = entry.result.raw_segments
+                meta = item.meta.copy()
+                if raw_digest is not None:
+                    if item.source == STUDIO_MANUAL and "received_raw_digest" not in meta:
+                        meta["received_raw_digest"] = self._received_raw_digest(chat_id, item.original)
+                    original = text
+                    result = restore(state, original, settings, raw_marks=True)
+                    restored, segments, raw_segments = result.text, result.segments, result.raw_segments
+                    meta["revised_counts"] = result.counters
+                else:
+                    segments = retained_segments(previous, restored, entry.result.segments)
                 if item.source != "local":
-                    sanitize(state, text, self.repo.settings(), answer=True)
-                updated = replace(item, sanitized=text, meta=item.meta | {
+                    sanitize(state, text, settings, answer=True)
+                updated = replace(item, original=original, sanitized=restored, meta=meta | {
                     "restored_edited": True, "unknown": sum(mark.kind == "unknown" for mark in segments),
                     "received_counts": item.meta.get("received_counts", entry.result.counters),
-                    "edited_labels": sum(1 for _ in labels.WRAPPED.finditer(text)),
+                    "edited_labels": sum(1 for _ in labels.WRAPPED.finditer(restored)),
                     "restored_segments": [asdict(mark) for mark in segments],
-                    "raw_segments": [asdict(mark) for mark in entry.result.raw_segments],
+                    "raw_segments": [asdict(mark) for mark in raw_segments],
                 })
             self.repo.commit_chat(chat_id, state, version, updated_items=[updated])
         if is_input:
@@ -959,6 +977,16 @@ class ChatService:
         self.repo.audit("restore", user_id, chat_id, **counters)
         return item
 
+    def _received_raw_digest(self, chat_id: str, text: str) -> str:
+        # После правки ответа повтор исходного переноса по-прежнему узнаётся по присланному тогда тексту.
+        return self.repo.manual_digest(chat_id, hashlib.sha256(b"received-answer\0" + text.encode()).hexdigest())
+
+    def _same_transfer_answer(self, chat_id: str, item: Item, text: str) -> bool:
+        if item.source != STUDIO_MANUAL:
+            return False
+        digest = item.meta.get("received_raw_digest")
+        return digest == self._received_raw_digest(chat_id, text) if digest else item.original == text
+
     @admitted("restore")
     def restore_transfer(self, chat_id: str, user_id: str, transfer_id: str | None, text: str) -> Item:
         """Restore using the copied request's snapshot or the current dialogue's replacement table."""
@@ -970,7 +998,7 @@ class ChatService:
             with self.repo.lock:
                 existing = self.repo.item(chat_id, transfer_id)
                 if existing is not None:
-                    if existing.source == STUDIO_MANUAL and existing.original == text:
+                    if self._same_transfer_answer(chat_id, existing, text):
                         return existing
                     raise EditRefused(stale)
                 transfer = self.repo.manual_transfer(chat_id)
@@ -1005,7 +1033,7 @@ class ChatService:
         except EditRefused:
             if transfer_id is not None:
                 existing = self.repo.item(chat_id, transfer_id)
-                if existing is not None and existing.source == STUDIO_MANUAL and existing.original == text:
+                if existing is not None and self._same_transfer_answer(chat_id, existing, text):
                     return existing
             raise
         self.repo.audit("restore", user_id, chat_id, **counters)
@@ -1084,7 +1112,8 @@ class ChatService:
                 views.append(InputView(item, leaks, blocked))
             elif item.source == STUDIO_MANUAL or item.meta.get("restored_edited"):
                 # Studio stores the snapshot-restored answer and any subsequent user revision here.
-                counters = {**item.meta.get("received_counts", {}), "in_request": item.meta.get("in_request", in_request),
+                counts = item.meta.get("revised_counts", item.meta.get("received_counts", {}))
+                counters = {**counts, "in_request": item.meta.get("in_request", in_request),
                             "unknown": item.meta.get("unknown", 0)}
                 text = item.sanitized or ""
                 if item.source != "local" and "restored_segments" not in item.meta:

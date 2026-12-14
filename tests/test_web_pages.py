@@ -1,4 +1,5 @@
 """Страницы интерфейса: шаблоны без встроенных стилей и скриптов (SEC-9), иконки на месте, страницы открываются."""
+import hashlib
 import re
 from pathlib import Path
 from xml.etree import ElementTree
@@ -17,6 +18,38 @@ INLINE = {
     "обработчик on…": re.compile(r"\son[a-z]+\s*=", re.I),
     "встроенный скрипт": re.compile(r"<script\b(?![^>]*\bsrc\s*=)[^>]*>", re.I),
 }
+
+
+def test_conversation_edits_the_selected_message_in_place(ivan, boss, repo, app):
+    chat_id = ivan.chat()
+    base = f"/chats/{chat_id}"
+    original = "Почта old@example.org"
+    ivan.post(base + "/input", text=original)
+    item, = repo.items(chat_id)
+    path = f"{base}/items/{item.id}/edit"
+    form = {"text": "Почта new@example.org", "digest": hashlib.sha256(original.encode()).hexdigest()}
+    assert boss.post(path, **form).status_code == 404
+    assert ivan.post(path, **form).status_code == 303
+    assert ivan.post(path, **form).status_code == 409
+    updated, = repo.items(chat_id)
+    assert (updated.id, updated.original, updated.sanitized) == (item.id, form["text"], "Почта <EMAIL_2>")
+
+    raw = "Адрес <EMAIL_2>"
+    ivan.post(base + "/answer", answer=raw)
+    answer = repo.items(chat_id)[-1]
+    path = f"{base}/items/{answer.id}/edit"
+    raw_edit = {"text": "Уточнение <EMAIL_1>", "raw_digest": hashlib.sha256(raw.encode()).hexdigest(),
+                "digest": hashlib.sha256("Адрес new@example.org".encode()).hexdigest()}
+    assert ivan.post(path, **(raw_edit | {"raw_digest": "stale"})).status_code == 409
+    saved = ivan.post(path, **raw_edit)
+    assert saved.status_code == 303 and saved.headers["location"] == f"{base}#item-{answer.id}"
+    edited = app.state.service.view(chat_id, answer.id).items[0]
+    assert edited.item.original == raw_edit["text"]
+    assert edited.result.text == "Уточнение old@example.org"
+    digest = hashlib.sha256(edited.result.text.encode()).hexdigest()
+    assert ivan.post(path, text="Исправленный ответ", digest=digest).status_code == 303
+    edited = app.state.service.view(chat_id, answer.id).items[0]
+    assert edited.item.original == raw_edit["text"] and edited.result.text == "Исправленный ответ"
 
 
 def inline(text: str) -> list[str]:

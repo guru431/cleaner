@@ -114,11 +114,11 @@
         {% else %}
         <p class="counters">{{ _("Замен в запросе: {in_request}, восстановлено: {restored}, из искажённой записи: {altered}, выведено: {derived}, неизвестных меток: {unknown}, оставлено по политике: {kept}, посторонних ссылок: {foreign_links}.", in_request=e.counters.in_request, restored=e.counters.restored|default(_("нет данных")), altered=e.counters.altered|default(_("нет данных")), derived=e.counters.derived|default(_("нет данных")), unknown=e.counters.unknown, kept=e.counters.kept|default(_("нет данных")), foreign_links=e.counters.foreign_links|default(_("нет данных"))) }}</p>
         {% if e.edited %}<p class="sub">{{ _("Исправленная версия используется в следующих запросах.") }}
-        {% if e.received_counts %}{{ _("Счётчики восстановления рассчитаны при получении ответа.") }}
+        {% if e.received_counts %}{% if not e.raw_edited %}{{ _("Счётчики восстановления рассчитаны при получении ответа.") }}{% endif %}
         {{ _("Неизвестных меток при получении") }} {{ e.received_counts.unknown }}{% endif %}
         {% if e.edited_labels is not none %} · {{ _("Меток в исправленном тексте") }} {{ e.edited_labels }}{% endif %}</p>{% endif %}
         {% include "_result_legend.html" %}
-        <details class="raw"><summary>{{ _("Как получено") }}</summary><pre class="text">
+        <details class="raw"><summary>{{ _("Исправленный ответ с заменами") if e.raw_edited else _("Как получено") }}</summary><pre class="text">
 {{ e.raw_html }}</pre></details>
         {% endif %}
       </div>

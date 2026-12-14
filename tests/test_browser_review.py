@@ -70,7 +70,8 @@ def test_chat_layout_and_delivery(boss, app, repo, tmp_path, monkeypatch):
                     for width in (320, 390, 640, 768, 1280):
                         page.set_viewport_size({"width": width, "height": 844 if width < 1280 else 720})
                         visit(base)
-                        reachable("[data-copy]")
+                        reachable('[data-copy^="original-"]')
+                        reachable('[data-copy^="clean-"]')
                         assert page.locator(".conversation-feed").evaluate("n => n.scrollWidth <= n.clientWidth + 1")
                         if width <= 640:
                             page.locator(".nav-toggle").click()
@@ -90,6 +91,39 @@ def test_chat_layout_and_delivery(boss, app, repo, tmp_path, monkeypatch):
                             page.locator("[data-review-pane=sanitized]").click()
                             assert not page.locator("#original").is_visible()
                             assert page.locator("#sanitized").is_visible()
+            dialogue = f"/chats/{boss.chat('Synthetic message actions')}"
+            boss.post(dialogue + "/input", text="Contact a@example.org")
+            boss.post(dialogue + "/answer", answer="Reply <EMAIL_1>")
+            visit(dialogue)
+            for side, expected in (("original", "Contact a@example.org"), ("clean", "Contact <EMAIL_1>"),
+                                   ("local", "Reply a@example.org"), ("raw", "Reply <EMAIL_1>")):
+                cell = page.locator(f'.conversation-cell:has(pre[id^="{side}-"])')
+                copy = cell.locator(f'pre + .message-actions [data-copy^="{side}-"]')
+                copy.click()
+                assert page.evaluate("window.copied") == expected
+            cleaned = page.locator('.conversation-cell:has(pre[id^="clean-"]) .message-actions a')
+            cleaned.click()
+            assert page.locator("#sanitized").is_visible()
+            visit(dialogue)
+            editor = page.locator("[data-message-editor]")
+            field = editor.locator("textarea")
+            page.locator('[data-message-edit^="original-"]').click()
+            assert field.input_value() == "Contact a@example.org"
+            field.fill("New contact b@example.org")
+            editor.locator(".primary").click()
+            playwright.expect(editor).to_be_hidden()
+            playwright.expect(page.locator('pre[id^="clean-"]')).to_have_text("New contact <EMAIL_2>")
+            page.locator('[data-message-edit^="raw-"]').click()
+            assert field.input_value() == "Reply <EMAIL_1>"
+            field.fill("Corrected reply <EMAIL_2>")
+            editor.locator(".primary").click()
+            playwright.expect(editor).to_be_hidden()
+            playwright.expect(page.locator('pre[id^="local-"]')).to_have_text("Corrected reply b@example.org")
+            page.locator('[data-message-edit^="local-"]').click()
+            field.fill("Discarded draft")
+            page.keyboard.press("Escape")
+            playwright.expect(editor).to_be_hidden()
+            playwright.expect(page.locator('pre[id^="local-"]')).to_have_text("Corrected reply b@example.org")
             visit(base + "/demo")
             assert "a@example.org" not in page.content() and "Synthetic private title" not in page.content()
             page.locator("[data-copy]").first.click()

@@ -1,3 +1,4 @@
+import hashlib
 import uuid
 
 import pytest
@@ -183,7 +184,7 @@ def test_manual_dialogue_accepts_repeated_answers_without_copy_and_inputs_during
     assert len(answers) == 5 and answers[-1]["id"] != answers[-2]["id"]
 
 
-def test_edit_manual_text_rechecks_the_version_and_preserves_the_copied_snapshot(api, repo):
+def test_edit_manual_text_rechecks_the_version_and_preserves_the_copied_snapshot(api, repo, ivan):
     client = api()
     url, chat = create(client)
     item = client.post(url + "/texts", {"text": "Почта test@example.org", "previous": None}).json()["item_id"]
@@ -206,6 +207,14 @@ def test_edit_manual_text_rechecks_the_version_and_preserves_the_copied_snapshot
     assert repo.item(chat, token).original == answer["raw"]
     row = repo.conn.execute("SELECT sanitized_enc, meta FROM items WHERE id = ?", (token,)).fetchone()
     assert edit["text"].encode() not in row["sanitized_enc"] and edit["text"] not in row["meta"]
+
+    raw_edit = ivan.post(f"/chats/{chat}/items/{token}/edit", text="Уточнение <EMAIL_2>",
+                         digest=hashlib.sha256(edit["text"].encode()).hexdigest(),
+                         raw_digest=hashlib.sha256(answer["raw"].encode()).hexdigest())
+    assert raw_edit.status_code == 303
+    retry = client.post(url + "/restore", {"text": answer["raw"], "transfer": token})
+    assert retry.status_code == 200 and retry.json()["text"] == "Уточнение new@example.org"
+    assert client.post(url + "/restore", {"text": "Уточнение <EMAIL_2>", "transfer": token}).status_code == 409
 
 
 def test_legacy_manual_transfer_digest_is_protected_without_losing_the_transfer(api, repo):

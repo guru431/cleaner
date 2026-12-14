@@ -362,6 +362,16 @@ mark.leak, mark.blocked { background: var(--t-secret); outline: 1px solid var(--
 .conversation-cell { min-width: 0; margin: 0; background: var(--bg-sub); }
 .conversation-cell .panel-head { flex-wrap: wrap; }
 .conversation-cell .title { margin-right: auto; }
+.message-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 2px 6px 6px; }
+.message-actions > :is(button, .btn):not(:disabled) { min-height: 28px; border-color: transparent; background: transparent; color: var(--muted); }
+.message-actions > :is(button, .btn):not(:disabled):hover { background: var(--line-soft); color: var(--fg); }
+.message-actions .icon + .icon { color: var(--warn); }
+html:not(.js) [data-message-edit] { display: none; }
+.message-editor { width: min(44rem, calc(100% - 24px)); max-height: calc(100% - 24px); margin: auto; padding: 16px; background: var(--bg); color: var(--fg); }
+.message-editor::backdrop { background: rgb(0 0 0 / 45%); }
+.message-editor form { display: grid; gap: 10px; }
+.message-editor textarea { min-height: 6rem; max-height: 55vh; font: var(--text-size)/var(--text-line) var(--mono); }
+.message-editor .flash { margin: 0; }
 .conversation-empty { margin: 16px 0; text-align: center; }
 .conversation-state { margin: 0; padding: 10px 12px; overflow-wrap: anywhere; }
 .conversation-error { margin: 8px 16px 0; }

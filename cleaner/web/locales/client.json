@@ -37,6 +37,7 @@
   "Скопировано": "Copied",
   "Скопировано. Вставьте ответ на этой странице": "Copied. Paste the reply on this page",
   "Сообщение добавлено": "Message added",
+  "Изменения сохранены": "Changes saved",
   "Тип: {type}": "Type: {type}",
   "Только очистка API. Слои по настройкам чата. Облачная модель ключом не подключена.": "API cleanup only. Layers follow the chat settings. This key has no cloud model attached.",
   "Файлов: {count}; всего {size} — превышен лимит пакета.": "Files: {count}. Total size: {size}. Upload limit exceeded.",

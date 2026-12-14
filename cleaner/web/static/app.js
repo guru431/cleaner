@@ -513,15 +513,38 @@ const conversation = document.querySelector("[data-conversation]");
 if (conversation) {
   const feed = conversation.querySelector("[data-conversation-feed]");
   const error = conversation.querySelector("[data-conversation-error]");
-  const buttons = conversation.querySelectorAll("[data-conversation-form] button");
+  const editor = conversation.querySelector("[data-message-editor]");
+  const editForm = editor.querySelector("form");
+  const editError = editor.querySelector("[data-message-edit-error]");
   let submitting = false;
   let refreshing = null;
   let refreshNeeded = false;
+  let editButtonId = "";
 
-  function showConversationError(message) {
-    error.textContent = message;
-    error.hidden = !message;
+  function showConversationError(message, target = error) {
+    target.textContent = message;
+    target.hidden = !message;
   }
+
+  feed.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-message-edit]");
+    if (!button || submitting) return;
+    const { messageEdit, editUrl, editDigest, rawDigest } = button.dataset;
+    editButtonId = button.id;
+    editor.querySelector("h2").textContent = button.getAttribute("aria-label");
+    editForm.action = editUrl;
+    editForm.elements.digest.value = editDigest;
+    editForm.elements.raw_digest.value = rawDigest || "";
+    editForm.elements.text.value = document.getElementById(messageEdit).textContent;
+    showConversationError("", editError);
+    editor.showModal();
+  });
+  editor.querySelector("[data-message-edit-cancel]").addEventListener("click", () => editor.close());
+  editor.addEventListener("cancel", (event) => { if (submitting) event.preventDefault(); });
+  editor.addEventListener("close", () => {
+    editForm.reset();
+    document.getElementById(editButtonId)?.focus({ preventScroll: true });
+  });
 
   async function updateConversation(response, follow) {
     const html = new DOMParser().parseFromString(await response.text(), "text/html");
@@ -568,21 +591,25 @@ if (conversation) {
       if (submitting) return;
       const field = form.querySelector("textarea");
       const body = new URLSearchParams(new FormData(form));
+      const editing = form === editForm;
+      const errorTarget = editing ? editError : error;
+      const buttons = conversation.querySelectorAll("[data-conversation-form] button:enabled");
       submitting = true;
       field.readOnly = true;
       buttons.forEach((button) => { button.disabled = true; });
-      showConversationError("");
+      showConversationError("", errorTarget);
       try {
         await refreshing;
         const response = await requestPage(form.action, { method: "POST", body, credentials: "same-origin" });
-        await updateConversation(response, true);
+        await updateConversation(response, !editing);
         field.value = "";
+        if (editing) editor.close();
         refreshNeeded = false;
-        live.textContent = uiText("Сообщение добавлено");
+        live.textContent = uiText(editing ? "Изменения сохранены" : "Сообщение добавлено");
       } catch (failure) {
         showConversationError(failure instanceof TypeError
           ? uiText("Связь с Cleaner прервалась. Проверьте переписку перед повторной отправкой.")
-          : failure.message);
+          : failure.message, errorTarget);
       } finally {
         field.readOnly = false;
         buttons.forEach((button) => { button.disabled = false; });
