@@ -161,10 +161,11 @@ function refresh() {
 
 // Начатый, но не отправленный ввод: перезагрузка его сбросила бы (поля браузер восстанавливает не всегда, выбор файла —
 // никогда). Скрытые поля пишет сервер — не в счёт; список без selected в разметке исходно стоит на первом варианте.
-// Поле, заполненное выделением в «Оригинале» (data-from-selection), — тоже не в счёт.
+// Форма входа (data-no-draft) и поле, заполненное выделением в «Оригинале» (data-from-selection), пропускаются.
 function editing(exceptForm = null) {
   return [...document.querySelectorAll("input, textarea, select")].some((field) => {
     if (!field.form || field.form.method.toLowerCase() !== "post" || field.form === exceptForm ||
+        field.form.hasAttribute("data-no-draft") ||
         field.type === "hidden" || field.disabled || "fromSelection" in field.dataset) return false;
     if (field.type === "file") return field.files.length > 0;
     if (field.type === "checkbox" || field.type === "radio") return field.checked !== field.defaultChecked;

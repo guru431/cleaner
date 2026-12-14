@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import os
 import uuid
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlsplit
@@ -122,6 +123,44 @@ def test_only_configured_services_show_studio_login(browser):
     b = browser()
     assert "Войти через Студию" not in b.get("/login").text
     assert b.get("/login/studio").status_code == 404
+
+
+@pytest.mark.integration
+def test_studio_login_opens_without_a_draft_warning_when_credentials_are_filled(tls_browser):
+    playwright = pytest.importorskip("playwright.sync_api")
+    cleaner = tls_browser()
+
+    def serve(route):
+        url = urlsplit(route.request.url)
+        if (url.netloc, url.path) == ("studio.example", "/oidc/authorize"):
+            route.fulfill(body="Studio sign-in")
+            return
+        assert url.netloc == "cleaner.example"
+        response = cleaner.get(url.path)
+        route.fulfill(status=response.status_code, body=response.content,
+                      headers={k: v for k, v in response.headers.items() if k not in ("content-length", "set-cookie")})
+
+    with playwright.sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, executable_path=os.getenv("CLEANER_TEST_CHROMIUM"))
+        try:
+            page = browser.new_page()
+            page.set_default_timeout(3000)
+            page.route("**/*", serve)
+            dialogs = []
+
+            def dismiss(dialog):
+                dialogs.append(dialog.message)
+                dialog.dismiss()
+
+            page.on("dialog", dismiss)
+            assert page.goto("https://cleaner.example/login").ok
+            page.locator('[autocomplete="username"]').fill("local-user")
+            page.locator('[autocomplete="current-password"]').fill("synthetic-password")
+            page.locator('a[href="/login/studio"]').click()
+            assert not dialogs
+            page.wait_for_url("https://studio.example/oidc/authorize?*")
+        finally:
+            browser.close()
 
 
 def test_first_login_provisions_one_profile_and_access_can_be_revoked(tls_browser, studio, repo):
