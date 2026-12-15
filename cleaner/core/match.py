@@ -140,6 +140,8 @@ def _normalize(text: str) -> tuple[str, list[int], list[int]]:
 
 def normalize(text: str) -> str:
     """Та же нормализация, что при поиске, — для ключей сопоставления написаний."""
+    if text.isascii():
+        return " ".join(text.lower().split())
     return _normalize(text)[0].strip()
 
 

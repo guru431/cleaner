@@ -13,6 +13,9 @@ def test_docling_status_does_not_turn_partial_text_into_complete_import(tmp_path
     base = ModuleType("docling.datamodel.base_models")
     base.DocumentStream = lambda **kwargs: SimpleNamespace(**kwargs)
     monkeypatch.setitem(sys.modules, "docling.datamodel.base_models", base)
+    doc_types = ModuleType("docling_core.types.doc")
+    doc_types.ContentLayer = SimpleNamespace(BODY="body", FURNITURE="furniture")
+    monkeypatch.setitem(sys.modules, "docling_core.types.doc", doc_types)
     document = SimpleNamespace(export_to_markdown=lambda **kwargs: "extracted fragment")
     result = SimpleNamespace(status=SimpleNamespace(value=status), document=document,
                              errors=[SimpleNamespace(error_message="private synthetic canary")])

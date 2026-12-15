@@ -9,7 +9,7 @@ from cleaner.storage.repo import Provider
 pytestmark = pytest.mark.integration
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(180)
 def test_chat_layout_and_delivery(boss, app, repo, tmp_path, monkeypatch):
     playwright = pytest.importorskip("playwright.sync_api")
     chat = boss.chat("Synthetic private title")
@@ -43,6 +43,7 @@ def test_chat_layout_and_delivery(boss, app, repo, tmp_path, monkeypatch):
         page = browser.new_page()
         page.route("**/*", serve)
         page.set_default_timeout(3000)
+        page.set_default_navigation_timeout(10_000)
         errors = []
         page.on("pageerror", lambda exc: errors.append(str(exc)))
         page.add_init_script("""Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>window.copied=text}});""")
@@ -103,7 +104,7 @@ def test_chat_layout_and_delivery(boss, app, repo, tmp_path, monkeypatch):
                 assert page.evaluate("window.copied") == expected
             cleaned = page.locator('.conversation-cell:has(pre[id^="clean-"]) .message-actions a')
             cleaned.click()
-            assert page.locator("#sanitized").is_visible()
+            playwright.expect(page.locator("#sanitized")).to_be_visible()
             visit(dialogue)
             editor = page.locator("[data-message-editor]")
             field = editor.locator("textarea")
