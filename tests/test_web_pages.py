@@ -8,6 +8,7 @@ import pytest
 
 from cleaner.core.types import EntityType as T
 from cleaner.storage.repo import Provider
+from tests.conftest import memory_repo as repo  # pytest fixture
 
 WEB = Path(__file__).resolve().parent.parent / "cleaner" / "web"
 TEMPLATES = sorted((WEB / "templates").glob("*.html"))
@@ -193,7 +194,8 @@ def test_a_cut_chat_title_is_whole_in_its_tooltip(ivan, repo):
     assert f'<h1 title="{LONG_TITLE}">{LONG_TITLE}</h1>' in page
     assert f'<span class="name" title="{LONG_TITLE}">{LONG_TITLE}</span>' in page
     for path in (f"/chats/{chat_id}/items/{item_id}", f"/chats/{chat_id}/entities", f"/chats/{chat_id}/send", f"/chats/{chat_id}/manual"):
-        assert f'<a href="/chats/{chat_id}" title="{LONG_TITLE}">{LONG_TITLE}</a>' in ivan.get(path).text, path
+        anchor = f"#item-{item_id}" if "/items/" in path else ""
+        assert f'<a href="/chats/{chat_id}{anchor}" title="{LONG_TITLE}">{LONG_TITLE}</a>' in ivan.get(path).text, path
 
 
 def test_chat_composer_tab_is_remembered(ivan):

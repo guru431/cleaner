@@ -62,7 +62,7 @@ class Found:
 
 
 class Tagger(Protocol):
-    def tag(self, text: str) -> list[Found]: ...
+    def tag(self, text: str, *, progress=None) -> list[Found]: ...
 
 
 def windows(
@@ -137,6 +137,28 @@ _NOT_ORGANISATIONS = frozenset({
     "открытое акционерное общество", "llc", "ltd", "inc", "gmbh", "jsc", "plc",
 })
 _EDGE = " \t\r\n.,;:!?\"'«»„“”()"
+
+
+_SOFTWARE = re.compile(r"(?:Ubuntu|Excel|PostgreSQL|Microsoft Teams|Zoom)(?:\s+\d+(?:\.\d+)*)?", re.I)
+_COLUMN = re.compile(r"(?:столб(?:ец|ц[аеуы])\s+)?[A-Z]{1,3}(?:\.\s*Даты)?")
+_TABLE_WORDS = frozenset(("месяц продажи товар цена кресло количество стоимость сумма "
+                          "январь февраль март апрель май июнь июль август сентябрь октябрь ноябрь декабрь").split())
+
+
+def _technical(text: str, found: Found) -> bool:
+    value = text[found.start:found.end].strip(_EDGE)
+    if value.lower() in _TABLE_WORDS:
+        return text[max(0, found.start - 10):found.start].rstrip().endswith("|") and (
+            text[found.end:found.end + 10].lstrip().startswith("|"))
+    if not (_SOFTWARE.fullmatch(value) or _COLUMN.fullmatch(value) or value.lower() in ("найди", "дд.мм.гггг")):
+        return False
+    nearby = text[max(0, found.start - 120):found.end + 120].lower()
+    if _SOFTWARE.fullmatch(value):
+        return bool(re.search(r"устан[ао]|сравн|формул|столб|таблиц|верси", nearby)
+                    or re.search(r"\d", value) or re.match(r"\s+\d", text[found.end:found.end + 6]))
+    if _COLUMN.fullmatch(value) and not value.startswith("столб"):
+        return bool(re.search(r"столб(?:ец|ц[аеуы])\s*$", text[max(0, found.start - 16):found.start], re.I))
+    return any(key in nearby for key in ("excel", "столбц", "столбец", "ячейк", "формат дат"))
 
 
 def _not_organisation(text: str, found: Found) -> bool:
@@ -226,15 +248,17 @@ class NerLayer:
 
     name = name
 
-    def __init__(self, taggers: Sequence[Tagger]):
+    def __init__(self, taggers: Sequence[Tagger], progress=None):
+        self.progress = progress
         self.taggers = tuple(taggers)
 
     def detect(self, text: str, ctx: DetectContext | None = None) -> list[Span]:
         found: list[Found] = []
         for tagger in self.taggers:
+            results = tagger.tag(text, progress=self.progress) if self.progress else tagger.tag(text)
             found += [f for f in _joined([
-                f for f in tagger.tag(text) if f.label in _CATEGORY and f.score >= THRESHOLD and f.end > f.start
-            ]) if not _common_words(text, f) and not _not_organisation(text, f)]
+                f for f in results if f.label in _CATEGORY and f.score >= THRESHOLD and f.end > f.start
+            ]) if not _technical(text, f) and not _common_words(text, f) and not _not_organisation(text, f)]
         russian = bytearray(len(text))          # картой, а не перебором: находок на длинном тексте тысячи
         for f in found:
             if f.label in _RUSSIAN_PERSON:

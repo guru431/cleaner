@@ -228,10 +228,13 @@ def _extend(index: _Index, entities: _Entities, off: frozenset[EntityType]) -> _
 def check(text: str, state: ChatState, settings: Settings) -> list[Leak]:
     index = _index(state, settings)
     # Выданные замены вырезаются: подмена может случайно совпасть с настоящим значением.
-    chars = list(text)
-    for start, end in surrogates.find(state, text):
-        chars[start:end] = " " * (end - start)
-    remaining = "".join(chars)
+    remaining = text
+    ranges = surrogates.find(state, text)
+    if ranges:
+        chars = list(text)
+        for start, end in ranges:
+            chars[start:end] = " " * (end - start)
+        remaining = "".join(chars)
     # Открытое значение покрывает свои части, но не скрывает находку, выходящую за его границы.
     opened_starts: list[int] = []
     opened_ends: list[int] = []

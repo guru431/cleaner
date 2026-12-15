@@ -94,7 +94,11 @@ set +a
 
 </details>
 
-Open `http://127.0.0.1:5464` and sign in. Create a chat, paste a short example and open **Review** to inspect the replacements. You can try the manual workflow immediately. To send through Cleaner, add an enabled provider and model under **Settings → Cloud connections**. For the local LLM pass or OCR, configure the local gateway and provide `CLEANER_GATEWAY_KEY` through the service environment.
+Open `http://127.0.0.1:5464` and sign in. Create a chat, paste a short example and choose **Review replacements** to inspect the replacements. You can try the manual workflow immediately. To send through Cleaner, add an enabled provider and model under **Settings → Cloud connections**. For the local LLM pass or OCR, configure the local gateway and provide `CLEANER_GATEWAY_KEY` through the service environment.
+
+Use **Files** to add documents from multiple folders. Cleaner skips hidden Word runs, hidden Excel rows, columns and sheets, and hidden PowerPoint slides. Visible sheet names are sanitized along with their tables. CSV files can be rendered as Markdown tables or kept as text. EML processing includes Cc and Reply-To and omits Bcc. Review the omissions for each included file before sharing the request.
+
+If a pattern change blocks an earlier message, review it and run sanitization again. When editing a model reply, you can keep your manual revision or accept the new restoration. The selected version is used in subsequent turns.
 
 The development server binds to loopback by default, with local files under `data/` and models under `models/`. For a shared Linux installation with systemd, TLS, an explicit client-network list and egress rules, follow the [deployment guide](docs/deployment.md).
 

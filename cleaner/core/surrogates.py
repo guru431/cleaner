@@ -62,7 +62,7 @@ class Hit:
 class _Tables:
     """Таблицы поиска замен одной таблицы чата; table — её копия. После сборки не меняются — общие для потоков."""
 
-    __slots__ = ("table", "hosts", "macs", "macs_by_digits")
+    __slots__ = ("table", "hosts", "macs", "macs_by_digits", "kinds")
 
     def __init__(self, table: dict[str, Surrogate]):
         self.table = table
@@ -72,7 +72,9 @@ class _Tables:
         self.hosts: dict[str | None, dict | str] = {}
         self.macs: dict[str, str] = {}
         self.macs_by_digits: dict[str, str] = {}
+        self.kinds = set()
         for key, surrogate in table.items():
+            self.kinds.add(surrogate.kind)
             if surrogate.kind == "host" and len(surrogate.original or "") <= hostmap.MAX_NAME:
                 node = self.hosts
                 for part in key.lower().split("."):
@@ -129,6 +131,7 @@ class Finder:
     def __init__(self, state: ChatState, loose: bool = False):
         tables = _tables_of(state)
         self.table = tables.table
+        self.kinds = tables.kinds
         self.loose = loose
         self.hosts = tables.hosts
         self.macs = tables.macs
@@ -137,10 +140,16 @@ class Finder:
     def finditer(self, text: str) -> list[Hit]:
         if not self.table:
             return []
-        hits = [
-            *self._labels(text), *self._ipv4(text), *self._ipv6(text),
-            *self._macs(text), *self._sids(text), *self._names(text),
-        ]
+        hits = self._labels(text) if "_" in text else []
+        if "ip" in self.kinds and "." in text:
+            hits.extend(self._ipv4(text))
+        if "ip6" in self.kinds and ":" in text:
+            hits.extend(self._ipv6(text))
+        if self.macs:
+            hits.extend(self._macs(text))
+        if "sid" in self.kinds:
+            hits.extend(self._sids(text))
+        hits.extend(self._names(text))
         hits.sort(key=lambda hit: (hit.start(), hit.start() - hit.end()))
         kept: list[Hit] = []
         for hit in hits:
@@ -168,13 +177,18 @@ class Finder:
 
     def _ipv6(self, text: str) -> list[Hit]:
         hits = []
+        previous = key = None
         for m in _IPV6.finditer(text):
             token = m.group("addr")
             if token.endswith(":") and not token.endswith("::"):
                 token = token[:-1]
-            try:
-                key = str(ipaddress.IPv6Address(token))
-            except ValueError:
+            if token != previous:
+                previous = token
+                try:
+                    key = str(ipaddress.IPv6Address(token))
+                except ValueError:
+                    key = None
+            if key is None:
                 continue
             prefix = m.group("prefix")
             network = f"{key}{prefix}" if prefix else key
@@ -210,12 +224,19 @@ class Finder:
         if not self.hosts:
             return []
         hits = []
-        patterns = [(_NAME, "."), (_ESCAPED_NAME, "\\."), (_DOUBLE_NAME, "\\\\.")]
+        patterns = [(_NAME, ".")]
+        if "\\." in text:
+            patterns += [(_ESCAPED_NAME, "\\."), (_DOUBLE_NAME, "\\\\.")]
         if "\\b" in text:
             patterns += [(_BOUNDED_NAME, "\\."), (_DOUBLE_BOUNDED_NAME, "\\\\.")]
         for pattern, separator in patterns:
             for m in pattern.finditer(text):
                 parts = m.group().split(separator)
+                if len(parts) == 1:
+                    node = self.hosts.get(parts[0].lower())
+                    if node and None in node:
+                        hits.append(Hit(m.start(), m.end(), node[None], text))
+                    continue
                 offsets = [m.start()]
                 for part in parts:
                     offsets.append(offsets[-1] + len(part) + len(separator))

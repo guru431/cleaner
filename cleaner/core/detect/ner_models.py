@@ -41,11 +41,21 @@ class RubertTagger:
             aggregation_strategy="simple", stride=128, device="cpu",
         )
 
-    def tag(self, text: str) -> list[Found]:
+    def tag(self, text: str, *, progress=None) -> list[Found]:
         if not text.strip():
             return []
         with _RUN:
-            entities = self._pipe(text)
+            # Keep each window's offsets, reusing logits only for identical model inputs in this call.
+            chunks = list(self._pipe.preprocess(text, **(self._pipe._preprocess_params | {"is_split_into_words": False})))
+            logits, outputs = {}, []
+            for chunk in chunks:
+                key = tuple(chunk[k].numpy().tobytes() for k in self._pipe.tokenizer.model_input_names if k in chunk)
+                if key not in logits:
+                    logits[key] = self._pipe.forward(chunk.copy())["logits"]
+                outputs.append(dict(chunk, logits=logits[key]))
+                if progress and len(chunks) > 1:
+                    progress("RuBERT", len(outputs), len(chunks))
+            entities = self._pipe.postprocess(outputs, **self._pipe._postprocess_params)
         return [Found(int(e["start"]), int(e["end"]), str(e["entity_group"]), float(e["score"])) for e in entities]
 
 
@@ -71,13 +81,23 @@ class GlinerTagger:
             self._model = GLiNER.from_pretrained(str(path), local_files_only=True)
             self._model.eval()
 
-    def tag(self, text: str) -> list[Found]:
+    def tag(self, text: str, *, progress=None) -> list[Found]:
         found: list[Found] = []
         size = min(200, self._model.config.max_len)
         splitter = self._model.data_processor.words_splitter
-        for start, end in windows(text, size, min(40, size - 1), splitter=splitter):
+        # Repeated log/table windows share inference only inside this document.
+        offsets = windows(text, size, min(40, size - 1), splitter=splitter)
+        unique = list(dict.fromkeys(text[start:end] for start, end in offsets))
+        seen = {}
+        for index in range(0, len(unique), 4):
+            batch = unique[index:index + 4]
             with _RUN:
-                entities = self._model.predict_entities(text[start:end], list(GLINER_LABELS), threshold=THRESHOLD)
+                results = self._model.inference(batch, list(GLINER_LABELS), threshold=THRESHOLD, batch_size=len(batch))
+            seen.update(zip(batch, results, strict=True))
+            if progress and len(unique) > 4:
+                progress("GLiNER", len(seen), len(unique))
+        for start, end in offsets:
+            entities = seen[text[start:end]]
             found += [Found(start + int(e["start"]), start + int(e["end"]), str(e["label"]), float(e["score"])) for e in entities]
         return found
 

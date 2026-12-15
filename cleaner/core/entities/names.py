@@ -149,6 +149,10 @@ def _initials(mention: tuple[Word, ...]) -> dict[str, str]:
 def compatible(mention: tuple[Word, ...], entity: Entity) -> bool:
     _ensure(entity)
     outcomes = [_outcome(word, entity) for word in mention if not word.initial]
+    if entity.words and "first" in entity.parts and "last" not in entity.parts and len(outcomes) >= 2:
+        if any(result == "new" and any(role == "last" for role, _ in word.options)
+               for word, result in zip((w for w in mention if not w.initial), outcomes)):
+            return False
     if "conflict" in outcomes:
         return False
 

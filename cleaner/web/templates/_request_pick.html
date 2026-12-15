@@ -11,9 +11,14 @@
   </header>
   <div class="panel-body">
     <input type="hidden" name="shown" value="{{ shown }}">
+    <input type="hidden" name="initial" value="{{ exclude }}">
     <p class="flash warn pick-changed" role="status">{{ _("Состав изменился. Пересоберите запрос.") }}</p>
     <div class="pick-list">
-      {% for p in picks %}<label class="check"><input type="checkbox" name="in-{{ p.seq }}" value="yes"{% if p.on %} checked{% endif %}> {{ p.role }} {{ p.seq }} <span class="muted">{{ _("исходный") }} {{ p.chars }}{% if p.clean is not none %} · {{ _("очищенный") }} {{ p.clean }}{% endif %}</span></label>{% endfor %}
+      {% for p in picks %}<div><label class="check"><input type="checkbox" name="in-{{ p.seq }}" value="yes"{% if p.on %} checked{% endif %}> {{ p.role }} {{ p.seq }} <span class="muted">{{ _("исходный") }} {{ p.chars }}{% if p.clean is not none %} · {{ _("очищенный") }} {{ p.clean }}{% endif %}</span></label>
+      {% if p.item %}<a href="/chats/{{ chat.id }}/advanced#item-{{ p.item.id }}" target="_blank" rel="noopener">{{ _("Карточка") }} {{ p.seq }}{% if p.item.meta.position %} · {{ _("Файл") }} {{ p.item.meta.position }}{% endif %}</a>{% endif %}
+      {% if p.fragment %}<details><summary>{{ _("Очищенный фрагмент") }}</summary><pre class="text">{{ p.fragment }}</pre></details>{% endif %}
+      {% if p.partial %}<p class="flash warn"><a href="/chats/{{ chat.id }}/items/{{ p.item.id }}" target="_blank" rel="noopener">{{ _("Проверка") }} № {{ p.seq }}</a> · {{ p.partial }}</p>{% endif %}
+    </div>{% endfor %}
     </div>
     {% if back == "manual" %}<small>{{ _("Итог включает заголовки ролей и разделители. Единица измерения — кодовая точка Unicode.") }}</small>{% endif %}
     <small class="hint">{{ _("Уберите то, что модели для ответа не нужно: замены не скрывают того, что следует из остального текста (ТЗ, раздел 12). Правила чата и известные значения применяются ко всему, что остаётся.") }}</small>

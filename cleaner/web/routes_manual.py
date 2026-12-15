@@ -300,7 +300,7 @@ def edit_text(request: Request, chat_id: str, item_id: str, body: EditText,
     if not body.text.strip():
         raise HTTPException(422, "Пустой текст")
     try:
-        service_of(request).replace_manual_text(chat_id, caller.user_id, item_id, body.text, body.digest)
+        service_of(request).replace_manual_text(chat_id, caller.user_id, item_id, body.text, body.digest, limit_chat=True)
     except EditRefused as exc:
         raise HTTPException(409, str(exc)) from None
     except TextTooLong as exc:

@@ -3,17 +3,18 @@
 {% macro message_actions(source, e, edit_label, copy_label, copy_done="", private=false, review_url="", blocked=false) %}
 <div class="message-actions">
   {% if review_url %}
-  <a class="btn" href="{{ review_url }}" aria-label="{{ edit_label }}" title="{{ edit_label }}">{{ icon("edit") }}{{ _("Изменить") }}</a>
+  <a class="btn" href="{{ review_url }}" aria-label="{{ edit_label }}" title="{{ edit_label }}">{{ icon("edit") }}{{ _("Проверить замены") }}</a>
   {% elif e.edit_digest %}
   <button type="button" id="edit-{{ source }}" data-message-edit="{{ source }}" data-edit-url="/chats/{{ chat.id }}/items/{{ e.id }}/edit"
     data-edit-digest="{{ e.edit_digest }}"{% if source.startswith("raw-") %} data-raw-digest="{{ e.raw_digest }}"{% endif %}
-    aria-label="{{ edit_label }}" title="{{ edit_label }}">{{ icon("edit") }}{{ _("Изменить") }}</button>
+    aria-label="{{ edit_label }}" title="{{ edit_label }}">{{ icon("edit") }}{{ edit_label }}</button>
   {% endif %}
   {% if blocked %}
-  <button type="button" disabled title="{{ _("Выдача заблокирована. Откройте проверку текста.") }}">{{ icon("copy") }}{{ _("Копировать") }}</button>
+  <button type="button" disabled title="{{ _("Выдача заблокирована. Откройте проверку текста.") }}">{{ icon("copy") }}{{ copy_label }}</button>
   {% elif source %}
   <button type="button" data-copy="{{ source }}" aria-label="{{ copy_label }}" title="{{ copy_label }}"
-    {% if copy_done %}data-copy-done="{{ copy_done }}"{% endif %}>{{ icon("copy") }}{{ _("Копировать") }}{% if private %}{{ icon("warning") }}{% endif %}</button>
+      {% if source.startswith("clean-") %}data-card="{{ e.id }}" data-digest="{{ e.clean_digest }}" data-manual-copied="/chats/{{ chat.id }}/manual/copied" data-manual-csrf="{{ csrf }}"{% endif %}
+    {% if copy_done %}data-copy-done="{{ copy_done }}"{% endif %}>{{ icon("copy") }}{{ copy_label }}{% if private %}{{ icon("warning") }}{% endif %}</button>
   {% endif %}
 </div>
 {% endmacro %}
@@ -22,10 +23,14 @@
 {% block main %}
 {% include "_sidebar.html" %}
 {% set url = "/chats/" ~ chat.id %}
-<section class="work conversation">
+<section class="work conversation" data-max-chars="{{ max_chars }}">
 {% include "_chat_head.html" %}
-<div class="bar">
-  {% if not transfer %}<a class="btn" href="{{ url }}/manual">{{ _("Подготовить диалог…") }}</a>{% endif %}
+  <div class="bar" data-transfer-bar>
+    {% if not transfer %}
+    {% if no_question %}<a href="#question">{{ _(no_question) }}</a>
+    {% if can_pick %}<a href="{{ url }}/manual">{{ _("Состав запроса") }}</a>{% endif %}
+    {% else %}<a class="btn" href="{{ url }}/manual">{{ _("Подготовить диалог…") }}</a>{% endif %}
+    {% endif %}
   <a class="btn" href="{{ url }}/advanced#files">{{ _("Файлы…") }}</a>
 </div>
 <section class="conversation-workspace" data-conversation>
@@ -46,7 +51,7 @@
         {% if e.original %}
         <pre class="text" id="original-{{ e.id }}">
 {{ e.original }}</pre>
-        {{ message_actions("original-" ~ e.id, e, _("Изменить исходный текст"), _("Копировать исходный текст"), private=true) }}
+        {{ message_actions("original-" ~ e.id, e, _("Изменить исходный текст"), _("Копировать исходный текст"), _("Оригинал скопирован"), private=true) }}
         {% endif %}
         {% else %}
         <header class="panel-head">
@@ -54,6 +59,9 @@
         </header>
         {% include "_result_legend.html" %}
         <p class="sub">{{ _("Ответ может содержать исходные данные.") }}</p>
+        {% if e.edited and e.source != "local" %}<p class="flash warn">{{ _("Исправленная версия используется в следующих запросах.") }}</p>{% endif %}
+        {% if e.suspect %}<p class="flash warn">{{ _("Проверьте похожие на метки фрагменты") }} · {{ e.suspect|join(", ") }}
+          <a href="#edit-raw-{{ e.id }}">{{ _("Изменить ответ модели") }}</a></p>{% endif %}
         {% if e.status == "partial" %}<p class="conversation-state">{{ _("Ответ неполный") }}{% if e.error %} — {{ e.error }}{% endif %}</p>{% endif %}
         {% if e.edit_digest %}
         <pre class="text" id="local-{{ e.id }}">
@@ -73,7 +81,8 @@
         </header>
         {% if input and e.exposed %}<p class="flash warn">{{ _("Ранее были открыты") }} {{ e.exposed|join(", ") }}</p>{% endif %}
         {% if not input and e.source != "local" and not pending and e.status != "failed" %}
-        <p class="conversation-state">{{ _("Восстановлено") }} {{ e.counters.restored|default("—") }} · {{ _("Неизвестных") }} {{ e.counters.unknown|default("—") }} · {{ _("По политике") }} {{ e.counters.kept|default("—") }}</p>
+        <p class="conversation-state">{{ _("Восстановлено") }} {{ (e.counters.restored|default(0)) + (e.counters.altered|default(0)) }} · {{ _("Из них искажённых") }} {{ e.counters.altered|default(0) }} · {{ _("Выведено") }} {{ e.counters.derived|default(0) }} · {{ _("Неизвестных") }} {{ e.counters.unknown|default("—") }} · {{ _("По политике") }} {{ e.counters.kept|default("—") }}</p>
+        {% if e.edited %}<small>{{ _("Исправленный ответ с заменами") if e.raw_edited else _("Как получено") }} · {{ _("Счётчики относятся к этой версии до ручного редактирования восстановления.") }}</small>{% endif %}
         {% endif %}
         {% if input and e.partial %}
         <p class="conversation-state flash warn">{{ icon("warning") }}{{ _("извлечено частично: {partial}", partial=e.partial) }}</p>
@@ -83,12 +92,14 @@
         {% elif e.status == "failed" %}
         <p class="conversation-state">{{ _("Не удалось очистить текст") if input else _("Ответ не получен") }}{% if e.error %} — {{ e.error }}{% endif %}</p>
         {% if input %}<div class="message-actions"><a class="btn" href="{{ url }}/items/{{ e.id }}">{{ _("Проверка") }}</a></div>{% endif %}
+        {% if input and not e.retry and not e.excluded %}{% include "_dismiss.html" %}{% endif %}
         {% elif input %}
         {% if e.deliverable %}
         <pre class="text" id="clean-{{ e.id }}">
 {{ e.html }}</pre>
         {% else %}
         <p class="conversation-state">{{ _("Выдача заблокирована. Откройте проверку текста.") }}</p>
+        {% if e.stale %}<p>{{ _("Шаблоны изменились. Очистите текст заново.") }}</p>{% endif %}
         {% endif %}
         {{ message_actions("clean-" ~ e.id, e, _("Изменить замены"), _("Копировать очищенный текст"),
           _("Очищенный текст скопирован"), review_url=url ~ "/items/" ~ e.id, blocked=not e.deliverable) }}
@@ -101,10 +112,15 @@
         {{ message_actions("raw-" ~ e.id, e, _("Изменить ответ модели"), _("Копировать ответ модели")) }}
         {% endif %}
         {% endif %}
+        {% if e.excluded %}{% include "_request_mark.html" %}{% endif %}
       </div>
     </article>
     {% else %}
-    <p class="conversation-empty muted">{{ _("Вставьте исходный текст слева или ответ модели справа.") }}</p>
+      <div class="conversation-empty muted">
+        <p>{{ _("Введите исходный текст и нажмите «Очистить». Включённые слои ищут данные для замены. Провайдеру ничего не отправляется.") }}</p>
+        <p>{{ _("Скопируйте очищенный текст в модель. Вставьте её ответ в поле «Ответ с заменами» и нажмите «Восстановить».") }}</p>
+        <code>mail@demo.example → &lt;EMAIL_1&gt; → mail@demo.example</code> · <kbd data-submit-key>Ctrl+Enter</kbd>
+      </div>
     {% endfor %}
   </div>
   <p class="conversation-error flash bad" data-conversation-error role="alert" hidden></p>
@@ -134,7 +150,7 @@
     <form method="post" action="{{ url }}/input" data-conversation-form>
       {% include "_csrf.html" %}
       <input type="hidden" name="back" value="conversation">
-      <textarea name="text" rows="3" required autocomplete="off" placeholder="{{ _("Исходный текст") }}" aria-label="{{ _("Исходный текст для очистки") }}"{% if transfer %} disabled{% endif %}></textarea>
+      <textarea id="question" name="text" rows="3" required autocomplete="off" placeholder="{{ _("Исходный текст") }}" aria-label="{{ _("Исходный текст для очистки") }}"{% if transfer %} disabled{% endif %}></textarea>
       <button class="primary"{% if transfer %} disabled{% endif %}>{{ _("Очистить →") }}</button>
       <label class="check"><input type="checkbox" name="strict_config" value="yes"{% if transfer %} disabled{% endif %}> {{ _("Скрыть все значения и комментарии .env") }}</label>
     </form>

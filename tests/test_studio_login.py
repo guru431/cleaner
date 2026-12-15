@@ -130,13 +130,16 @@ def test_studio_login_opens_without_a_draft_warning_when_credentials_are_filled(
     playwright = pytest.importorskip("playwright.sync_api")
     cleaner = tls_browser()
 
+    redirects = []
+
     def serve(route):
         url = urlsplit(route.request.url)
-        if (url.netloc, url.path) == ("studio.example", "/oidc/authorize"):
-            route.fulfill(body="Studio sign-in")
-            return
         assert url.netloc == "cleaner.example"
         response = cleaner.get(url.path)
+        if url.path == "/login/studio":
+            redirects.append((response.status_code, urlsplit(response.headers["location"])))
+            route.fulfill(status=200, body="Redirect checked")
+            return
         route.fulfill(status=response.status_code, body=response.content,
                       headers={k: v for k, v in response.headers.items() if k not in ("content-length", "set-cookie")})
 
@@ -158,7 +161,10 @@ def test_studio_login_opens_without_a_draft_warning_when_credentials_are_filled(
             page.locator('[autocomplete="current-password"]').fill("synthetic-password")
             page.locator('a[href="/login/studio"]').click()
             assert not dialogs
-            page.wait_for_url("https://studio.example/oidc/authorize?*")
+            [(status, location)] = redirects
+            assert status == 303
+            assert (location.scheme, location.netloc, location.path) == ("https", "studio.example", "/oidc/authorize")
+            assert location.query
         finally:
             browser.close()
 

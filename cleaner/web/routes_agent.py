@@ -258,7 +258,7 @@ def openai_check(request: Request, caller: ApiCaller = Depends(get_api_caller)) 
     return _check(request, caller, "openai")
 
 
-@router.api_route("/api/hello", methods=["GET", "HEAD"], status_code=204)
+@router.api_route("/api/hello", methods=["GET", "HEAD"], status_code=204, include_in_schema=False)
 def hello() -> Response:
     """Проверка связи Claude Code при запуске (HEAD) — без ключа и без обращения к провайдеру."""
     return Response(status_code=204)

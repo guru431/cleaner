@@ -4,7 +4,7 @@
 {% block main_class %}split{% endblock %}
 {% block main %}
 {% include "_sidebar.html" %}
-<section class="work chat">
+<section class="work chat" data-max-chars="{{ max_chars }}">
   {% set advanced = true %}
   {% include "_chat_head.html" %}
     <div class="layers">
@@ -13,10 +13,11 @@
         {% include "_csrf.html" %}
         <input type="hidden" name="layer" value="{{ name }}">
         <input type="hidden" name="enabled" value="{{ 'no' if layers[name] else 'yes' }}">
-        <button class="toggle" aria-pressed="{{ 'true' if layers[name] else 'false' }}" title="{{ _(label) }}: {% if layers[name] %}{{ _("включён") }}{% else %}{{ _("выключен") }}{% endif %}"><span class="switch"></span>{{ _(layer_labels[name]) }}</button>
+        <button class="toggle"{% if name == "llm" and not gateway and not layers[name] %} disabled{% endif %} aria-pressed="{{ 'true' if layers[name] else 'false' }}" title="{{ _(label) }}: {% if layers[name] %}{{ _("включён") }}{% else %}{{ _("выключен") }}{% endif %}"><span class="switch"></span>{{ _(layer_labels[name]) }}</button>
       </form>
-      {% endfor %}
-    </div>
+    {% endfor %}
+    {% if not gateway %}<small>{{ _("Для локальной модели, проверки риска и OCR укажите CLEANER_GATEWAY_KEY в окружении службы.") }}</small>{% endif %}
+  </div>
 
   {# Маршрут чата (routes_chats.route): этапы, готовность текстов и основное действие следующего шага — подсказка. #}
   <nav class="route" aria-label="{{ _("Этапы чата") }}">
@@ -51,9 +52,9 @@
         {% endif %}
         {% if e.status == "done" %}
         <span class="actions">
-          <a class="btn" href="/chats/{{ chat.id }}/items/{{ e.id }}">{{ _("Проверка") }}</a>
+          <a class="btn" href="/chats/{{ chat.id }}/items/{{ e.id }}?back=advanced">{{ _("Проверка") }}</a>
           {% if e.deliverable %}
-          <button type="button" data-copy="text-{{ e.id }}" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенный текст") }}</span></button>
+          <button type="button" data-card="{{ e.id }}" data-digest="{{ e.clean_digest }}" data-manual-copied="/chats/{{ chat.id }}/manual/copied" data-manual-csrf="{{ csrf }}" data-copy="text-{{ e.id }}" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенный текст") }}</span></button>
           <a class="btn" href="/chats/{{ chat.id }}/items/{{ e.id }}/download{% if workspace_origin %}?workspace_download=1{% endif %}" download>{{ icon("download") }}<span>{{ _("Скачать .txt") }}</span></a>
           {% endif %}
           {% include "_request_mark.html" %}
@@ -63,6 +64,7 @@
       {% if e.status == "failed" %}
       <div class="panel-body">
         <p class="flash bad">{{ _("Не обработан: {error}", error=e.error) }}</p>
+      {% if not e.retry and not e.excluded %}{% include "_dismiss.html" %}{% endif %}
         {% if e.retry %}
         <form method="post" action="/chats/{{ chat.id }}/items/{{ e.id }}/retry">{% include "_csrf.html" %}<button>{{ _("Повторить") }}</button></form>
         {% endif %}
@@ -75,8 +77,9 @@
         {% if not e.deliverable %}
         <p class="flash bad">{{ _("Выдача заблокирована:") }}{% if e.leaks %} {{ _("найдено оригиналов — {leaks};", leaks=e.leaks) }}{% endif %}{% if e.blocked %} {{ _("фрагментов запрещённого типа — {blocked};", blocked=e.blocked) }}{% endif %} {{ _("откройте проверку.") }}</p>
         {% endif %}
-        <pre class="text" id="text-{{ e.id }}">
-{{ e.html }}</pre>
+        {% if e.stale %}<p>{{ _("Шаблоны изменились. Очистите текст заново.") }}</p>
+        {% else %}<pre class="text" id="text-{{ e.id }}">
+{{ e.html }}</pre>{% endif %}
       </div>
       {% endif %}
       {% else %}
@@ -170,8 +173,9 @@
       <form method="post" action="/chats/{{ chat.id }}/ask-local" class="ask-local">
         {% include "_csrf.html" %}
         <input type="hidden" name="selection" value="{{ local_selection }}">
-        <div class="sub">{{ local_hint }} · {{ local_model }} · {{ _("Сообщения") }} {{ local_numbers | join(", ") or "—" }}</div>
-        {% if local_pending %}
+        <div class="sub" title="{{ local_hint }}">{{ local_hint }} · {{ local_model }} · {{ _("Сообщения") }} {{ local_numbers | join(", ") or "—" }}</div>
+    {% if not gateway %}<button disabled>{{ _("Спросить локальную модель") }}</button>
+    {% elif local_pending %}
         <button disabled title="{{ _(local_pending) }}">{{ _("Спросить локальную модель") }}</button>
         {% else %}
         <button title="{{ local_hint }}">{{ _("Спросить локальную модель") }}</button>
@@ -200,7 +204,7 @@
       <div class="tab-panel" role="tabpanel" data-tab-panel="file">
         <form method="post" action="/chats/{{ chat.id }}/upload" enctype="multipart/form-data" class="compose upload-compose">
           {% include "_csrf.html" %}
-          <input type="file" name="file" multiple required aria-label="{{ _("Файлы") }}" data-upload-batch data-max-bytes="{{ max_file_mb * 1024 * 1024 }}"{% if transfer %} disabled{% endif %}>
+          <input type="file" name="file" multiple required aria-label="{{ _("Файлы") }}" data-upload-batch data-gateway="{{ 1 if gateway else 0 }}" data-max-bytes="{{ max_file_mb * 1024 * 1024 }}"{% if transfer %} disabled{% endif %}>
           <button class="primary"{% if transfer %} disabled{% endif %}>{{ _("Загрузить и очистить") }}</button>
           <div class="upload-preview" data-upload-preview hidden aria-live="polite"></div>
           <label class="check"><input type="checkbox" name="ocr" value="all"{% if transfer %} disabled{% endif %}> {{ _(ocr_all) }}</label>

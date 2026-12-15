@@ -88,7 +88,9 @@ def test_gliner_windows_cover_compact_text_and_preserve_offsets():
 
     tagger = object.__new__(GlinerTagger)
     tagger._model = SimpleNamespace(config=SimpleNamespace(max_len=100),
-                                    data_processor=SimpleNamespace(words_splitter=tokens), predict_entities=predict)
+                                    data_processor=SimpleNamespace(words_splitter=tokens),
+                                    inference=lambda batch, labels, threshold, batch_size: [
+                                        predict(window, labels, threshold) for window in batch])
     assert [text[found.start:found.end] for found in tagger.tag(text)] == ["Example Person"]
     assert seen and "Example Person" in seen[-1]
     consumed = 0

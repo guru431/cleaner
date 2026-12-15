@@ -1,4 +1,12 @@
 {
+  "до конца этапа около {seconds} с": "about {seconds} s left in this stage",
+  "Сократите текст": "Shorten the text",
+  "Обновите страницу": "Refresh the page",
+  "Добавить файлы": "Add files",
+  "Сохраните файл в современном формате Office или TXT": "Save as a modern Office document or TXT",
+  "Возможный повтор": "Possible duplicate",
+  "Оставить CSV текстом": "Keep CSV as text",
+  "Перейти": "Go to",
   "Система · тёмная": "System · dark",
   "Система · светлая": "System · light",
   "Страница {number}. Сверьте с файлом или загрузите заново.": "Page {number}. Check against the file or upload again.",

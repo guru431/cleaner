@@ -179,7 +179,7 @@ def test_ask_local_answers_with_originals(ivan, engines):
     page = ivan.get(f"/chats/{chat_id}/advanced").text
     assert "Ответ локальной модели" in page and "Локально: пишите на a@x.example" in page
     hint = "Без очистки: оригиналы остаются на этом сервере (локальная модель по адресу 127.0.0.1:30000)"
-    assert f'<button title="{hint}">Спросить локальную модель</button>' in page
+    assert hint in page and 'disabled title="Добавьте вопрос">Спросить локальную модель' in page
 
 
 def test_ask_local_hint_names_the_remote_gateway(ivan, repo):

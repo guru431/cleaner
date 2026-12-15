@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response, StreamingResponse
 
 from cleaner.core.restore import StreamRestorer
-from cleaner.service import EditRefused, Preview
+from cleaner.service import EditRefused, Preview, _example
 from cleaner.web import render
 from cleaner.web.deps import Viewer, get_form, get_viewer, own_chat, page, repo_of, service_of, writable_chat
 from cleaner.web.i18n import error_text, for_request, identity
@@ -85,14 +85,20 @@ def _glued(preview: Preview) -> list[int]:
     return glued
 
 
-def _request(preview: Preview, *, tr=identity) -> dict[str, object]:
+def _request(preview: Preview, items, *, tr=identity) -> dict[str, object]:
     """Общее экранам отправки и переноса вручную: выбор состава, исключённое, итоговый объём и сам запрос."""
+    from cleaner.web.routes_chats import partial_extraction
+    by_seq = {i.seq: i for i in items}
+    ready = preview.outgoing and preview.outgoing.sendable and not preview.stale
     picks = [
         {"seq": seq, "role": tr(render.ROLE_NAMES[role]), "chars": chars, "clean": len(preview.elements[seq]) if seq in preview.elements else None,
-         "on": seq not in preview.excluded}
-        for seq, role, chars in preview.candidates
+         "on": seq not in preview.excluded, "item": by_seq.get(seq),
+         "fragment": preview.elements.get(seq, "")[:240] if ready else "",
+         "partial": partial_extraction(by_seq[seq].meta, tr=tr) if seq in by_seq and seq not in preview.excluded else ""}
+        for seq, role, chars in sorted(preview.candidates, key=lambda row: row[1] != "system")
     ]
     common = {
+        "change_example": _example,
         "picks": picks, "excluded": [p for p in picks if not p["on"]], "glued": _glued(preview),
         "shown": ",".join(str(p["seq"]) for p in picks), "exclude": ",".join(map(str, preview.excluded)),
         "skipped": [(seq, tr(reason)) for seq, reason in preview.skipped],
@@ -123,7 +129,7 @@ def confirm(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)
         preview = service_of(request).outgoing(chat_id, _exclude(request, chat_id))
     except EditRefused as exc:
         raise HTTPException(409, str(exc)) from None
-    shown = _request(preview, tr=for_request(request))
+    shown = _request(preview, repo_of(request).items(chat_id), tr=for_request(request))
     outgoing = preview.outgoing
     return page(
         request, "send.html", viewer, chat=chat, provider=preview.provider,
@@ -144,7 +150,7 @@ def manual(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer))
         # Собрать нечего (последним стоит ответ, текст ещё очищается): страница с причиной, а не «Ошибка 409».
         preview = Preview(None, None, [], refused=str(exc))
     tr = for_request(request)
-    shown = _request(preview, tr=tr)
+    shown = _request(preview, repo_of(request).items(chat_id), tr=tr)
     outgoing = preview.outgoing
     text = None
     if outgoing is not None and not preview.stale:
@@ -165,7 +171,10 @@ def manual_copied(request: Request, chat_id: str, form: dict[str, str] = Depends
     writable_chat(request, chat_id, viewer)
     receipt = form.get("receipt", "")
     try:
-        service_of(request).remember_manual_request(chat_id, receipt)
+        if form.get("card"):
+            receipt = service_of(request).remember_card(chat_id, form["card"], form.get("digest", ""))
+        else:
+            service_of(request).remember_manual_request(chat_id, receipt)
     except EditRefused as exc:
         raise HTTPException(409, str(exc)) from None
     request.app.state.manual_copies.remember(viewer.session.token_hash, chat_id, receipt)
@@ -178,7 +187,10 @@ def pick(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form
     заново. shown — номера показанных элементов, in-N — отмеченные (номера не данные). Отправки и копирования здесь нет."""
     writable_chat(request, chat_id, viewer)
     shown = _numbers(form.get("shown", "").split(","))
-    repo_of(request).set_excluded(chat_id, shown, {seq for seq in shown if f"in-{seq}" not in form})
+    excluded = {seq for seq in shown if f"in-{seq}" not in form}
+    if "initial" in form:
+        shown &= excluded ^ _numbers(form["initial"].split(","))
+    repo_of(request).set_excluded(chat_id, shown, excluded)
     back = "manual" if form.get("back") == "manual" else "send"
     return RedirectResponse(f"/chats/{chat_id}/{back}", status_code=303)
 
@@ -189,7 +201,8 @@ def toggle(request: Request, chat_id: str, item_id: str, form: dict[str, str] = 
     writable_chat(request, chat_id, viewer)
     if not repo_of(request).set_item_excluded(chat_id, item_id, form.get("excluded") == "yes"):
         raise HTTPException(404, "Элемент не найден")
-    return RedirectResponse(f"/chats/{chat_id}/advanced#item-{item_id}", status_code=303)
+    mode = "" if form.get("back") == "conversation" else "/advanced"
+    return RedirectResponse(f"/chats/{chat_id}{mode}#item-{item_id}", status_code=303)
 
 
 @router.post("/chats/{chat_id}/send")

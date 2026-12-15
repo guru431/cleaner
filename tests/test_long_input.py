@@ -19,12 +19,40 @@ from cleaner.core.pipeline import DETECTORS, sanitize
 from cleaner.core.restore import StreamRestorer, restore
 from cleaner.core.types import ChatState, DictEntry, Entity, Settings, Surrogate
 from cleaner.core.types import EntityType as T
+from tests.benchmark import wait_for_capacity
 
 # Модуль — в полном наборе, как норма скорости слоёв 1–3 (раздел 17): обход всех слоёв по сотне длинных рядов (17 с) — с
 # 16.10.2026, остальные сторожа линейности — с 18.10: 20 с из 63–70 быстрого набора на dev-workstation при норме 60 с, и пороги
 # в секундах краснели от нагрузки машины. Упавший по порогу тест — перезапустить по имени на свободной машине. Правку
 # слоёв 1–3 и восстановления проверяют модулем отдельно: pytest tests/test_long_input.py -m integration.
 pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(scope="module")
+def capacity_budget():
+    return {"remaining": 60.0}
+
+
+@pytest.fixture(autouse=True)
+def quiet_start(capacity_budget):
+    # Allow short bursts of other work to finish before starting a case. Never pause a timer.
+    remaining = capacity_budget["remaining"]
+    allowance = min(5.0, remaining)
+    capacity_budget["remaining"] = remaining - allowance + wait_for_capacity(allowance)
+
+
+@pytest.mark.parametrize("unit", ["4111 1111 1111 1111 ", "a.b.", "CN=a,"])
+def test_rules_growth_on_doubled_input(unit):
+    """Compare CPU growth on the same machine alongside the absolute wall-time checks below."""
+    ctx = DetectContext(Settings())
+    samples = []
+    for size in (50_000, 100_000):
+        text = (unit * (size // len(unit) + 1))[:size]
+        started = time.process_time()
+        for _ in range(3):
+            rules.detect(text, ctx)
+        samples.append(time.process_time() - started)
+    assert samples[1] < 3.5 * samples[0] + 0.05, samples
 
 
 @pytest.mark.parametrize(

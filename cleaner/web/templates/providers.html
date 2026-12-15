@@ -45,7 +45,12 @@
       <td>{{ p.name }}{% if not p.enabled %} <span class="badge warn">{{ _("выключено") }}</span>{% endif %}</td>
       <td>{{ _(protocols[p.protocol]) }}<div class="sub mono">{{ p.base_url }}</div></td>
       <td>{{ auth_styles[p.auth_style] }}<div class="sub mono">…{{ p.key_tail }}</div></td>
-      <td>{{ p.models | join(", ") }}<div class="sub">{{ _("до {p_max_tokens} токенов", p_max_tokens=p.max_tokens) }}</div></td>
+      <td>{{ p.models | join(", ") }}<div class="sub">{{ _("до {p_max_tokens} токенов", p_max_tokens=p.max_tokens) }}</div>
+        {% set chats, keys = usage[p.id].total %}
+        <p>{{ _("При отключении или удалении") }} · {{ _("Чаты") }} {{ chats }} · <a href="/keys?channel=provider:{{ p.id }}&amp;state=active">{{ _("Активные ключи") }} {{ keys }}</a></p>
+        {% for model, (chats, keys) in usage[p.id].models.items() %}
+          <div class="sub">{{ model }} · {{ _("Чаты") }} {{ chats }} · {{ _("Активные ключи") }} {{ keys }}</div>
+        {% endfor %}</td>
       <td class="actions">
         <form method="post" action="/settings/providers/{{ p.id }}/check">
           {% include "_csrf.html" %}

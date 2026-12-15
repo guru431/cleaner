@@ -242,6 +242,17 @@ class Resolver:
                     entity = self._known(entity.type, entity.key) or entity
                     return ResolvedSpan(span.start, span.end, entity.id, self._label(entity), span.sources, span.validated)
         origin = "manual" if "manual" in span.sources else "dictionary" if "dict" in span.sources else "detector"
+        if origin == "detector" and span.type is T.ORG and "ner" in span.sources and not self.written:
+            if re.fullmatch(r"[А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.?(?:\s*[А-ЯЁ]\.?)?", value):
+                mention = names.parse(value.rstrip(".") + ".")
+                fitting = [e for e in self._fitting(mention) if e.forms and names.compatible(mention, e)]
+                if len(fitting) > 1:
+                    surname = value.split()[0].casefold()
+                    fitting = [e for e in fitting if any(surname in form.casefold().split() for form in e.forms)]
+                if len(fitting) == 1:
+                    entity = fitting[0]
+                    self._remember(entity, value, span.searchable, span.forms)
+                    return ResolvedSpan(span.start, span.end, entity.id, self._label(entity), span.sources, span.validated)
         name = partial(self._name, follows=span.follows, precedes=span.precedes)
         special = {T.IP: self._ip, T.MAC: self._mac, T.SID: self._sid, T.HOST: name, T.DOMAIN: name}.get(span.type)
         # None — значение не того вида (например, ручное правило): обычная метка. Вид проверяется до

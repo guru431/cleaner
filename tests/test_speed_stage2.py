@@ -28,6 +28,14 @@ SAMPLE = (
 
 def test_layers_1_to_4_on_100k_chars_fit_nfr_4():
     layer = NerModels(MODELS).layer()
+    for tagger in layer.taggers:
+        tag = tagger.tag
+        def timed(text, tag=tag, name=type(tagger).__name__):
+            started = time.perf_counter()
+            result = tag(text)
+            print(f"{name}: {time.perf_counter() - started:.2f} с")
+            return result
+        tagger.tag = timed
     text = (SAMPLE * (100_000 // len(SAMPLE) + 1))[:100_000]
     started = time.perf_counter()
     sanitize(ChatState(chat_id="speed", net_key=bytes(32)), text, Settings(), Layers(ner=layer))

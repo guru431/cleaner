@@ -265,6 +265,7 @@ details.inline > .pop { left: 0; }
 table.grid tbody tr { position: relative; }
 table.grid details.inline { position: static; }
 table.grid details.inline > .pop { left: 8px; right: 8px; top: calc(100% - 2px); }
+#entities-table details.inline[open] .pop { position: static; max-width: 32rem; margin-block: 4px; }
 
 /* --- подсветка замен (классы ставит render.py) ---------------------------------------- */
 
@@ -363,6 +364,8 @@ mark.leak, mark.blocked { background: var(--t-secret); outline: 1px solid var(--
 .conversation-cell .panel-head { flex-wrap: wrap; }
 .conversation-cell .title { margin-right: auto; }
 .message-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 2px 6px 6px; }
+.message-actions > :is(button, .btn) { max-width: 100%; white-space: normal; overflow-wrap: anywhere; min-width: 0; }
+.conversation-cell .conversation-state, .conversation-cell .flash { overflow-wrap: anywhere; }
 .message-actions > :is(button, .btn):not(:disabled) { min-height: 28px; border-color: transparent; background: transparent; color: var(--muted); }
 .message-actions > :is(button, .btn):not(:disabled):hover { background: var(--line-soft); color: var(--fg); }
 .message-actions .icon + .icon { color: var(--warn); }
@@ -671,12 +674,17 @@ mark.active { outline: 2px solid var(--accent); outline-offset: 2px; }
 @container conversation (max-width: 700px) {
   .conversation-columns { grid-template-columns: minmax(0,1fr); }
   .conversation-head { display: none; }
-  .conversation-feed { min-height: 15rem; }
-  .conversation-workspace { min-height: 38rem; }
+  .conversation-feed { min-height: 7rem; }
+  .conversation-workspace { min-height: 22rem; }
+  .conversation-compose textarea { min-height: 3rem; height: 3rem; }
+  .conversation-empty { margin: 0; font-size: .88rem; }
+  .conversation-empty p { margin: 3px 0; }
+
   .conversation-pair + .conversation-pair { padding-top: 12px; border-top: 1px solid var(--line); }
   .conversation-cell .title { flex-basis: 100%; }
 }
 @media (max-width: 820px) {
+  #entities-table details.inline[open] .pop { position: fixed; inset: auto 8px 8px; max-width: none; max-height: 80dvh; overflow: auto; }
   .sticky-bottom { margin: 8px 0 0; padding: 8px 0; position: static; align-items: stretch; flex-direction: column; }
   .sticky-bottom button, .sticky-bottom .btn, .panel-head button, .chat-switch .btn, .compose button,
   .buttons button, .review-page .btn, .review-page button { white-space: normal; height: auto; min-height: 30px; max-width: 100%; overflow-wrap: anywhere; }

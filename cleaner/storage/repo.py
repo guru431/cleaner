@@ -11,6 +11,7 @@ import threading
 import uuid
 import weakref
 import zlib
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -606,8 +607,9 @@ class Repository:
         """Для списка чатов: вид, состояние и отметка «проверено» каждого элемента чатов владельца — без расшифровки
         и без текстов. Чат -> [(kind, status, reviewed)] в порядке элементов."""
         rows = self._all(
-            "SELECT i.chat_id, i.kind, i.status, i.reviewed_at IS NOT NULL AS reviewed FROM items i "
-            "JOIN chats c ON c.id = i.chat_id WHERE c.user_id = ? ORDER BY i.chat_id, i.seq",
+            "SELECT i.chat_id, i.kind, CASE WHEN json_extract(i.meta,'$.aborted') THEN 'failed' ELSE i.status END status, "
+            "i.reviewed_at IS NOT NULL AS reviewed FROM items i JOIN chats c ON c.id = i.chat_id "
+            "WHERE c.user_id = ? AND i.excluded = 0 ORDER BY i.chat_id, i.seq",
             user_id,
         )
         states: dict[str, list[tuple[str, str, bool]]] = {}
@@ -1196,6 +1198,14 @@ class Repository:
     def delete_provider(self, provider_id: str) -> bool:
         return self._run("DELETE FROM providers WHERE id = ?", provider_id) == 1
 
+    def provider_usage(self, provider: Provider) -> dict:
+        chats = Counter(row["model"] for row in self._all("SELECT model FROM chats WHERE provider_id = ?", provider.id))
+        keys = [json.loads(row["models"]) for row in self._all(
+            "SELECT models FROM api_keys WHERE upstream = ? AND disabled = 0", "provider:" + provider.id)]
+        return {"total": (sum(chats.values()), len(keys)),
+                "models": {model: (chats[model], sum(not allowed or model in allowed for allowed in keys))
+                           for model in provider.models}}
+
     def chat_provider(self, chat_id: str) -> tuple[str | None, str]:
         """Подключение и модель, выбранные в чате; подключение могли удалить — тогда вызывающий получит None."""
         row = self._one("SELECT provider_id, model FROM chats WHERE id = ?", chat_id)
@@ -1672,6 +1682,7 @@ class Repository:
 
     def add_dictionary_many(
         self, list_: str, values: list[str], type_: EntityType | None = None, inflect: bool = False,
+        aliases: dict[str, list[str]] | None = None,
     ) -> int:
         """Импорт из CSV: тысячи строк одной транзакцией, а не по записи на диск каждая."""
         with self.lock, transaction(self.conn):
@@ -1681,7 +1692,7 @@ class Repository:
                 norm = value.lower()
                 if norm in known:
                     continue
-                self._insert_dictionary(list_, value, type_, (), "", inflect)
+                self._insert_dictionary(list_, value, type_, tuple((aliases or {}).get(value, ())), "", inflect)
                 known.add(norm)
                 count += 1
         return count

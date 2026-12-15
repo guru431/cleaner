@@ -275,18 +275,32 @@ def _passes(
     resolved: list[ResolvedSpan] = []
     found: list[Span] = []
     originals = restore.originals(state, settings)
+    stable = {}
+    before = _forms(state)
     for _ in range(_MAX_PASSES):
         ctx = _context(state, settings)
-        found = [span for detector in detectors for span in detector.detect(text, ctx)] + extra
+        found = []
+        for detector in detectors:
+            # These detectors only read the source and immutable settings. Dictionary and
+            # infrastructure detection depend on forms added during the preceding pass.
+            if detector in (secrets, orgs, credentials, rules):
+                key = (detector, ctx.issued_domains if detector is rules else None)
+                if key not in stable:
+                    stable[key] = detector.detect(text, ctx)
+                found.extend(stable[key])
+            else:
+                found.extend(detector.detect(text, ctx))
+        found.extend(extra)
         merged = [
             part for m in merge(text, found, ctx) for part in _outside(text, m, protected, starts, ctx, originals)
         ]
         if not merged:
             return [], found
-        before = _forms(state)
         resolved = Resolver(state, settings, text, ctx.builtin.generic_labels, reserve_text_labels=False).run(text, merged, people)
-        if _forms(state) == before:
+        after = _forms(state)
+        if after == before:
             break
+        before = after
     return resolved, found
 
 
@@ -417,7 +431,7 @@ def sanitize(
     config_spans = secrets.detect_config(text) if strict_config else []
     people = state.person_splits.get(item_id)
     split_spans = [
-        Span(int(start), int(end), state.entities[identifier].type, "dict", 1.0)
+        Span(int(start), int(end), state.entities[identifier].type, "manual", 1.0)
         for key, identifier in (people or {}).items() for start, end in (key.split(":"),)
         if identifier in state.entities and 0 <= int(start) < int(end) <= len(text)
     ]

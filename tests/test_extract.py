@@ -510,10 +510,10 @@ def test_spreadsheet_whose_text_must_exceed_the_limit_is_refused_before_docling(
         return buffer.getvalue()
 
     documents = Documents()
-    assert Extractor(documents, Ocr(), max_chars=300).extract("t.xlsx", xlsx(100)).kind == "xlsx"
+    assert "99" in Extractor(documents, Ocr(), max_chars=300).extract("t.xlsx", xlsx(100)).text
     with pytest.raises(ExtractError, match="текст заведомо длиннее 300 знаков"):
         Extractor(documents, Ocr(), max_chars=300).extract("t.xlsx", xlsx(101))
-    assert documents.calls == ["xlsx"]
+    assert not documents.calls  # XLSX renders visible cells directly after checking package bounds
 
 
 def test_cells_without_coordinates_and_sheets_under_any_name_are_counted():
@@ -547,12 +547,13 @@ def test_spreadsheet_within_the_limits_goes_to_docling():
     assert Extractor(Documents(), Ocr()).extract("t.xlsx", book(rows, merge)).kind == "xlsx"
 
 
-def workbook(*states: str) -> bytes:
+def workbook(*states: str, empty=False) -> bytes:
     """Книга openpyxl: первый лист видимый, у остальных — заданное состояние."""
     from openpyxl import Workbook
 
     result = Workbook()
-    result.active.append(["Сотрудник", "Почта"])
+    if not empty:
+        result.active.append(["Сотрудник", "Почта"])
     for number, state in enumerate(states, 2):
         sheet = result.create_sheet(f"Лист{number}")
         sheet.append(["Петров", "petrov@x.example"])
@@ -572,11 +573,11 @@ def test_hidden_sheets_are_counted_for_the_review_notice():
 
 def test_book_whose_text_is_only_on_hidden_sheets_is_refused_with_the_reason():
     documents = Documents()
-    documents.convert = lambda data, kind: ""             # видимый лист пуст, данные — на скрытом
+    # Use an empty visible sheet, with data only on the hidden sheet.
     with pytest.raises(ExtractError, match="не найден текст. Скрытые листы книги не извлекаются"):
-        Extractor(documents, Ocr()).extract("t.xlsx", workbook("hidden"))
+        Extractor(documents, Ocr()).extract("t.xlsx", workbook("hidden", empty=True))
     with pytest.raises(ExtractError, match="не найден текст$"):
-        Extractor(documents, Ocr()).extract("t.xlsx", workbook())
+        Extractor(documents, Ocr()).extract("t.xlsx", workbook(empty=True))
 
 
 DOCX = ('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '

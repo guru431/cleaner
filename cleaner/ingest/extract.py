@@ -25,7 +25,7 @@ from xml.parsers import expat
 from cleaner.config import Config
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError
-from cleaner.ingest import textfiles
+from cleaner.ingest import textfiles, visible
 
 OCR_DPI = 200                       # страница A4 — около 1650×2340 точек, в пределах ocr-ru
 # Изображения покрывают не меньше этой доли страницы — на них может быть основное содержимое: скан с цифровым
@@ -115,6 +115,7 @@ class Extracted:
     numeric_conflicts: tuple[int, ...] = ()
     omitted_attachments: int = 0          # вложения письма: имена и содержимое не хранятся
     page_bounds: tuple[tuple[int, int, int], ...] = ()
+    omissions: dict | None = None
 
 
 class Documents(Protocol):
@@ -846,7 +847,7 @@ class Extractor:
 
     def extract(
         self, filename: str, data: bytes, progress: Progress = lambda done, total: None, ocr_all: bool = False,
-        *, encoding: str = "",
+        *, encoding: str = "", csv_raw: bool = False,
     ) -> Extracted:
         """ocr_all — распознать каждую страницу PDF, и со слоем текста тоже (выбор пользователя при загрузке)."""
         if len(data) > self.max_file_mb * 2**20:
@@ -862,6 +863,8 @@ class Extractor:
             try:
                 warnings = set()
                 text = textfiles.decode(data, warnings=warnings, encoding=encoding)
+                if not csv_raw and PurePath(filename).suffix.lower() == ".csv":
+                    text = visible.csv_table(text)
                 result = Extracted(text, "text", truncated_utf8="truncated_utf8" in warnings,
                                    ambiguous_encoding="ambiguous_encoding" in warnings)
             except textfiles.NotText as exc:
@@ -869,13 +872,25 @@ class Extractor:
         else:
             hidden, images, formulas, columns = _check_package(data, kind, self.max_chars) if kind in _OFFICE else (0, 0, 0, ())
             attachments = 0
-            if kind == "eml":
+            omissions = {}
+            if kind in _OFFICE:
+                text, omissions = visible.office(data, kind, self.documents.convert)
+            elif kind == "eml":
+                from email.policy import default
+                message = message_from_bytes(data, policy=default)
+                headers = [f"{name}: {value}" for name in ("Cc", "Reply-To") for value in message.get_all(name, [])]
+                if "Bcc" in message:
+                    omissions["bcc"] = 1
+                    del message["Bcc"]
+                    data = message.as_bytes()
                 data, attachments = _eml_without_attachments(data, self.documents.convert)
-            text = self.documents.convert(data, kind)
+                text = "\n".join([*headers, self.documents.convert(data, kind)])
+            else:
+                text = self.documents.convert(data, kind)
             if kind == "msg":
                 attachments = _msg_attachment_count(data)
             result = Extracted(text, kind, hidden_sheets=hidden, images=images, omitted_attachments=attachments,
-                               uncached_formulas=formulas, formatted_columns=columns)
+                               uncached_formulas=formulas, formatted_columns=columns, omissions=omissions or None)
         if not result.text.strip():
             if result.uncached_formulas:
                 raise ExtractError("В книге нет извлекаемых значений. Пересчитайте формулы, сохраните книгу в Excel и загрузите снова.")

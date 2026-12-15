@@ -18,6 +18,15 @@
   {% if inflect %}<input type="hidden" name="inflect" value="1">{% endif %}
   <label for="column">{{ _("Колонка") }}</label>
   <select id="column" name="column_index">{% for h in headers %}<option value="{{ loop.index0 }}"{% if loop.index0 == column %} selected{% endif %}>{{ loop.index }}. {{ h }}</option>{% endfor %}</select>
+  {% if list_ == "always" %}
+  <label>{{ _("Колонка вариантов") }} <select name="alias_index"><option value="">—</option>
+  {% for h in headers %}<option value="{{ loop.index0 }}"{% if loop.index0 == alias_index %} selected{% endif %}>{{ loop.index }}. {{ h }}</option>{% endfor %}</select></label>
+  {% endif %}
+  {% if conflicts %}
+  <div class="flash warn">{{ _("Спорные варианты") }}
+  {% for alias, owners in conflicts %}<p>{{ alias }} · {{ owners|join(", ") }}</p>{% endfor %}
+  <label><input type="checkbox" name="skip_conflicts" value="yes">{{ _("Пропустить спорные варианты") }}</label></div>
+  {% endif %}
   <button name="action" value="preview">{{ _("Показать") }}</button>
   {% if column is not none and new %}<button name="action" value="impact" class="primary">{{ _("Оценить влияние новых ({new_length})", new_length=new | length) }}</button>{% endif %}
 </form>
@@ -29,7 +38,7 @@
     {% if skipped %}<details><summary>{{ _("Пропущенные строки") }}</summary><ul class="values">
       {% for line, reason in skipped %}<li>{{ line }} · {{ _(reason) }}</li>{% endfor %}
     </ul></details>{% endif %}
-    <ul class="values">{% for v in shown %}<li>{{ v }}</li>{% endfor %}</ul>
+    <ul class="values">{% for v in shown %}<li>{{ v }}{% if aliases.get(v) %} → {{ aliases[v]|join(", ") }}{% endif %}</li>{% endfor %}</ul>
   </div>
 </section>
 {% else %}

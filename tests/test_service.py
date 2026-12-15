@@ -14,6 +14,7 @@ from cleaner.core.types import Policy
 from cleaner.service import AnswerView, ChatService, EditRefused, InputView, TextTooLong
 from cleaner.storage.codec import state_to_json
 from cleaner.storage.repo import Item, StaleState
+from tests.conftest import memory_repo as repo  # pytest fixture
 
 
 @pytest.fixture

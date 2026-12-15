@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Выберите редакцию ответа") }}{% endblock %}
+{% block main %}
+<h1>{{ _("Выберите редакцию ответа") }}</h1>
+<p>{{ _("Ответ уже исправляли вручную. Выбранная версия войдёт в продолжение диалога.") }}</p>
+<form method="post" data-revision-choice>
+  {% include "_csrf.html" %}
+  {% for name in ("text", "digest", "raw_digest") %}
+  <input type="hidden" name="{{ name }}" value="{{ form[name] }}">
+  {% endfor %}
+  <div class="compare">
+    <section><pre>{{ choice.previous }}</pre><button name="revision" value="keep">{{ _("Сохранить мою редакцию") }}</button></section>
+    <section><pre>{{ choice.proposed }}</pre><button name="revision" value="replace">{{ _("Принять новое восстановление") }}</button></section>
+  </div>
+  <a href="/chats/{{ cid }}#item-{{ item_id }}">{{ _("Отмена") }}</a>
+</form>
+{% endblock %}

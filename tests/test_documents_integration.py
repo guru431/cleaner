@@ -171,6 +171,66 @@ def test_text_estimate_is_below_the_docling_markdown(docling, kind, no_network):
         assert f"Колонтитул {CANARY}" in markdown
 
 
+def test_mail_includes_cc_and_reply_address_but_not_blind_copy(docling, no_network):
+    from email.message import EmailMessage
+
+    mail = EmailMessage()
+    mail["Subject"] = "Example"
+    mail["From"] = "from@demo.example"
+    mail["To"] = "to@demo.example"
+    mail["Cc"] = "copy@demo.example"
+    mail["Reply-To"] = "reply@demo.example"
+    mail["Bcc"] = "hidden@demo.example"
+    mail.set_content("Test")
+    extracted = Extractor(docling, None).extract("file.eml", mail.as_bytes())
+    assert "copy@demo.example" in extracted.text and "reply@demo.example" in extracted.text
+    assert "hidden@demo.example" not in extracted.text and extracted.omissions == {"bcc": 1}
+
+
+def test_hidden_office_content_is_omitted_but_order_and_headers_survive(docling, no_network):
+    from docx import Document
+    from docx.enum.style import WD_STYLE_TYPE
+    from openpyxl import Workbook
+    from pptx import Presentation
+
+    def extract(document, ext):
+        output = io.BytesIO()
+        document.save(output)
+        result = Extractor(docling, lambda *_: "").extract("file." + ext, output.getvalue())
+        assert "Private" not in result.text
+        assert result.text.index("Begin") < result.text.index("End")
+        return result
+
+    doc = Document()
+    style = doc.styles.add_style("Draft", WD_STYLE_TYPE.CHARACTER)
+    style.font.hidden = True
+    paragraph = doc.add_paragraph("Begin ")
+    paragraph.add_run("Private").font.hidden = True
+    paragraph.add_run("Private", style)
+    paragraph.add_run("End")
+    assert extract(doc, "docx").omissions == {"runs": 2}
+
+    deck = Presentation()
+    for title in ("Begin", "Private", "End"):
+        slide = deck.slides.add_slide(deck.slide_layouts[0])
+        slide.shapes.title.text = title
+        if title == "Private":
+            slide._element.set("show", "0")
+    assert extract(deck, "pptx").omissions == {"slides": [2]}
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Begin"
+    sheet.append(["Name", "Private", "Price"])
+    sheet.append(["Chair", 17, 25])
+    sheet.append(["Private", 50, 80])
+    sheet.row_dimensions[3].hidden = True
+    sheet.column_dimensions["B"].hidden = True
+    book.create_sheet("End").append(["Chair", 30])
+    result = extract(book, "xlsx")
+    assert "Chair | 25" in result.text and result.omissions == {"rows": 1, "columns": 1}
+
+
 def test_spreadsheet_stays_a_table(docling, no_network):
     markdown = docling.convert(office_files()["xlsx"], "xlsx")
     assert "Петров Иван" in markdown and "|" in markdown          # FR-2.3: таблица остаётся таблицей

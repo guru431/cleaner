@@ -21,7 +21,8 @@ from cleaner.web import render
 from cleaner.web.deps import Viewer, get_admin, get_form, get_viewer, own_chat, page, repo_of, service_of, writable_chat
 from cleaner.web.i18n import error_text, for_request, identity, progress_text
 from cleaner.web.routes_chats import LAYER_LABELS, LAYER_NAMES, OCR_ALL, can_retry, extraction_ocr_pages, input_view
-from cleaner.web.routes_chats import _unavailable, layers_ran, shown_digest
+from cleaner.web.routes_chats import _unavailable, gateway_ready, layers_ran, shown_digest
+from cleaner.service import last_included
 from cleaner.web.routes_settings import DUPLICATE, POLICY_NAMES
 
 router = APIRouter()
@@ -174,6 +175,9 @@ def _warnings(item: Item, *, tr=identity) -> list[str]:
     """Предупреждения экрана проверки о происхождении текста и о слоях (FR-2.5, FR-6.7). «Извлечено частично» —
     содержимое файла, которое не попало в текст или могло не попасть."""
     warnings = []
+    if missing := item.meta.get("omissions"):
+        from cleaner.web.routes_chats import partial_extraction
+        warnings.append(tr("Не включены в текст") + " — " + partial_extraction({"omissions": missing}, tr=tr))
     if count := item.meta.get("uncached_formulas"):
         warnings.append(tr("Формул без сохранённого результата: {count}. Пересчитайте формулы, сохраните книгу в Excel и загрузите снова.", count=count))
     if columns := item.meta.get("formatted_columns"):
@@ -228,6 +232,11 @@ def _warnings(item: Item, *, tr=identity) -> list[str]:
         warnings.append(tr(
             "Вложений письма вне очищенного текста — {count}. Загрузите нужные вложения отдельными файлами.", count=count,
         ))
+    return warnings
+
+
+def _layer_notes(item: Item, *, tr=identity) -> list[str]:
+    warnings = []
     ran = item.meta.get("layers")
     if ran is None:             # текст очищен до появления слоёв 4 и 5 (этап 1): выключенными они не были (m-12)
         return warnings
@@ -278,12 +287,22 @@ def _edit(
     except KeyError:
         raise HTTPException(404, "Сущность не найдена") from None
     if preview is None:
+        if form.get("repeat_risk") == "yes" and request.url.path.endswith("/mask"):
+            try:
+                service_of(request).check_risk(chat_id, viewer.user.id, form["item_id"])
+            except EditRefused as exc:
+                raise HTTPException(409, str(exc)) from None
         return RedirectResponse(_back(chat_id, form), status_code=303)
     fields = [(key, value) for key, value in form.items() if key not in ("csrf", "version")]
     target = request.url.path.removesuffix("/preview")
+    example = None
+    if target.endswith("/restore-value"):
+        entity_id = request.path_params["entity_id"]
+        state, _ = repo_of(request).load_state(chat_id)
+        example = (_labels(state, entity_id), state.entities[entity_id].restore_value, form["value"].strip())
     return page(
         request, "edit_preview.html", viewer, chat=chat, preview=preview, what=title, fields=fields,
-        target=target, back=_back(chat_id, form),
+        target=target, back=_back(chat_id, form), example=example,
         totals={key: sum(getattr(t, key) for t in preview.texts) for key in ("hidden", "opened", "relabeled", "exposed")},
         sent=[t.seq for t in preview.texts if t.sent], undoable=not target.endswith("/undo"),
     )
@@ -341,6 +360,44 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
     sources = [(code, tr(label)) for code, label in render.SOURCE_NAMES.items()
                if any(code in w["sources"] for w in why.values())]
     repo = repo_of(request)
+    items = repo.items(chat_id)
+    last = last_included(items)
+    unchecked = [i for i in items if i.kind == "input" and i.status == "done" and not i.excluded
+                 and not i.reviewed_at and i.id != item_id]
+    unchecked.sort(key=lambda i: i.seq < item.seq)
+    hints = []
+    grouped = {}
+    for span in item.spans:
+        entity = state.entities.get(span["entity_id"])
+        if entity is None:
+            continue
+        if entity.type is EntityType.ORG:
+            grouped.setdefault(entity.id, []).append(item.original[span["start"]:span["end"]])
+        elif entity.type in (EntityType.INN, EntityType.OGRN, EntityType.CARD) and re.match(
+                r"\s*(?:₽|€|\$|руб|долл|евро|кг\b|шт\b|км\b|м²|тонн)", item.original[span["end"]:span["end"] + 20], re.I):
+            hints.append((span["surrogate"] + " · " + tr("Номер рядом с валютой или единицей измерения. Проверьте сумму."),
+                          f"#occurrence-{span['start']}:{span['end']}"))
+    for forms in grouped.values():
+        if orgs.legal_forms_differ(forms):
+            hints.append((tr("Разные правовые формы под одной меткой") + " · " + " / ".join(dict.fromkeys(forms)), "#split"))
+    risk = repo.item_risk(chat_id, item_id) if item.risk_status == "done" else None
+    clues = {}
+    if risk:
+        # Only unchanged intervals can be mapped to an original without crossing a replacement.
+        original_start = clean_start = 0
+        for span in [*item.spans, {"start": len(item.original), "end": len(item.original), "surrogate": ""}]:
+            part = item.original[original_start:span["start"]]
+            if sanitized.startswith(part, clean_start):
+                for guess in risk["guesses"]:
+                    clue = guess.get("clue")
+                    if clue:
+                        places = clues.setdefault(clue, [])
+                        offset = part.find(clue)
+                        while offset >= 0 and len(places) < 30:
+                            places.append(original_start + offset + 1)
+                            offset = part.find(clue, offset + len(clue))
+            original_start = span["end"]
+            clean_start += len(part) + len(span["surrogate"])
     next_review = repo.next_ready_input(chat_id, item.seq)
     provider_id, model = repo.chat_provider(chat_id)
     unavailable = _unavailable(request, provider_id, model)
@@ -381,9 +438,10 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
         offer_gold=request.query_params.get("offer") == "gold" and entry.readiness == "reviewed",
         notices=[(tr(_NOTICES[code]) if code in _NOTICES else code, count) for code, count in notices.items()],
         exposed=[", ".join(names.get(entity_id, ["?"])) for entity_id in item.exposed],
-        types=render.TYPE_NAMES, pending=False, retry=can_retry(item), warnings=_warnings(item, tr=tr),
+        types=render.TYPE_NAMES, pending=False, retry=can_retry(item), warnings=_warnings(item, tr=tr), layer_notes=_layer_notes(item, tr=tr),
         extraction=_extraction(item, tr=tr),
-        risk=repo_of(request).item_risk(chat_id, item_id) if item.risk_status == "done" else None, risk_kinds=KINDS,
+        risk=risk, risk_kinds=KINDS, clues=clues, hints=hints, unchecked=unchecked, gateway=gateway_ready(request),
+        can_transfer=last is not None and last.kind == "input", stale=entry.stale,
         undo=repo_of(request).undo_action(chat_id), undo_names=UNDOABLE, next_review=next_review,
         transfer="send" if provider_id and not unavailable else "manual", transfer_note=unavailable,
         pdf_pages=pdf_pages[::-1], gap_offsets=list(dict.fromkeys(reversed(gaps))),
@@ -536,10 +594,24 @@ def entities(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer
     raw = request.query_params.get("page", "1")
     number = min(pages, max(1, int(raw))) if raw.isascii() and raw.isdigit() and len(raw) < 7 else 1
     shown = chosen[(number - 1) * ENTITIES_PAGE:number * ENTITIES_PAGE]
+    uses = {e.id: [] for e in shown}
+    for item in items:
+        if item.kind != "input":
+            continue
+        seen = set()
+        for index, span in enumerate(item.spans):
+            owner = span["entity_id"]
+            if owner in uses and owner not in seen:
+                seen.add(owner)
+                left = item.spans[index - 1]["end"] if index else 0
+                right = item.spans[index + 1]["start"] if index + 1 < len(item.spans) else len(item.original)
+                fragment = item.original[max(left, span["start"] - 30):min(right, span["end"] + 30, span["start"] + 120)]
+                uses[owner].append((item.id, item.seq, f"{span['start']}:{span['end']}", fragment))
     rows = [
         {
             "id": e.id, "type": e.type, "type_name": render.TYPE_NAMES[e.type], "surrogates": names.get(e.id, []),
             "restore_value": e.restore_value, "forms": [*e.forms, *split_forms.get(e.id, ())],
+            "uses": uses[e.id],
             "count": counts[e.id], "peers": by_type[e.type] > 1, "separated": e.key.startswith("occurrence:"),
         }
         for e in shown

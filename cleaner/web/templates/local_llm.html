@@ -44,7 +44,7 @@
     <form method="post" action="/settings/layers" class="form">
       {% include "_csrf.html" %}
       {% for name, label in layer_labels.items() %}
-      <label class="check"><input type="checkbox" name="{{ name }}" value="yes"{% if defaults[name] %} checked{% endif %}> {{ _(label) }} <span class="hint">{% set layer = _(layer_names[name]) %}{{ layer[0] | lower }}{{ layer[1:] }}</span></label>
+      <label class="check"><input type="checkbox" name="{{ name }}" value="yes"{% if defaults[name] %} checked{% elif name == "llm" and not status.key %} disabled{% endif %}> {{ _(label) }} <span class="hint">{% set layer = _(layer_names[name]) %}{{ layer[0] | lower }}{{ layer[1:] }}</span></label>
       {% endfor %}
       <div><button class="primary">{{ _("Сохранить умолчания") }}</button></div>
     </form>

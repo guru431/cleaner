@@ -2,5 +2,5 @@
    в чате и действует на следующих ходах; её же ставит и снимает «Состав запроса». #}
 {% if e.pickable %}
 {% if e.excluded %}<span class="badge" title="{{ _("Исключено из ручного переноса, локального и облачного запросов") }}">{{ _("не входит в запросы") }}</span>{% endif %}
-<form method="post" action="/chats/{{ chat.id }}/items/{{ e.id }}/request">{% include "_csrf.html" %}<input type="hidden" name="excluded" value="{{ 'no' if e.excluded else 'yes' }}"><button title="{% if e.excluded %}{{ _("Элемент снова войдёт в запросы") }}{% else %}{{ _("Элемент не войдёт в следующие запросы, пока отметку не снимут") }}{% endif %}">{% if e.excluded %}{{ _("Вернуть в запросы") }}{% else %}{{ _("Не включать в запросы") }}{% endif %}</button></form>
+<form method="post" action="/chats/{{ chat.id }}/items/{{ e.id }}/request">{% include "_csrf.html" %}{% if not advanced %}<input type="hidden" name="back" value="conversation">{% endif %}<input type="hidden" name="excluded" value="{{ 'no' if e.excluded else 'yes' }}"><button title="{% if e.excluded %}{{ _("Элемент снова войдёт в запросы") }}{% else %}{{ _("Элемент не войдёт в следующие запросы, пока отметку не снимут") }}{% endif %}">{% if e.excluded %}{{ _("Вернуть в запросы") }}{% else %}{{ _("Не включать в запросы") }}{% endif %}</button></form>
 {% endif %}

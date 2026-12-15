@@ -5,7 +5,7 @@
 <p class="lead">{{ _("Сессия закрывается после {idle} ч без действий и не позже чем через {maximum} ч после входа.\nАдреса и браузеры не записываются.", idle=idle_hours, maximum=max_age_hours) }}
 {% if viewer.user.auth_source == "studio" %}{{ _("Вход через Студию.") }}{% else %}<a href="/account/password">{{ _("Сменить пароль") }}</a>{% endif %}</p>
 <section class="panel">
-  <table class="grid">
+  <div class="table-scroll"><table class="grid">
     <thead><tr><th>{{ _("Вход") }}</th><th>{{ _("Последнее действие") }}</th><th>{{ _("Истечёт") }}</th><th></th></tr></thead>
     <tbody>
     {% for row in rows %}
@@ -17,7 +17,7 @@
     </tr>
     {% endfor %}
     </tbody>
-  </table>
+  </table></div>
 </section>
 <form method="post" action="/account/sessions/logout-all">
   {% include "_csrf.html" %}

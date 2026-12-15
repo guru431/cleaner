@@ -19,7 +19,7 @@ def sources():
     for path in PACKAGE.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 12))
         nodes = [node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom, ast.Call))]
-        files.append((path, tree.body, nodes))
+        files.append((path, [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))], nodes))
     return files
 
 

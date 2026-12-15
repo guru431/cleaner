@@ -29,6 +29,11 @@
     <div class="panel-body">
       {% include "_agent_shapes.html" %}
       <p class="sub">{{ _("Один запрос объединяет новые и повторённые блоки. Содержимое доступно владельцу чата; значения ключей доступа и токенов в квитанцию не записываются.") }}</p>
+    <nav class="bar">
+    {% for kind, title in [("", _("Все")), ("held", _("С удержанными блоками")), ("broken", _("Обрывы")), ("refused", _("Отказы"))] %}
+      <a href="?reason={{ kind }}"{% if kind == reason %} aria-current="page"{% endif %}>{{ title }}</a>
+    {% endfor %}
+    </nav>
       {% if changes is not none %}
       <p>{{ compare.model }} → {{ selected_request.model }} · {{ compare.layers|join(",") }} → {{ selected_request.layers|join(",") }}</p>
       <p>{% for field, title in [("input", "Входные токены"), ("output", "Выходные токены"), ("cache_read", "Токены из кэша")] %}
@@ -44,11 +49,12 @@
         · {{ _("Ответ прочитан") if receipt.status < 300 else _("Ответ не завершён") }}</p>
         {% include "_agent_receipt_notes.html" %}
         <p>{{ _("Проверяемые каналы: {channels}. Заголовки: {headers}. Параметры URL: {parameters}. Учётные данные передаются отдельно: {credential_channel}.", channels=receipt.channels | join("; "), headers=receipt.headers | join(", ") or "—", parameters=receipt.parameters | join(", ") or "—", credential_channel=receipt.credential_channel) }}</p>
-        <p><a href="?request={{ receipt.id }}&amp;offset={{ offset }}&amp;receipts={{ receipt_offset }}">{{ _("Показать блоки этого запроса") }}</a> · <span class="mono">{{ receipt.id[:12] }}</span></p>
+        <p><a href="?request={{ receipt.id }}&amp;offset={{ offset }}&amp;receipts={{ receipt_offset }}{% if reason %}&amp;reason={{ reason }}#affected{% endif %}">{{ _("Показать блоки этого запроса") }}</a> · <span class="mono">{{ receipt.id[:12] }}</span></p>
         {% if selected_request and receipt.id != selected_request.id %}<a href="?request={{ selected_request.id }}&amp;compare={{ receipt.id }}&amp;receipts={{ receipt_offset }}&amp;offset={{ offset }}">{{ _("Сравнить с выбранной") }}</a>{% endif %}
       </details>
       {% else %}<p class="sub">{{ _("Запросов ещё нет. Для старых записей журнала квитанции не создаются задним числом.") }}</p>{% endfor %}
       {% set keep = "&request=" ~ selected_request.id if selected_request else "" %}
+    {% if reason %}{% set keep = keep ~ "&reason=" ~ reason %}{% endif %}
       {% if receipt_offset and not every %}<a href="?receipts={{ [receipt_offset - step, 0]|max }}&amp;offset={{ offset }}{{ keep }}">{{ _("Новее") }}</a>{% endif %}
       {% if next_receipts and not every %}<a href="?receipts={{ receipt_offset + step }}&amp;offset={{ offset }}{{ keep }}">{{ _("Старше") }}</a>{% endif %}
       {% if selected_request %}<p><a href="?receipts={{ receipt_offset }}&amp;offset={{ offset }}">{{ _("Показать весь журнал") }}</a></p>{% endif %}
@@ -65,8 +71,11 @@
       <table class="grid">
         <thead><tr><th>{{ _("Время") }}</th><th>{{ _("Разговор") }}</th><th>{{ _("Направление") }}</th><th>{{ _("Блок") }}</th><th>{{ _("Знаков") }}</th><th>{{ _("Замены") }}</th><th></th></tr></thead>
         <tbody>
-        {% for r in rows %}
-        <tr>
+      {% set affected = namespace(found=false) %}
+      {% for r in rows %}
+      {% if selected_request and not affected.found and (r.withheld or reason != "held") %}
+      <tr id="affected">{% set affected.found = true %}
+      {% else %}<tr>{% endif %}
           <td class="nowrap">{{ r.time | local(tz) }}</td>
           <td class="mono" title="{{ r.session }}">{{ r.conversation }}</td>
           <td>{{ r.direction }}</td>

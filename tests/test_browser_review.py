@@ -166,6 +166,46 @@ def test_chat_layout_and_delivery(boss, app, repo, tmp_path, monkeypatch):
             page.wait_for_load_state()
             assert all(item.strict_config and "<SECRET_" in item.sanitized for item in repo.items(upload))
             assert len(repo.items(upload)) == 2
+            visit(f"/chats/{upload}/advanced")
+            page.locator('[data-tab="text"]').click()
+            draft = page.locator('.composer [data-tab-panel="text"] textarea')
+            draft.fill("Compare figures")
+            page.locator('[data-tab="file"]').click()
+            batch = page.locator("[data-upload-batch]")
+            batch.set_input_files([
+                {"name": "old.doc", "mimeType": "", "buffer": b"invalid"},
+                {"name": "empty.csv", "mimeType": "", "buffer": b""},
+                {"name": "table.csv", "mimeType": "", "buffer": b"item;price\nchair;25"},
+            ])
+            assert not batch.evaluate("n => n.checkValidity()")
+            for _ in range(2):
+                page.locator("[data-upload-preview] li button").first.click()
+            assert batch.evaluate("n => n.checkValidity()")
+            page.locator(".upload-compose .primary").click()
+            playwright.expect(page.locator(".work.chat .feed .item")).to_have_count(3)
+            page.locator('[data-tab="text"]').click()
+            assert draft.input_value() == "Compare figures"
+            draft.fill("")
+            page.set_viewport_size({"width": 390, "height": 844})
+            visit(base + "/entities")
+            assert page.locator("main").evaluate("n => n.scrollWidth <= n.clientWidth + 1")
+            page.locator("#entities-table .inline summary").first.click()
+            reachable("#entities-table details[open] [name=value]")
+            visit(review)
+            page.locator(".review-controls summary").first.click()
+            page.locator("#review-find").fill("mail")
+            page.locator("#review-find").press("Enter")
+            assert page.evaluate("""() => {
+                const [range] = CSS.highlights.get("review-find-current").values();
+                const box = range.getBoundingClientRect();
+                return box.top >= document.querySelector(".review-brief").getBoundingClientRect().bottom &&
+                    box.bottom <= innerHeight;
+            }""")
+            visit(base)
+            page.locator(".nav-toggle").click()
+            page.locator("#chat-search [name=q]").fill("No such chat")
+            page.locator("#chat-search [name=q]").press("Enter")
+            playwright.expect(page.locator(".chat-list .empty")).to_be_visible()
             assert not errors
         except Exception:
             page.screenshot(path=str(tmp_path / "synthetic-failure.png"))

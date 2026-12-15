@@ -44,8 +44,9 @@ function copyState(button, text, state, ms) {
 
 async function rememberManualRequest(button) {
   const { manualCopied, manualCsrf, manualReceipt } = button.dataset;
-  if (!manualReceipt) return;
-  const body = new URLSearchParams({ csrf: manualCsrf, receipt: manualReceipt });
+  const { card, digest } = button.dataset;
+  if (!manualReceipt && !card) return;
+  const body = new URLSearchParams({ csrf: manualCsrf, ...(card ? { card, digest } : { receipt: manualReceipt }) });
   const response = await requestPage(manualCopied, { method: "POST", body, credentials: "same-origin", keepalive: true });
   if (!response.ok) throw new Error(uiText("Не удалось сохранить состав запроса"));
 }
@@ -199,6 +200,57 @@ document.addEventListener("click", (event) => {
   leaving = true;
   queueMicrotask(() => { if (event.defaultPrevented) leaving = false; });
 });
+document.querySelectorAll("[data-max-chars] textarea").forEach((field) => {
+  const max = Number(field.closest("[data-max-chars]").dataset.maxChars);
+  const count = document.createElement("small");
+  field.after(count);
+  const update = () => {
+    const n = Array.from(field.value).length;
+    count.hidden = !n;
+    count.textContent = n + " / " + max + (n > max ? " (+" + (n - max) + ")" : "");
+    field.setCustomValidity(n > max ? uiText("Сократите текст") : "");
+  };
+  field.addEventListener("input", update);
+  field.form.addEventListener("reset", () => queueMicrotask(update));
+  update();
+});
+
+document.querySelectorAll(".composer form.compose").forEach((form) => {
+  form.addEventListener("submit", async (event) => {
+    if (!editing(form) || !form.matches('.upload-compose, [action$="/input"]')) return;
+    event.preventDefault();
+    const button = form.querySelector(".primary");
+    if (button.disabled) return;
+    const body = new FormData(form);
+    const status = document.createElement("p");
+    form.querySelector("[role=alert]")?.remove();
+    status.role = "alert";
+    form.append(status);
+    button.disabled = true;
+    try {
+      const response = await requestPage(form.action, {method: "POST", body});
+      const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+      if (!response.ok) throw new Error(doc.querySelector("main p")?.textContent || response.status);
+      form.reset();
+      form.querySelector("[data-upload-batch]")?.dispatchEvent(new Event("change"));
+      const updated = await requestPage(location.href);
+      const html = new DOMParser().parseFromString(await updated.text(), "text/html");
+      const feed = document.querySelector(".work.chat .feed");
+      const next = html.querySelector(".work.chat .feed");
+      if (!next) throw new Error(uiText("Обновите страницу"));
+      feed.replaceChildren(...next.children);
+      feed.scrollTop = feed.scrollHeight;
+      document.querySelector(".work.chat .route").replaceWith(html.querySelector(".work.chat .route"));
+      feed.querySelectorAll("[data-poll]").forEach((el) => watchStatus(el, () => reload(finishedName(el))));
+      status.textContent = uiText("Сообщение добавлено");
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+});
+
 document.addEventListener("submit", (event) => {
   if (event.defaultPrevented) return;
   if (editing(event.target) && !window.confirm(leaveMessage)) {
@@ -292,6 +344,24 @@ document.querySelectorAll("[data-upload-batch]").forEach((field) => {
   const preview = field.form.querySelector("[data-upload-preview]");
   const options = new WeakMap();
   const encodings = new WeakMap();
+  const rawCsv = new WeakMap();
+  const add = document.createElement("button");
+  add.type = "button";
+  add.textContent = uiText("Добавить файлы");
+  add.disabled = field.disabled;
+  field.after(add);
+  add.addEventListener("click", () => {
+    const picker = document.createElement("input");
+    picker.type = "file";
+    picker.multiple = true;
+    picker.addEventListener("change", () => {
+      const batch = new DataTransfer();
+      [...field.files, ...picker.files].forEach((file) => batch.items.add(file));
+      field.files = batch.files;
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    picker.click();
+  });
   const locale = document.documentElement.lang || "ru";
   const size = (bytes) => bytes < 1024 ? uiText("{size} Б", { size: bytes }) : bytes < 1048576
     ? uiText("{size} КБ", { size: (bytes / 1024).toLocaleString(locale, { maximumFractionDigits: 1 }) })
@@ -316,7 +386,18 @@ document.querySelectorAll("[data-upload-batch]").forEach((field) => {
     const list = document.createElement("ul");
     files.forEach((file, index) => {
       const row = document.createElement("li");
-      row.textContent = uiText("{name} · {size} · готов к загрузке", { name: file.name, size: size(file.size) });
+      const invalidFile = !file.size ? uiText("Файл пустой") : /\.(?:doc|xls|ppt|rtf)$/i.test(file.name)
+        ? uiText("Сохраните файл в современном формате Office или TXT") : "";
+      if (invalidFile) {
+        field.setCustomValidity(invalidFile);
+        row.className = "flash bad";
+        row.textContent = file.name + " · " + invalidFile;
+      } else {
+        row.textContent = uiText("{name} · {size} · готов к загрузке", { name: file.name, size: size(file.size) });
+      }
+      if (files.slice(0, index).some((other) => other.name === file.name && other.size === file.size && other.lastModified === file.lastModified)) {
+        row.append(" · " + uiText("Возможный повтор"));
+      }
       const remove = document.createElement("button");
       remove.type = "button";
       remove.textContent = uiText("Убрать");
@@ -327,6 +408,7 @@ document.querySelectorAll("[data-upload-batch]").forEach((field) => {
         field.dispatchEvent(new Event("change", { bubbles: true }));
       });
       row.append(" ", remove);
+      if (invalidFile) { list.append(row); return; }
       const pdf = /\.pdf$/i.test(file.name);
       // Как на сервере, произвольное расширение может принадлежать текстовому файлу.
       const documentFormat = /\.(docx?|xlsx?|pptx?|png|jpe?g|html?|eml|msg|rtf)$/i.test(file.name);
@@ -334,6 +416,7 @@ document.querySelectorAll("[data-upload-batch]").forEach((field) => {
         const option = document.createElement("input");
         option.type = "checkbox";
         option.name = (pdf ? "ocr-" : "strict-") + index;
+        if (pdf && field.dataset.gateway === "0") option.disabled = true;
         option.value = pdf ? "all" : "yes";
         const id = file;
         option.checked = options.get(id) ?? !!field.form.elements[pdf ? "ocr" : "strict_config"]?.checked;
@@ -356,13 +439,39 @@ document.querySelectorAll("[data-upload-batch]").forEach((field) => {
         const sample = document.createElement("pre");
         const showSample = async () => {
           const encoding = selection.value;
-          sample.hidden = !encoding;
-          if (!encoding) { sample.textContent = ""; return; }
+          const csv = /\.csv$/i.test(file.name);
+          sample.hidden = !encoding && !csv;
+          if (sample.hidden) { sample.textContent = ""; return; }
           try {
-            const bytes = await file.slice(0, 2048).arrayBuffer();
+            const bytes = new Uint8Array(await file.slice(0, Number(field.dataset.maxBytes)).arrayBuffer());
             if (selection.value !== encoding) return;
-            const decoded = new TextDecoder(encoding === "cp866" ? "ibm866" : encoding === "cp1251" ? "windows-1251" : encoding);
-            sample.textContent = decoded.decode(bytes).split(/\r?\n/, 4).join("\n");
+            const decoded = new TextDecoder(encoding === "cp866" ? "ibm866" : encoding === "cp1251" ? "windows-1251" : encoding || "utf-8");
+            const offset = Math.max(0, bytes.findIndex((byte) => byte > 127) - 40);
+            const start = csv ? 0 : offset;
+            const source = decoded.decode(bytes.subarray(start, start + 2048));
+            sample.textContent = source.split(/\r?\n/, 4).join("\n");
+            if (csv && !rawCsv.get(file)) {
+              const first = source.split(/\r?\n/, 1)[0].replace(/"(?:[^"]|"")*"/g, "");
+              const delimiter = [";", ",", "\t"].find((d) => first.includes(d));
+              if (delimiter) {
+                const rows = [[]];
+                let quoted = false, cell = "";
+                for (let i = 0; i < source.length && rows.length <= 4; i++) {
+                  const c = source[i];
+                  if (c === '"') {
+                    if (quoted && source[i + 1] === '"') { cell += '"'; i++; }
+                    else quoted = !quoted;
+                  } else if (!quoted && (c === delimiter || c === "\n")) {
+                    rows.at(-1).push(cell);
+                    cell = "";
+                    if (c === "\n") rows.push([]);
+                  } else if (c !== "\r") cell += c === "\n" ? "<br>" : c;
+                }
+                rows.at(-1).push(cell);
+                sample.textContent = uiText("Разделитель") + " " + JSON.stringify(delimiter) + "\n" +
+                  rows.slice(0, 4).map((cells) => cells.join(" | ")).join("\n");
+              }
+            }
           } catch {
             if (selection.value === encoding) sample.textContent = uiText("Не удалось показать файл.");
           }
@@ -371,6 +480,17 @@ document.querySelectorAll("[data-upload-batch]").forEach((field) => {
           encodings.set(file, selection.value);
           showSample();
         });
+        if (/\.csv$/i.test(file.name)) {
+          const raw = document.createElement("input");
+          raw.type = "checkbox";
+          raw.name = "csv-raw-" + index;
+          raw.value = "yes";
+          raw.checked = rawCsv.get(file) || false;
+          raw.addEventListener("change", () => { rawCsv.set(file, raw.checked); showSample(); });
+          const caption = document.createElement("label");
+          caption.append(raw, uiText("Оставить CSV текстом"));
+          row.append(caption);
+        }
         row.append(" ", label, sample);
         showSample();
       }
@@ -484,6 +604,7 @@ document.querySelectorAll("[data-stream]").forEach((element) => {
 
 // Опрос фоновой обработки (раздел 14): пока задание в очереди или в работе — раз в секунду.
 function watchStatus(element, done) {
+  let sample;
   const field = element.dataset.pollField || "status";
   const check = () => {
     if (!element.isConnected) return;
@@ -498,7 +619,18 @@ function watchStatus(element, done) {
         const progress = element.querySelector("[data-progress]");
         const label = element.querySelector("[data-running]");
         if (label && state[field] === "running") label.textContent = label.dataset.running;
-        if (progress) progress.textContent = state.progress || "";
+        if (progress) {
+          progress.textContent = state.progress || "";
+          const parts = /^(.*?)(\d+)\/(\d+)$/.exec(state.progress || "");
+          if (parts) {
+            const [, step, n, total] = parts;
+            if (!sample || step !== sample.step) sample = {step, n: Number(n), time: performance.now()};
+            if (+n > sample.n && +n < +total) {
+              const seconds = Math.ceil((performance.now() - sample.time) / 1000 * (total - n) / (n - sample.n));
+              progress.textContent += " · " + uiText("до конца этапа около {seconds} с", {seconds});
+            }
+          }
+        }
         if (state[field] === "queued" || state[field] === "running") setTimeout(check, 1000);
         else done();
       })
@@ -510,6 +642,9 @@ document.querySelectorAll("[data-poll]").forEach((element) => {
   if (!element.closest("[data-conversation]")) watchStatus(element, () => reload(finishedName(element)));
 });
 
+if (/Mac|iPhone|iPad/.test(window.navigator?.platform || "")) {
+  document.querySelectorAll("[data-submit-key]").forEach((node) => { node.textContent = "⌘+Enter"; });
+}
 const conversation = document.querySelector("[data-conversation]");
 if (conversation) {
   const feed = conversation.querySelector("[data-conversation-feed]");
@@ -537,12 +672,15 @@ if (conversation) {
     editForm.elements.digest.value = editDigest;
     editForm.elements.raw_digest.value = rawDigest || "";
     editForm.elements.text.value = document.getElementById(messageEdit).textContent;
+    editForm.elements.text.dispatchEvent(new Event("input"));
     showConversationError("", editError);
     editor.showModal();
   });
   editor.querySelector("[data-message-edit-cancel]").addEventListener("click", () => editor.close());
   editor.addEventListener("cancel", (event) => { if (submitting) event.preventDefault(); });
   editor.addEventListener("close", () => {
+    editor.querySelector("[data-revision-choice]")?.remove();
+    editForm.hidden = false;
     editForm.reset();
     document.getElementById(editButtonId)?.focus({ preventScroll: true });
   });
@@ -550,6 +688,30 @@ if (conversation) {
   async function updateConversation(response, follow) {
     const html = new DOMParser().parseFromString(await response.text(), "text/html");
     const next = html.querySelector("[data-conversation-feed]");
+    const choice = html.querySelector("[data-revision-choice]");
+    if (choice) {
+      choice.action = editForm.action;
+      editForm.hidden = true;
+      editor.append(choice);
+      choice.querySelector("a").addEventListener("click", (event) => {
+        event.preventDefault();
+        choice.remove();
+        editForm.hidden = false;
+      });
+      choice.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const body = new URLSearchParams(new FormData(choice, event.submitter));
+        try {
+          await updateConversation(await requestPage(choice.action, {method: "POST", body}), false);
+          editor.close();
+        } catch (failure) {
+          choice.remove();
+          editForm.hidden = false;
+          showConversationError(failure.message, editError);
+        }
+      });
+      return false;
+    }
     if (!response.ok || !next) {
       throw new Error(html.querySelector("main.center .panel-body > p")?.textContent.trim() ||
         uiText("Переписка недоступна. Обновите страницу."));
@@ -559,7 +721,7 @@ if (conversation) {
     const anchor = !follow && !atEnd && [...feed.children].find((row) => row.getBoundingClientRect().bottom > top);
     const offset = anchor ? anchor.getBoundingClientRect().top - top : 0;
     feed.replaceChildren(...next.children);
-    for (const selector of [".chat-list .current", ".jobs-count"]) {
+    for (const selector of ["[data-transfer-bar]", ".chat-list .current", ".jobs-count"]) {
       const current = document.querySelector(selector);
       const replacement = html.querySelector(selector);
       if (current && replacement) current.replaceWith(replacement);
@@ -602,8 +764,8 @@ if (conversation) {
       try {
         await refreshing;
         const response = await requestPage(form.action, { method: "POST", body, credentials: "same-origin" });
-        await updateConversation(response, !editing);
-        field.value = "";
+        if (await updateConversation(response, !editing) === false) return;
+        form.reset();
         if (editing) editor.close();
         refreshNeeded = false;
         live.textContent = uiText(editing ? "Изменения сохранены" : "Сообщение добавлено");
@@ -852,6 +1014,64 @@ function select(mark, focus = false) {
   }
 }
 
+function showOccurrence() {
+  if (!document.getElementById("original")) return;
+  if (location.hash === "#split") {
+    const split = document.getElementById("split");
+    if (split) { split.open = true; split.scrollIntoView({block: "center"}); }
+  }
+  if (!location.hash.startsWith("#occurrence-")) return;
+  const mark = document.querySelector('#original [data-occurrence="' + CSS.escape(location.hash.slice(12)) + '"]');
+  if (mark) {
+    select(mark, true);
+    mark.scrollIntoView({block: "center"});
+  }
+}
+window.addEventListener("hashchange", showOccurrence);
+window.addEventListener("load", showOccurrence);
+// Compare the two already displayed sanitized versions only on demand. A short common
+// run after an edit aligns insertions/deletions without a quadratic character diff.
+document.querySelectorAll("[data-change-examples]").forEach((box) => {
+  const button = box.querySelector("[data-next-change]");
+  const examples = box.querySelectorAll("pre");
+  const [before, after] = [...box.parentElement.querySelectorAll(":scope > pre")].map((pre) => pre.textContent);
+  let left = 0, right = 0;
+  function next() {
+    while (left < before.length && before[left] === after[right]) { left++; right++; }
+    if (left === before.length && right === after.length) return null;
+    const positions = [left, right];
+    const end = Math.min(before.length, left + 256);
+    const candidate = after.slice(right, right + 256);
+    for (; left + 12 <= end; left++) {
+      const match = candidate.indexOf(before.slice(left, left + 12));
+      if (match >= 0) { right += match; return positions; }
+    }
+    left = end;
+    right += candidate.length;
+    return positions;
+  }
+  next();
+  let positions = next();
+  button.hidden = !positions;
+  button.addEventListener("click", () => {
+    [before, after].forEach((text, i) => {
+      const at = positions[i];
+      examples[i].textContent = (at > 40 ? "…" : "") + text.slice(Math.max(0, at - 40), at + 100) +
+        (at + 100 < text.length ? "…" : "");
+    });
+    positions = next();
+    button.hidden = !positions;
+  });
+});
+
+document.querySelectorAll("[data-try-label]").forEach((input) => {
+  const update = () => {
+    document.querySelector("[data-try-result]").textContent = input.value.split(input.dataset.tryLabel).join(input.dataset.value);
+  };
+  input.addEventListener("input", update);
+  update();
+});
+
 function step(direction) {
   const pane = (picked && paneOf(picked)) || lastPane;
   const marks = pane ? marksOf(pane) : [];
@@ -1011,6 +1231,15 @@ document.querySelectorAll("#review-find").forEach((field) => {
     if (current >= 0) {
       showReviewPane(hits[current].pane);
       reveal(hits[current].pane, hits[current].range.getBoundingClientRect());
+      const hit = hits[current].range.getBoundingClientRect();
+      const top = document.querySelector(".review-brief")?.getBoundingClientRect().bottom || 0;
+      const bottom = (window.visualViewport?.height || innerHeight) + (window.visualViewport?.offsetTop || 0);
+      if (hit.top < top || hit.bottom > bottom) {
+        const main = document.querySelector("main");
+        const delta = hit.top - (top + bottom) / 2;
+        if (main.scrollHeight > main.clientHeight) main.scrollTop += delta;
+        else window.scrollBy(0, delta);
+      }
     }
   };
   let timer = null;
@@ -1062,6 +1291,19 @@ document.querySelectorAll("#review-find").forEach((field) => {
     search(pane);
     pane.focus();
     pane.scrollIntoView({ block: "nearest" });
+  }));
+  document.querySelectorAll("[data-original-offset]").forEach((button) => button.addEventListener("click", () => {
+    const pane = document.getElementById("original");
+    const chars = Array.from(pane.textContent);
+    const start = Number(button.dataset.originalOffset);
+    const range = document.createRange();
+    range.setStart(...point(indexes.get(pane), chars.slice(0, start).join("").length, false));
+    range.setEnd(...point(indexes.get(pane), chars.slice(0, start + Number(button.dataset.length)).join("").length, true));
+    showReviewPane(pane);
+    document.getSelection().removeAllRanges();
+    document.getSelection().addRange(range);
+    pane.scrollIntoView({block: "center"});
+    reveal(pane, range.getBoundingClientRect());
   }));
   document.querySelectorAll("[data-pdf-offset]").forEach((button) => button.addEventListener("click", () => {
     const pane = document.getElementById("original");
@@ -1156,7 +1398,7 @@ if (document.querySelector("[data-job-batches]")) {
 
 document.querySelectorAll(".review-issues").forEach((bar) => {
   const entries = [];
-  for (const selector of ["#original .blocked", "#sanitized .leak", "#original .opened", "[data-gap]", ".review-explanation .warn"]) {
+  for (const selector of ["#original .blocked", "#sanitized .leak", "#original .opened", "[data-gap]", ".review-explanation .warn", "[data-review-hint]"]) {
     document.querySelectorAll(selector).forEach((node) => entries.push(node));
   }
   if (!entries.length) return;
@@ -1174,10 +1416,15 @@ document.querySelectorAll(".review-issues").forEach((bar) => {
       const twin = node.dataset.occurrence && document.querySelector('#sanitized [data-occurrence="' + CSS.escape(node.dataset.occurrence) + '"]');
       if (twin) reveal(paneOf(twin), twin.getBoundingClientRect());
     } else {
-      node.closest("details").open = true;
+      const details = node.closest("details");
+      if (details) details.open = true;
       node.scrollIntoView({block: "nearest"});
     }
   }
   bar.querySelectorAll("[data-issue]").forEach((btn) => btn.addEventListener("click", () => go(Number(btn.dataset.issue))));
+  if (entries.length === 1) {
+    bar.querySelector('[data-issue="-1"]').hidden = true;
+    bar.querySelector('[data-issue="1"]').textContent = uiText("Перейти");
+  }
   go(0);
 });

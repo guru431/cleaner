@@ -211,6 +211,11 @@ def test_edit_manual_text_rechecks_the_version_and_preserves_the_copied_snapshot
     raw_edit = ivan.post(f"/chats/{chat}/items/{token}/edit", text="Уточнение <EMAIL_2>",
                          digest=hashlib.sha256(edit["text"].encode()).hexdigest(),
                          raw_digest=hashlib.sha256(answer["raw"].encode()).hexdigest())
+    assert raw_edit.status_code == 200 and "Уточнённый ответ" in raw_edit.text and "Уточнение new@example.org" in raw_edit.text
+    assert client.get(url).json()["items"][-1]["text"] == edit["text"]
+    raw_edit = ivan.post(f"/chats/{chat}/items/{token}/edit", text="Уточнение <EMAIL_2>", revision="replace",
+                         digest=hashlib.sha256(edit["text"].encode()).hexdigest(),
+                         raw_digest=hashlib.sha256(answer["raw"].encode()).hexdigest())
     assert raw_edit.status_code == 303
     retry = client.post(url + "/restore", {"text": answer["raw"], "transfer": token})
     assert retry.status_code == 200 and retry.json()["text"] == "Уточнение new@example.org"

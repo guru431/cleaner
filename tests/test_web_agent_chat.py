@@ -194,6 +194,17 @@ def test_other_users_agent_chat_is_404(browser, gateway):
     assert petr.get(f"/chats/{chat}/entities").status_code == 404
 
 
+def test_receipt_filters_reach_older_turns_and_agent_entity_counts_are_unknown(ivan, gateway, repo):
+    chat = gateway()
+    first, = repo.agent_receipts(chat)
+    held = repo.add_agent_receipt(chat, first["conversation"], first | {"withheld": {"media": 1}})
+    for _ in range(52):
+        repo.add_agent_receipt(chat, first["conversation"], first)
+    page = ivan.get(f"/chats/{chat}?reason=held").text
+    assert f"request={held}" in page and f"request={first['id']}" not in page
+    assert "Вхождения не подсчитываются" in ivan.get(f"/chats/{chat}/entities").text
+
+
 def test_receipt_pagination_independent_of_repeated_blocks(ivan, gateway, repo):
     chat = gateway()
     first, = repo.agent_receipts(chat)

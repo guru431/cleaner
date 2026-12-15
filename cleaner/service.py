@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import inspect
 import json
@@ -20,6 +21,7 @@ from cleaner.core import leakcheck, risk, surrogates
 from cleaner.core.detect import orgs
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError
+from cleaner.core.detect.ner import NerLayer
 from cleaner.core.entities import hostmap, labels, ops, resolve
 from cleaner.core.leakcheck import Leak
 from cleaner.core.match import normalize
@@ -119,6 +121,12 @@ class EditRefused(ValueError):
     """Правка отклонена; текст сообщения можно показать пользователю — в нём нет его данных."""
 
 
+class ConfirmRevision(EditRefused):
+    def __init__(self, previous, proposed):
+        super().__init__("Выберите редакцию восстановленного ответа")
+        self.previous, self.proposed = previous, proposed
+
+
 class ManualTransferPending(ValueError):
     """The current handoff must be finished before accepting new input or sending."""
 
@@ -128,10 +136,11 @@ class InputView:
     item: Item
     leaks: list[Leak]
     blocked: list[dict]                 # фрагменты (spans) и вставленные замены (notices) с политикой «блокировать»
+    stale: bool = False
 
     @property
     def deliverable(self) -> bool:
-        return self.item.status == "done" and not self.leaks and not self.blocked
+        return self.item.status == "done" and not self.leaks and not self.blocked and not self.stale
 
     @property
     def readiness(self) -> str:
@@ -227,6 +236,32 @@ def _edit_version(version):
         number, digest = version.split(".")
         return int(number), digest
     return version, ""
+
+
+def _patterns(settings):
+    return {"pattern_digest": hashlib.sha256(repr(settings.patterns).encode()).hexdigest()} if settings.patterns else {}
+
+
+def _move_splits(splits, old, new):
+    # A single edit outside a split preserves both unchanged ends, including repeated names.
+    prefix = _common_start(old, new)
+    suffix = _common_start(old[::-1], new[::-1])
+    moved = {}
+    for key, owner in splits.items():
+        start, end = map(int, key.split(":"))
+        offsets = set()
+        if end <= prefix:
+            offsets.add(0)
+        if start >= len(old) - suffix:
+            offsets.add(len(new) - len(old))
+        if not offsets and old.count(old[start:end]) == new.count(old[start:end]) == 1:
+            offsets.add(new.index(old[start:end]) - start)
+        if len(offsets) != 1:
+            raise EditRefused("Не удалось однозначно перенести разделение вхождений. "
+                              "Исходник сохранён. Проверьте разделение перед изменением текста.")
+        offset = offsets.pop()
+        moved[f"{start + offset}:{end + offset}"] = owner
+    return moved
 
 
 def _settings_digest(settings, layers):
@@ -613,7 +648,8 @@ class ChatService:
 
     @admitted("text")
     def replace_manual_text(self, chat_id: str, user_id: str, item_id: str, text: str, digest: str, *,
-                            raw_digest: str | None = None) -> None:
+                            raw_digest: str | None = None, revision: str = "", limit_chat: bool = False) -> None:
+        text = text.replace("\r\n", "\n")
         self._check_length(text)
         with self.repo.lock:
             entries = self.view(chat_id, item_id).items
@@ -629,14 +665,15 @@ class ChatService:
             if raw_digest is not None:
                 if is_input or item.source == "local" or hashlib.sha256(item.original.encode()).hexdigest() != raw_digest:
                     raise EditRefused(_CHANGED)
-                if text == item.original:
-                    return
+            baseline = item.original if raw_digest is not None else previous
+            if text == baseline.replace("\r\n", "\n"):
+                return
             state, version = self.repo.load_state(chat_id)
             if is_input:
-                length = sum(len(row.original) for row in self.repo.items(chat_id)) - len(previous) + len(text)
-                if length > self.max_text_chars:
+                if limit_chat and sum(len(row.original) for row in self.repo.items(chat_id)) - len(previous) + len(text) > self.max_text_chars:
                     raise TextTooLong("Достигнут предел длины диалога: начните новый")
-                state.person_splits.pop(item_id, None)
+                if item_id in state.person_splits:
+                    state.person_splits[item_id] = _move_splits(state.person_splits[item_id], previous, text)
                 meta = {key: value for key, value in item.meta.items()
                         if key not in ("page_bounds", "layers", "error", "progress")}
                 if item.source == "file":
@@ -654,11 +691,18 @@ class ChatService:
                     original = text
                     result = restore(state, original, settings, raw_marks=True)
                     restored, segments, raw_segments = result.text, result.segments, result.raw_segments
+                    if meta.get("manual_restoration", meta.get("restored_edited")) and restored != previous:
+                        if revision == "keep":
+                            restored, segments = previous, entry.result.segments
+                        elif revision != "replace":
+                            raise ConfirmRevision(previous, restored)
+                    meta["manual_restoration"] = revision == "keep"
                     meta["revised_counts"] = result.counters
                 else:
+                    meta["manual_restoration"] = True
                     segments = retained_segments(previous, restored, entry.result.segments)
                 if item.source != "local":
-                    sanitize(state, text, settings, answer=True)
+                    sanitize(state, restored, settings, answer=True)
                 updated = replace(item, original=original, sanitized=restored, meta=meta | {
                     "restored_edited": True, "unknown": sum(mark.kind == "unknown" for mark in segments),
                     "received_counts": item.meta.get("received_counts", entry.result.counters),
@@ -672,7 +716,7 @@ class ChatService:
 
     @admitted("file")
     def add_file(self, chat_id: str, user_id: str, filename: str, data: bytes, ocr_all: bool = False,
-                 *, strict_config: bool = False, batch: str = "", position: int = 0, encoding: str = "") -> Item:
+                 *, strict_config: bool = False, batch: str = "", position: int = 0, encoding: str = "", csv_raw: bool = False) -> Item:
         """Файл — в очередь. Его байты живут только в памяти задания; имя нужно лишь для расширения (FR-2.7).
         ocr_all — распознать каждую страницу PDF: выбор пользователя, когда слой текста неполон или нечитаем.
         У PDF до очереди — оценка (страниц, сканов, минут распознавания) в ходе обработки, а текст заведомо длиннее
@@ -690,6 +734,8 @@ class ChatService:
                 estimate.check(self.max_text_chars)
         except ExtractError as exc:
             refused = exc if meta else None     # PDF не открылся — причину скажет само задание, как раньше
+        if csv_raw:
+            meta["csv_raw"] = True
         if batch:
             meta.update(batch=batch, position=position)
         if strict_config:
@@ -718,6 +764,10 @@ class ChatService:
                 item = self._extract(chat_id, item, data, filename, ocr_all, encoding)
             self._check_length(item.original)
             layers, ran = self._live_layers(chat_id)
+            if isinstance(layers.ner, NerLayer) and len(item.original) >= 10_000:
+                def progress(model, done, total):
+                    self.repo.set_item_progress(chat_id, item.id, f"{model} {done}/{total}")
+                layers = replace(layers, ner=NerLayer(layers.ner.taggers, progress))
             report = self._sanitize_item(chat_id, item, layers, ran)
         except KeyError as exc:
             if self.repo.chat(chat_id) is not None:       # чат на месте: KeyError пришёл из слоя или библиотеки
@@ -745,10 +795,13 @@ class ChatService:
         extracted = self.engines.extractor().extract(
             filename, data, lambda done, total: self.repo.set_item_progress(chat_id, item.id, f"{done}/{total}"),
             ocr_all=ocr_all, **({"encoding": encoding} if encoding else {}),
+            **({"csv_raw": True} if item.meta.get("csv_raw") or item.strict_config else {}),
         )
         # До записи: текст, который всё равно не очистить, не хранится, и повторить нечего (файл не хранится).
         self._check_length(extracted.text)
         meta: dict[str, object] = {"kind": extracted.kind}
+        if extracted.omissions:
+            meta["omissions"] = extracted.omissions
         if "batch" in item.meta:
             meta.update(batch=item.meta["batch"], position=item.meta["position"])
         if item.strict_config:
@@ -811,7 +864,7 @@ class ChatService:
                 report["kind"] = item.meta["kind"]
             done = replace(
                 item, sanitized=result.sanitized, spans=_spans(result), notices=_notices(result.notices), status="done",
-                meta={k: v for k, v in item.meta.items() if k not in ("error", "progress")} | {"layers": ran},
+                meta={k: v for k, v in item.meta.items() if k not in ("error", "progress")} | {"layers": ran} | _patterns(settings),
                 model_spans=_model_spans(result),
             )
             return [], [done]
@@ -937,6 +990,19 @@ class ChatService:
     def manual_snapshot(self, chat_id: str, receipt: str) -> tuple[str, int]:
         turn, count, *_ = self._manual_snapshot(chat_id, receipt)
         return turn, count
+
+    def remember_card(self, chat_id: str, item_id: str, digest: str) -> str:
+        with self.repo.lock:
+            view = self.view(chat_id, item_id).items
+            if not view or not isinstance(view[0], InputView) or not view[0].deliverable:
+                raise EditRefused(_CHANGED)
+            item = view[0].item
+            if hashlib.sha256((item.sanitized or "").encode()).hexdigest() != digest:
+                raise EditRefused(_CHANGED)
+            self.repo.remember_request(chat_id, {item.seq: item.sanitized})
+            payload = json.dumps([manual_turn(self.repo.items(chat_id)), len(item.spans)]).encode()
+            blob = crypto.seal(self.repo.chat_secret(chat_id), payload, f"manual:{chat_id}")
+            return base64.urlsafe_b64encode(blob).decode("ascii")
 
     def remember_manual_request(self, chat_id: str, receipt: str) -> None:
         with self.repo.lock:
@@ -1109,7 +1175,16 @@ class ChatService:
                     hits = surrogates.Finder(state, loose=True).finditer(item.original)
                     blocked.extend(notice for notice in _notices(pasted_notices(state, settings, hits))
                                    if _blocks(policies, notice.get("held", ())))
-                views.append(InputView(item, leaks, blocked))
+                stale = False
+                if item.meta.get("pattern_digest") != _patterns(settings).get("pattern_digest"):
+                    layers, _ = _cached_layers(item, self._enabled(chat_id))
+                    try:
+                        checked = sanitize(copy.deepcopy(state), item.original, settings, layers,
+                                           strict_config=item.strict_config, item_id=item.id)
+                        stale = checked.sanitized != item.sanitized or bool(checked.blocked or checked.blocked_surrogates)
+                    except (DetectorError, ValueError):
+                        stale = True
+                views.append(InputView(item, leaks, blocked, stale))
             elif item.source == STUDIO_MANUAL or item.meta.get("restored_edited"):
                 # Studio stores the snapshot-restored answer and any subsequent user revision here.
                 counts = item.meta.get("revised_counts", item.meta.get("received_counts", {}))
@@ -1258,7 +1333,7 @@ class ChatService:
             elif seq not in current:
                 result.append((seq, "removed", previous[seq], ""))
             elif previous[seq] != current[seq]:
-                result.append((seq, "changed", *_example(previous[seq], current[seq])))
+                result.append((seq, "changed", previous[seq], current[seq]))
         return result
 
     def _queued_cloud_guard(self, provider: Provider, model: str, settings: Settings,
@@ -1656,7 +1731,9 @@ class ChatService:
                     else:
                         applied = True
                 # Текст, очищенный до слоёв 4 и 5 (этап 1), отметки о них не получает: выключенными они не были (m-12).
-                meta = (item.meta | {"layers": ran}) if "layers" in item.meta else item.meta
+                meta = {k: v for k, v in item.meta.items() if k != "pattern_digest"} | _patterns(settings)
+                if "layers" in meta:
+                    meta["layers"] = ran
                 spans, notices = _spans(result), _notices(result.notices)
                 # Тот же текст с другой разметкой — тоже запись: типы, которые держат блокировку (held), у текстов,
                 # очищенных раньше, появляются при обновлении чата.

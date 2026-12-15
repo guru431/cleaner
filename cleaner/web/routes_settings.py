@@ -39,7 +39,7 @@ from cleaner.web import auth, render
 from cleaner.web.deps import Viewer, get_admin, get_form, page, repo_of, service_of
 from cleaner.web.deps import _local as local_time
 from cleaner.web.i18n import Translation, error_text, for_request, identity
-from cleaner.web.routes_chats import LAYER_LABELS, LAYER_NAMES
+from cleaner.web.routes_chats import LAYER_LABELS, LAYER_NAMES, gateway_ready
 from cleaner.web.routes_keys import SUBSCRIPTION_NAMES
 
 router = APIRouter(prefix="/settings")
@@ -529,20 +529,47 @@ def import_csv(request: Request, form: dict[str, str] = Depends(get_form), viewe
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
+    aliases, conflicts = {}, []
+    raw_alias = form.get("alias_index", "")
+    alias_index = int(raw_alias) if raw_alias.isascii() and raw_alias.isdecimal() and len(raw_alias) < 7 else None
+    if alias_index is not None and column is not None and list_ == "always":
+        if alias_index >= len(headers) or alias_index == column:
+            raise HTTPException(400, "Выберите другую колонку вариантов")
+        owners = {}
+        existing = {v.casefold() for row in repo.dictionary() for v in (row.value, *row.aliases)}
+        existing.update(value.casefold() for value in new)
+        by_name = {value.casefold(): value for value in new}
+        rows = csv.reader(io.StringIO(text.lstrip("\ufeff"), newline=""), delimiter=delimiter, strict=True)
+        next(rows, None)
+        for row in rows:
+            if len(row) <= max(column, alias_index):
+                continue
+            value, alias = row[column].strip(), row[alias_index].strip()
+            if value and alias and value.casefold() != alias.casefold():
+                owners.setdefault(alias.casefold(), {})[value.casefold()] = (value, alias)
+        for key, choices in owners.items():
+            value, alias = next(iter(choices.values()))
+            if len(choices) > 1 or key in existing:
+                conflicts.append((alias, [owner for owner, _ in choices.values()]))
+            elif value.casefold() in by_name:
+                aliases.setdefault(by_name[value.casefold()], []).append(alias)
+    if conflicts and form.get("action") in ("save", "impact") and form.get("skip_conflicts") != "yes":
+        raise HTTPException(400, "Исправьте спорные варианты или подтвердите их пропуск в предпросмотре")
     if form.get("action") in ("save", "impact"):
         if column is None:
             raise HTTPException(400, "Выберите колонку из первой строки файла")
         if form.get("action") == "impact":
             return _impact(request, viewer, {"kind": "add", "import": True, "return": destination, "rows": [
-                {"id": "", "list": list_, "value": value, "type": type_.value if type_ else None, "aliases": [], "comment": "",
+                {"id": "", "list": list_, "value": value, "type": type_.value if type_ else None, "aliases": aliases.get(value, []), "comment": "",
                  "inflect": inflect}
                 for value in new]})
-        added = repo.add_dictionary_many(list_, new, type_, inflect)
+        added = repo.add_dictionary_many(list_, new, type_, inflect, aliases)
         if added:
             repo.audit("dictionary_import", viewer.user.id, list=list_, count=added)
         return _redirect("/settings/dictionary")
     return page(
         request, "import_preview.html", viewer, csv_text=text, headers=headers, column=column,
+        aliases=aliases, conflicts=conflicts, alias_index=alias_index,
         delimiter=form.get("delimiter", ""), list_=list_, type_=type_, new=new, total=len(values), shown=new[:_SHOWN],
         inflect=inflect, records=count, skipped=skipped, counts=Counter(reason for _, reason in skipped),
         destination=destination,
@@ -728,6 +755,8 @@ def save_layers(request: Request, form: dict[str, str] = Depends(get_form), view
     """Умолчания слоёв 4 и 5 для чатов, где пользователь не выбирал сам (FR-3.8)."""
     values = {"ner": form.get("ner") == "yes", "llm": form.get("llm") == "yes"}
     repo = repo_of(request)
+    if values["llm"] and not gateway_ready(request) and not repo.layer_defaults()["llm"]:
+        raise HTTPException(400, "Укажите CLEANER_GATEWAY_KEY в окружении службы")
     repo.set_layer_defaults(values)
     repo.audit("settings_changed", viewer.user.id, section="layers", **values)
     return _redirect("/settings/local-llm")
@@ -736,8 +765,11 @@ def save_layers(request: Request, form: dict[str, str] = Depends(get_form), view
 # --- подключения к облачным моделям (FR-8.1, FR-8.2, FR-8.10, SEC-13) ----------------------
 
 def _providers_page(request: Request, viewer: Viewer, result: str = "", failed: bool = False, detail: str = "") -> Response:
+    repo = repo_of(request)
+    providers = repo.providers()
     return page(
-        request, "providers.html", viewer, providers=repo_of(request).providers(), protocols=PROTOCOL_NAMES,
+        request, "providers.html", viewer, providers=providers, protocols=PROTOCOL_NAMES,
+        usage={p.id: repo.provider_usage(p) for p in providers},
         auth_styles=AUTH_NAMES, result=result, failed=failed, detail=detail,
     )
 

@@ -106,7 +106,8 @@ def _single_byte(data: bytes, preferred: str = "cp1251", *, warnings: set[str] |
             text = data.decode(codec)
         except UnicodeDecodeError:
             continue
-        sample = text[:_SAMPLE]
+        start = next((i for i, byte in enumerate(data) if byte >= 128), 0) if data[:_SAMPLE].isascii() else 0
+        sample = text[start:start + _SAMPLE]
         words = _RUSSIAN_WORD.findall(sample.lower())
         readable = sum(len(word) for word in words if len(word) > 2 and not _VOWELS.isdisjoint(word))
         candidates.append(((_russian_share(sample), readable), codec == preferred, codec, text))

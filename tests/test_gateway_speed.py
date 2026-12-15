@@ -28,6 +28,7 @@ from cleaner.agent_service import AgentCall, AgentService
 from cleaner.storage.repo import Provider
 from cleaner.web import auth
 from tests.agent_bodies import body, events_of, model_turn
+from tests.benchmark import wait_for_capacity
 from tests.gateway_load import add_result, fictional_lines, fill_state, long_body
 from tests.stub_provider import StubProvider
 
@@ -68,6 +69,7 @@ def keys(browser, app, repo, stub):
     return out
 
 
+
 def _raw(request: dict) -> bytes:
     return json.dumps(request, ensure_ascii=False).encode("utf-8")
 
@@ -78,7 +80,9 @@ def through_gateway(keys, protocol: str, requests: list[dict]) -> list[float]:
     headers = {"content-type": "application/json"} | (
         {"x-api-key": key, "anthropic-version": "2023-06-01"} if protocol == "anthropic" else {"authorization": f"Bearer {key}"})
     times = []
+    budget = 30
     for request in requests:
+        budget = wait_for_capacity(budget)
         raw = _raw(request)
         started = time.perf_counter()
         response = keys["client"].post(PATHS[protocol], content=raw, headers=headers)
@@ -93,9 +97,11 @@ def direct(stub: StubProvider) -> float:
     шлюз тоже держит соединения с провайдером в пуле (egress.forward, задача 3 плана 5Г)."""
     last = stub.requests[-1]
     raw = _raw(last["body"])
+    budget = 30
     times = []
     with httpx.Client(base_url=stub.url, trust_env=False) as client:
         for _ in range(COUNT):
+            budget = wait_for_capacity(budget)
             started = time.perf_counter()
             response = client.post(last["path"], content=raw, headers={"content-type": "application/json"})
             times.append(time.perf_counter() - started)
@@ -117,6 +123,8 @@ def check_and_record(request, times: list[float], base: float, limit: float, by_
     if previous:            # выросшая добавка не становится новой точкой отсчёта сама собой
         assert not (added > previous * GROWTH and added - previous > GROWTH_ABS), (
             f"добавка выросла с {previous:.3f} до {added:.3f} с к прошлому замеру на этой машине")
+    if previous and added > previous:
+        return  # Do not train the comparison on a slower run, even within tolerance.
     HISTORY.parent.mkdir(exist_ok=True)
     HISTORY.write_text(json.dumps(history | {name: round(added, 4)}, indent=1), encoding="utf-8")
 
@@ -197,6 +205,7 @@ def test_first_text_reaches_the_agent_before_the_model_goes_on(repo, engines, cl
     stub.script += [thinking, thinking]
 
     def first_text(events) -> tuple[float, float]:
+        wait_for_capacity(15)
         started, first = time.perf_counter(), None
         for chunk in events():
             if first is None and b"text_delta" in chunk:

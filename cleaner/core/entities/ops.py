@@ -70,6 +70,20 @@ def retype(state: ChatState, entity_id: str, new_type: EntityType) -> None:
     bounds = "strict" if entity.type in STRICT_TYPES else "letters"
     for form in entity.forms or [_original(state, entity)]:
         mask(state, form, new_type, kept.get(form.lower(), bounds))
+    if entity.forms and (entity.id in state.key_alias.values() or entity.restore_rank == FIXED_RANK):
+        from cleaner.core.entities.resolve import canonical_key
+
+        keys = [canonical_key(new_type, form) for form in entity.forms]
+        target = next((e for e in state.entities.values() if e.type is new_type and e.key == keys[0]), None)
+        if target is None:
+            number = state.counters.get(new_type.value, 0) + 1
+            state.counters[new_type.value] = number
+            target = Entity(uuid4().hex, new_type, number, keys[0], entity.restore_value, "manual")
+            state.entities[target.id] = target
+        if entity.restore_rank == FIXED_RANK:
+            set_restore_value(state, target.id, entity.restore_value)
+        for key in keys:
+            state.key_alias[f"{new_type.value}:{key}"] = target.id
     entity.forms = []
 
 

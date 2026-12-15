@@ -20,12 +20,25 @@ tests:
   full: .venv/Scripts/python.exe -m pytest -n 0 -m "not manual"
 ```
 
+На Windows перед полным прогоном проверьте свободное место через `Get-PSDrive -PSProvider FileSystem`.
+Если системный диск заполнен, откройте отдельную сессию PowerShell в корне проекта.
+Команды ниже меняют каталог временных файлов только для этой сессии и её дочерних процессов.
+
+```powershell
+$env:TEMP = (New-Item -ItemType Directory -Force -Path .tmp).FullName
+$env:TMP = $env:TEMP
+```
+
 На Linux интерпретатор — `.venv/bin/python`. В тестах только вымышленные данные.
 Быстрый набор идёт в четырёх рабочих процессах pytest-xdist (`--dist=loadfile`), бюджет — 60 с,
 таймаут теста — 30 с. Аварийное завершение рабочего процесса сразу проваливает прогон,
 без перезапуска: восстановление планировщика xdist может зависнуть. Полный набор и замеры времени — с `-n 0`.
 После правки слоёв 1–3 и восстановления: `.venv/Scripts/python.exe -m pytest -n 0 tests/test_long_input.py -m integration`.
 После правки шлюза агентов: `.venv/Scripts/python.exe -m pytest -n 0 tests/test_gateway_speed.py -m integration -rP`.
+Для проверки скорости со штатными весами используйте `.venv/Scripts/python.exe -m pytest -n 0 tests/test_speed_stage2.py -m manual -s`.
+Запускайте замеры по одному. В выводе `-rP` или `-s` видны загрузка процессора, реальное время и процессорное время теста.
+При конкуренции за процессор повторите замер на той же машине при свободных ядрах, сохранив абсолютные пороги и историю сравнения.
+Ручная проверка слоя 5 читает настройки из базы только для чтения. Для отдельной копии задайте `CLEANER_TEST_DB`.
 Проверки соседнего серверного периметра включаются явно переменными `CLEANER_SERVER_GUARD`,
 `CLEANER_PERIMETER_CONFIG` и `CLEANER_HOST_PROFILE`; пути и сети в Git не записываются.
 

@@ -46,6 +46,7 @@
 <p class="sub">{{ _("Чат шлюза агентов: правки действуют на следующие запросы агента, уже отправленные блоки идущих разговоров не меняются. Разные написания одного значения — разные замены: присоединить замену и задать значение при восстановлении здесь нельзя.") }}</p>
 {% endif %}
 <section class="panel">
+<div class="table-scroll">
   <table class="grid" id="entities-table">
     <thead><tr><th>{{ _("Замена") }}</th><th>{{ _("Тип") }}</th><th>{{ _("Оригинал") }}</th><th class="num">{{ _("Вхождений") }}</th><th>{{ _("Действия") }}</th></tr></thead>
     <tbody>
@@ -53,8 +54,13 @@
     <tr>
       <td class="mono words">{{ r.surrogates | join(", ") }}</td>
       <td class="nowrap">{{ _(r.type_name) }}</td>
-      <td>{{ r.restore_value }}{% if r.forms | length > 1 %}<div class="sub">{{ r.forms | join(", ") }}</div>{% endif %}</td>
-      <td class="num">{{ r.count }}</td>
+      <td>{{ r.forms|join(", ") if r.forms else r.restore_value }}
+        {% if r.forms and r.restore_value != r.forms[0] %}<div class="sub">{{ _("При восстановлении") }} · {{ r.restore_value }}</div>{% endif %}</td>
+      <td class="num">{% if chat.kind == "agent" %}<span title="{{ _("Вхождения не подсчитываются") }}">—</span>
+      {% elif r.uses %}<details><summary>{{ r.count }}</summary>
+      {% for id, seq, occurrence, fragment in r.uses %}
+        <p><a href="/chats/{{ chat.id }}/items/{{ id }}#occurrence-{{ occurrence }}" target="_blank" rel="noopener">№ {{ seq }} · {{ fragment }}</a></p>
+      {% endfor %}</details>{% else %}0{% endif %}</td>
       <td class="actions">
         {# Снять замену, сменить тип, присоединить — через предпросмотр последствий (/preview). «Изменить…» — первым,
            опасное «Снять замену…» — последним, за чертой (app.css, td.actions). #}
@@ -100,6 +106,7 @@
     {% endfor %}
     </tbody>
   </table>
+</div>
 </section>
 {# Кандидаты на объединение — один список на тип для всей страницы, а не в каждой строке (O(n)). #}
 {% for type_, options in peers.items() %}

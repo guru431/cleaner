@@ -211,6 +211,23 @@ def jobs() -> Jobs:
     return Jobs(Immediate())
 
 
+@pytest.fixture(autouse=True)
+def benchmark_load(request):
+    if request.node.path.name not in {"test_speed_stage2.py", "test_gateway_speed.py", "test_long_input.py"}:
+        yield
+        return
+    import time
+    import psutil
+    start_idle = psutil.cpu_times().idle
+    wall, cpu = time.perf_counter(), time.process_time()
+    yield
+    elapsed = time.perf_counter() - wall
+    cores = psutil.cpu_count()
+    idle = (psutil.cpu_times().idle - start_idle) / (cores * elapsed)
+    print(f"load {max(0, 1 - idle):.0%}/{cores} CPUs, "
+          f"wall {elapsed:.3f}s, process {time.process_time() - cpu:.3f}s")
+
+
 class FakeClock:
     def __init__(self) -> None:
         self.current = datetime(2026, 10, 14, 9, 0, tzinfo=timezone.utc)

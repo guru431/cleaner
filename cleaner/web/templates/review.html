@@ -5,7 +5,9 @@
 {% block main %}
 <div class="bar">
   <a class="btn" href="/chats/{{ chat.id }}/demo">{{ _("Показывать только очищенное") }}</a>
-  <nav class="crumbs"><a href="/chats/{{ chat.id }}" title="{{ chat.title }}">{{ chat.title }}</a><span class="sep">/</span><h1>{{ _("Проверка текста {seq}", seq=item.seq) }}</h1></nav>
+  {% set advanced = request.query_params.get("back") == "advanced" %}
+  {% set return_url = "/chats/" ~ chat.id ~ ("/advanced" if advanced else "") ~ "#item-" ~ item.id %}
+  <nav class="crumbs"><a href="{{ return_url }}" title="{{ chat.title }}">{{ chat.title }}</a><span class="sep">/</span><h1>{{ _("Проверка текста {seq}", seq=item.seq) }}</h1></nav>
   <span class="spacer"></span>
   <a class="btn" href="/chats/{{ chat.id }}/entities">{{ _("Таблица замен") }}</a>
   {% if undo %}
@@ -56,11 +58,16 @@
   {% if readiness == "review" and chat.kind != "agent" %}
   <form method="post" action="/chats/{{ chat.id }}/items/{{ item.id }}/reviewed" class="mark-reviewed">
     {% include "_csrf.html" %}<input type="hidden" name="digest" value="{{ shown }}">
+      {% if advanced %}<input type="hidden" name="back" value="advanced">{% endif %}
     <button class="primary" title="{{ _("Вы сверили замены с оригиналом. Изменение очищенного текста снимет отметку") }}">{{ icon("check") }}{{ _("Отметить проверенным") }}</button>
   </form>
   {% endif %}
-  {% if next_review %}<a class="btn" href="/chats/{{ chat.id }}/items/{{ next_review }}">{{ _("Следующий текст") }}</a>{% endif %}
+  {% if next_review %}<a class="btn" href="/chats/{{ chat.id }}/items/{{ next_review }}{% if advanced %}?back=advanced{% endif %}">{{ _("Следующий текст") }}</a>{% endif %}
+  {% if unchecked %}<a class="btn" href="/chats/{{ chat.id }}/items/{{ unchecked[0].id }}{% if advanced %}?back=advanced{% endif %}">{{ _("К следующему непроверенному") }} ({{ unchecked|length }})</a>{% endif %}
+  {% if can_transfer %}
   <a class="btn" href="/chats/{{ chat.id }}/{{ transfer }}">{{ _("Подтвердить отправку…") if transfer == "send" else _("Подготовить диалог…") }}</a>
+  {% else %}<a class="btn" href="/chats/{{ chat.id }}#question">{{ _("Добавьте вопрос") }}</a>{% endif %}
+  {% if stale %}<p class="flash warn">{{ _("Шаблоны изменились. Очистите текст заново.") }}</p>{% endif %}
   {% if transfer_note %}<p class="hint">{{ _(transfer_note) }}</p>{% endif %}
 </section>
 {% if offer_gold %}
@@ -77,9 +84,10 @@
 {% endif %}
 <section class="summary">
   {% if extraction %}<p class="muted">{{ extraction }}</p>{% endif %}
-  {% if warnings or notices %}
-  <details class="review-explanation"><summary>{{ _("Слои и особенности текста: пояснения ({warnings})", warnings=warnings | length + notices | length) }}</summary>
-  {% for text in warnings %}<p class="flash warn">{{ text }}</p>{% endfor %}
+  {% if warnings or notices or layer_notes %}
+  <details class="review-explanation"><summary>{{ _("Слои и особенности текста: пояснения ({warnings})", warnings=warnings | length + notices | length + layer_notes | length) }}</summary>
+    {% for text in layer_notes %}<p class="flash info">{{ text }}</p>{% endfor %}
+    {% for text in warnings %}<p class="flash warn">{{ text }}</p>{% endfor %}
   {% for text, count in notices %}<p class="flash warn">{{ text }} ({{ count }})</p>{% endfor %}
   </details>
   {% endif %}
@@ -120,6 +128,7 @@
 <p class="hint review-keys" id="review-keys">{{ _("В панели текста: N / P — следующая / предыдущая замена, Enter — её пара в соседней панели, Esc — снять выбор. Типы над строкой поиска — фильтры замен.") }}</p>
 </details>
 
+{% for hint, target in hints %}<p class="flash warn" data-review-hint>{{ hint }} <a href="{{ target }}">{{ _("Проверить") }}</a></p>{% endfor %}
 <div class="bar review-issues" data-review-tools hidden>
   <strong>{{ _("Места для проверки") }}</strong>
   <button type="button" data-issue="-1">{{ _("Назад") }}</button>
@@ -149,7 +158,7 @@
     <pre class="text" id="original" tabindex="0" role="region" aria-label="{{ _("Оригинал") }}" aria-describedby="review-keys">
 {{ original }}</pre>
     {% if split_occurrences %}
-    <details class="person-split" data-review-tools>
+    <details id="split" class="person-split" data-review-tools>
       <summary>{{ _("Разделить вхождения человека или одноимённых организаций") }}</summary>
       <form method="post" action="/chats/{{ chat.id }}/entities/split/preview">
         {% include "_csrf.html" %}
@@ -169,13 +178,13 @@
       <h2 class="title">{{ _("Очищенный") }}</h2>
       {% if deliverable %}
       <span class="actions">
-        <button type="button" data-copy="sanitized" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенный текст") }}</span></button>
+        <button type="button" data-copy="sanitized" data-card="{{ item.id }}" data-digest="{{ shown }}" data-manual-copied="/chats/{{ chat.id }}/manual/copied" data-manual-csrf="{{ csrf }}" aria-label="{{ _("Копировать очищенный текст") }}" data-copy-done="{{ _("Очищенный текст скопирован") }}">{{ icon("copy") }}<span>{{ _("Копировать очищенный текст") }}</span></button>
         <a class="btn" href="/chats/{{ chat.id }}/items/{{ item.id }}/download{% if workspace_origin %}?workspace_download=1{% endif %}" download>{{ icon("download") }}<span>{{ _("Скачать .txt") }}</span></a>
       </span>
       {% endif %}
     </header>
     <pre class="text" id="sanitized" tabindex="0" role="region" aria-label="{{ _("Очищенный") }}" aria-describedby="review-keys">
-{{ sanitized }}</pre>
+{% if stale %}{{ _("Шаблоны изменились. Очистите текст заново.") }}{% else %}{{ sanitized }}{% endif %}</pre>
   </section>
 </div>
 
@@ -278,13 +287,27 @@
     <ul>
       {% for guess in risk.guesses %}
       <li>{{ _(risk_kinds[guess.kind]) }}: «{{ guess.guess }}»{% if guess.clue %} {{ _("— по фрагменту «{clue}»", clue=guess.clue) }}
-        <button type="button" data-risk-clue="{{ guess.clue }}">{{ _("Показать фрагмент") }}</button>{% endif %}</li>
+        <button type="button" data-risk-clue="{{ guess.clue }}">{{ _("Показать фрагмент") }}</button>
+        {% if clues.get(guess.clue) and gateway and chat.kind != "agent" %}
+        <details><summary>{{ _("Скрыть основание…") }}</summary>
+        <form method="post" action="/chats/{{ chat.id }}/mask/preview">
+          {% include "_csrf.html" %}
+          <input type="hidden" name="item_id" value="{{ item.id }}">
+          <input type="hidden" name="value" value="{{ guess.clue }}">
+          <input type="hidden" name="repeat_risk" value="yes">
+          {{ _("Позиции в оригинале") }}
+          {% for position in clues[guess.clue] %}<button type="button" data-original-offset="{{ position - 1 }}" data-length="{{ guess.clue|length }}">{{ position }}</button>{% endfor %}
+          <select name="type">{% for code, label in types.items() %}<option value="{{ code.value }}">{{ _(label) }}</option>{% endfor %}</select>
+          <button>{{ _("Скрыть во всём чате и повторить проверку") }}</button>
+        </form></details>
+        {% endif %}{% endif %}</li>
       {% else %}
       <li>{{ _("Модель не смогла определить ни организацию, ни людей, ни место.") }}</li>
       {% endfor %}
     </ul>
     {% endif %}
-    {% if chat.kind != "agent" and item.risk_status not in ("queued", "running") %}
+    {% if not gateway %}<p>{{ _("Для локальной модели, проверки риска и OCR укажите CLEANER_GATEWAY_KEY в окружении службы.") }}</p>
+      {% elif chat.kind != "agent" and item.risk_status not in ("queued", "running") %}
     <form method="post" action="/chats/{{ chat.id }}/items/{{ item.id }}/risk">{% include "_csrf.html" %}<button>{{ _("Проверить остаточный риск") }}</button></form>
     {% endif %}
   </div>

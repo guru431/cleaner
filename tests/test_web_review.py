@@ -71,7 +71,8 @@ def test_review_marks_a_hidden_blocked_finding_and_a_pasted_blocked_surrogate(iv
 
 def test_multiline_fragment_with_crlf_is_masked_whole(ivan, repo):
     chat_id = ivan.chat()
-    ivan.post(f"/chats/{chat_id}/input", text="Проект\r\nЗаря Восток\r\nзапущен")
+    from cleaner.service import ChatService
+    ChatService(repo).add_input(chat_id, repo.chat(chat_id).user_id, "Проект\r\nЗаря Восток\r\nзапущен")
     item_id = first_item(repo, chat_id)
     # Выделение браузер отдаёт с LF, а сохранённый оригинал — с CRLF, как его прислала форма.
     response = ivan.post(f"/chats/{chat_id}/mask", item_id=item_id, value="Заря Восток\nзапущен", type="TERM")

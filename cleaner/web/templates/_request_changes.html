@@ -10,6 +10,12 @@
       {% for seq, action, before, after in request_changes %}
       <li><details>
         <summary>{{ _("Элемент {seq}", seq=seq) }} · {{ _({"added": "добавлен", "removed": "исключён", "changed": "изменился"}[action]) }}</summary>
+    {% if action == "changed" %}
+    <details data-change-examples><summary>{{ _("Пример изменения") }} · {{ _("Было") }} / {{ _("Стало") }}</summary>
+      <button type="button" data-next-change hidden>{{ _("Следующее отличие") }}</button>
+    {% for example in change_example(before, after) %}<pre>{{ example }}</pre>{% endfor %}</details>
+    <p>{{ _("Полные очищенные версии") }}</p>
+    {% endif %}
         {% if action != "added" %}<p>{{ _("Было") }}</p><pre class="text">{{ before }}</pre>{% endif %}
         {% if action != "removed" %}<p>{{ _("Стало") }}</p><pre class="text">{{ after }}</pre>{% endif %}
       </details></li>

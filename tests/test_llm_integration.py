@@ -3,8 +3,11 @@
   set -a; . data/cleaner.env; set +a
   python -m pytest tests/test_llm_integration.py -m manual
 Адрес и модель — из настроек базы разработки (страница «Локальная модель»), тексты — вымышленные.
+Для другой базы задан путь CLEANER_TEST_DB. Тест не пишет в базу и не применяет миграции.
 """
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -24,10 +27,17 @@ ROOT = Path(__file__).resolve().parents[1]
 def layer():
     if not os.environ.get(GATEWAY_KEY_ENV):
         pytest.fail(f"нет {GATEWAY_KEY_ENV} в окружении: set -a; . data/cleaner.env; set +a")
-    conn = db.connect(ROOT / "data" / "cleaner.db")
-    repo = Repository(conn, crypto.master_key_from_env(), SystemClock())
-    yield Engines(repo, ROOT / "models").llm()
-    conn.close()
+
+    path = Path(os.environ.get("CLEANER_TEST_DB", ROOT / "data" / "cleaner.db"))
+    with closing(db.connect(path, read_only=True)) as conn:
+        try:
+            db.schema_version(conn)
+            repo = Repository(conn, crypto.master_key_from_env(), SystemClock(), read_only=True)
+            model = Engines(repo, ROOT / "models").llm()
+        except (sqlite3.OperationalError, db.SchemaError) as exc:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            pytest.fail(f"База версии {version}: {exc}. Укажите совместимую копию в CLEANER_TEST_DB.")
+        yield model
 
 
 @pytest.mark.parametrize(("text", "expected"), [

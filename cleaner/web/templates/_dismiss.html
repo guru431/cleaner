@@ -1,0 +1,6 @@
+<form method="post" action="/chats/{{ chat.id }}/items/{{ e.id }}/request">
+  {% include "_csrf.html" %}
+  <input type="hidden" name="excluded" value="yes">
+  {% if not advanced %}<input type="hidden" name="back" value="conversation">{% endif %}
+  <button>{{ _("Закрыть ошибку загрузки") }}</button>
+</form>

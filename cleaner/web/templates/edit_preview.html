@@ -15,6 +15,11 @@
     <span class="badge">{{ _("сменится замена у вхождений — {relabeled}", relabeled=totals.relabeled) }}</span>
   </div>
   {% if preview.action == "restore_value" %}
+  {% if example %}
+    <p><code>{{ example[0] }}</code> · {{ example[1] }} → {{ example[2] }}</p>
+    <label>{{ _("Проверить подстановку") }} <input data-try-label="{{ example[0] }}" data-value="{{ example[2] }}" value="{{ _("Пишу") }} {{ example[0] }}"></label>
+    <output data-try-result></output>
+  {% endif %}
   <p>{{ _("Изменится ответов") }} {{ preview.answers }} · {{ _("Снимки и ручные правки без изменений") }} {{ preview.snapshots }}</p>
   {% for old, new in preview.examples %}<div class="compare"><pre>{{ old }}</pre><pre>{{ new }}</pre></div>{% endfor %}
   {% elif not preview.texts %}

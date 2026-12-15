@@ -320,6 +320,7 @@ class Upload:
     reservation: Reservation | None = None
     strict_config: bool = False
     encoding: str = ""
+    csv_raw: bool = False
 
 
 async def _read_upload(request: Request, csrf: str | None, user_id: str = "", multiple: bool = False) -> list[Upload]:
@@ -384,9 +385,10 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
                 raise HTTPException(413, too_large)
             uploads.append(Upload(upload.filename, data, form.get(f"ocr-{number}", form.get("ocr")) == "all",
                                   strict_config=form.get(f"strict-{number}", form.get("strict_config")) == "yes",
-                                  encoding=str(form.get(f"encoding-{number}", ""))))
+                                  encoding=str(form.get(f"encoding-{number}", "")),
+                                  csv_raw=form.get(f"csv-raw-{number}") == "yes"))
         reservations = reserve.split([len(upload.data) * 2 + text_memory for upload in uploads])
-        return [Upload(upload.filename, upload.data, upload.ocr_all, ticket, upload.strict_config, upload.encoding)
+        return [Upload(upload.filename, upload.data, upload.ocr_all, ticket, upload.strict_config, upload.encoding, upload.csv_raw)
                 for upload, ticket in zip(uploads, reservations)]
     except MultiPartException:
         raise HTTPException(400, translate("Неверная форма загрузки (не больше {count} файлов)", count=count)) from None

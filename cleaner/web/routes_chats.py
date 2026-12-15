@@ -13,11 +13,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from cleaner.agent_service import CLIENT
+from cleaner.core.entities import labels
 from cleaner.core import leakcheck
 from cleaner.core.agent import walk
 from cleaner.core.types import ChatState, EntityType, Settings
 from cleaner.engines import local_settings
-from cleaner.service import LOCAL_PENDING, AnswerView, ChatView, EditRefused, InputView, TextTooLong, last_included, local_pending
+from cleaner.service import LOCAL_PENDING, AnswerView, ChatView, ConfirmRevision, EditRefused, InputView, TextTooLong, last_included, local_pending
 from cleaner.storage.repo import Chat, Item, StaleState
 from cleaner.web import auth, render
 from cleaner.web.deps import (
@@ -47,6 +48,14 @@ def partial_extraction(meta: dict[str, object], *, tr=identity) -> str:
         else:
             listed = ", ".join(map(str, pages))
             parts.append(tr("страница {pages}" if len(pages) == 1 else "страницы {pages}", pages=listed))
+    missing = meta.get("omissions", {})
+    for key, label in (("rows", "скрытых строк"), ("columns", "скрытых столбцов"), ("runs", "скрытых фрагментов Word")):
+        if key in missing:
+            parts.append(f"{tr(label)} — {missing[key]}")
+    if "slides" in missing:
+        parts.append(tr("скрытые слайды") + " " + ", ".join(map(str, missing["slides"])))
+    if "bcc" in missing:
+        parts.append(tr("скрытая копия письма"))
     if meta.get("hidden_sheets"):
         parts.append(tr("скрытых листов — {count}", count=meta["hidden_sheets"]))
     if meta.get("numeric_conflicts"):
@@ -76,6 +85,8 @@ class ListedChat(Chat):
     last_request: str = ""
     state: str = ""             # list_state: processing | answering | review | failed | "" — значок в списке
     group: str = ""             # «Сегодня» / «Вчера» / «Раньше» — по времени изменения в поясе интерфейса
+    messages: int = 0
+    duplicate: bool = False
 
 
 def chat_filter(request: Request) -> str:
@@ -93,6 +104,8 @@ def list_state(items: list[tuple[str, str, bool]]) -> str:
     проверки утечек: в том же порядке, что маршрут чата (route). Неотмеченный текст — «требуется проверка», и
     заблокированный тоже: блокировку и «проверено» решают проверка утечек и нынешние политики, их знает только страница
     чата, поэтому в списке ни «проверено», ни «блокировка» не утверждаются."""
+    if next((status for kind, status, _ in reversed(items) if kind == "answer"), "") == "failed":
+        return "failed"
     inputs = [(status, reviewed) for kind, status, reviewed in items if kind == "input"]
     if any(status == "failed" for status, _ in inputs):
         return "failed"
@@ -120,7 +133,9 @@ def chat_list(request: Request, viewer: Viewer, query: str = "") -> list[ListedC
     keys = {key.id: key.name for key in repo.api_keys(viewer.user.id)}
     states = repo.item_states(viewer.user.id)
     chats = []
-    for stored in repo.chats(viewer.user.id, skip_kind=CLIENT):         # контексты Studio — одной строкой (studio_contexts)
+    stored_chats = repo.chats(viewer.user.id, skip_kind=CLIENT)
+    titles = Counter(display_chat(request, chat).title for chat in stored_chats)
+    for stored in stored_chats:
         chat = display_chat(request, stored)
         if selected != "all" and chat.kind != selected:
             continue
@@ -129,6 +144,7 @@ def chat_list(request: Request, viewer: Viewer, query: str = "") -> list[ListedC
         last = max((c.last_seen for c in conversations), default="")
         state = list_state(states.get(chat.id, [])) if chat.kind != "agent" else ""
         chats.append(ListedChat(**vars(chat), agent_key=names, last_request=last, state=state,
+                                messages=len(states.get(chat.id, ())), duplicate=titles[chat.title] > 1,
                                 group=_day_group(request, chat.updated_at)))
     if request.query_params.get("need") == "1":
         chats = [chat for chat in chats if chat.state in NEEDS_ACTION]
@@ -215,6 +231,9 @@ def route(view: ChatView, chat_id: str, chosen: bool, off: str = "") -> dict[str
     ready = [entry.readiness for entry in inputs]
     if "processing" in ready:
         return {"stage": 0, "state": "processing", "action": None, "hint": "Дождитесь очистки"}
+    if entries[-1].item.kind == "answer" and (entries[-1].item.status == "failed" or entries[-1].item.meta.get("aborted")):
+        return {"stage": 2, "state": "failed", "action": ("Повторить", f"/chats/{chat_id}/send") if chosen else None,
+                "hint": "Ответ не получен"}
     for state in ("blocked", "review"):
         first = next((entry for entry in inputs if entry.readiness == state), None)
         if first is not None:
@@ -255,6 +274,8 @@ def _entries(view: ChatView, *, tr=identity, editing: bool = False) -> list[dict
         if isinstance(entry, InputView):
             common = {
                 "kind": "input", "id": item.id, "seq": item.seq, "source": item.source, "status": item.status,
+                "excluded": item.excluded, "stale": entry.stale,
+                "clean_digest": shown_digest(item) if entry.deliverable else "",
                 "readiness": entry.readiness, "original": item.original,
                 "batch": item.meta.get("batch"), "position": item.meta.get("position"),
             }
@@ -285,6 +306,7 @@ def _entries(view: ChatView, *, tr=identity, editing: bool = False) -> list[dict
                 "edited": item.meta.get("restored_edited", False), "received_counts": item.meta.get("received_counts"),
                 "edited_labels": item.meta.get("edited_labels"),
                 "raw_edited": "revised_counts" in item.meta,
+                "suspect": list(dict.fromkeys(labels.DAMAGED.findall(item.original)))[:20],
                 "html": render.highlight(entry.result.text, render.restored_marks(entry.result.segments, tr=tr)),
                 "raw_html": render.highlight(item.original, render.restored_marks(entry.result.raw_segments, tr=tr)),
                 # Переключатель «не входит в запросы» — у ответа, который может стать ходом запроса (ChatService._turns).
@@ -429,7 +451,23 @@ def _agent_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
         shown = shown[:LEDGER_PAGE]
     raw = request.query_params.get("receipts", "0")
     start = int(raw) if raw.isascii() and raw.isdigit() and len(raw) < 9 else 0
-    receipts = repo.agent_receipts(chat.id, start, LEDGER_PAGE + 1)
+    reason = request.query_params.get("reason", "")
+    if reason in ("held", "broken", "refused"):
+        receipts, offset_scan = [], 0
+        while len(receipts) <= start + LEDGER_PAGE:
+            batch = repo.agent_receipts(chat.id, offset_scan, LEDGER_PAGE)
+            for record in batch:
+                if ((reason == "held" and any(record["withheld"].values())) or
+                        (reason == "broken" and record["status"] >= 300 and record.get("delivery") != "not_sent") or
+                        (reason == "refused" and record["status"] >= 300 and record.get("delivery") == "not_sent")):
+                    receipts.append(record)
+            if len(batch) < LEDGER_PAGE:
+                break
+            offset_scan += LEDGER_PAGE
+        receipts = receipts[start:]
+    else:
+        reason = ""
+        receipts = repo.agent_receipts(chat.id, start, LEDGER_PAGE + 1)
     selected = repo.agent_receipt(chat.id, request.query_params.get("request", ""))
     compare = repo.agent_receipt(chat.id, request.query_params.get("compare", ""))
     if (request.query_params.get("request") and not selected) or (request.query_params.get("compare") and not compare):
@@ -468,6 +506,7 @@ def _agent_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
     return page(
         request, "agent_chat.html", viewer, chat=chat, chats=chat_list(request, viewer), rows=rows,
         opened=sum(opened), keys=", ".join(key.name for key in keys if key), conversations=len(conversations),
+        reason=reason,
         receipts=receipts[:LEDGER_PAGE], selected_request=selected, receipt_offset=start,
         next_receipts=len(receipts) > LEDGER_PAGE, compare=compare, changes=changes,
         offset=offset, more=more and not selected, step=LEDGER_PAGE, every=every,
@@ -509,6 +548,8 @@ def chat_page(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewe
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     return page(request, "conversation.html", viewer, chat=chat, chats=chat_list(request, viewer),
+                no_question=no_question(view), max_chars=service_of(request).max_text_chars,
+                can_pick=any(e.item.kind == "input" and e.item.status == "done" for e in view.items),
                 entries=_entries(view, tr=for_request(request), editing=True), transfer=repo_of(request).manual_transfer(chat_id),
                 gold_count=len(links := repo_of(request).gold_links(chat_id)),
                 gold_purposes=[meta.get("purpose") or None for meta in links.values()],
@@ -544,11 +585,15 @@ def advanced_chat(request: Request, chat_id: str, viewer: Viewer = Depends(get_v
     transfer = repo_of(request).manual_transfer(chat_id)
     target = local_settings(repo_of(request))
     selection, numbers = service_of(request).local_selection(target, view)
+    local_turn = next((e.item for e in reversed(view.items)
+                       if not e.item.excluded and e.item.source != "instruction" and e.item.original
+                       and not e.item.meta.get("aborted") and (e.item.kind == "input" or e.item.status in ("done", "partial"))), None)
     progress = route(view, chat_id, bool(provider_id) and not off, off)
     if transfer and progress["action"] and progress["action"][1].endswith(("/manual", "/send")):
         progress["action"] = None
     return page(
         request, "chat.html", viewer, chat=chat, chats=chat_list(request, viewer),
+        max_chars=service_of(request).max_text_chars, gateway=gateway_ready(request),
         entries=_entries(view, tr=for_request(request)), transfer=transfer,
         max_file_mb=request.app.state.max_file_bytes // (1024 * 1024), ocr_all=OCR_ALL,
         layers=service_of(request).layers(chat_id), layer_names=LAYER_NAMES, layer_labels=LAYER_LABELS,
@@ -557,7 +602,8 @@ def advanced_chat(request: Request, chat_id: str, viewer: Viewer = Depends(get_v
         local=request.app.state.engines is not None,
         local_selection=selection, local_numbers=numbers, local_model=target.model,
         local_hint=_local_hint(request, target) if request.app.state.engines is not None else "",
-        local_pending=LOCAL_PENDING if local_pending(entry.item for entry in view.items) else "",
+        local_pending=(LOCAL_PENDING if local_pending(entry.item for entry in view.items) else
+                       "Добавьте вопрос" if not local_turn or local_turn.kind != "input" else ""),
         gold_count=len(links := repo_of(request).gold_links(chat_id)),
         gold_purposes=[meta.get("purpose") or None for meta in links.values()], no_question=no_question(view),
         gold_revision=repo_of(request).gold_links_digest(links), gold_changed=request.query_params.get("gold_changed") == "1",
@@ -600,7 +646,7 @@ def delete(request: Request, chat_id: str, form: dict[str, str] = Depends(get_fo
 @router.post("/chats/{chat_id}/input")
 def add_input(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     writable_chat(request, chat_id, viewer)
-    text = form.get("text", "")
+    text = form.get("text", "").replace("\r\n", "\n")
     if not text.strip():
         raise HTTPException(400, "Вставьте текст")
     try:
@@ -627,7 +673,8 @@ def upload(request: Request, chat_id: str, upload: list[Upload] = Depends(get_up
             file = upload[0]
             items.append(service_of(request).add_file(chat_id, viewer.user.id, file.filename, file.data, file.ocr_all,
                                                     strict_config=file.strict_config, reservation=file.reservation,
-                                                    batch=batch, position=len(items) + 1, encoding=file.encoding))
+                                                    batch=batch, position=len(items) + 1, encoding=file.encoding,
+                                                    csv_raw=file.csv_raw))
             upload.pop(0)                # зависимости больше не держат копию исходных bytes принятого задания
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
@@ -712,7 +759,7 @@ def cancel_job(request: Request, job_id: str, form: dict[str, str] = Depends(get
 @router.post("/chats/{chat_id}/answer")
 def add_answer(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     writable_chat(request, chat_id, viewer)
-    answer = form.get("answer", "")
+    answer = form.get("answer", "").replace("\r\n", "\n")
     if not answer.strip():
         raise HTTPException(400, "Вставьте ответ модели")
     try:
@@ -772,12 +819,14 @@ def retry(request: Request, chat_id: str, item_id: str, form: dict[str, str] = D
 def edit_text(request: Request, chat_id: str, item_id: str, form: dict[str, str] = Depends(get_form),
               viewer: Viewer = Depends(get_viewer)) -> Response:
     writable_chat(request, chat_id, viewer)
-    text = form.get("text", "")
+    text = form.get("text", "").replace("\r\n", "\n")
     if not text.strip():
         raise HTTPException(422, "Вставьте текст")
     try:
         service_of(request).replace_manual_text(chat_id, viewer.user.id, item_id, text, form.get("digest", ""),
-                                                raw_digest=form.get("raw_digest") or None)
+                                                raw_digest=form.get("raw_digest") or None, revision=form.get("revision", ""))
+    except ConfirmRevision as exc:
+        return page(request, "confirm_revision.html", viewer, choice=exc, form=form, cid=chat_id, item_id=item_id)
     except KeyError:
         raise HTTPException(404, "Текст не найден") from None
     except TextTooLong as exc:
@@ -799,7 +848,13 @@ def mark_reviewed(request: Request, chat_id: str, item_id: str, form: dict[str, 
         raise HTTPException(400, str(exc)) from None
     except KeyError:
         raise HTTPException(404, "Текст не найден") from None
-    return RedirectResponse(f"/chats/{chat_id}/items/{item_id}?offer=gold", status_code=303)
+    mode = "&back=advanced" if form.get("back") == "advanced" else ""
+    return RedirectResponse(f"/chats/{chat_id}/items/{item_id}?offer=gold{mode}", status_code=303)
+
+
+def gateway_ready(request):
+    engines = request.app.state.engines
+    return engines is not None and bool(getattr(engines, "key", True))
 
 
 @router.post("/chats/{chat_id}/layers")
@@ -807,6 +862,8 @@ def set_layer(request: Request, chat_id: str, form: dict[str, str] = Depends(get
     """FR-3.8: слои 4 и 5 отключаются для чата явным действием; действует на следующие очистки."""
     writable_chat(request, chat_id, viewer)
     try:
+        if form.get("layer") == "llm" and form.get("enabled") == "yes" and not gateway_ready(request):
+            raise EditRefused("Укажите CLEANER_GATEWAY_KEY в окружении службы")
         service_of(request).set_layer(chat_id, viewer.user.id, form.get("layer", ""), form.get("enabled") == "yes")
     except EditRefused as exc:
         raise HTTPException(400, str(exc)) from None

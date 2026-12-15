@@ -17,6 +17,7 @@ from cleaner.core.restore import originals
 from cleaner.core.types import ChatState, Policy, Settings
 from cleaner.core.types import EntityType as T
 from cleaner.storage.repo import Provider
+from tests.conftest import memory_repo as repo  # pytest fixture, no file access in protocol tests
 from tests.stub_provider import StubProvider
 
 FIXTURES = Path(__file__).parent / "fixtures" / "agents" / "codex"

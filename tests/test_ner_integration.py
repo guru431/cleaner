@@ -27,6 +27,30 @@ def layer():
         patch.undo()
 
 
+@pytest.mark.parametrize("text", [
+    "Почему в Ubuntu 24.04 не устанавливается PostgreSQL 16?",
+    "В Excel в столбце A дата, в столбце B значение. Найди среднее за январь 2026 года.",
+    "В Excel возьми данные из столбца D. Даты в формате дд.мм.гггг.",
+    "Сравни Microsoft Teams и Zoom.",
+    "| Месяц | Продажи | Товар | Цена |\n| --- | --- | --- | --- |\n| Июнь | 500 | Кресло | 1500 |",
+])
+def test_technical_context(layer, text, settings, state):
+    assert sanitize(state, text, settings, Layers(ner=layer)).sanitized == text
+
+
+@pytest.mark.parametrize("a,b", [("Анна Лисина", "Анна Лисичкина"), ("Иван Лисин", "Иван Петров"),
+                                 ("Анна Лисичкина", "Анна Лисина"), ("Иван Петров", "Иван Лисин")])
+def test_two_surnames(layer, settings, state, a, b):
+    for index, person in enumerate((a, b), 1):
+        assert sanitize(state, person, settings, Layers(ner=layer)).sanitized == f"<PERSON_{index}>"
+
+
+def test_identify_people_and_initials(layer, settings, state):
+    text = "Договор подписали Иван Лунный и Ирина Лунная. Лунный И. и Лунная И. согласовали."
+    result = sanitize(state, text, settings, Layers(ner=layer))
+    assert [s.surrogate for s in result.spans] == ["<PERSON_1>", "<PERSON_2>"] * 2, result.sanitized
+
+
 def test_russian_names_are_found(layer, no_network):
     text = "Иванов Иван Иванович написал. Позвоните Иванову Ивану Ивановичу."
     found = [text[s.start:s.end] for s in layer.detect(text) if s.type is T.PERSON]

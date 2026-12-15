@@ -137,6 +137,9 @@ def test_parallel_init_reserves_the_database_across_distinct_key_paths(home, mon
 
 
 def test_users_key_export_import_and_backup(home, monkeypatch, clock, capsys):
+    # Repeated verification of the same synthetic export need not run scrypt again.
+    from functools import lru_cache
+    monkeypatch.setattr(crypto, "_from_passphrase", lru_cache(maxsize=4)(crypto._from_passphrase))
     key = init(home)
     secret = str(home / "secret.txt")
     assert main(["user", "add", "ivan", "--password-file", secret]) == 1          # ключа в окружении нет
