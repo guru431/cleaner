@@ -216,7 +216,7 @@ def _md_map(text: str) -> tuple[str, list[int]]:
     return "".join(out), where
 
 
-def _readings(text: str, markdown: bool = False) -> tuple[str, ...]:
+def _readings(text: str, markdown: bool = False) -> Iterator[str]:
     """Текст ссылки так, как его прочтут: как есть (CSS в элементе style и в файле, простой текст), в тексте HTML,
     в значении атрибута HTML и в цели ссылки CommonMark. Ссылки на знаки браузер и CommonMark раскрывают до разбора
     адреса: «&#47;&#47;evil…» в атрибуте — это «//evil…», «наш&commat;evil…» — «наш@evil…». Где окажется ответ,
@@ -227,15 +227,23 @@ def _readings(text: str, markdown: bool = False) -> tuple[str, ...]:
     кодируют в «%5C» (_ENCODED_BACKSLASH) — и в раскрытом тексте, и в голом адресе, который они берут из записи как
     есть; remark-gfm берёт его раскрытым, если хост в записи не подошёл (srv_01\\.evil…). В атрибуте и в CSS «\\»
     остаётся собой — браузер читает её как «/». Одинаковые прочтения проверяются один раз."""
+    # Callers stop at the first disallowed reading. Decode the remaining variants only on demand.
+    yield text
     if "&" not in text and not (markdown and "\\" in text):
-        return (text,)
-    readings = [_CHARREF.sub(lambda m: _charref(m.group(), reader), text) for reader in ("html", "attr")]
+        return
+    seen = {text}
+    for reader in ("html", "attr", "md"):
+        decoded = (_md(text) if markdown and reader == "md"
+                   else _CHARREF.sub(lambda m: _charref(m.group(), reader), text))
+        if decoded not in seen:
+            seen.add(decoded)
+            yield decoded
     if markdown:
-        md = _md(text)
-        readings += (md, md.replace("\\", _ENCODED_BACKSLASH), text.replace("\\", _ENCODED_BACKSLASH))
-    else:
-        readings.append(_CHARREF.sub(lambda m: _charref(m.group(), "md"), text))
-    return tuple(dict.fromkeys((text, *readings)))
+        for value in (decoded, text):
+            escaped = value.replace("\\", _ENCODED_BACKSLASH)
+            if escaped not in seen:
+                seen.add(escaped)
+                yield escaped
 
 
 # Слово простого текста и начало адреса, которое в нём ищет remark-gfm (react-markdown — во многих чатах): он
