@@ -677,6 +677,23 @@ journalctl() { :; }
     assert (tmp_path / "helper").read_text(encoding="utf-8") == "old helper"
 
 
+def _check_profile(tmp_path, clients, internal, extra=""):
+    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    preflight = text[text.index("HOST_NAME=${"):text.index('log "профиль хоста:')]
+    preflight = preflight.replace("/usr/local/sbin/ai-egress-guard.sh", "ai-egress-guard.sh")
+    profiles = tmp_path / "deploy" / "hosts"
+    profiles.mkdir(parents=True)
+    (profiles / "selected.conf").write_text(
+        f'HOST_IP=127.0.0.1\nCLIENTS="{clients}"\nINTERNAL="{internal}"\n'
+        'GATEWAY=127.0.0.1:30000\nCERT_NAME=example\n' + extra, encoding="utf-8",
+    )
+    return _run_bash(
+        'set -eu\nSRC="$TEST_DIR"\nfail() { printf "%s\\n" "$1" >&2; exit 1; }\n'
+        'python3.12() { "$PYTHON_EXEC" "$@"; }\n' + preflight,
+        tmp_path, CLEANER_HOST="selected",
+    )
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize(("clients", "internal", "valid"), [
     ("192.0.2.0/24", "192.0.2.0/25 192.0.2.128/25", True),
@@ -685,22 +702,26 @@ journalctl() { :; }
     ("192.0.2.7", "192.0.2.0/24 nonsense", False),
 ])
 def test_installer_validates_networks_of_the_selected_profile(tmp_path, clients, internal, valid):
-    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
-    preflight = text[text.index("HOST_NAME=${"):text.index('log "профиль хоста:')]
-    profiles = tmp_path / "deploy" / "hosts"
-    profiles.mkdir(parents=True)
-    (profiles / "selected.conf").write_text(
-        f'HOST_IP=127.0.0.1\nCLIENTS="{clients}"\nINTERNAL="{internal}"\n'
-        'GATEWAY=127.0.0.1:30000\nCERT_NAME=example\n', encoding="utf-8",
-    )
-    result = _run_bash(
-        'set -eu\nSRC="$TEST_DIR"\nfail() { printf "%s\\n" "$1" >&2; exit 1; }\n'
-        'python3.12() { "$PYTHON_EXEC" "$@"; }\n' + preflight,
-        tmp_path, CLEANER_HOST="selected",
-    )
+    result = _check_profile(tmp_path, clients, internal)
     assert result.returncode == (0 if valid else 1), result.stderr
     if not valid:
         assert "selected.conf" in result.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("guard", "valid"), [
+    ('INTERNAL="${AI_EGRESS_INTERNAL:-192.0.2.0/24 127.0.0.0/8}"', True),
+    ('INTERNAL="127.0.0.0/8 192.0.2.0/24 198.51.100.7/32"', False),
+    ('INTERNAL="127.0.0.0/8"', False),
+    (None, False),
+])
+def test_installer_checks_internal_networks_before_applying_the_profile(tmp_path, guard, valid):
+    if guard is not None:
+        (tmp_path / "ai-egress-guard.sh").write_text(guard + "\n", encoding="utf-8")
+    result = _check_profile(tmp_path, "127.0.0.0/8", "127.0.0.0/8 192.0.2.0/24", "SERVER_GUARD=1\n")
+    assert result.returncode == (0 if valid else 1), result.stderr
+    if not valid:
+        assert "ai-egress-guard.sh" in result.stderr
 
 
 @pytest.mark.integration

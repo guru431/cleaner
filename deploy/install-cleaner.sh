@@ -81,13 +81,15 @@ PROFILE="$SRC/deploy/hosts/$HOST_NAME.conf"
 . "$PROFILE"
 [[ -n "${HOST_IP:-}" && -n "${CLIENTS:-}" && -n "${INTERNAL:-}" && -n "${GATEWAY:-}" && -n "${CERT_NAME:-}" ]] \
     || fail "профиль $PROFILE неполон: нужны HOST_IP, CLIENTS, INTERNAL, GATEWAY, CERT_NAME"
-if ! python3.12 - "$CLIENTS" "$INTERNAL" <<'PY'
+if ! python3.12 - "$CLIENTS" "$INTERNAL" "${SERVER_GUARD:-0}" <<'PY'
 import ipaddress
+import re
 import sys
+from pathlib import Path
 
 try:
     networks = []
-    for field in sys.argv[1:]:
+    for field in sys.argv[1:3]:
         values = field.split()
         if not values or field != " ".join(values):
             raise ValueError("Укажите сети CLIENTS и INTERNAL через один пробел")
@@ -101,7 +103,13 @@ try:
     for client in clients:
         if not any(client.subnet_of(network) for network in coverage):
             raise ValueError(f"CLIENTS: сеть {client} выходит за пределы INTERNAL")
-except ValueError as exc:
+    # check-cleaner.sh сравнивает те же списки после установки. Не применять заведомо неверный профиль.
+    if sys.argv[3] == "1":
+        guard = Path("/usr/local/sbin/ai-egress-guard.sh")
+        entries = re.findall(r'^INTERNAL="(?:\$\{[A-Z_]+:-)?([^}"]*)\}?"$', guard.read_text(encoding="utf-8"), re.M)
+        if len(entries) != 1 or sorted(entries[0].split()) != sorted(sys.argv[2].split()):
+            raise ValueError(f"INTERNAL не совпадает с {guard}")
+except (OSError, ValueError) as exc:
     sys.exit(str(exc))
 PY
 then
