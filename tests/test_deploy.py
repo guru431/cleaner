@@ -32,7 +32,8 @@ def test_unit_declares_what_the_spec_and_the_server_checks_expect():
     lines = set((DEPLOY / "cleaner.service").read_text(encoding="utf-8").splitlines())
     for line in (
         "User=cleaner", "Group=cleaner", "WorkingDirectory=/opt/cleaner",
-        "EnvironmentFile=/etc/cleaner/cleaner.env", 'Environment="CLEANER_CONFIG=/etc/cleaner/cleaner.toml"',
+        "EnvironmentFile=/etc/cleaner/cleaner.env", "EnvironmentFile=/etc/cleaner/host.env",
+        'Environment="CLEANER_CONFIG=/etc/cleaner/cleaner.toml"',
         'Environment="HOME=/var/lib/cleaner"', "ExecStart=/opt/cleaner/.venv/bin/python -m cleaner serve",
         'Environment="HF_HUB_OFFLINE=1"', 'Environment="TRANSFORMERS_OFFLINE=1"', 'Environment="TOKENIZERS_PARALLELISM=false"',
         "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes", "NoNewPrivileges=yes", "RestrictSUIDSGID=yes",

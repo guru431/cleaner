@@ -1,6 +1,7 @@
 """Настройки администратора: политики, словарь и импорт, шаблоны, встроенные списки, пользователи, журнал."""
 import csv
 import io
+import ipaddress
 import json
 import sqlite3
 import threading
@@ -39,6 +40,7 @@ from cleaner.web import auth, render
 from cleaner.web.deps import Viewer, get_admin, get_form, page, repo_of, service_of
 from cleaner.web.deps import _local as local_time
 from cleaner.web.i18n import Translation, error_text, for_request, identity
+from cleaner.web.network_access import SETTING as NETWORKS_KEY
 from cleaner.web.routes_chats import LAYER_LABELS, LAYER_NAMES, gateway_ready
 from cleaner.web.routes_keys import SUBSCRIPTION_NAMES
 
@@ -151,6 +153,7 @@ def _cards(request: Request, gold: dict) -> dict[str, tuple[str, str, str]]:
     since = (request.app.state.clock.now() - timedelta(days=1)).isoformat(timespec="seconds")
     events = repo.audit_count(since=since)
     errors = repo.audit_count("error", since=since)
+    access = request.app.state.network_access
     if engines is None:
         local = ("bad", _("не подключена"), _("слои 4 и 5 и сканы недоступны"))
     elif not engines.status()["key"]:
@@ -187,6 +190,10 @@ def _cards(request: Request, gold: dict) -> dict[str, tuple[str, str, str]]:
             "good", _("пользователей — {count}", count=len(users) - disabled),
             _("администраторов — {admins}, отключено — {disabled}",
               admins=sum(u.role == "admin" and not u.disabled for u in users), disabled=disabled),
+        ),
+        "/settings/networks": (
+            ("good", _("разрешено сетей — {count}", count=len(access.allowed)), _("Веб-интерфейс, API и шлюз агентов"))
+            if access else ("good", _("по правилам хоста"), _("Профиль клиентских сетей не задан"))
         ),
         "/settings/audit": (
             ("warn" if errors else "good"), _("событий за сутки — {count}", count=events),
@@ -860,6 +867,36 @@ def check_provider(request: Request, provider_id: str, form: dict[str, str] = De
         return _providers_page(request, viewer, f"«{provider.name}»: {error_text(_, str(exc))}", failed=True)
     return _providers_page(request, viewer, _("«{provider}», {model} ответил: {answer}", provider=provider.name,
                                              model=model, answer=answer or _("(пустой ответ)")))
+
+
+# --- сетевой доступ ---------------------------------------------------------------
+
+@router.get("/networks")
+def networks(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
+    access = request.app.state.network_access
+    peer = ipaddress.IPv4Address(request.client.host) if access else None
+    return page(request, "networks.html", viewer, access=access, peer=peer)
+
+
+@router.post("/networks")
+def change_networks(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
+    repo = repo_of(request)
+    with repo.lock:
+        access = request.app.state.network_access
+        if access is None:
+            raise HTTPException(400, "Профиль клиентских сетей не задан")
+        if form.get("revision") != access.revision:
+            raise HTTPException(409, "Правила изменились. Обновите страницу")
+        action = form.get("action", "")
+        try:
+            updated = access.change(action, form.get("network", ""), request.client.host if request.client else "")
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        with transaction(repo.conn):
+            repo.set_setting(NETWORKS_KEY, " ".join(map(str, updated.allowed)))
+            repo.audit("settings_changed", viewer.user.id, section="networks", action=action, count=len(updated.allowed))
+        request.app.state.network_access = updated
+    return _redirect("/settings/networks")
 
 
 # --- пользователи (FR-12.1) -------------------------------------------------------

@@ -30,6 +30,7 @@ from cleaner.web import (
 )
 from cleaner.web.deps import AGENT_BODY_BYTES, MAX_BODY_BYTES, LoginRequired, Viewer, cached_viewer, is_workspace, page
 from cleaner.web.drain import AgentExecutor, UpdateDrain
+from cleaner.web.network_access import NetworkAccess
 from cleaner.web.jobs import FILE_INTERRUPTED, INTERRUPTED, Jobs, shutdown
 
 log = logging.getLogger("cleaner.web")
@@ -369,7 +370,9 @@ def create_app(
     tz: tzinfo = timezone.utc, engines: Any = None, jobs: Jobs | None = None, max_file_mb: int = 50,
     sends: Jobs | None = None, cloud_send: Any = None, files: Jobs | None = None, measures: Jobs | None = None,
     cert_file: str = "", studio_oidc: StudioOIDC | None = None,
+    client_networks: str | None = None, host_ip: str = "",
 ) -> FastAPI:
+    access = NetworkAccess.load(repo, host_ip, client_networks)
     jobs = jobs or Jobs()
     # Отправки облаку и разбор файлов — свои пулы: скан идёт минуту на страницу, и в общем пуле из двух потоков
     # два скана держали бы десятки минут и ответы облака, и каждый вставленный текст (раздел 14).
@@ -421,6 +424,7 @@ def create_app(
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.repo = repo
+    app.state.network_access = access
     app.state.issued_keys = routes_keys.IssuedKeys(clock, repo.global_key)
     app.state.manual_copies = routes_send.ManualCopies(clock)
     app.state.clock = clock
@@ -539,6 +543,11 @@ def create_app(
 
     @app.middleware("http")
     async def guard(request: Request, call_next) -> Response:
+        access = app.state.network_access
+        if access is not None and not access.permits(request.client.host if request.client else ""):
+            response = Response(status_code=403)
+            _secure_response(request, response, secure_cookies)
+            return response
         try:
             response = await call_next(request)
         except Exception as exc:

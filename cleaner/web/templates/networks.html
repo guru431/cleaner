@@ -1,0 +1,61 @@
+{% extends "_settings.html" %}
+{% block title %}{{ _("Сетевой доступ — Cleaner") }}{% endblock %}
+{% block content %}
+<h1>{{ _("Сетевой доступ") }}</h1>
+{% if not access %}
+<p class="lead">{{ _("Профиль клиентских сетей не задан") }}</p>
+<p>{{ _("Доступ определяет сетевой экран хоста. Для управления через Cleaner службе нужен список CLIENTS из профиля хоста.") }}</p>
+{% else %}
+<p class="lead">{{ _("Правила действуют со следующего запроса к интерфейсу, API или шлюзу агентов. Они не меняют сетевой экран и доступ к другим службам.") }}</p>
+<section class="panel">
+  <div class="panel-head"><strong>{{ _("Ваш адрес") }}</strong> <code>{{ peer }}</code></div>
+  <div class="panel-body">
+    <p>{{ _("Разрешать доступ можно в пределах сетей CLIENTS хоста. Локальный доступ с самого сервера сохраняется.") }}</p>
+    <div class="badges">{% for net in access.pool %}<code class="badge">{{ net }}</code>{% endfor %}</div>
+    <form method="post" action="/settings/networks" class="inline-form">
+      {% include "_csrf.html" %}
+      <input type="hidden" name="revision" value="{{ access.revision }}">
+      <label for="network">{{ _("IPv4-адрес или подсеть") }}</label>
+      <input id="network" name="network" autocomplete="off" spellcheck="false" maxlength="18" required placeholder="192.0.2.7">
+      <button class="primary" name="action" value="allow">{{ _("Разрешить") }}</button>
+      <button class="danger" name="action" value="revoke">{{ _("Отозвать") }}</button>
+    </form>
+    <small class="hint">{{ _("Можно исключить один адрес из подсети. Cleaner пересчитает оставшиеся диапазоны.") }}</small>
+  </div>
+</section>
+{% for action, title, rows in [("allow", _("Доступ закрыт"), access.blocked), ("revoke", _("Разрешённые адреса и сети"), access.allowed)] %}
+{% if rows %}
+<h2>{{ title }}</h2>
+<section class="panel">
+  <table class="grid" aria-label="{{ title }}">
+    <tbody>
+      {% for net in rows %}
+      <tr>
+        <td><code>{{ net }}</code></td>
+        <td class="actions">
+          {% if peer in net %}
+          <span class="badge good">{{ _("Ваш адрес") }}</span>
+          {% else %}
+          <form method="post" action="/settings/networks">
+            {% include "_csrf.html" %}
+            <input type="hidden" name="revision" value="{{ access.revision }}">
+            <input type="hidden" name="network" value="{{ net }}">
+            {% if action == "allow" %}
+            <button class="primary" name="action" value="allow" aria-label="{{ _("Разрешить доступ для {net}", net=net) }}">{{ _("Разрешить") }}</button>
+            {% else %}
+            <button class="danger" name="action" value="revoke" aria-label="{{ _("Отозвать доступ для {net}", net=net) }}">{{ _("Отозвать") }}</button>
+            {% endif %}
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% elif action == "revoke" %}
+<p>{{ _("Остался только локальный доступ с сервера") }}</p>
+{% endif %}
+{% endfor %}
+{% endif %}
+{% endblock %}

@@ -572,14 +572,17 @@ def test_serve_needs_tls_off_loopback_and_runs_without_the_access_log(home, monk
         monkeypatch.setenv(name, "")
     monkeypatch.setenv(crypto.MASTER_KEY_ENV, init(home))
     calls = []
-    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append(kwargs))
+    monkeypatch.setenv("CLIENTS", "192.0.2.0/24")
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app.state.network_access, kwargs)))
     config, data = home / "cleaner.toml", f'[paths]\ndata_dir = "{(home / "data").as_posix()}"\n'
     config.write_text('[server]\nhost = "10.20.0.10"\n' + data, encoding="utf-8")
     assert main(["serve"]) == 1 and calls == []
     config.write_text('[server]\nhost = "10.20.0.10"\ntls_cert = "c.pem"\ntls_key = "k.pem"\n' + data, encoding="utf-8")
     assert main(["serve"]) == 0
-    [kwargs] = calls
+    [(access, kwargs)] = calls
     assert (kwargs["host"], kwargs["ssl_certfile"], kwargs["access_log"]) == ("10.20.0.10", "c.pem", False)
+    assert access.permits("10.20.0.10") and access.permits("192.0.2.99") and not access.permits("198.51.100.99")
+    assert kwargs["proxy_headers"] is False
     assert len(guards) == 1                                  # сторож выхода в сеть — до запуска службы
     assert os.environ["HF_HUB_OFFLINE"] == "1" and os.environ["TRANSFORMERS_OFFLINE"] == "1"
     # Обзор плана 2+4, m-7: предупреждения Docling бывают с текстом ячеек документа — в журнал службы они не идут.
