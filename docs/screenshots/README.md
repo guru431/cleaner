@@ -1,21 +1,71 @@
 # Cleaner screenshots · Скриншоты Cleaner
 
-[English overview](../../README.md) · [Русское описание](../../README.ru.md)
+[English overview](../../README.md) · [Русское описание](../../README.ru.md) · [Reproduce](#reproduce) · [Повторная съёмка](#повторная-съёмка)
 
-These browser captures show the English interface in dark mode. The support ticket, contact details, chat history and provider replies are fictional. The agent example uses the real Cleaner gateway and a local test provider.
+These browser captures show the English interface in dark mode. The people, contact details, print schedule, configuration, networks and replies are fictional. Open any screen below at full resolution.
 
-На снимках английский интерфейс в тёмной теме. Обращение в поддержку, контакты, история и ответы провайдера вымышлены. Для примера с агентом использованы шлюз Cleaner и локальный тестовый провайдер.
+На снимках английский интерфейс в тёмной теме. Имена, контакты, график печати, конфигурация, сети и ответы вымышлены. По ссылкам открываются полноразмерные снимки.
 
-| Screen / Экран | What it shows / Что показано |
+## Gallery · Галерея
+
+| Screen / Экран | What to look for / На что обратить внимание |
 | --- | --- |
-| [Text review / Проверка текста](review.png) | Original and sanitized text, with the reason for masking the email / Оригинал и очищенный текст с объяснением замены почты |
-| [Conversation / Разговор](conversation.png) | A prompt with replacements and the same reply before and after restoration / Запрос с заменами и ответ до и после восстановления |
-| [Replacement table / Таблица замен](replacements.png) | Values, labels and occurrence counts in the demo chat / Значения, метки и число вхождений в демонстрационном чате |
-| [Advanced mode / Расширенный режим](advanced.png) | Detection layer switches, cloud model selection and the file upload panel / Переключатели слоёв, выбор облачной модели и панель загрузки файлов |
-| [Agent request ledger / Журнал агента](agent-ledger.png) | Agent and provider views of one request and reply / Один запрос и ответ со стороны агента и провайдера |
-| [Type policies / Политики типов](policies.png) | Rules for masking, restoring, blocking and skipping entity types / Правила маскирования, восстановления, блокировки и пропуска по типам |
-| [Tablet review / Проверка на планшете](review-tablet.png) | Side-by-side review in a portrait viewport / Проверка в двух панелях в портретном окне |
+| [Conversation / Переписка](conversation.png) | The four labels in the pickup note and their restored values / Четыре метки в записке для курьера и восстановленные значения |
+| [Review / Проверка](review.png) | The highlighted email address and the rule that matched it / Выделенная почта и объяснение замены |
+| [Replacement table / Таблица замен](replacements.png) | Links from a name and address to rows in the schedule / Ссылки от имени и почты к строкам графика |
+| [Files / Файлы](advanced.png) | A CSV schedule converted into a sanitized Markdown table / График в CSV после очистки и преобразования в таблицу Markdown |
+| [Request preview / Проверка запроса](send.png) | System instructions and selected messages before sending / Системная инструкция и выбранные сообщения перед отправкой |
+| [.env](config.png) | Labels for comments, words and numbers / Метки вместо комментариев, строк и чисел |
+| [Agent log / Журнал агента](agent-ledger.png) | The request and reply as seen by each side / Запрос и ответ со стороны агента и провайдера |
+| [Type policies / Политики типов](policies.png) | Masking and restoration options for each data type / Настройка маскирования и восстановления по типам данных |
+| [Network access / Сетевой доступ](networks.png) | Allowed and excluded ranges in an example profile / Разрешённые и исключённые сети в демонстрационном профиле |
 
-Desktop captures use **1440 × 1000**. The replacement table uses **1440 × 430** and the portrait tablet view uses **768 × 1024** with touch emulation. The [manifest](manifest.json) records the settings for each image.
+## Tablet and phone · Планшет и телефон
 
-Настольные снимки сделаны при **1440 × 1000**. Таблица замен снята при **1440 × 430**, портретный вид на планшете — при **768 × 1024** с эмуляцией касаний. Настройки каждого снимка записаны в [манифесте](manifest.json).
+On a tablet both versions fit side by side. On a phone, switch between the original and the sanitized text. The chat stacks the restored reply and the model’s version vertically.
+
+На планшете обе версии видны рядом. На телефоне при проверке можно переключаться между оригиналом и очищенным текстом. В чате восстановленный ответ и ответ модели расположены друг под другом.
+
+<p align="center">
+  <a href="review-tablet.png"><img src="review-tablet.png" alt="Side-by-side review on a tablet / Две панели на планшете" width="344"></a>
+  &nbsp;
+  <a href="review-mobile.png"><img src="review-mobile.png" alt="Sanitized text on a phone / Очищенный текст на телефоне" width="212"></a>
+  &nbsp;
+  <a href="conversation-mobile.png"><img src="conversation-mobile.png" alt="Restored reply on a phone / Восстановленный ответ на телефоне" width="212"></a>
+</p>
+
+| Viewport / Окно | CSS pixels / Размер | PNG at 2× / Размер PNG |
+| --- | --- | --- |
+| Desktop / Компьютер | 1440 × 1000 | 2880 × 2000 |
+| Tablet / Планшет | 768 × 1024 | 1536 × 2048 |
+| Phone / Телефон | 390 × 844 | 780 × 1688 |
+
+[Capture settings / Параметры съёмки](manifest.json) · [Script / Скрипт](../../scripts/capture_screenshots.py)
+
+## Reproduce
+
+Start with the [development dependencies](../../README.md#local-installation). Add Playwright and Chromium, then run these commands from the repository root. No Cleaner initialization, model downloads or provider credentials are needed for the screenshots.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install playwright
+.\.venv\Scripts\python.exe -m playwright install chromium
+.\.venv\Scripts\python.exe scripts\capture_screenshots.py
+```
+
+On Linux use `.venv/bin/python` and `scripts/capture_screenshots.py`. To use an installed Chromium or Edge, set `CLEANER_TEST_CHROMIUM` to its executable and skip the browser download. Pass `--output .tmp/screenshots` to preview a new set without replacing the gallery.
+
+The script runs the FastAPI app against an in-memory SQLite database. It uses real rules and dictionaries, test substitutes for model inference and a loopback provider for the agent exchange. Browser requests are restricted to the test app. Desktop captures use the larger text and UI settings. Touch input is emulated on the tablet and phone. Build dates, generated IDs and request timings may vary.
+
+## Повторная съёмка
+
+Установите [зависимости разработки](../../README.ru.md#локальная-установка). Для снимков не нужно инициализировать Cleaner, загружать модели или настраивать ключи провайдеров. Добавьте Playwright и Chromium, затем запустите скрипт из корня репозитория.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install playwright
+.\.venv\Scripts\python.exe -m playwright install chromium
+.\.venv\Scripts\python.exe scripts\capture_screenshots.py
+```
+
+На Linux используйте `.venv/bin/python` и `scripts/capture_screenshots.py`. Если Chromium или Edge уже установлен, укажите путь к исполняемому файлу в `CLEANER_TEST_CHROMIUM` и пропустите загрузку браузера. Параметр `--output .tmp/screenshots` позволяет проверить новую серию, сохранив текущую галерею.
+
+Скрипт запускает приложение FastAPI с базой SQLite в памяти. Для очистки работают штатные правила и словари. Вместо моделей используются тестовые заглушки, а запрос агента проходит через шлюз Cleaner к локальному тестовому провайдеру. Запросы браузера ограничены тестовым приложением. На компьютере включены крупный текст и увеличенный интерфейс. Для планшета и телефона включена эмуляция касаний. Дата сборки, идентификаторы и время выполнения запросов могут отличаться.

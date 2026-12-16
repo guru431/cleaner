@@ -7,7 +7,8 @@
     },
     "language": "en",
     "theme": "dark",
-    "mobile": false
+    "mobile": false,
+    "deviceScaleFactor": 2
   },
   {
     "file": "conversation.png",
@@ -17,7 +18,8 @@
     },
     "language": "en",
     "theme": "dark",
-    "mobile": false
+    "mobile": false,
+    "deviceScaleFactor": 2
   },
   {
     "file": "advanced.png",
@@ -27,7 +29,41 @@
     },
     "language": "en",
     "theme": "dark",
-    "mobile": false
+    "mobile": false,
+    "deviceScaleFactor": 2
+  },
+  {
+    "file": "send.png",
+    "viewport": {
+      "width": 1440,
+      "height": 1000
+    },
+    "language": "en",
+    "theme": "dark",
+    "mobile": false,
+    "deviceScaleFactor": 2
+  },
+  {
+    "file": "replacements.png",
+    "viewport": {
+      "width": 1440,
+      "height": 1000
+    },
+    "language": "en",
+    "theme": "dark",
+    "mobile": false,
+    "deviceScaleFactor": 2
+  },
+  {
+    "file": "config.png",
+    "viewport": {
+      "width": 1440,
+      "height": 1000
+    },
+    "language": "en",
+    "theme": "dark",
+    "mobile": false,
+    "deviceScaleFactor": 2
   },
   {
     "file": "agent-ledger.png",
@@ -37,7 +73,8 @@
     },
     "language": "en",
     "theme": "dark",
-    "mobile": false
+    "mobile": false,
+    "deviceScaleFactor": 2
   },
   {
     "file": "policies.png",
@@ -47,17 +84,19 @@
     },
     "language": "en",
     "theme": "dark",
-    "mobile": false
+    "mobile": false,
+    "deviceScaleFactor": 2
   },
   {
-    "file": "replacements.png",
+    "file": "networks.png",
     "viewport": {
       "width": 1440,
-      "height": 430
+      "height": 1000
     },
     "language": "en",
     "theme": "dark",
-    "mobile": false
+    "mobile": false,
+    "deviceScaleFactor": 2
   },
   {
     "file": "review-tablet.png",
@@ -67,6 +106,29 @@
     },
     "language": "en",
     "theme": "dark",
-    "mobile": true
+    "mobile": true,
+    "deviceScaleFactor": 2
+  },
+  {
+    "file": "review-mobile.png",
+    "viewport": {
+      "width": 390,
+      "height": 844
+    },
+    "language": "en",
+    "theme": "dark",
+    "mobile": true,
+    "deviceScaleFactor": 2
+  },
+  {
+    "file": "conversation-mobile.png",
+    "viewport": {
+      "width": 390,
+      "height": 844
+    },
+    "language": "en",
+    "theme": "dark",
+    "mobile": true,
+    "deviceScaleFactor": 2
   }
 ]

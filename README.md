@@ -1,80 +1,124 @@
 <p align="center">
-  <img src="cleaner/web/static/favicon.svg" alt="" width="80" height="80">
+  <img src="cleaner/web/static/favicon.svg" alt="Cleaner" width="88" height="88">
 </p>
 
 <h1 align="center">Cleaner</h1>
 
 <p align="center">
-  <strong>Keep sensitive details local when working with cloud AI.</strong><br>
-  Self-hosted pseudonymization for text, documents and AI agent traffic, with encrypted mappings and response restoration.
+  <strong>Reversible redaction for AI chats, documents and coding agents.</strong><br>
+  Replace sensitive details before sending a prompt to a cloud model. Restore them in the reply on your own server.
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.ru.md">Русский</a><br>
+  <a href="README.md"><strong>English</strong></a> · <a href="README.ru.md">Русский</a><br>
   <a href="#features">Features</a> · <a href="#screenshots">Screenshots</a> ·
-  <a href="#getting-started">Getting started</a> · <a href="#documentation">Documentation</a>
+  <a href="#getting-started">Getting started</a> · <a href="#architecture">Architecture</a> ·
+  <a href="#documentation">Documentation</a>
 </p>
 
-[![Review screen with an original support ticket, highlighted replacements and an explanation of the selected match](docs/screenshots/review.png)](docs/screenshots/README.md)
+<p align="center">
+  <img src="docs/badges/hosting.svg" alt="self-hosted · Windows · Linux">
+  <img src="docs/badges/backend.svg" alt="backend · FastAPI">
+  <img src="docs/badges/storage.svg" alt="storage · SQLite">
+  <img src="docs/badges/agents.svg" alt="agents · Claude Code · Codex · OpenCode">
+</p>
 
-Cleaner replaces sensitive details with labels such as `<EMAIL_1>` and `<PERSON_1>`, or with stand-in values that preserve the structure of hostnames and network addresses. The model can work with these references, and Cleaner uses the encrypted mapping to restore them in its reply. The same replacements persist within a conversation.
+[![Cleaner showing a courier request and a draft reply, with the original contact details on the left and the model's labels on the right](docs/screenshots/conversation.png)](docs/screenshots/conversation.png)
 
-Use Cleaner from its web app, through the [Studio integration](docs/studio-api.md), or as a gateway for coding agents. The web interface supports English and Russian. Select **English** or **Русский** on the sign-in page or in the header. The browser remembers the choice.
+A courier needs a name, an email address and a phone number. A model drafting the pickup note can work with `<PERSON_1>`, `<EMAIL_1>` and `<PHONE_1>`. In the example above, the model keeps the pickup time, and Cleaner puts Avery Morgan’s details back into the finished note.
+
+Cleaner uses **pseudonymization**. Each chat has its own encrypted table of replacements, so the same contact keeps the same label across follow-up questions. You can [try this without a provider key](#try-it-without-a-model), connect a model in the web app, use [Studio](docs/studio-api.md) or route a coding agent through Cleaner.
+
+> **Review the outgoing text.** Cleaner checks for known originals and blocked data types. It can miss unfamiliar names, and the remaining context can still identify someone. Remove details the model doesn't need.
 
 ## Features
 
-### Review text and documents
+### Review and correct replacements
 
-- Paste text or upload files in Advanced mode. Cleaner extracts text from formats such as PDF, DOCX, XLSX, PPTX, HTML and email. Scanned PDFs and PNG/JPEG images can use OCR through a configured local gateway. The review screen reports partial extraction when it occurs.
-- For pasted configuration with one `NAME=value` assignment per line, select **Hide all .env values and comments**. This masks values with arbitrary names, including short strings and numbers. Lines with unsupported syntax stop the cleanup and report their line number.
-- Inspect original and cleaned text side by side. Search both panels, filter highlights by entity type, and select a replacement to see why it was made. Mask missed values, adjust a match, or reprocess the text after a rule change.
-- Customize detection with entity policies, patterns and dictionaries. Use **Always mask** and **Never mask** entries for recurring names and terms, and set policies to hold text containing specified entity types.
+- Compare the original with the sanitized text. Select a highlight to see its match in the other panel, which detector found it and which rule applies. Search both panels or filter by data type.
+- Mask a missed phrase throughout the chat, correct a false match or split two people with the same name. The **Replacement table** links each value to its occurrences. In ordinary chats you can merge alternative spellings and choose what to restore.
+- Open **Show cleaned text only** for screen sharing. This view leaves out the original text, chat titles and other conversations.
+- Edit the source, the model’s reply or your restored draft. Cleaner uses your chosen version in later turns. If rules change, you can run the chat through them again.
 
-### Send a request and restore the reply
+### Documents, scans and configuration files
 
-- **Manual transfer.** Copy the cleaned text or the assembled dialogue into your model's own interface. Paste the model's reply back into the same chat to restore the mapped values. This workflow needs no configured cloud connection.
-- **Connected provider.** Select a configured cloud connection and model, then preview the outgoing context. You can exclude items from the request. Cleaner checks the outgoing text for known originals and blocked types. The reply streams back with local restoration, and the chat keeps the model's original reply available for comparison.
-- **Local model.** An explicit local-model request can work with the original text through your configured local gateway. The optional detection and risk-check features also use that gateway.
+- Add up to **10 files** from multiple folders in one batch, **50 MiB total** by default. Cleaner extracts text from PDF, DOCX, XLSX, PPTX, CSV, HTML, EML, MSG and plain text. Download the cleaned text as `.txt`. The original document stays unchanged.
+- Paste a screenshot or upload PNG, JPEG or a scanned PDF for OCR through a configured local gateway. Check which pages were read, skipped or flagged for review.
+- Keep CSV as text or turn it into a Markdown table. Cleaner skips hidden Word text, hidden Excel rows, columns and sheets, and hidden PowerPoint slides. It also checks visible sheet names. EML processing includes Cc and Reply-To and omits Bcc.
+- Turn on **Hide all .env values and comments** to mask even short strings and numbers. Use one `NAME=value` assignment per line. Unsupported syntax stops processing and reports the line number.
 
-### Integrate applications and agents
+### Send a prompt and restore the reply
 
-- **Studio text API.** A personal Cleaner key gives Studio access to allowed connections and models. Studio can preview cleaned messages, apply context-specific edits, and send a confirmed request using a short-lived, single-use encrypted receipt. Cleaner streams the restored reply to Studio. Provider credentials for this mode stay in Cleaner.
-- **Studio workspace.** With Studio sign-in configured, users can open Cleaner's manual transfer workspace from Studio using their Studio account. Cleaner keeps each user's chats and mappings separate.
-- **Agent gateway.** Claude Code, Codex and OpenCode can use the supported Anthropic Messages, OpenAI Chat Completions or OpenAI Responses routes. Cleaner masks supported text fields in requests and restores mapped values in replies. The request ledger shows the agent-side text and the provider-side text together. Agent mode and provider compatibility are described in the [gateway specification](docs/superpowers/specs/2026-10-28-cleaner-api-agents-design.md).
+- **Manual transfer.** Copy a single cleaned message or assemble a whole conversation with role labels. Paste it into the model of your choice, then paste the reply back into the same Cleaner chat.
+- **Connected provider.** Choose a connection and model in **Advanced mode**. Inspect the system instructions and messages, exclude anything unnecessary and confirm the request. Compare the streaming restored answer with the text the model returned.
+- **Local model.** An explicit local request sends original text to your configured local gateway. That gateway can also provide OCR, an extra detection pass and a residual risk check.
+
+### Studio, API and coding agents
+
+- **Studio** supports manual redaction and restoration, plus cleaning for Chat and Translation. With Studio sign-in enabled, the same Studio account can open its Cleaner chats in either interface.
+- The [text API](docs/studio-api.md) lets a client preview a request, adjust replacements for that context and submit the approved version with a short-lived encrypted receipt. A personal Cleaner key gives access to selected connections and models. In a separate mode, Studio supplies the provider address and key with each request.
+- **Claude Code, Codex and OpenCode** can use the [agent gateway](docs/superpowers/specs/2026-10-28-cleaner-api-agents-design.md) through supported Anthropic Messages, OpenAI Chat Completions and Responses routes. Cleaner processes supported text fields automatically. Inspect the request log to compare what the agent and the provider saw.
+
+### Administration and quality
+
+- Choose which types to **mask and restore**, **mask without restoring**, **block** or **skip**. Add patterns and dictionaries for recurring names, internal terms and exceptions. Preview the impact of rule changes.
+- Save reviewed examples to a reference dataset, measure detection by layer and check how often each model preserves labels.
+- Manage users, personal API keys and audit events. On a shared installation, administrators can allow or revoke individual addresses and subnets within the server’s configured client networks.
 
 ## Screenshots
 
-All captures show the English interface in dark mode with fictional data. Open an image at full size or visit the [complete gallery](docs/screenshots/README.md) for the replacement table, the tablet view and capture details.
+Click any image for the full-size view. The [complete gallery](docs/screenshots/README.md) includes a tablet view and instructions for reproducing the captures.
 
-| Conversation and restored reply | Advanced mode and file upload |
+| Review a match | Find every occurrence |
 | --- | --- |
-| [![Original and sanitized request with the model reply before and after restoration](docs/screenshots/conversation.png)](docs/screenshots/conversation.png) | [![Advanced mode with detection controls, cloud model and file upload options](docs/screenshots/advanced.png)](docs/screenshots/advanced.png) |
-| **Agent request ledger** | **Entity policies** |
-| [![Agent and provider views of a request and reply](docs/screenshots/agent-ledger.png)](docs/screenshots/agent-ledger.png) | [![Per-type policies for masking, restoring, blocking and skipping](docs/screenshots/policies.png)](docs/screenshots/policies.png) |
+| [![Why Cleaner masked an email address](docs/screenshots/review.png)](docs/screenshots/review.png) | [![Names and email addresses linked to rows in a print schedule](docs/screenshots/replacements.png)](docs/screenshots/replacements.png) |
+| **Files and detection layers** | **Preview before sending** |
+| [![A sanitized CSV schedule and the file upload panel](docs/screenshots/advanced.png)](docs/screenshots/advanced.png) | [![Selected messages and the exact prompt for a connected model](docs/screenshots/send.png)](docs/screenshots/send.png) |
+| **Strict .env masking** | **Agent request log** |
+| [![Configuration with values and comments replaced by labels](docs/screenshots/config.png)](docs/screenshots/config.png) | [![Agent and provider views of the same exchange](docs/screenshots/agent-ledger.png)](docs/screenshots/agent-ledger.png) |
+| **Policies by data type** | **Network access** |
+| [![Masking and restoration rules for each type](docs/screenshots/policies.png)](docs/screenshots/policies.png) | [![Allowed and excluded example networks](docs/screenshots/networks.png)](docs/screenshots/networks.png) |
+
+<p align="center">
+  <a href="docs/screenshots/review-mobile.png"><img src="docs/screenshots/review-mobile.png" alt="Inspect a replacement on a phone" width="260"></a>
+  &nbsp;
+  <a href="docs/screenshots/conversation-mobile.png"><img src="docs/screenshots/conversation-mobile.png" alt="Compare the restored and model replies on a phone" width="260"></a>
+</p>
+
+The interface supports **English and Russian**. Switch languages at sign-in or in the header. Screenshots show the English interface in dark mode with fictional data.
 
 ## Getting started
 
-Use CPython 3.12 on Linux x86_64. Windows testing used CPython 3.14.7. GLiNER loads Transformers code that calls torch.jit.script, which raises a PyTorch compatibility warning on Python 3.14. Model loading and inference were verified with the pinned packages. The dependency lock files include hashes and are separate for Windows and Linux. The local named-entity and document models take about 2 GB of disk space.
+Run the commands for your platform from the repository root. The web app and manual transfer work without a cloud account.
 
-For development, keep the master key in your home directory outside `data/`. Check older installations for a key file before copying the whole directory. Use `backup` and keep the encrypted key export separate from the backup. In service deployments only root reads the key file.
+| Component | Requirement |
+| --- | --- |
+| Python | CPython 3.14 on Windows or 3.12 on Linux x86-64. Each platform has its own pinned dependencies. |
+| Storage | Local disk for SQLite in `data/` and about 2 GB for downloaded models in `models/`. |
+| Optional services | A cloud connection for direct sending. A local gateway with `CLEANER_GATEWAY_KEY` for OCR, local model requests and additional checks. |
+
+### Local installation
+
+Run `init` once. It asks for the administrator password and writes the master key to a new file in your home directory. Keep this file outside the repository and separate from the database. The model download needs internet access.
 
 <details open>
 <summary>Windows · PowerShell</summary>
 
 ```powershell
 python -m venv .venv
-.venv/Scripts/python.exe -m pip install --require-hashes -r requirements.txt -r requirements-dev.txt
-.venv/Scripts/python.exe -m cleaner init --admin dev --env-file "$HOME/cleaner-dev.env"
-.venv/Scripts/python.exe -m cleaner models download
+.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m cleaner init --admin dev --env-file "$HOME\cleaner-dev.env"
+.\.venv\Scripts\python.exe -m cleaner models download
 ```
 
-Initialization prompts for the administrator password and writes the master key into a restricted environment file. Load that generated variable into the current PowerShell process before starting Cleaner.
+Load the generated key into the current process each time you start Cleaner.
 
 ```powershell
-$name, $value = (Get-Content -LiteralPath "$HOME/cleaner-dev.env" -TotalCount 1) -split '=', 2
-[Environment]::SetEnvironmentVariable($name, $value, 'Process')
-.venv/Scripts/python.exe -m cleaner serve
+$env:CLEANER_MASTER_KEY = ([IO.File]::ReadAllText("$HOME\cleaner-dev.env").Trim() -split '=', 2)[1]
+.\.venv\Scripts\python.exe -m cleaner serve
 ```
+
+When GLiNER first loads on Python 3.14, PyTorch may issue a `FutureWarning` about `torch.jit.script`. The pinned versions were tested on CPython 3.14.7.
 
 </details>
 
@@ -86,6 +130,11 @@ python3.12 -m venv .venv
 .venv/bin/python -m pip install --require-hashes -r requirements-linux.txt -r requirements-dev-linux.txt
 .venv/bin/python -m cleaner init --admin dev --env-file "$HOME/cleaner-dev.env"
 .venv/bin/python -m cleaner models download
+```
+
+Load the generated key into the current shell each time you start Cleaner.
+
+```bash
 set -a
 . "$HOME/cleaner-dev.env"
 set +a
@@ -94,52 +143,61 @@ set +a
 
 </details>
 
-Open `http://127.0.0.1:5464` and sign in. Create a chat, paste a short example and choose **Review replacements** to inspect the replacements. You can try the manual workflow immediately. To send through Cleaner, add an enabled provider and model under **Settings → Cloud connections**. For the local LLM pass or OCR, configure the local gateway and provide `CLEANER_GATEWAY_KEY` through the service environment.
+### Try it without a model
 
-Use **Files** to add documents from multiple folders. Cleaner skips hidden Word runs, hidden Excel rows, columns and sheets, and hidden PowerPoint slides. Visible sheet names are sanitized along with their tables. CSV files can be rendered as Markdown tables or kept as text. EML processing includes Cc and Reply-To and omits Bcc. Review the omissions for each included file before sharing the request.
+1. Open `http://127.0.0.1:5464`, sign in as `dev` and choose **New chat**.
+2. Enter `Send the schedule to avery@lumen.example.` and select **Sanitize**. The address should become `<EMAIL_1>`. Choose **Review replacements** to see why.
+3. Back in the same chat, paste `The schedule is ready for <EMAIL_1>.` into **Reply with replacements** and select **Restore**. The draft should now read `The schedule is ready for avery@lumen.example.`
 
-If a pattern change blocks an earlier message, review it and run sanitization again. When editing a model reply, you can keep your manual revision or accept the new restoration. The selected version is used in subsequent turns.
+To send directly, add an enabled provider and model under **Settings → Cloud connections**. For a shared Linux installation, follow the [deployment guide](docs/deployment.md) for systemd, TLS, allowed networks and recovery. Use `backup` for database copies and store the encrypted `key export` separately.
 
-The development server binds to loopback by default, with local files under `data/` and models under `models/`. For a shared Linux installation with systemd, TLS, an explicit client-network list and egress rules, follow the [deployment guide](docs/deployment.md).
-
-## How it works
-
-| Layer | What it detects |
-| --- | --- |
-| 1. Structured rules | Email addresses, phone numbers and other values with recognizable formats |
-| 2. Secrets | Credentials, tokens and keys recognized by format or context |
-| 3. Infrastructure and dictionaries | Network identifiers, hostnames and configured words or phrases |
-| 4. Local named-entity recognition | Names and other entities detected by CPU models running offline |
-| 5. Local LLM | Additional sensitive spans identified through a configured local gateway |
-
-Cleaner merges detections and applies the active policies, assigns replacements in the chat, and keeps the original-to-replacement mapping encrypted in local SQLite. It checks outgoing content for known originals and policy blocks. During restoration, recognizable replacements in a reply are matched using the same chat context.
-
-Pseudonymization depends on what the detectors and policies recognize. Review the actual outgoing text before sending, especially for domain-specific names, indirect identifiers and partially extracted documents.
-
-## Development
+### Development
 
 ```powershell
-.venv/Scripts/python.exe -m pytest
-.venv/Scripts/python.exe -m pytest -n 0 -m "not manual"
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m pytest -n 0 -m "not manual"
 ```
 
-The first command runs the fast suite, with a 60-second budget. The second includes integration tests. Use `.venv/bin/python` on Linux. [CLAUDE.md](CLAUDE.md) lists targeted verification commands for the pipeline, Studio API and agent gateway.
+The first command runs the [fast suite](tests/) with a 60-second budget. The second includes integration tests. On Linux use `.venv/bin/python`. See [test commands](CLAUDE.md#tests) for individual components.
 
-| Directory | Contents |
+The [capture script](scripts/capture_screenshots.py) uses Playwright and Chromium to [rebuild the gallery](docs/screenshots/README.md#reproduce) without connecting to a running Cleaner instance.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client["Browser, Studio or agent"] -->|Original text| Mask["Detect and replace"]
+    Mask -->|Checked text| Model["Cloud model"]
+    Model -->|Reply with labels| Restore["Restore values"]
+    Restore -->|Local reply| Client
+    Mask --> Map[("Encrypted mapping in SQLite")]
+    Map --> Restore
+```
+
+Cleaner runs a [FastAPI application](cleaner/) with a local SQLite database. When you use a cloud model, it receives the prepared text. Cleaner looks up labels in the chat’s mapping and restores values according to the active policies.
+
+| Detection layer | Examples |
 | --- | --- |
-| [`cleaner/`](cleaner/) | Detection, restoration, document ingestion, encrypted storage, web app and API |
-| [`deploy/`](deploy/) | Linux installer, systemd units, network controls and server checks |
-| [`scripts/`](scripts/) | Component checks and public evaluation dataset tooling |
-| [`tests/`](tests/) | Automated checks and synthetic fixtures |
+| 1. Structured rules | Email addresses, phone numbers and document identifiers |
+| 2. Secrets | Credentials, tokens and keys recognized by format or context |
+| 3. Infrastructure and dictionaries | Hostnames, network addresses and user-defined terms |
+| 4. Local entity recognition | Names and organizations detected by CPU models running offline |
+| 5. Optional local LLM | Additional sensitive passages identified through the local gateway |
+
+Hostnames and private addresses can use structured substitutes so the model can follow relationships between machines. Some network structure remains visible. Review the [processing boundaries](docs/architecture.md) before sharing technical material.
 
 ## Documentation
 
-| Guide | Contents |
+The technical guides are in Russian.
+
+| Guide | What it covers |
 | --- | --- |
-| [Requirements](TZ.md) | Functional requirements, security boundaries and acceptance criteria |
-| [Architecture](docs/architecture.md) | Components, storage and security boundaries |
-| [Agent gateway](docs/superpowers/specs/2026-10-28-cleaner-api-agents-design.md) | Protocol support, key modes, request boundaries and limitations |
-| [Studio API](docs/studio-api.md) | Preview and send, encrypted receipts, streaming and manual transfer |
-| [Deployment](docs/deployment.md) | Linux installation, TLS, network rules, Studio sign-in and key rotation |
-| [Quality control](docs/quality-control.md) | Reference data, evaluation runs and baselines |
-| [Publication](docs/publication.md) | Public repository contents and release checks |
+| [Русское описание](README.ru.md) | Complete project overview in Russian |
+| [Screenshot gallery](docs/screenshots/README.md) | Desktop, tablet and phone captures, with reproduction steps in both languages |
+| [Deployment](docs/deployment.md) | Linux service, TLS, network access, Studio sign-in, backups and key rotation |
+| [Architecture](docs/architecture.md) | Components, data storage and limits of protection |
+| [Studio API](docs/studio-api.md) | Preview, confirmation, streaming, manual transfer and provider modes |
+| [Agent gateway](docs/superpowers/specs/2026-10-28-cleaner-api-agents-design.md) | Protocols, supported fields, key modes and limitations |
+| [Quality control](docs/quality-control.md) | Reference datasets, evaluation and baselines |
+| [Requirements](TZ.md) | Functional requirements and acceptance criteria |
+| [Publication](docs/publication.md) | Public repository contents and private deployment settings |

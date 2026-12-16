@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="185" height="20" viewBox="0 0 185 20">
+  <title>self-hosted · Windows · Linux</title>
+  <rect width="185" height="20" rx="3" fill="#1f6feb"/>
+  <path d="M3 0H78V20H3Q0 20 0 17V3Q0 0 3 0" fill="#444c56"/>
+  <g fill="#fff" font-family="Verdana, DejaVu Sans, sans-serif" font-size="11" text-anchor="middle">
+    <text x="39" y="14">self-hosted</text>
+    <text x="131.5" y="14">Windows · Linux</text>
+  </g>
+</svg>
