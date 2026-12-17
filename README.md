@@ -158,7 +158,7 @@ To send directly, add an enabled provider and model under **Settings → Cloud c
 .\.venv\Scripts\python.exe -m pytest -n 0 -m "not manual"
 ```
 
-The first command runs the [fast suite](tests/) with a 60-second budget. The second includes integration tests. On Linux use `.venv/bin/python`. See [test commands](CLAUDE.md#tests) for individual components.
+The first command runs the [fast suite](tests/) with a 60-second budget. The second includes integration tests. On Linux use `.venv/bin/python`. See [component checks and benchmarks](docs/development.md#проверки) for the commands to run after specific changes.
 
 The [capture script](scripts/capture_screenshots.py) uses Playwright and Chromium to [rebuild the gallery](docs/screenshots/README.md#reproduce) without connecting to a running Cleaner instance.
 

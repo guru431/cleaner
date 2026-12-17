@@ -1,6 +1,6 @@
 """Замеры NFR-4 для этапа 2: запуск руками, с моделями из models/ (или $CLEANER_MODELS_DIR).
 
-  .venv/Scripts/python.exe -m pytest tests/test_speed_stage2.py -m manual -s
+Запуск с -n 0 и -s — см. docs/development.md#замеры.
 Числа записываются в раздел 19 спецификации; на сервере — то же из установленного кода (задача 26).
 """
 import io

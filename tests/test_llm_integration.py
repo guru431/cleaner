@@ -1,7 +1,6 @@
-"""Слой 5 с настоящей локальной моделью через шлюз (раздел 5.6). Нужен ключ шлюза в окружении — запуск руками:
+"""Слой 5 с настоящей локальной моделью через шлюз (раздел 5.6). Ручной запуск — см. docs/development.md#слой-5.
 
-  set -a; . data/cleaner.env; set +a
-  python -m pytest tests/test_llm_integration.py -m manual
+В окружении нужны главный ключ базы и ключ шлюза. Файл с ключами хранится отдельно от базы и репозитория.
 Адрес и модель — из настроек базы разработки (страница «Локальная модель»), тексты — вымышленные.
 Для другой базы задан путь CLEANER_TEST_DB. Тест не пишет в базу и не применяет миграции.
 """
@@ -26,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture(scope="module")
 def layer():
     if not os.environ.get(GATEWAY_KEY_ENV):
-        pytest.fail(f"нет {GATEWAY_KEY_ENV} в окружении: set -a; . data/cleaner.env; set +a")
+        pytest.fail(f"нет {GATEWAY_KEY_ENV} в окружении. См. docs/development.md#слой-5.")
 
     path = Path(os.environ.get("CLEANER_TEST_DB", ROOT / "data" / "cleaner.db"))
     with closing(db.connect(path, read_only=True)) as conn:
