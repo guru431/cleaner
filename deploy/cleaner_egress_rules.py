@@ -34,8 +34,7 @@ def canonical(rules: str) -> list[str]:
         line = line.replace(" burst 5 packets", "")
         if line.endswith(' log prefix "cleaner-egress: " level warn'):
             line = line.removesuffix(" level warn")
-        if line == "reject with icmpx type port-unreachable":
-            line = "reject"
+        line = re.sub(r"\breject with icmpx? type port-unreachable$", "reject", line)
         rows.append(line)
     return rows
 
@@ -47,5 +46,18 @@ def matches(expected: str, installed: str) -> bool:
         return False
 
 
+def ufw_sources(status: str, port: str) -> set[str]:
+    rule = re.compile(
+        rf"^(?:[0-9a-fA-F.:/]+\s+)?{re.escape(port)}(?:/tcp)?(?:\s+on\s+\S+)?(?:\s+\(v6\))?"
+        r"\s+(?:ALLOW|LIMIT)\s+(?!(?:OUT|FWD)\s)(?:IN\s+)?(\S+)(\s+\(v6\))?"
+    )
+    return {match[1].removesuffix("/32") + (" (v6)" if "(v6)" in match[0] else "")
+            for row in status.splitlines() if (match := rule.match(row.strip()))}
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "--ufw":
+        for net in sorted(ufw_sources(sys.stdin.read(), sys.argv[2])):
+            print(net)
+        sys.exit(0)
     sys.exit(0 if matches(*sys.argv[1:]) else 1)

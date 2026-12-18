@@ -47,3 +47,16 @@ def test_latest_matching_linux_wheel_controls_the_age(monkeypatch):
     monkeypatch.setattr(lock_linux.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(payload))
     assert lock_linux.pypi_published("sample", "1.0", ["sha256:old", "sha256:linux", "sha256:windows", "sha256:any"]) == NOW - timedelta(days=7)
     assert lock_linux.pypi_published("sample", "1.0", ["sha256:old", "sha256:windows"]) is None
+
+
+def test_project_cpu_wheels_use_release_dates_of_public_builds():
+    from pathlib import Path
+    pins = lock_linux.read_lock(Path(__file__).resolve().parents[1] / "requirements.txt")
+    cpu = {name: pin for name, pin in pins.items() if pin[0].endswith("+cpu")}
+    assert set(cpu) == {"torch", "torchvision"}
+
+    def published(name, version, hashes):
+        assert "+" not in version and hashes is None
+        return NOW - timedelta(days=30)
+
+    assert not lock_linux.too_young(cpu, sorted(cpu), NOW, published)

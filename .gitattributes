@@ -24,3 +24,9 @@ FINDINGS*.md export-ignore
 IDEAS*.md export-ignore
 deploy/hosts/*.conf export-ignore
 deploy/hosts/example.conf -export-ignore
+*.yml text eol=lf
+.cache export-ignore
+.sanitize-patterns* export-ignore
+.github-push-deny export-ignore
+.env export-ignore
+.superpowers export-ignore

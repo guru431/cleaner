@@ -35,6 +35,7 @@ EGRESS=/usr/local/sbin/cleaner-egress.sh
 EGRESS_RULES=/usr/local/sbin/cleaner_egress_rules.py
 EGRESS_UNIT=/etc/systemd/system/cleaner-egress.service
 EGRESS_WATCH=/etc/systemd/system/cleaner-egress-watch
+NFT_DROPIN=/etc/systemd/system/nftables.service.d/cleaner-egress.conf
 HOST_ENV=$ETC/host.env
 DRAIN_SOCKET=/run/cleaner/drain.sock
 PORT=5464
@@ -75,19 +76,25 @@ command -v python3.12 >/dev/null || fail "нет python3.12"
 # --- профиль хоста: HOST_IP, CLIENTS, INTERNAL, GATEWAY, CERT_NAME, SERVER_GUARD, GATEWAY_KEY_HINT ----
 # Читается после проверки каталога доставки: он принадлежит root и закрыт на запись остальным.
 HOST_NAME=${CLEANER_HOST:-$(hostname -s)}
+[[ "$HOST_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "неверное имя профиля"
 PROFILE="$SRC/deploy/hosts/$HOST_NAME.conf"
 [[ -f "$PROFILE" ]] || fail "нет профиля хоста $PROFILE — заведите его в deploy/hosts/ или задайте CLEANER_HOST"
 # shellcheck source=/dev/null
+[[ ! -L "$PROFILE" && $(stat -c %u "$PROFILE") == 0 ]] && (( (8#$(stat -c %a "$PROFILE") & 022) == 0 )) \
+    || fail "небезопасный профиль $PROFILE"
 . "$PROFILE"
 [[ -n "${HOST_IP:-}" && -n "${CLIENTS:-}" && -n "${INTERNAL:-}" && -n "${GATEWAY:-}" && -n "${CERT_NAME:-}" ]] \
     || fail "профиль $PROFILE неполон: нужны HOST_IP, CLIENTS, INTERNAL, GATEWAY, CERT_NAME"
-if ! python3.12 - "$CLIENTS" "$INTERNAL" "${SERVER_GUARD:-0}" <<'PY'
+if ! python3.12 - "$CLIENTS" "$INTERNAL" "${SERVER_GUARD:-0}" "$HOST_IP" <<'PY'
 import ipaddress
 import re
 import sys
 from pathlib import Path
 
 try:
+    ipaddress.IPv4Address(sys.argv[4])
+    if sys.argv[3] not in ("0", "1"):
+        raise ValueError("SERVER_GUARD должен быть 0 или 1")
     networks = []
     for field in sys.argv[1:3]:
         values = field.split()
@@ -97,10 +104,12 @@ try:
         for value, network in zip(values, parsed, strict=True):
             if value not in (network.with_prefixlen, str(network.network_address)):
                 raise ValueError(f"Нестандартная запись сети: {value}")
+        if len(set(parsed)) != len(parsed):
+            raise ValueError("Повтор сети в профиле")
         networks.append(parsed)
     clients, internal = networks
     coverage = tuple(ipaddress.collapse_addresses(internal))
-    for client in clients:
+    for client in [*clients, ipaddress.IPv4Network("127.0.0.0/8")]:
         if not any(client.subnet_of(network) for network in coverage):
             raise ValueError(f"CLIENTS: сеть {client} выходит за пределы INTERNAL")
     # check-cleaner.sh сравнивает те же списки после установки. Не применять заведомо неверный профиль.
@@ -177,7 +186,7 @@ fi
 # host.env не возвращается: сверка выше гарантирует, что он совпадает с host в cleaner.toml, а прежний
 # профиль разошёлся бы с адресом, который слушает служба, и check-cleaner.sh проверял бы не тот адрес.
 AUX_FILES=("$CHECK" /usr/local/sbin/cleaner-check-ipv6.py "$EGRESS" "$EGRESS_RULES" "$EGRESS_UNIT"
-           "$EGRESS_WATCH.service" "$EGRESS_WATCH.timer")
+           "$EGRESS_WATCH.service" "$EGRESS_WATCH.timer" "$NFT_DROPIN")
 AUX_PREV=$(mktemp -d)
 AUX_KEEP=0
 trap 'if [[ $AUX_KEEP -eq 1 ]]; then log "Снимки для восстановления сохранены в $AUX_PREV"; else rm -rf "$AUX_PREV"; fi' EXIT
@@ -220,6 +229,7 @@ fi
 # рядом. Нужен сертификатам до 28.10.2026: без keyCertSign их не принимает Claude Code (Bun) — шлюз агентов, план 5Б;
 # и до 29.10.2026: с CA:TRUE (так openssl выпускает самоподписанный по умолчанию) их не принимает Codex (rustls) — план 5В.
 TLS_SWAP=0
+HOST_ENV_CHANGED=0
 if [[ "${CLEANER_REISSUE_CERT:-0}" == "1" || ! -s "$TLS/cert.pem" || ! -s "$TLS/key.pem" ]]; then
     # Каталог mktemp доступен только root. Рабочая пара остаётся на месте до остановки службы.
     NEXT="$AUX_PREV/new"
@@ -310,7 +320,7 @@ schema_version() {  # номер схемы базы; читается от clea
 login_status() {
     local code=""
     for _ in $(seq 1 30); do
-        code=$(curl -s -o /dev/null -w '%{http_code}' -m 3 --cacert "$TLS/cert.pem" \
+        code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' -m 3 --cacert "$TLS/cert.pem" \
             "https://${HOST_IP}:${PORT}/login" || true)
         [[ "$code" == "200" ]] && break
         sleep 2
@@ -390,6 +400,7 @@ rollback() {
             cp -a "$AUX_PREV/cleaner.toml" "$CONF" || failed=1
             HOST_IP=$conf_host
         fi
+        HOST_ENV_CHANGED=1
         if [[ -f "$AUX_PREV/host.env" ]]; then
             cp -a "$AUX_PREV/host.env" "$HOST_ENV" || failed=1
         else
@@ -418,7 +429,7 @@ rollback() {
         fi
     fi
     systemctl daemon-reload || failed=1
-    if [[ $aux -eq 1 && -e "$EGRESS_UNIT" ]]; then
+    if [[ ($aux -eq 1 || ${HOST_ENV_CHANGED:-0} -eq 1) && -e "$EGRESS_UNIT" ]]; then
         systemctl restart cleaner-egress.service || failed=1      # таблица — прежним сценарием, до запуска службы
         systemctl try-restart cleaner-egress-watch.timer || failed=1
     fi
@@ -521,6 +532,7 @@ if [[ -d "$AUX_PREV/new" ]]; then
         install -o root -g cleaner -m 0640 "$NEXT/cleaner.toml" "$CONF"
     fi
 fi
+cmp -s "$PROFILE" "$HOST_ENV" || HOST_ENV_CHANGED=1
 install -o root -g root -m 0644 "$PROFILE" "$HOST_ENV"
 if [[ -f "$UNIT" ]] && ! cmp -s "$SRC/deploy/cleaner.service" "$UNIT"; then
     cp -a "$UNIT" "$AUX_PREV/cleaner.service"
@@ -541,6 +553,7 @@ install -o root -g root -m 0644 "$SRC/deploy/cleaner-egress.service" "$EGRESS_UN
 # Таймер ставит таблицу заново, если её снял «flush ruleset» перезапуска nftables (раздел 15 спецификации).
 install -o root -g root -m 0644 "$SRC/deploy/cleaner-egress-watch.service" "$EGRESS_WATCH.service"
 install -o root -g root -m 0644 "$SRC/deploy/cleaner-egress-watch.timer" "$EGRESS_WATCH.timer"
+install -D -o root -g root -m 0644 "$SRC/deploy/cleaner-egress.conf" "$NFT_DROPIN"
 systemctl daemon-reload
 systemctl enable cleaner-egress.service >/dev/null 2>&1
 systemctl restart cleaner-egress.service
@@ -613,10 +626,11 @@ log "служба отвечает: https://${HOST_IP}:${PORT}/login"
 # Имя страховки постоянное: ai-ctl boot-readiness и панель ищут ровно ufw-failsafe.timer.
 # После правки ufw — рестарт ai-egress-guard, как у install-step8-perimeter.sh.
 RULES="$(LC_ALL=C ufw status 2>/dev/null)" || fail "не удалось определить состояние ufw"
+allowed=$(python3 "$EGRESS_RULES" --ufw "$PORT" <<< "$RULES")
 missing=()
 for net in $CLIENTS; do
     shown=${net%/32}                    # ufw пишет адрес узла без /32: иначе правило «не находилось» на каждом прогоне
-    grep -qE "^${PORT}(/tcp)? +ALLOW( IN)? +${shown//./\\.}( |$)" <<< "$RULES" || missing+=("$net")
+    grep -Fxq "$shown" <<< "$allowed" || missing+=("$net")
 done
 if grep -qx 'Status: inactive' <<< "$RULES"; then
     log "ufw неактивен; правила ограничены таблицей cleaner_egress, страховка ufw не нужна"
@@ -649,12 +663,7 @@ while read -r net; do
     done
     log "ВНИМАНИЕ: порт ${PORT} открыт и для ${net}, а в CLIENTS профиля её нет. Если это больше не клиент — \
 найдите номер правила (sudo ufw status numbered) и удалите его: sudo ufw delete <номер>"
-done < <(awk -v port="$PORT" '$1 == port || $1 == port "/tcp" {
-    for (i = 2; i < NF && $i != "ALLOW"; i++) ;
-    if ($i != "ALLOW" || $(i + 1) == "OUT" || $(i + 1) == "FWD") next
-    i += ($(i + 1) == "IN") ? 2 : 1
-    print $i ($(i + 1) == "(v6)" ? " (v6)" : "")
-}' <<< "$RULES")
+done < <(printf '%s\n' "$allowed" | grep . || true)
 
 log "отпечаток сертификата — сверить в браузере при первом входе:"
 openssl x509 -in "$TLS/cert.pem" -noout -fingerprint -sha256

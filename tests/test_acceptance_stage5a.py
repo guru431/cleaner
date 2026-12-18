@@ -71,3 +71,21 @@ def test_ac_5_8_key_is_never_stored_or_logged_in_clear(ivan, repo, tmp_path, cap
         assert secret not in where
     assert secret.encode("ascii") not in raw and secret.encode("utf-16-le") not in raw
     assert f"…{key[-4:]}" in page
+
+
+def test_smoke_polls_a_queued_response_before_restoring(api, monkeypatch):
+    agent = api()
+    send = through(agent.client, agent.key)
+    polls = []
+
+    def queue(method, path, body):
+        code, result = send(method, path, body)
+        if path.endswith("/texts"):
+            assert code == 200 and result["status"] == "done"
+            return 202, {"status": "queued", "item_id": result["item_id"]}
+        if "/items/" in path:
+            polls.append(path)
+        return code, result
+
+    monkeypatch.setattr(api_smoke.time, "sleep", lambda _: None)
+    assert api_smoke.run(queue) == [] and len(polls) == 1

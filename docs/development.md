@@ -88,7 +88,7 @@ $env:TMP = $env:TEMP
 ```powershell
 $options = @('--generate-hashes', '--emit-index-url', '--python', '.venv/Scripts/python.exe',
              '--index', 'https://pypi.org/simple', '--index-strategy', 'unsafe-best-match',
-             '--exclude-newer', '14 days', '--exclude-newer-package', 'torch=false',
+             '--exclude-newer', '14 days', '--exclude-newer-package', 'torch=false', '--exclude-newer-package', 'torchvision=false',
              '--exclude-newer-package', 'certifi=false', '--cache-dir', '.cache/uv')
 .venv/Scripts/python.exe -m uv pip compile requirements.in @options -o requirements.txt
 .venv/Scripts/python.exe -m uv pip compile requirements-dev.in @options -o requirements-dev.txt
@@ -98,7 +98,9 @@ $options = @('--generate-hashes', '--emit-index-url', '--python', '.venv/Scripts
 
 Карантин версий составляет 14 дней. Индекс CPU-сборок torch не публикует даты, поэтому для Linux скрипт сверяет дату той же версии на PyPI.
 По решению владельца `certifi` исключён из карантина на обеих платформах, чтобы отзыв доверия к корневым сертификатам применялся сразу.
-Используйте torch для CPU. Модели загружаются отдельно.
+Используйте torch и torchvision для CPU. Модели загружаются отдельно.
+
+В [models.py](../cleaner/models.py) зафиксированы ревизии источников и SHA-256 списков файлов. Проверяйте поставку командой `.venv/Scripts/python.exe -m cleaner models verify`. При обновлении модели сверяйте список файлов и хеши с источником. Для Docling сохранена совместимость с прежним набором, включавшим ONNX. Новая установка получает только раскладку страниц и таблиц.
 
 После обновления запустите `.venv/Scripts/python.exe -m pytest tests/test_lock_linux.py tests/test_deploy.py`.
 Установите обновлённые версии на обеих платформах и проверьте загрузку и вывод обеих моделей NER.

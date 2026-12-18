@@ -99,7 +99,7 @@ if [[ "$listeners" == "${HOST_IP}:${PORT} " ]]; then
 else
     bad "слушает: ${listeners:-ничего}"
 fi
-headers=$(curl -s -D - -o /dev/null -m 5 --cacert "$CERT" "https://${HOST_IP}:${PORT}/login" || true)
+headers=$(curl --noproxy '*' -s -D - -o /dev/null -m 5 --cacert "$CERT" "https://${HOST_IP}:${PORT}/login" || true)
 status_line=${headers%%$'\r'*}      # код — только из строки статуса: « 200» бывает и в заголовке (Content-Length: 2003)
 if [[ "$status_line" =~ ^HTTP/[0-9.]+\ 200( |$) ]]; then
     ok "страница входа отвечает 200, сертификат совпадает с $CERT"
@@ -108,22 +108,16 @@ else
 fi
 if grep -qi "^content-security-policy: default-src 'self'" <<< "$headers"; then ok "заголовок CSP на месте"; else bad "нет заголовка CSP"; fi
 if grep -qi '^strict-transport-security: max-age=' <<< "$headers"; then ok "заголовок HSTS на месте"; else bad "нет заголовка HSTS"; fi
-plain=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://${HOST_IP}:${PORT}/login" || true)
+plain=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' -m 5 "http://${HOST_IP}:${PORT}/login" || true)
 if [[ "$plain" != "200" ]]; then ok "без TLS не отвечает (код ${plain})"; else bad "отвечает по открытому HTTP"; fi
 fingerprint=$(openssl x509 -in "$CERT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
 
 echo "4. Экран"
 rules=$(LC_ALL=C ufw status 2>/dev/null || true)
 # Входящие правила порта: и без протокола, и IPv6 («(v6)») — они тоже открывают порт; ALLOW OUT и FWD — не к службе.
-port_rules=$(grep -E "^${PORT}(/tcp)? +(\(v6\) +)?ALLOW " <<< "$rules" | grep -vE " ALLOW (OUT|FWD) " || true)
-want=0
-have=0
-for net in $CLIENTS; do
-    want=$((want + 1))
-    shown=${net%/32}                    # ufw пишет адрес узла без /32
-    if grep -qE "ALLOW( IN)? +${shown//./\\.}( |$)" <<< "$port_rules"; then have=$((have + 1)); fi
-done
-if [[ "$(grep -c . <<< "$port_rules")" == "$want" && "$have" == "$want" ]]; then
+port_rules=$(python3 /usr/local/sbin/cleaner_egress_rules.py --ufw "$PORT" <<< "$rules")
+wanted=$(for net in $CLIENTS; do echo "${net%/32}"; done | LC_ALL=C sort -u)
+if [[ -n "$wanted" && "$port_rules" == "$wanted" ]]; then
     ok "порт ${PORT} открыт только для ${CLIENTS}"
 else
     bad "правила ufw для ${PORT}: ${port_rules:-нет}"

@@ -16,6 +16,11 @@ from http.client import HTTPException
 from pathlib import Path
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def ocr(gateway: str, key: str, image: bytes) -> dict:
     body = json.dumps({"model": "ocr-ru", "image": base64.b64encode(image).decode("ascii")}).encode("utf-8")
     error: int | str = 503
@@ -26,7 +31,7 @@ def ocr(gateway: str, key: str, image: bytes) -> dict:
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=1300) as response:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open(request, timeout=1300) as response:
                 return json.load(response)
         except urllib.error.HTTPError as exc:
             if exc.code != 503:

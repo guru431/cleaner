@@ -129,7 +129,7 @@ def test_ocr_busy_retry_with_zero_delay_is_bounded(monkeypatch):
         raise urllib.error.HTTPError("http://ocr.example", 503, "busy", {"Retry-After": "0"}, None)
 
     delays = []
-    monkeypatch.setattr(ocr_check.urllib.request, "urlopen", busy)
+    monkeypatch.setattr(ocr_check.urllib.request.OpenerDirector, "open", busy)
     monkeypatch.setattr(ocr_check.time, "sleep", delays.append)
     assert ocr_check.ocr("http://ocr.example", "synthetic", b"image") == {"error": 503}
     assert delays and all(1 <= delay <= 60 for delay in delays)

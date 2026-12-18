@@ -15,8 +15,8 @@ pip сам считает по машине, где запущен (Windows, Pyt
 
 Версия, выложенная на PyPI меньше MIN_AGE_DAYS дней назад, не принимается: скомпрометированный релиз
 замечают не в первый день (инцидент с LiteLLM, SEC-14). Файлы машины разработки отсекают такие версии уже
-при разрешении (uv --exclude-newer), кроме torch: индекс его сборок без CUDA не публикует время выкладки.
-Здесь проверяются даты подходящих серверу колёс по хэшам PyPI. Для torch+cpu, хэшей которого нет в PyPI,
+при разрешении (uv --exclude-newer), кроме torch и torchvision: индекс его сборок без CUDA не публикует время выкладки.
+Здесь проверяются даты подходящих серверу колёс по хэшам PyPI. Для torch+cpu и torchvision+cpu, хэшей которого нет в PyPI,
 проверяются даты серверных колёс той же версии torch на PyPI. certifi карантина не проходит
 (AGE_EXEMPT) ни здесь, ни в uv (--exclude-newer-package certifi=false). Отказ называет пакет —
 закрепите в .in предыдущую версию (`пакет<версия`) и пересоберите файлы.
@@ -153,6 +153,9 @@ def pypi_published(name: str, version: str, hashes: list[str] | None) -> datetim
     return max(uploads, default=None)
 
 
+_PYTORCH_CPU = frozenset({"torch", "torchvision"})
+
+
 def too_young(
     pins: dict[str, tuple[str, list[str]]], names: list[str], now: datetime,
     published: Callable[[str, str, list[str] | None], datetime | None] = pypi_published,
@@ -163,7 +166,7 @@ def too_young(
         if name.lower() in AGE_EXEMPT:
             continue
         version, hashes = pins[name]
-        if name == "torch" and version.endswith("+cpu"):
+        if name in _PYTORCH_CPU and version.endswith("+cpu"):
             version = version.removesuffix("+cpu")
             hashes = None  # CPU-индекс не публикует время, проверяем ту же версию на PyPI
         when = published(name, version, hashes)

@@ -4,6 +4,7 @@ Description=Cleaner: сверка таблицы cleaner_egress раз в 5 ми
 [Timer]
 OnBootSec=5min
 OnUnitActiveSec=5min
+AccuracySec=5s
 Unit=cleaner-egress-watch.service
 
 [Install]

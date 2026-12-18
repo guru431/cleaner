@@ -64,10 +64,12 @@ def test_egress_table_allows_internal_nets_and_443_and_rejects_the_rest():
     order = [rules.index(part) for part in (
         "type filter hook output priority filter; policy accept;",
         "meta skuid $uid jump cleaner", "chain cleaner {", "ip daddr { $nets } return", "ip6 daddr ::1 return",
-        'log prefix "cleaner-out: "', "meta nfproto ipv4 tcp dport 443 return", 'log prefix "cleaner-egress: "',
+        'log prefix "cleaner-egress: "', 'log prefix "cleaner-out: "', "meta nfproto ipv4 tcp dport 443 return",
         "meta l4proto tcp reject with tcp reset", "        reject\n",
     )]
     assert order == sorted(order)
+    assert "100.64.0.0/10" in rules and rules.index("ip daddr { $nonpublic } reject") < rules.index("tcp dport 443 return")
+    assert rules.index('iifname "lo" tcp dport $PORT ip saddr $HOST_IP return') < rules.index("ip saddr !=")
     assert "iptables" not in text.replace("iptables-nft", "").split("set -euo pipefail", 1)[1]
     # 15.10.2026: «skuid != … return» не срабатывает у пакетов без сокета пользователя (туннель WireGuard
     # сервера), и они проваливались в отказ. Только положительный отбор по учётной записи.
@@ -345,19 +347,17 @@ def test_ufw_rules_of_a_single_host_client_are_found_without_its_slash_32():
     installer = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
     check = (DEPLOY / "check-cleaner.sh").read_text(encoding="utf-8")
     for text in (installer, check):
-        assert "shown=${net%/32}" in text and "${shown//./\\\\.}" in text
-    assert 'grep -vE " ALLOW (OUT|FWD) "' in check
-
-
-def test_installer_names_ufw_rules_of_nets_no_longer_in_the_profile():
-    """Находка 12.11.2026: правила для сетей, убранных из CLIENTS, оставались молча — установщик их называет."""
-    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
-    stale = text[text.index('[[ "${net%/32}" == "${client%/32}" ]] && continue 2'):text.index("отпечаток сертификата")]
-    assert "sudo ufw delete <номер>" in stale and '<<< "$RULES"' in stale
-    # Ревью 12.11.2026: сеть бралась третьим полем — «IN», «OUT» вместо адреса; правила без /tcp и (v6) пропускались,
-    # а одиночный адрес, который ufw пишет без /32, считался чужим.
-    assert '$1 == port || $1 == port "/tcp"' in stale
-    assert '$(i + 1) == "OUT"' in stale and '$(i + 1) == "IN"' in stale and '" (v6)"' in stale
+        assert '--ufw "$PORT"' in text and "net%/32" in text
+    assert "sudo ufw delete <номер>" in installer
+    from deploy.cleaner_egress_rules import ufw_sources
+    assert ufw_sources("""
+5464/tcp               ALLOW IN     192.0.2.1
+5464/tcp               ALLOW IN     192.0.2.1/32
+192.0.2.30 5464 on eth0 LIMIT IN    198.51.100.0/24
+5464/tcp (v6)          ALLOW IN     Anywhere (v6)
+5464/tcp               ALLOW OUT    Anywhere
+5464 on test           ALLOW FWD    Anywhere
+""", "5464") == {"192.0.2.1", "198.51.100.0/24", "Anywhere (v6)"}
 
 
 def test_installer_stops_a_service_waiting_for_its_automatic_restart():
@@ -492,11 +492,14 @@ def _run_bash(script, tmp_path, **environment):
 def test_egress_check_matches_the_complete_ruleset():
     script = EGRESS.read_text(encoding="utf-8")
     rules = script.split("cat <<EOF\n")[1].split("\nEOF")[0]
-    profile = (rules.replace("$TABLE", "cleaner_egress").replace("$uid", "970").replace("$PORT", "5464")
+    nonpublic = script.split('local nonpublic="', 1)[1].split('"', 1)[0]
+    rules = rules.replace("$nonpublic", nonpublic)
+    profile = (rules.replace("$TABLE", "cleaner_egress").replace("$uid", "970").replace("$PORT", "5464").replace("$HOST_IP", "192.0.2.1")
                .replace("$nets", "127.0.0.0/8,192.0.2.0/24").replace("$clients", "127.0.0.0/8,192.0.2.0/25"))
     installed = (profile.replace("priority filter", "priority 0")
                  .replace("127.0.0.0/8,192.0.2.0/25", "192.0.2.0/25, 127.0.0.0/8"))
     assert matches(profile, installed)
+    assert matches(profile, installed.replace(" } reject", " } reject with icmp type port-unreachable"))
     outgoing_allow = "        meta nfproto ipv4 tcp dport 443 return\n"
     outgoing_reject = "        meta l4proto tcp reject with tcp reset\n"
     changed = (
@@ -690,6 +693,7 @@ def _check_profile(tmp_path, clients, internal, extra=""):
     )
     return _run_bash(
         'set -eu\nSRC="$TEST_DIR"\nfail() { printf "%s\\n" "$1" >&2; exit 1; }\n'
+        'stat() { if [[ "$2" == "%u" ]]; then echo 0; else echo 600; fi; }\n'
         'python3.12() { "$PYTHON_EXEC" "$@"; }\n' + preflight,
         tmp_path, CLEANER_HOST="selected",
     )
@@ -697,7 +701,9 @@ def _check_profile(tmp_path, clients, internal, extra=""):
 
 @pytest.mark.integration
 @pytest.mark.parametrize(("clients", "internal", "valid"), [
-    ("192.0.2.0/24", "192.0.2.0/25 192.0.2.128/25", True),
+    ("192.0.2.0/24", "127.0.0.0/8 192.0.2.0/25 192.0.2.128/25", True),
+    ("192.0.2.0/24", "192.0.2.0/24", False),
+    ("192.0.2.7 192.0.2.7/32", "127.0.0.0/8 192.0.2.0/24", False),
     ("192.0.2.0/24", "192.0.2.0/25", False),
     ("192.0.2.7/24", "192.0.2.0/24", False),
     ("192.0.2.7", "192.0.2.0/24 nonsense", False),
@@ -855,7 +861,7 @@ def test_tls_rollback_after_partial_switch(tmp_path, after):
 set -euo pipefail
 APP="$TEST_DIR/app" TLS="$TEST_DIR" AUX_PREV="$TEST_DIR/saved" HOST_ENV="$TEST_DIR/host.env"
 CONF="$TEST_DIR/cleaner.toml" conf_host=127.0.0.1 HOST_IP=127.0.0.2
-PREV_CODE="" PREV_VENV="" PREV_UNIT="" EGRESS_UNIT=""
+PREV_CODE="" PREV_VENV="" PREV_UNIT="" EGRESS_UNIT="$HOST_ENV"
 DB_BACKUP="" START_ATTEMPTED=1 TLS_SWAP=1 STOPPED=1 FIRST_INSTALL=0 INITIAL_STATE=active
 STARTUP_GATE="$TEST_DIR/.startup-check"
 log() { :; }
@@ -864,12 +870,14 @@ journalctl() { :; }
 systemctl() {
   case "$1" in
     show) echo inactive ;;
-    restart) echo "$HOST_IP" ;;
+    restart) echo "$2 $HOST_IP" ;;
     *) : ;;
   esac
 }
 """ + rollback + "rollback interrupted 143\n", tmp_path)
-    assert result.returncode == 143 and result.stdout.strip() == "127.0.0.1", result.stderr
+    assert result.returncode == 143 and result.stdout.splitlines() == [
+        "cleaner-egress.service 127.0.0.1", "cleaner.service 127.0.0.1",
+    ], result.stderr
     assert all((tmp_path / name).read_bytes() == b"old" for name in names)
 
 

@@ -8,7 +8,7 @@
 #
 # Пакеты учётной записи cleaner:
 #   к внутренним сетям сервера              → пропустить
-#   TCP 443 по IPv4, новое соединение       → записать «cleaner-out: » (не чаще 30 в минуту) и пропустить
+#   TCP 443 по публичному IPv4, новое соединение       → записать «cleaner-out: » (не чаще 30 в минуту) и пропустить
 #   остальное, в том числе весь IPv6 кроме петли → записать «cleaner-egress: » (не чаще 6 в минуту) и отклонить
 # Запросы DNS идут локальному резолверу по петле.
 #
@@ -24,6 +24,7 @@ TABLE=cleaner_egress
 PORT=5464
 readonly PORT
 CLIENTS=127.0.0.0/8
+HOST_IP=127.0.0.1
 # Внутренние сети и сети клиентов задаются вместе в локальном профиле хоста.
 INTERNAL="127.0.0.0/8"
 HOST_ENV=/etc/cleaner/host.env
@@ -41,6 +42,7 @@ check() {
 }
 
 ruleset() {
+    local nonpublic="0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3"
     cat <<EOF
 table inet $TABLE {
     # Только пакеты, у которых владелец сокета точно cleaner. У пакетов без сокета пользователя (туннели ядра,
@@ -53,6 +55,9 @@ table inet $TABLE {
     chain cleaner {
         ip daddr { $nets } return
         ip6 daddr ::1 return
+        oifname "lo" ip daddr $HOST_IP tcp dport $PORT return
+        ip daddr { $nonpublic } limit rate 6/minute log prefix "cleaner-egress: " level warn
+        ip daddr { $nonpublic } reject
         meta nfproto ipv4 tcp dport 443 ct state new limit rate 30/minute log prefix "cleaner-out: " level info
         meta nfproto ipv4 tcp dport 443 return
         limit rate 6/minute log prefix "cleaner-egress: " level warn
@@ -63,6 +68,7 @@ table inet $TABLE {
     # IPAddressDeny= юнита (он ограничивал оба направления и снят ради выхода на 443).
     chain input {
         type filter hook input priority filter; policy accept;
+        iifname "lo" tcp dport $PORT ip saddr $HOST_IP return
         tcp dport $PORT ip saddr != { $clients } drop
         tcp dport $PORT meta nfproto ipv6 ip6 saddr != ::1 drop
     }
@@ -72,11 +78,12 @@ EOF
 
 uid=$(id -u "$USER_NAME") || { echo "нет пользователя $USER_NAME" >&2; exit 1; }
 # Сверяем множества адресов. Убираем дубликаты петли и перекрывающиеся сети перед передачей nft.
-networks=$(python3 - "$INTERNAL" "$CLIENTS 127.0.0.0/8" <<'PY'
+networks=$(python3 - "$INTERNAL" "$CLIENTS 127.0.0.0/8" "$HOST_IP" <<'PY'
 import ipaddress
 import sys
 
-for group in sys.argv[1:]:
+ipaddress.IPv4Address(sys.argv[3])
+for group in sys.argv[1:3]:
     print(",".join(str(net) for net in ipaddress.collapse_addresses(map(ipaddress.IPv4Network, group.split()))))
 PY
 )

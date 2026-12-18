@@ -36,14 +36,20 @@ POLL_LIMIT = 180.0          # сколько ждать очистки посл�
 Call = Callable[[str, str, dict | None], tuple[int, object]]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def run(call: Call, expect_revoked: bool = False) -> list[str]:
     """Сценарий AC-5.8. Провалы — без значений; пустой список — успех."""
     failures: list[str] = []
 
-    def step(name: str, method: str, path: str, body: dict | None = None, expected: int = 200) -> object:
+    def step(name: str, method: str, path: str, body: dict | None = None, expected: int | tuple[int, ...] = 200) -> object:
         code, data = call(method, path, body)
-        print(f"{'ок    ' if code == expected else 'ПРОВАЛ'} {name}: {code}")
-        if code != expected:
+        accepted = code in expected if isinstance(expected, tuple) else code == expected
+        print(f"{'ок    ' if accepted else 'ПРОВАЛ'} {name}: {code}")
+        if not accepted:
             failures.append(f"{name}: код {code}, ожидался {expected}")
             return None
         return data
@@ -88,7 +94,7 @@ def run(call: Call, expect_revoked: bool = False) -> list[str]:
 
 def _clean(step: Callable[..., object], chat: str) -> dict | None:
     """Очистка: ответ сразу или 202 и опрос элемента, пока текст в работе."""
-    first = step("очистить текст", "POST", f"{chat}/texts", {"text": TEXT, "wait": 60})
+    first = step("очистить текст", "POST", f"{chat}/texts", {"text": TEXT, "wait": 60}, expected=(200, 202))
     if not isinstance(first, dict):
         return None
     deadline = time.monotonic() + POLL_LIMIT
@@ -104,7 +110,7 @@ def _clean(step: Callable[..., object], chat: str) -> dict | None:
 
 def http_call(base_url: str, key: str, context: ssl.SSLContext | None) -> Call:
     """Запросы к экземпляру без прокси окружения: адрес Cleaner — внутренний."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(), urllib.request.HTTPSHandler(context=context))
 
     def call(method: str, path: str, body: dict | None) -> tuple[int, object]:
         request = urllib.request.Request(

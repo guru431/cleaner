@@ -41,3 +41,5 @@ __pycache__/
 [Ii][Dd][Ee][Aa][Ss]*.[mM][dD]
 [Ff][Ii][Nn][Dd][Ii][Nn][Gg][Ss]*.[pP][dD][fF]
 [Ii][Dd][Ee][Aa][Ss]*.[pP][dD][fF]
+
+/.cache/

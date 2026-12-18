@@ -25,13 +25,14 @@ stage() {
 stage "$PREVIOUS" "$WORK/old"
 stage HEAD "$WORK/new"
 stage HEAD "$WORK/fail"
+sed -i 's|^CLIENTS=.*|CLIENTS="192.0.2.0/25"|' "$WORK/fail/deploy/hosts/upgrade-test.conf"
 export CLEANER_HOST=upgrade-test
 export NO_PROXY=127.0.0.1
 CERT=/etc/cleaner/tls/cert.pem
 DB=/var/lib/cleaner/cleaner.db
 URL=https://127.0.0.1:5464
 
-https() { curl --fail-with-body --silent --show-error --max-time 10 --cacert "$CERT" "$@"; }
+https() { curl --noproxy '*' --fail-with-body --silent --show-error --max-time 10 --cacert "$CERT" "$@"; }
 schema() {
     runuser -u cleaner -- python3.12 -c \
         'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version").fetchone()[0])' "$DB"
@@ -133,5 +134,7 @@ grep -q 'новая версия успела изменить её схему' 
 installed "$WORK/new"
 check_chat
 [[ "$(schema)" -eq "$new_schema" && "$(sha256sum "$CERT")" == "$cert_digest" ]]
+cmp "$WORK/new/deploy/hosts/upgrade-test.conf" /etc/cleaner/host.env
+/usr/local/sbin/cleaner-egress.sh check
 cmp "$WORK/new/cleaner/__main__.py" /opt/cleaner/cleaner/__main__.py
 echo "Установка, обновление, восстановление правил и откат проверены."

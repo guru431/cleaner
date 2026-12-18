@@ -41,7 +41,7 @@ def test_ocr_check_recovers_from_transport_errors(monkeypatch):
         attempts.append(None)
         raise urllib.error.URLError("unavailable")
 
-    monkeypatch.setattr(ocr_check.urllib.request, "urlopen", unavailable)
+    monkeypatch.setattr(ocr_check.urllib.request.OpenerDirector, "open", unavailable)
     monkeypatch.setattr(ocr_check.time, "sleep", sleeps.append)
     assert ocr_check.ocr("https://example.test", "synthetic", b"image") == {"error": "network"}
     assert len(attempts) == 10

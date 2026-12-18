@@ -29,6 +29,11 @@ PROMPT = (
 )
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def valid(content: str) -> bool:
     try:
         data = json.loads(content.strip().removeprefix("```json").removesuffix("```"))
@@ -53,7 +58,7 @@ def ask(base: str, key: str, model: str, schema: bool) -> tuple[bool, str, float
     )
     started = time.perf_counter()
     try:
-        with urllib.request.urlopen(request, timeout=300) as response:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open(request, timeout=300) as response:
             choice = json.load(response)["choices"][0]
     except urllib.error.HTTPError as exc:
         return False, f"http {exc.code}", time.perf_counter() - started
