@@ -70,7 +70,7 @@ _LEGACY_REFUSED = "Старые форматы Office (.doc, .xls, .ppt) не п
 # только при разметке больше 64 байт на знак, а оформление каждого слова отдельно даёт 30. Оценка текста DOCX
 # и PPTX (_Text) отказывает такому документу за сотые доли секунды; 31 МБ XML с оформлением каждого знака
 # (текст в пределе) она читает целиком за 1,8 с.
-_UNPACKED = 512 * 1024 * 1024       # все части документа Office без сжатия
+_UNPACKED = 256 * 1024 * 1024       # все части документа Office без сжатия
 _MARKUP = 32 * 1024 * 1024          # части XML без сжатия: их разбор и даёт рост памяти
 _CELL_CHARS = 3                     # ячейка со значением — не меньше стольких знаков Markdown (замер: от 5,25)
 _SHEET_AREA = 1_000_000             # клеток в областях листов вместе с пустыми: до 0,4 ГБ
@@ -483,6 +483,8 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, in
         raise ExtractError(_MISMATCH) from None
     with package:
         parts = package.infolist()
+        if len(parts) > 10_000:
+            raise ExtractError("Документ содержит слишком много частей")
         images = sum(
             1 for part in parts
             if "/media/" in f"/{part.filename}" and PurePath(part.filename).suffix.lower().lstrip(".") in _PICTURES
@@ -544,13 +546,18 @@ def _open_pdf(data: bytes):
 _Box = tuple[float, float, float, float]       # лево, низ, право, верх в координатах страницы
 
 
+def _bounds(page):
+    x1, y1, x2, y2 = page.get_bbox()
+    return min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)
+
+
 def _images(page) -> tuple[bool, list[_Box], bool]:
     """Есть ли на странице изображения и их прямоугольники, обрезанные по CropBox. Границы объекта внутри
     Form XObject pdfium даёт в координатах формы — они переводятся в координаты страницы матрицами форм-родителей."""
     import pypdfium2 as pdfium
     import pypdfium2.raw as pdfium_c
 
-    left, bottom, right, top = page.get_cropbox()
+    left, bottom, right, top = _bounds(page)
     found, boxes, truncated = False, [], False
     kinds = [pdfium_c.FPDF_PAGEOBJ_IMAGE, pdfium_c.FPDF_PAGEOBJ_FORM]
     for image in page.get_objects(filter=kinds, max_depth=_PDF_FORM_DEPTH):
@@ -603,9 +610,12 @@ def _page_kinds(data: bytes, pdf=None) -> list[tuple[str, bool, int]]:
         result = []
         for index in range(len(pdf)):
             with closing(pdf[index]) as page, closing(page.get_textpage()) as textpage:
+                width, height = page.get_size()
+                if not (0 < width <= _OCR_SIDE / 2 and 0 < height <= _OCR_SIDE / 2 and width * height <= 25_000_000):
+                    raise ExtractError("Превышен размер страницы PDF")
                 chars = len("".join(textpage.get_text_range().replace("\x00", "").split()))
                 found, boxes, truncated = _images(page)
-                left, bottom, right, top = page.get_cropbox()
+                left, bottom, right, top = _bounds(page)
                 area = (right - left) * (top - bottom)
                 # Перекрытия не вычитаются — доля оценивается сверху; но площадь изображений не больше страницы: сжатие
                 # MRC кладёт под слой распознавания два растра на всю страницу (фон и маску букв).
@@ -742,7 +752,7 @@ def _merge(recognised: str, layer: str) -> str:
 def _scale(width: float, height: float) -> float:
     """200 точек на дюйм, но не больше 12 000 точек по стороне — предел ocr-ru. Иначе страница огромного
     размера стала бы картинкой в гигабайты и упёрлась бы в предел памяти службы."""
-    return min(OCR_DPI / 72, _OCR_SIDE / max(width, height, 1))
+    return min(OCR_DPI / 72, _OCR_SIDE / max(width, height, 1), math.sqrt(36_000_000 / max(width * height, 1)))
 
 
 def _render(pdf, number: int) -> bytes:
@@ -750,7 +760,9 @@ def _render(pdf, number: int) -> bytes:
     from docling.utils.locks import pypdfium2_lock
 
     with (pypdfium2_lock, closing(pdf[number - 1]) as page,
-          closing(page.render(scale=_scale(*page.get_size()))) as bitmap, bitmap.to_pil() as image):
+          closing(page.render(scale=_scale(*page.get_size()))) as bitmap, bitmap.to_pil() as source):
+        image = source.copy()
+    with image:
         buffer = io.BytesIO()
         image.save(buffer, format="PNG")
         return buffer.getvalue()
@@ -780,14 +792,16 @@ def _eml_without_attachments(data: bytes, html_to_text=None) -> tuple[bytes, int
         _empty_email_body(message)
         return message.as_bytes(), 1
     count = 0
-    pending = [message]
+    pending = [(message, 0)]
     while pending:
-        part = pending.pop()
+        part, depth = pending.pop()
+        if depth > 80:
+            raise ExtractError(_MISMATCH)
         if not part.is_multipart():
             continue
         children = part.get_payload()
         kept = [child for child in children if not _is_email_attachment(child)]
-        pending.extend(kept)
+        pending.extend((child, depth + 1) for child in kept)
         if len(kept) == len(children):
             continue
         count += len(children) - len(kept)
@@ -874,7 +888,7 @@ class Extractor:
             attachments = 0
             omissions = {}
             if kind in _OFFICE:
-                text, omissions = visible.office(data, kind, self.documents.convert)
+                text, omissions = visible.office(data, kind, self.documents.convert, self.max_chars)
             elif kind == "eml":
                 from email.policy import default
                 message = message_from_bytes(data, policy=default)

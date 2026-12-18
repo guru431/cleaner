@@ -142,3 +142,38 @@ def test_specs_pin_revisions():
     from cleaner.core.detect.ner_models import GLINER_ONNX_FILE
 
     assert "model.safetensors" in models.SPECS[0].required and GLINER_ONNX_FILE in models.SPECS[1].required
+
+
+def test_install_and_verify_reject_an_unapproved_file_set(tmp_path):
+    from dataclasses import replace
+    for spec in models.SPECS:
+        assert spec.hashes and all(len(value) == 64 for value in spec.hashes)
+    pinned = replace(fake_spec(), hashes=("0" * 64,))
+    with pytest.raises(ValueError, match="контрольные суммы"):
+        models.install(tmp_path, pinned)
+    assert not (tmp_path / pinned.directory).exists()
+    models.install(tmp_path, fake_spec())
+    assert "контрольные суммы" in models.verify(tmp_path, pinned)[0]
+
+
+def test_verify_rejects_a_link_before_opening_its_target(tmp_path, monkeypatch):
+    folder = models.install(tmp_path, fake_spec())
+    linked = folder / "weights.bin"
+    monkeypatch.setattr(Path, "is_symlink", lambda path: path == linked)
+    assert "Ссылки" in models.verify(tmp_path, fake_spec())[0]
+
+
+def test_docling_download_uses_only_fixed_revisions_and_required_files(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    calls = []
+
+    def download(repo_id, **kwargs):
+        calls.append((repo_id, kwargs))
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=download))
+    models._fetch_docling(tmp_path)
+    assert {name for name, _ in calls} == {"docling-project/docling-layout-heron", "docling-project/docling-models"}
+    for _, options in calls:
+        assert len(options["revision"]) == 40 and int(options["revision"], 16)
+        assert all(pattern.endswith((".json", ".safetensors")) for pattern in options["allow_patterns"])

@@ -2,11 +2,12 @@
 import csv
 import io
 import zipfile
+from contextlib import closing
 
 
 def table(rows):
     def line(values):
-        cells = (str(value).replace("|", r"\|").replace("\r\n", "\n").replace("\n", "<br>") for value in values)
+        cells = (str(value).replace("|", r"\|").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>") for value in values)
         return "| " + " | ".join(cells) + " |"
 
     return "\n".join([line(rows[0]), line(["---"] * len(rows[0])), *(line(row) for row in rows[1:])])
@@ -23,28 +24,70 @@ def csv_table(text):
     return text
 
 
-def _workbook(data, omissions):
+def _workbook(data, omissions, max_chars):
     from openpyxl import load_workbook
+    from openpyxl.worksheet._reader import WorkSheetParser
+    from cleaner.ingest.extract import ExtractError
 
-    book = load_workbook(io.BytesIO(data), data_only=True, keep_links=False)
+    class Reader(WorkSheetParser):
+        def parse_column_dimensions(self, col):
+            if "min" not in col.attrib:
+                if "max" not in col.attrib:
+                    return
+                col.set("min", col.get("max"))
+            super().parse_column_dimensions(col)
+
+    def check(size):
+        if size > max_chars:
+            raise ExtractError("Таблица слишком большая. Разделите её на части")
+
     sections = []
-    for sheet in book.worksheets:
-        if sheet.sheet_state != "visible":
-            continue
-        rows = {r for r, dim in sheet.row_dimensions.items() if dim.hidden or dim.height == 0}
-        cols = {col for dim in sheet.column_dimensions.values() if dim.hidden or dim.width == 0
-                for col in range(max(1, dim.min), min(16384, dim.max) + 1)}
-        for key, count in (("rows", len(rows)), ("columns", len(cols))):
-            if count:
-                omissions[key] = omissions.get(key, 0) + count
-        # Sparse coordinates can start far from A1. Keep headers aligned with their values.
-        values = {(r, c): cell.value for (r, c), cell in sheet._cells.items()
-                  if r not in rows and c not in cols and cell.value is not None}
-        if not values:
-            continue
-        columns = sorted({c for r, c in values})
-        visible = [[values.get((r, c), "") for c in columns] for r in sorted({r for r, c in values})]
-        sections.append("## " + sheet.title + "\n\n" + table(visible))
+    # Read-only mode never materializes drawings, charts or image relationships.
+    with closing(load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False)) as book:
+        for sheet in book.worksheets:
+            if sheet.sheet_state != "visible":
+                continue
+            values, rows, cols = {}, set(), set()
+            length = 0
+            with sheet._get_source() as source:
+                parser = Reader(source, sheet._shared_strings, data_only=True, epoch=book.epoch,
+                                date_formats=book._date_formats, timedelta_formats=book._timedelta_formats)
+                hidden = None
+                for r, cells in parser.parse():
+                    if hidden is None:
+                        hidden = set()
+                        for dim in parser.column_dimensions.values():
+                            if dim.get("hidden") in ("true", "1") or float(dim.get("width", 1)) == 0:
+                                lo = int(dim["min"])
+                                hidden.update(range(max(1, lo), min(16384, int(dim.get("max", lo))) + 1))
+                    dim = parser.row_dimensions.get(str(r), {})
+                    zero = getattr(getattr(parser, "sheet_format", None), "zeroHeight", False)
+                    skip = (dim.get("hidden") in ("true", "1") or float(dim.get("ht", 1)) == 0
+                            or zero and "ht" not in dim and dim.get("customHeight") not in ("1", "true"))
+                    for cell in cells:
+                        c, value = cell["column"], cell["value"]
+                        if value is None:
+                            continue
+                        if skip:
+                            rows.add(r)
+                        if c in hidden:
+                            cols.add(c)
+                        if not skip and c not in hidden:
+                            length += len(str(value))
+                            check(length)
+                            values[r, c] = value
+            for key, count in (("rows", len(rows)), ("columns", len(cols))):
+                if count:
+                    omissions[key] = omissions.get(key, 0) + count
+            if values:
+                columns = sorted({c for r, c in values})
+                indices = sorted({r for r, c in values})
+                check(length + 3 * len(columns) * len(indices))
+                visible = [[values.get((r, c), "") for c in columns] for r in indices]
+                section = "## " + sheet.title + "\n\n" + table(visible)
+                max_chars -= len(section) + (2 if sections else 0)
+                check(0)
+                sections.append(section)
     return "\n\n".join(sections)
 
 
@@ -53,13 +96,25 @@ def _word(data, omissions):
     from docx.oxml.ns import qn
     from docx.text.run import Run
 
-    doc = Document(io.BytesIO(data))
+    from docx.opc.constants import CONTENT_TYPE as CT
+    from docx.opc.oxml import serialize_part_xml
+    from docx.oxml.parser import parse_xml
+
+    try:
+        doc = Document(io.BytesIO(data))
+    except (ValueError, KeyError):
+        from docling.backend.msword_backend import MsWordDocumentBackend
+        doc = MsWordDocumentBackend.load_msword_file(io.BytesIO(data), "memory")
+    default = doc.styles.default(1)
+    default_id = default.style_id if default is not None else None
+    mark = doc.styles.element.find("/".join(qn("w:" + tag) for tag in ("docDefaults", "rPrDefault", "rPr", "vanish")))
+    default_hidden = mark is not None and mark.get(qn("w:val"), "1") not in ("0", "false", "off")
     styles = {s.style_id: s for s in doc.styles if hasattr(s, "font")}
 
     def hidden(style_id):
         seen = set()
         style = styles.get(style_id)
-        while style is not None and style.style_id not in seen:
+        while hasattr(style, "font") and style.style_id not in seen:
             seen.add(style.style_id)
             if style.font.hidden is not None:
                 return style.font.hidden
@@ -68,8 +123,12 @@ def _word(data, omissions):
 
     for part in doc.part.package.parts:
         root = getattr(part, "element", None)
+        note = part.content_type in (CT.WML_FOOTNOTES, CT.WML_ENDNOTES)
+        if note:
+            root = parse_xml(part.blob)
         if root is None:
             continue
+        changed = False
         for node in list(root.iter(qn("w:r"))):
             run = Run(node, None)
             vanish = run.font.hidden
@@ -78,10 +137,13 @@ def _word(data, omissions):
             if vanish is None:
                 paragraph = next(node.iterancestors(qn("w:p")), None)
                 if paragraph is not None:
-                    vanish = hidden(paragraph.style or doc.styles.default(1).style_id)
-            if vanish or run.font.spec_vanish:
+                    vanish = hidden(paragraph.style or default_id)
+            if (default_hidden if vanish is None else vanish) or run.font.spec_vanish:
+                changed = True
                 node.getparent().remove(node)
                 omissions["runs"] = omissions.get("runs", 0) + 1
+        if changed and note:
+            part._blob = serialize_part_xml(root)
     return doc
 
 
@@ -96,10 +158,22 @@ def _slides(data, omissions):
             omissions.setdefault("slides", []).append(number)
             deck.part.drop_rel(entry.get(qn("r:id")))
             ids.remove(entry)
+            continue
+        groups = [slide.shapes._spTree]
+        while groups:
+            for shape in list(groups.pop()):
+                if shape.tag not in {qn(f"p:{tag}") for tag in ("sp", "grpSp", "graphicFrame", "cxnSp", "pic")}:
+                    continue
+                props = shape.find("*/" + qn("p:cNvPr"))
+                if props is not None and props.get("hidden", "0").lower() in ("1", "true", "on"):
+                    shape.getparent().remove(shape)
+                    omissions["shapes"] = omissions.get("shapes", 0) + 1
+                elif shape.tag == qn("p:grpSp"):
+                    groups.append(shape)
     return deck
 
 
-def office(data, kind, convert):
+def office(data, kind, convert, max_chars=500_000):
     from cleaner.ingest.extract import ExtractError
 
     omissions = {}
@@ -108,12 +182,14 @@ def office(data, kind, convert):
             return convert(data, kind), omissions
     try:
         if kind == "xlsx":
-            return _workbook(data, omissions), omissions
+            return _workbook(data, omissions, max_chars), omissions
         document = _word(data, omissions) if kind == "docx" else _slides(data, omissions)
         if omissions:
             result = io.BytesIO()
             document.save(result)
             data = result.getvalue()
+    except ExtractError:
+        raise
     except Exception:
         raise ExtractError("Файл повреждён или его не удалось разобрать") from None
     return convert(data, kind), omissions

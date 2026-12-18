@@ -33,6 +33,9 @@ class Docling:
             from docling.datamodel.pipeline_options import PdfPipelineOptions
             from docling.document_converter import DocumentConverter, PdfFormatOption
 
+            from docling.backend.docx.drawingml import utils
+            # Keep document and vector image conversion inside the Cleaner process.
+            utils.get_libreoffice_cmd = lambda *args, **kwargs: None
             options = PdfPipelineOptions(
                 artifacts_path=self.artifacts, do_ocr=False, do_table_structure=True,
                 accelerator_options=AcceleratorOptions(num_threads=THREADS, device="cpu"),

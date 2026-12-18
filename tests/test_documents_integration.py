@@ -338,3 +338,111 @@ def test_pdf_marks_disagreement_in_split_ocr_number(docling, no_network):
     result = Extractor(docling, lambda image, mime: next(responses)).extract("report.pdf", data, ocr_all=True)
     assert result.numeric_conflicts == (2,)
     assert "12,50 USD" in result.text and "1250 USD" in result.text
+
+
+def test_hidden_footnotes_and_endnotes_are_removed_before_conversion():
+    from docx import Document
+    from docx.opc.constants import CONTENT_TYPE, RELATIONSHIP_TYPE
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import Part
+    from cleaner.ingest.visible import office
+
+    doc = Document()
+    doc.add_paragraph("Visible")
+    for kind in ("footnote", "endnote"):
+        xml = f"""<w:{kind}s xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:{kind} w:id="1"><w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>Private</w:t></w:r>
+            <w:r><w:t>Visible</w:t></w:r></w:p></w:{kind}></w:{kind}s>"""
+        part = Part(PackURI(f"/word/{kind}s.xml"), getattr(CONTENT_TYPE, "WML_" + kind.upper() + "S"),
+                    xml.encode(), doc.part.package)
+        doc.part.relate_to(part, getattr(RELATIONSHIP_TYPE, kind.upper() + "S"))
+    output = io.BytesIO()
+    doc.save(output)
+    result, missing = office(output.getvalue(), "docx", lambda data, _: data)
+    assert missing == {"runs": 2}
+    with zipfile.ZipFile(io.BytesIO(result)) as archive:
+        for name in ("word/footnotes.xml", "word/endnotes.xml"):
+            data = archive.read(name)
+            assert b"Private" not in data and b"Visible" in data
+
+
+def test_powerpoint_hidden_groups_and_shapes_are_omitted(docling, no_network):
+    from pptx import Presentation
+    from pptx.oxml.ns import qn
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[0])
+    slide.shapes.title.text = "Visible"
+    for grouped in (False, True):
+        group = slide.shapes.add_group_shape()
+        shape = group.shapes.add_textbox(0, 0, 1000000, 1000000)
+        shape.text = "Private"
+        target = group if grouped else shape
+        target._element.find("*/" + qn("p:cNvPr")).set("hidden", "1")
+    out = io.BytesIO()
+    deck.save(out)
+    result = Extractor(docling, None).extract("test.pptx", out.getvalue())
+    assert result.omissions == {"shapes": 2}
+    assert "Visible" in result.text and "Private" not in result.text
+
+
+def test_excel_hidden_defaults_and_repeated_shared_strings():
+    from openpyxl import Workbook
+    from cleaner.ingest.visible import office
+
+    book = Workbook()
+    sheet = book.active
+    sheet.sheet_format.zeroHeight = True
+    sheet.append(["Private"])
+    sheet.append(["Visible"])
+    sheet.row_dimensions[2].height = 18
+    sheet.column_dimensions["F"].hidden = True
+    output = io.BytesIO()
+    book.save(output)
+    text, missing = office(output.getvalue(), "xlsx", None)
+    assert "Visible" in text and "Private" not in text and missing == {"rows": 1}
+
+    modified = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(output.getvalue())) as src, zipfile.ZipFile(modified, "w") as dst:
+        ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        for name in src.namelist():
+            data = src.read(name)
+            if name == "[Content_Types].xml":
+                data = data.replace(b"</Types>", b'<Override PartName="/xl/sharedStrings.xml" '
+                                    b'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>')
+            if name == "xl/worksheets/sheet1.xml":
+                cells = "".join(f'<row r="{n}"><c r="A{n}" t="s"><v>0</v></c></row>' for n in range(1, 21))
+                data = f'<worksheet xmlns="{ns}"><sheetData>{cells}</sheetData></worksheet>'.encode()
+            dst.writestr(name, data)
+        dst.writestr("xl/sharedStrings.xml", f'<sst xmlns="{ns}"><si><t>{"x" * 100}</t></si></sst>')
+    with pytest.raises(ExtractError, match="Таблица слишком большая"):
+        office(modified.getvalue(), "xlsx", None, max_chars=500)
+
+
+def test_docling_disables_external_conversion_even_when_command_is_configured(docling, monkeypatch):
+    from docling.backend.docx.drawingml import utils
+    monkeypatch.setenv("DOCLING_LIBREOFFICE_CMD", "unavailable-example-command")
+    docling._converter_once()
+    assert utils.get_libreoffice_cmd() is None
+
+
+@pytest.mark.parametrize("kind", ["anchor", "strict", "no_default_style"])
+def test_word_visibility_accepts_compatible_packages(kind, no_network):
+    from cleaner.ingest.visible import _word
+
+    output = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(office_files()["docx"])) as source, zipfile.ZipFile(output, "w") as target:
+        for name in source.namelist():
+            data = source.read(name)
+            if kind == "anchor" and name == "word/_rels/document.xml.rels":
+                data = data.replace(b"</Relationships>", b'<Relationship Target="#bookmark" Id="rId900" '
+                                    b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"/>'
+                                    b'</Relationships>')
+            if kind == "strict" and name.endswith((".xml", ".rels")):
+                for family in (b"wordprocessingml", b"officeDocument"):
+                    data = data.replace(b"http://schemas.openxmlformats.org/" + family + b"/2006/",
+                                        b"http://purl.oclc.org/ooxml/" + family + b"/")
+            if kind == "no_default_style" and name == "word/styles.xml":
+                data = data.replace(b'w:default="1"', b'w:default="0"')
+            target.writestr(name, data)
+    assert _word(output.getvalue(), {}).paragraphs[0].text == LINE

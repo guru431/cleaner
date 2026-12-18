@@ -33,9 +33,10 @@ _DOWNLOAD_ENV = (*_DOWNLOAD_CACHES, "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "H
 class ModelSpec:
     directory: str                        # каталог внутри models_dir
     source: str                           # репозиторий Hugging Face или «docling»
-    revision: Callable[[], str]           # закреплённая ревизия; у Docling — версия пакета, она закрепляет свои модели
+    revision: Callable[[], str]           # ревизия поставки, у Docling — версия совместимого пакета
     fetch: Callable[[Path], None]         # загрузка в пустой каталог
-    required: tuple[str, ...] = ()        # файлы, которые читает загрузчик модели; у Docling набор меняется с версией
+    required: tuple[str, ...] = ()
+    hashes: tuple[str, ...] = ()
 
 
 def _fetch_rubert(target: Path) -> None:
@@ -56,10 +57,19 @@ def _fetch_gliner(target: Path) -> None:
     shutil.rmtree(source, ignore_errors=True)
     snapshot_download(
         _GLINER[0], revision=_GLINER[1], local_dir=source,
-        ignore_patterns=["onnx/model.onnx", "onnx/model_fp16.onnx", "trainer_state.json"],
+        allow_patterns=["gliner_config.json", "pytorch_model.bin", "onnx/model_quint8.onnx", "tokenizer*.json",
+                        "spm.model", "special_tokens_map.json", "added_tokens.json"],
     )
     try:
-        GLiNER.from_pretrained(str(source)).save_pretrained(target, safe_serialization=True)
+        # This revision includes both the encoder configuration and its tokenizer.
+        config = json.loads((source / "gliner_config.json").read_text(encoding="utf-8"))
+        if not config.get("encoder_config") or not (source / "tokenizer.json").is_file():
+            raise ValueError("GLiNER: нет конфигурации основы или токенизатора")
+        weights = source / "pytorch_model.bin"
+        with weights.open("rb") as handle:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != "da21d12e61e3da22cb93d2663b8593e752c440479a68a647b061447bcd8f9e42":
+                raise ValueError("GLiNER: неверная контрольная сумма весов")
+        GLiNER.from_pretrained(str(source), local_files_only=True).save_pretrained(target, safe_serialization=True)
         # Файл ONNX quint8 — для ветки B2 задачи 3 (ner_models.GLINER_ONNX): чтобы переключение не требовало загрузки.
         (target / "onnx").mkdir(exist_ok=True)
         shutil.copy2(source / "onnx" / "model_quint8.onnx", target / "onnx" / "model_quint8.onnx")
@@ -69,28 +79,46 @@ def _fetch_gliner(target: Path) -> None:
 
 def _fetch_docling(target: Path) -> None:
     """Только раскладка страниц и таблицы: собственное распознавание Docling не нужно — сканы идут в ocr-ru."""
-    from docling.utils.model_downloader import download_models
+    from huggingface_hub import snapshot_download
 
-    download_models(
-        output_dir=target, progress=True, with_layout=True, with_tableformer=True,
-        with_code_formula=False, with_picture_classifier=False, with_rapidocr=False, with_easyocr=False,
-    )
+    for name, revision, patterns in (
+        ("docling-layout-heron", "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8",
+         ["config.json", "preprocessor_config.json", "model.safetensors"]),
+        ("docling-models", "fc0f2d45e2218ea24bce5045f58a389aed16dc23",
+         ["config.json", "model_artifacts/tableformer/*/*.json", "model_artifacts/tableformer/*/*.safetensors"]),
+    ):
+        snapshot_download(f"docling-project/{name}", revision=revision, allow_patterns=patterns,
+                          local_dir=target / f"docling-project--{name}")
 
 
 SPECS = (
     ModelSpec(RUBERT_DIR, _RUBERT[0], lambda: _RUBERT[1], _fetch_rubert,
-              ("config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json")),
+              ("config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json"),
+              ("6053e7fd00f1aa129cbf87238ff6c10164c0c1d62f8589712b1a678f63bbf611",)),
     ModelSpec(GLINER_DIR, _GLINER[0], lambda: _GLINER[1], _fetch_gliner,
-              ("gliner_config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json", "onnx/model_quint8.onnx")),
-    ModelSpec(DOCLING_DIR, "docling", lambda: importlib.metadata.version("docling-slim"), _fetch_docling),
+              ("gliner_config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json", "onnx/model_quint8.onnx"),
+              ("3e6c8e946dff16ab86b88c5efe50d9bbb90ffc65b92f998a9167a3c68bc9e5b8",)),
+    ModelSpec(DOCLING_DIR, "docling", lambda: importlib.metadata.version("docling-slim"), _fetch_docling,
+              hashes=("c3150a3c5451ed714cfc454dc3d01c68367c25e21cc98cba6627b89d4e2c8821",
+                      "a6b83b9caf5aa7a1e0c062575b5f8741fe87b57e2eb4b3caa2166eebe56d8abd")),
 )
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _REDOWNLOAD = "удалите каталог и выполните models download"
 
 
+def _check_manifest(spec: ModelSpec, files: dict[str, str]) -> None:
+    raw = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
+    if spec.hashes and hashlib.sha256(raw).hexdigest() not in spec.hashes:
+        raise ValueError(f"{spec.directory}: контрольные суммы не совпадают с закреплёнными")
+
+
 def _files(directory: Path) -> dict[str, str]:
+    if directory.is_symlink() or directory.is_junction():
+        raise ValueError("Ссылки в каталоге модели запрещены")
     result: dict[str, str] = {}
     for path in sorted(directory.rglob("*")):
+        if path.is_symlink() or path.is_junction():
+            raise ValueError("Ссылки в каталоге модели запрещены")
         if path.is_file() and path.name != MANIFEST:
             digest = hashlib.sha256()
             with path.open("rb") as handle:
@@ -149,6 +177,7 @@ def install(models_dir: Path, spec: ModelSpec, fetch: Callable[[Path], None] | N
             if cache.is_dir():
                 shutil.rmtree(cache, ignore_errors=True)
         files = _files(incoming)
+        _check_manifest(spec, files)
         if not files or set(spec.required) - files.keys():
             raise ValueError(f"{spec.directory}: загрузчик не подготовил все обязательные файлы")
         manifest = {"source": spec.source, "revision": spec.revision(), "files": files}
@@ -166,8 +195,10 @@ def install(models_dir: Path, spec: ModelSpec, fetch: Callable[[Path], None] | N
 def verify(models_dir: Path, spec: ModelSpec) -> list[str]:
     """Каталог — та поставка, которую закрепляет spec: источник и ревизия манифеста, обязательные файлы, sha256
     каждого файла. Самосогласованный каталог прежней ревизии или пустой манифест — тоже провал: это проверка полноты
-    и версии поставки, а не защита от того, кто может менять и модель, и манифест."""
+    и версии поставки. Для штатных моделей корневые хеши закреплены в SPECS."""
     final = models_dir / spec.directory
+    if final.is_symlink() or final.is_junction() or (final / MANIFEST).is_symlink():
+        return ["Ссылки в каталоге модели запрещены"]
     if not final.is_dir():
         return ["нет каталога: выполните models download"]
     try:
@@ -187,7 +218,11 @@ def verify(models_dir: Path, spec: ModelSpec) -> list[str]:
     if manifest.get("revision") != spec.revision():
         problems.append(f"ревизия {manifest.get('revision')} вместо закреплённой {spec.revision()}: {_REDOWNLOAD}")
     problems += [f"в манифесте нет обязательного файла {name}" for name in spec.required if name not in expected]
-    actual = _files(final)
+    try:
+        _check_manifest(spec, expected)
+        actual = _files(final)
+    except ValueError as exc:
+        return [str(exc)]
     problems += [f"изменён файл {name}" for name in sorted(expected) if name in actual and actual[name] != expected[name]]
     problems += [f"нет файла {name}" for name in sorted(set(expected) - set(actual))]
     problems += [f"лишний файл {name}" for name in sorted(set(actual) - set(expected))]

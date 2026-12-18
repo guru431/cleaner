@@ -445,8 +445,8 @@ def declared(data: bytes, size: int) -> bytes:
 def test_office_file_unpacking_past_the_limit_is_refused_before_docling(name):
     """Находка «A large XLSX can push the service past MemoryMax»: размер — по каталогу ZIP, без распаковки."""
     documents = Documents()
-    with pytest.raises(ExtractError, match="больше 512 МБ"):
-        Extractor(documents, Ocr()).extract(name, declared(package({"word/document.xml": "<w:document/>"}), 513 * 2**20))
+    with pytest.raises(ExtractError, match="больше 256 МБ"):
+        Extractor(documents, Ocr()).extract(name, declared(package({"word/document.xml": "<w:document/>"}), 257 * 2**20))
     assert documents.calls == []
 
 
@@ -510,7 +510,9 @@ def test_spreadsheet_whose_text_must_exceed_the_limit_is_refused_before_docling(
         return buffer.getvalue()
 
     documents = Documents()
-    assert "99" in Extractor(documents, Ocr(), max_chars=300).extract("t.xlsx", xlsx(100)).text
+    assert "99" in Extractor(documents, Ocr(), max_chars=1000).extract("t.xlsx", xlsx(100)).text
+    with pytest.raises(ExtractError, match="Таблица слишком большая"):
+        Extractor(documents, Ocr(), max_chars=300).extract("t.xlsx", xlsx(100))
     with pytest.raises(ExtractError, match="текст заведомо длиннее 300 знаков"):
         Extractor(documents, Ocr(), max_chars=300).extract("t.xlsx", xlsx(101))
     assert not documents.calls  # XLSX renders visible cells directly after checking package bounds
@@ -665,3 +667,28 @@ def test_huge_page_is_rendered_within_the_recognition_limit():
 
     assert _scale(612, 792) == OCR_DPI / 72                      # A4 и Letter — как прежде, 200 точек на дюйм
     assert 100_000 * _scale(100_000, 50_000) <= 12_000
+
+
+def test_pdf_normalizes_inverted_media_box_before_ocr():
+    pdf = make_pdf([(HEADER, 600)]).replace(b"[0 0 612 792]", b"[612 0 0 792]")
+    ocr = Ocr()
+    Extractor(LayerDocuments(), ocr).extract("report.pdf", pdf)
+    assert len(ocr.calls) == 1
+
+
+def test_overlarge_pdf_is_rejected_before_render_or_docling():
+    pdf = make_pdf([TEXT_PAGE]).replace(b"[0 0 612 792]", b"[0 0 9999 72]")
+    docs, ocr = Documents(), Ocr()
+    with pytest.raises(ExtractError, match="размер страницы"):
+        Extractor(docs, ocr).extract("report.pdf", pdf)
+    assert not docs.calls and not ocr.calls
+
+
+def test_deep_mail_raises_a_document_error():
+    data = b"Content-Type: text/plain\r\n\r\nbody"
+    for i in range(90):
+        marker = f"example{i}".encode()
+        data = (b'Content-Type: multipart/mixed; boundary="' + marker + b'"\r\n\r\n--'
+                + marker + b"\r\n" + data + b"\r\n--" + marker + b"--")
+    with pytest.raises(ExtractError):
+        Extractor(Documents(), Ocr()).extract("test.eml", data)
