@@ -34,7 +34,7 @@ def canonical(rules: str) -> list[str]:
         line = line.replace(" burst 5 packets", "")
         if line.endswith(' log prefix "cleaner-egress: " level warn'):
             line = line.removesuffix(" level warn")
-        line = re.sub(r"\breject with icmpx? type port-unreachable$", "reject", line)
+        line = re.sub(r"\breject with icmpx?(?: type)? port-unreachable$", "reject", line)
         rows.append(line)
     return rows
 

@@ -500,6 +500,7 @@ def test_egress_check_matches_the_complete_ruleset():
                  .replace("127.0.0.0/8,192.0.2.0/25", "192.0.2.0/25, 127.0.0.0/8"))
     assert matches(profile, installed)
     assert matches(profile, installed.replace(" } reject", " } reject with icmp type port-unreachable"))
+    assert matches(profile, installed.replace(" } reject", " } reject with icmp port-unreachable"))
     outgoing_allow = "        meta nfproto ipv4 tcp dport 443 return\n"
     outgoing_reject = "        meta l4proto tcp reject with tcp reset\n"
     changed = (
@@ -508,6 +509,7 @@ def test_egress_check_matches_the_complete_ruleset():
         installed.replace("192.0.2.0/25", "192.0.2.0/24"),
         installed.replace(outgoing_allow, "").replace(outgoing_reject, outgoing_reject + outgoing_allow),
         installed.replace("hook input", "hook output"),
+        installed.replace(" } reject", " } reject with icmp admin-prohibited"),
     )
     assert all(not matches(profile, table) for table in changed)
 
