@@ -48,7 +48,14 @@ def example_from(text: str, spans: Sequence[dict], metadata: dict | None = None)
 
 
 def valid_annotation(row) -> bool:
-    return all(0 <= span["start"] < span["end"] <= len(row.text) for span in row.spans)
+    types = {}
+    for span in row.spans:
+        entity = span.get("entity")
+        if type(entity) is not int and not (isinstance(entity, str) and re.fullmatch(r"[+-]?[0-9]+", entity)):
+            return False
+        if not 0 <= span["start"] < span["end"] <= len(row.text) or types.setdefault(int(entity), span["type"]) != span["type"]:
+            return False
+    return True
 
 
 def gold_examples(repo, purpose: str = "", *, rows=None) -> list[Example]:
@@ -392,8 +399,13 @@ def save_baseline(repo, dataset: str, results: dict[str, Report], fp: str, examp
         comparison = compare(results, stored.get(dataset, {}), fp, examples)
         if not replace and (comparison.drops or comparison.replace):
             return comparison
+        def denominators(entry):
+            return {k: v[1] for k, v in entry.get("classes", {}).items()}
+
+        totals = denominators(next(iter(update.values()))) if update else None
         layers = {name: entry for name, entry in stored.get(dataset, {}).items()
-                  if entry and (not replace or entry.get("fingerprint") == fp)}
+                  if entry and (not replace or entry.get("fingerprint") == fp
+                                and (totals is None or denominators(entry) == totals))}
         previous = stored.get(dataset, {})
         comparison.updates = {"saved": sorted(update.keys() - previous.keys()),
                               "replaced": sorted(update.keys() & previous.keys()),

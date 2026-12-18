@@ -141,3 +141,11 @@ def test_all_distinct_types_from_the_model_reach_policy_merging(state, types):
     layer = LlmLayer(Completer(items(*[("Solara", kind) for kind in types])))
     result = sanitize(state, "Solara", Settings(policies={T.ORG: Policy.OFF, T.SECRET: Policy.BLOCK}), Layers(llm=layer))
     assert result.blocked and result.sanitized == "<SECRET_1>"
+
+
+def test_load_json_preserves_markup_in_a_string():
+    from cleaner.core.detect.llm import load_json
+
+    value = {"text": "\x60\x60\x60example\x60\x60\x60 <think>literal</think>"}
+    for prefix in ("", "<think>thinking</think>"):
+        assert load_json(prefix + json.dumps(value)) == value

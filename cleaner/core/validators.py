@@ -58,10 +58,10 @@ def ogrn(digits: str) -> bool:
 
 
 def bank_account(account: str, bik: str) -> bool:
-    """Ключ расчётного счёта: три последние цифры БИК и 20 цифр счёта."""
+    """Ключ расчётного или корреспондентского счёта с БИК."""
     if len(account) != 20 or len(bik) != 9:
         return False
-    digits = bik[-3:] + account
+    digits = ("0" + bik[4:6] if account.startswith(("30101", "30102")) else bik[-3:]) + account
     return sum(int(d) * w % 10 for d, w in zip(digits, _ACCOUNT_WEIGHTS)) % 10 == 0
 
 

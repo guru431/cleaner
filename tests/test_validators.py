@@ -38,3 +38,8 @@ def test_iban_ignores_spaces_and_rejects_non_ascii_without_raising():
     assert validators.iban("GB82 WEST 1234 5698 7654 32")
     assert not validators.iban("GB82 WEST 1234 5698 7654 33")
     assert not validators.iban("ЯЯ82 WEST 1234 5698 7654 32")
+
+
+def test_correspondent_account_uses_branch_digits_of_bik():
+    assert validators.bank_account("30101000600000000123", "040012999")
+    assert not validators.bank_account("30101000600000000123", "040013999")

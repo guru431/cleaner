@@ -54,7 +54,8 @@ def main(out: Path) -> None:
     unmapped: Counter = Counter()
     skipped = 0
     benchmark = []
-    raw = urllib.request.urlopen(PII_BENCHMARK, timeout=120).read().decode("utf-8")
+    with urllib.request.urlopen(PII_BENCHMARK, timeout=120) as response:
+        raw = response.read().decode("utf-8")
     for row in csv.DictReader(io.StringIO(raw)):
         parsed = bio_to_spans(json.loads(row["tokens"]), json.loads(row["ner_tags"]), row["text"])
         if parsed is None:

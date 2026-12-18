@@ -144,6 +144,25 @@ def _fake_forms(fake: str) -> set[str]:
     return {fake, fake.split("/")[0]}
 
 
+def entity_key(type_: EntityType, value: str, *, written: bool = False) -> str:
+    if type_ in (T.HOST, T.DOMAIN) and _NAME.fullmatch(hostmap.dotted(value)):
+        name = hostmap.dotted(value)
+        return name if written else name.lower()
+    if written and type_ is T.MAC and len(macsid.mac_key(value)) == 12:
+        return f"written:{value}"
+    if written and type_ not in (T.IP, T.SID):
+        return value
+    if type_ is T.SID and (match := macsid.SID.fullmatch(value.upper())):
+        return match.group(1)
+    if type_ is T.IP:
+        try:
+            address = _ip_text(value)
+            return value if written and hostmap.dotted(value) != address else address
+        except ValueError:
+            pass
+    return value if written else canonical_key(type_, value)
+
+
 class Resolver:
     """Один проход по тексту: находит или создаёт сущности и выдаёт им замены."""
 
@@ -189,7 +208,7 @@ class Resolver:
                 # варианта остаётся своим: «dc01.contoso.local» не делает contoso.local тем же, что contoso.ru.
                 other = self._lead(entry.type, form)
                 if other and other[0] is lead[0]:
-                    self.alias[(other[0], normalize(other[1]))] = lead[1].lower()
+                    self.alias[(other[0], entity_key(*other))] = entity_key(*lead)
         self.open_values = ops.open_values(state, settings)
         # Правила, которые дают части имени узла свой тип. Правило HOST или DOMAIN часть подменяет как обычно.
         self.manual = {
@@ -209,18 +228,7 @@ class Resolver:
         self._name_keys: dict[str, dict[str, Entity]] | None = None     # части имён людей — так же (_fitting)
         self._runs: dict[str, bool] = {}            # сущности людей: слияние ли это находок длиннее имени (_run)
 
-    @staticmethod
-    def _dictionary_key(type_: EntityType, value: str) -> str:
-        if type_ in (T.HOST, T.DOMAIN):
-            return value.lower()
-        if type_ is T.SID and (match := macsid.SID.fullmatch(value.upper())):
-            return match.group(1)
-        if type_ is T.IP:
-            try:
-                return _ip_text(value)
-            except ValueError:
-                return value.lower()
-        return canonical_key(type_, value)
+    _dictionary_key = staticmethod(entity_key)
 
     def run(self, text: str, spans: list[MergedSpan], people: dict[str, str] | None = None) -> list[ResolvedSpan]:
         for span in spans:
@@ -606,7 +614,7 @@ class Resolver:
             standalone or (leading and re.search(r"[\d-]", label) is not None)
             or (tenant and len(label) >= _TENANT_SEARCHED)
         )
-        key = label if self.written else self.alias.get((T.HOST, normalize(label))) or label.lower()
+        key = label if self.written else self.alias.get((T.HOST, entity_key(T.HOST, label))) or label.lower()
         entity = self._entity(T.HOST, key, label, origin, searchable)
 
         def make() -> str:
@@ -619,7 +627,7 @@ class Resolver:
         return entity, hostmap.mirror_case(label, self._issue(entity, "name", make))
 
     def _netbios(self, value: str, origin: str) -> tuple[Entity, str]:
-        key = value if self.written else self.alias.get((T.DOMAIN, normalize(value))) or value.lower()
+        key = value if self.written else self.alias.get((T.DOMAIN, entity_key(T.DOMAIN, value))) or value.lower()
         entity = self._entity(T.DOMAIN, key, value, origin)
 
         def make() -> str:
@@ -642,7 +650,7 @@ class Resolver:
         return (T.HOST, first) if first else (T.DOMAIN, registrable)
 
     def _dns(self, registrable: str, origin: str) -> tuple[Entity, str]:
-        key = registrable if self.written else self.alias.get((T.DOMAIN, normalize(registrable))) or registrable.lower()
+        key = registrable if self.written else self.alias.get((T.DOMAIN, entity_key(T.DOMAIN, registrable))) or registrable.lower()
         domain = self._entity(T.DOMAIN, key, registrable, origin)
 
         def make() -> str:

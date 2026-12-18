@@ -318,3 +318,30 @@ def test_restore_value_can_be_edited(state, settings):
     result = sanitize(state, "передать Иванову", settings)
     ops.set_restore_value(state, result.spans[0].entity_id, "Иванов")
     assert restore(state, "<PERSON_1> ответит", settings).text == "Иванов ответит"
+
+
+def test_retype_respects_the_merge_target_and_its_fixed_name(state):
+    from cleaner.core.types import Entity
+    for name in ("alpha", "beta"):
+        state.entities[name] = Entity(name, T.ORG, len(state.entities) + 1, name, name, "manual", [name])
+    ops.merge_entities(state, "alpha", "beta")
+    ops.set_restore_value(state, "alpha", "Original")
+    state.entities["term"] = Entity("term", T.TERM, 1, "beta", "beta", "manual", ["beta"])
+    ops.set_restore_value(state, "term", "Other")
+    ops.retype(state, "term", T.ORG)
+    assert state.key_alias["ORG:beta"] == "alpha"
+    assert state.entities["alpha"].restore_value == "Original"
+
+
+@pytest.mark.parametrize("kind,value,key", [
+    (T.IP, "010.001.002.003", "10.1.2.3"), (T.HOST, "Ёлка", "ёлка"), (T.DOMAIN, "Ёлка.рф", "ёлка.рф"),
+    (T.SID, "S-1-5-21-1-2-3", "1-2-3"),
+])
+def test_retyped_alias_matches_resolver_key(state, settings, kind, value, key):
+    ops.mask(state, value, T.TERM)
+    sanitize(state, value, settings)
+    term = next(e for e in state.entities.values() if e.type is T.TERM)
+    ops.set_restore_value(state, term.id, "Manual")
+    ops.retype(state, term.id, kind)
+    target = state.key_alias[f"{kind.value}:{key}"]
+    assert sanitize(state, value, settings).spans[0].entity_id == target

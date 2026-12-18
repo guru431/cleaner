@@ -226,9 +226,13 @@ class Finder:
         hits = []
         patterns = [(_NAME, ".")]
         if "\\." in text:
-            patterns += [(_ESCAPED_NAME, "\\."), (_DOUBLE_NAME, "\\\\.")]
+            patterns.append((_ESCAPED_NAME, "\\."))
+            if "\\\\." in text:
+                patterns.append((_DOUBLE_NAME, "\\\\."))
         if "\\b" in text:
-            patterns += [(_BOUNDED_NAME, "\\."), (_DOUBLE_BOUNDED_NAME, "\\\\.")]
+            patterns.append((_BOUNDED_NAME, "\\."))
+            if "\\\\b" in text:
+                patterns.append((_DOUBLE_BOUNDED_NAME, "\\\\."))
         for pattern, separator in patterns:
             for m in pattern.finditer(text):
                 parts = m.group().split(separator)

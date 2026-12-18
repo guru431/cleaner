@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Generic, TypeVar
 
 import regex
@@ -18,6 +18,7 @@ _PREFIX = 64        # написание длиннее ищется по кус
 # больше 64 в узле, сколько бы написаний ни делили начало.
 _Node = tuple[dict[str, "_Node[T]"], dict[int, dict[str, tuple[tuple[str, T], ...]]]]
 _SPACE_RUN = re.compile(r"\s+")
+_NONTRIVIAL_SPACE = re.compile(r"[^\S ]|  ")
 # Невидимые знаки: форматирующие (мягкий перенос, пробел нулевой ширины, метки направления) и знак
 # ударения. Ударение выпадает, только если не вошло в букву при сборке NFC: у русских гласных букв
 # с ударением нет, а «é» — одна буква и остаётся собой.
@@ -150,7 +151,7 @@ def has_invisible(text: str) -> bool:
     return _FORMAT_OR_STRESS.search(text) is not None
 
 
-def _unescaped(lowered: str, starts: list[int], ends: list[int]) -> tuple[str, list[int], list[int]]:
+def _unescaped(lowered: str, starts: Sequence[int], ends: Sequence[int]) -> tuple[str, list[int], list[int]]:
     """Нормализованный текст, в котором «\\.» и «\\\\.» — точка, «\\@» — «@», «%40» и «%2b» — «@» и «+» (_ESCAPED):
     обратные косые выпадают, знак накрывает и их, а раскодированный — всю свою запись."""
     pieces: list[str] = []
@@ -170,7 +171,9 @@ def _unescaped(lowered: str, starts: list[int], ends: list[int]) -> tuple[str, l
         kept_ends += [*ends[position:slash], ends[sign]]
         position = sign + 1
     pieces.append(lowered[position:])
-    return "".join(pieces), kept_starts + starts[position:], kept_ends + ends[position:]
+    kept_starts.extend(starts[position:])
+    kept_ends.extend(ends[position:])
+    return "".join(pieces), kept_starts, kept_ends
 
 
 def _bounded(text: str, start: int, end: int, mode: str) -> bool:
@@ -204,7 +207,10 @@ def _needle(form: str) -> str:
         return _NEEDLES[form]
     except KeyError:
         pass
-    needle = _unescape(_normalize(form)[0])
+    # ASCII has no combining marks. Dictionary keys don't need a character-position map.
+    needle = _SPACE_RUN.sub(" ", form.lower()) if form.isascii() else _normalize(form)[0]
+    if "\\" in needle or "%" in needle:
+        needle = _unescape(needle)
     if len(_NEEDLES) >= _NEEDLES_MAX:
         _NEEDLES.clear()
     _NEEDLES[form] = needle
@@ -422,17 +428,22 @@ def _find(
 ) -> list[tuple[int, int, T]]:
     if not (index or long or loose):
         return []
-    lowered, starts, ends = _normalize(text)
+    if text.isascii() and not _NONTRIVIAL_SPACE.search(text):
+        lowered = text.lower()
+        starts, ends = range(len(text)), range(1, len(text) + 1)
+    else:
+        lowered, starts, ends = _normalize(text)
     if "\\." in lowered or "\\@" in lowered or "%40" in lowered or "%2b" in lowered:
         lowered, starts, ends = _unescaped(lowered, starts, ends)
     hits: list[tuple[int, int, T]] = []
     for token in _TOKEN.finditer(lowered):
         start = token.start()
-        for length, table in index.get(token.group(), {}).items():
+        name = token.group()
+        for length, table in index.get(name, {}).items():
             for mode, payload in table.get(lowered[start:start + length], ()):
                 if _bounded(lowered, start, start + length, mode):
                     hits.append((starts[start], ends[start + length - 1], payload))
-        roots = long.get(token.group())
+        roots = long.get(name)
         node = roots.get(lowered[start:start + _PREFIX]) if roots else None
         position = start + _PREFIX
         while node is not None:

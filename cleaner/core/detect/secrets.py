@@ -113,7 +113,7 @@ _FIELD = re.compile(r"""(?P<q>["']?)(?P<name>[^\W\d][\w.-]*+)(?P=q)[ \t]*+(?P<se
 _SHARED_KEY_END = r"(?<![^_.-])(?i:psk|ipsec[_.-]sec|pre[_.-]?shared[_.-]?key)$"
 _KEY_WORD = re.compile(
     r"password|passwd|passphrase|pass|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
-    rf"|credential|пароль|{_SHARED_KEY_END}",
+    rf"|(?:master|signing|encryption|hmac|auth)[_-]?key|credential|пароль|{_SHARED_KEY_END}",
     re.IGNORECASE,
 )
 _VALUE_AT = re.compile(_VALUE)
@@ -146,7 +146,8 @@ _SECRET_END = re.compile(
     rf"|{_SHARED_KEY_END}"
 )
 _XML = re.compile(
-    r"<(?P<tag>[\w.-]{0,64}(?:password|passwd|secret|token|api[_-]?key)[\w.-]{0,64})>"
+    r"<(?P<tag>(?:[\w.-]{1,64}:)?[\w.-]{0,64}(?:password|passwd|secret|token|"
+    r"(?:api|master|signing|encryption|hmac|auth)[_-]?key)[\w.-]{0,64})(?:\s+[^<>]*+)?>"
     r"(?P<bare>[^<\r\n]+)</(?P=tag)>",
     re.IGNORECASE,
 )
@@ -842,8 +843,11 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
         bounds = _value(m, minimum=2) if _secret_key(m.group("key")) else None
         if bounds and not _not_a_value(m.group("key"), text[bounds[0]:bounds[1]]):
             spans.append(Span(*bounds, EntityType.SECRET, name))
+    xml_names = set()
     for pattern in (_XML, _URL, _CLI, _SECURE, _AUTH, _BEARER, *_COMMANDS):
         for m in pattern.finditer(text):
+            if pattern is _XML:
+                xml_names.add(m.start("tag") + m["tag"].rfind(":") + 1)
             if pattern is _XML and not _secret_key(m.group("tag")):
                 continue                       # тег — как ключ пары: <total_tokens>, <max_tokens> — счётчики
             bounds = _value(m, minimum=2 if pattern is _CLI or pattern in _COMMANDS else 3)
@@ -856,6 +860,8 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
         if _docker_auth(m.group("dq")):
             spans.append(Span(*m.span("dq"), EntityType.SECRET, name))
     for m in _PHRASE.finditer(text):
+        if m.start() in xml_names:
+            continue  # Password Type=... is an XML attribute, not a password phrase.
         if m.group("sep") is None or _copula(m) or _dictionary_word_after_words(m):
             span = _after_dash(m)
         else:

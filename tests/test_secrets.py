@@ -1350,3 +1350,12 @@ def test_password_at_its_place_in_more_known_commands_is_found(text, value):
 )
 def test_more_known_commands_without_a_password_are_left_alone(text):
     assert found(text) == set()
+
+
+@pytest.mark.parametrize("field", ["master_key", "signing-key", "encryption_key", "hmac_key", "auth_key"])
+def test_explicit_key_names(field):
+    assert found(f"{field}=Qwerty123!") == {"Qwerty123!"}
+
+
+def test_namespaced_password_with_attributes():
+    assert found('<wsse:Password Type="example">Qwerty123!</wsse:Password>') == {"Qwerty123!"}

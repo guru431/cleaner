@@ -415,3 +415,10 @@ def test_same_recall_shows_new_misses_and_fixes(repo):
     result = runner.compare({"1-3": after}, runner.baselines(repo)[runner.GOLD], "fp", 1)
     assert result.changes["1-3"]["ФИО"] == {"gained": 1, "lost": 1}
     assert not any(runner.controls.variants().values())
+
+
+def test_replacing_a_baseline_displaces_a_layer_with_different_class_totals(repo):
+    runner.save_baseline(repo, runner.GOLD, {"1-4": classes(fio=(2, 2))}, "fp", 2)
+    result = runner.save_baseline(repo, runner.GOLD, {"1-3": classes(fio=(1, 1))}, "fp", 2, replace=True)
+    assert result.updates["excluded"] == ["1-4"]
+    assert set(runner.baselines(repo)[runner.GOLD]) == {"1-3"}

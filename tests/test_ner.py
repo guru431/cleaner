@@ -265,3 +265,18 @@ def test_tokenizer_windows_of_the_russian_model_cover_the_whole_text():
     encoding = tokenizer.encode(" ".join(words))
     seen = {word for window in (encoding, *encoding.overflowing) for word in window.word_ids if word is not None}
     assert seen == set(range(len(words)))
+
+
+def test_table_data_and_three_letter_organizations_are_not_column_labels():
+    for text, value, label in (("| Май | 3 |", "Май", "LAST_NAME"), ("столбец VTB", "VTB", "organization"),
+                               ("Excel, столбец ZZZ", "ZZZ", "organization")):
+        start = text.index(value)
+        assert spans(text, Found(start, start + len(value), label, 0.9))
+    assert not spans("Имя", Found(-1, 2, "FIRST_NAME", 1), Found(2, 5, "FIRST_NAME", 1))
+
+
+def test_ambiguous_month_in_a_table_depends_on_column_and_model():
+    for heading, label, keep in (("Фамилия", "name", True), ("Месяц", "name", False), ("Месяц", "LAST_NAME", True)):
+        text = f"| {heading} | Продажи |\n| --- | --- |\n| Май | 42 |"
+        start = text.index("Май")
+        assert bool(spans(text, Found(start, start + 3, label, 0.9))) == keep

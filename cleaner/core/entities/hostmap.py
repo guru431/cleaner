@@ -81,10 +81,10 @@ def set_extra_suffixes(values: tuple[str, ...]) -> bool:
 def split_name(name: str) -> tuple[list[str], str]:
     """Части слева от регистрируемого домена и сам домен. Для неизвестного суффикса домен — ''."""
     labels = name.strip(".").split(".")
-    result = _extract_for(active_suffixes())(name.lower())
-    if not result.suffix:
+    lookup = _known_suffix if len(name) <= MAX_NAME else _domain_size
+    tail = lookup(name, active_suffixes())
+    if not tail:
         return labels, ""
-    tail = len(result.suffix.split(".")) + (1 if result.domain else 0)
     return labels[:-tail], ".".join(labels[-tail:])
 
 
@@ -107,12 +107,16 @@ def has_known_suffix(name: str) -> bool:
     """Ответ для имени не меняется, а спрашивают его часто: метки с именем в значении проверяются при каждой сборке
     восстановления (labels.domain_labels), и поток ответа собирает её на каждом куске — tldextract на 20 000 меток
     стоил 55 мс на сборку."""
-    return _known_suffix(name, active_suffixes())
+    return bool(_known_suffix(name, active_suffixes()))
 
 
-@lru_cache(maxsize=65536)
-def _known_suffix(name: str, values: tuple[str, ...]) -> bool:
-    return bool(_extract_for(values)(name.lower()).suffix)
+def _domain_size(name: str, values: tuple[str, ...]) -> int:
+    """Число частей регистрируемого домена, 0 для имени с неизвестным суффиксом."""
+    result = _extract_for(values)(name.lower())
+    return result.suffix.count(".") + 1 + bool(result.domain) if result.suffix else 0
+
+
+_known_suffix = lru_cache(maxsize=65536)(_domain_size)
 
 
 def code_like(name: str, ambiguous: frozenset[str]) -> bool:

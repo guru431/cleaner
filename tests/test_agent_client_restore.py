@@ -354,6 +354,12 @@ def test_unquoted_attribute_value_is_not_cut_from_its_name(chat):
 
 @pytest.mark.parametrize("template", [
     r"Ссылка [x](https://external.example/a\(b {label}) конец",
+    "![x](<https://outside.test/a) {label}>) конец",
+    "![x](&#47;&#47;outside.test/((a))/{label}) конец",
+    "> [a]: <https://outside.test/a {label}>\n",
+    "> [a]:\n> <https://outside.test/a {label}>\n",
+    r"[a\]b]: &#47;&#47;outside.test/{label}" + "\n",
+    "<svg><style>p {{ background: u&#x72;l( &#47;&#47;outside.test/{label} ) }}</style></svg>",
     r"Стиль url(https://external.example/a\)b {label}) конец",
     'Стиль @import /* пример */ "https://external.example/a {label}" конец',
     r'Стиль @import "https://external.example/a \"b {label}" конец',

@@ -85,10 +85,17 @@ _URL = _css_name("url")
 _IMPORT = "@" + _css_name("import")
 _SET = rf"(?:(?:{_css_name('-webkit-')})?{_css_name('image-set')}|{_css_name('src')})"
 _MD_CHAR = r"(?:\\[^\r\n]|[^\\()\r\n])"
-_MD_DESTINATION = rf"(?:{_MD_CHAR}|\({_MD_CHAR}*+\))*+"
-_ATTR_NAMES = r"href|src|srcset|action|formaction|poster|data|background|cite|ping|style|content|srcdoc"
-_REF_START = r"(?m:^)[ ]{0,3}\[[^\]\r\n]+\]:"
-_REF_BREAK = r"[ \t]*\r?\n"
+_MD_NESTED = rf"{_MD_CHAR}*+"
+for _ in range(32):
+    _MD_NESTED = rf"(?>{_MD_CHAR}|\({_MD_NESTED}\))*+"
+_MD_ANGLE = rf"[ \t]*+<(?:\\[^\r\n]|{labels.SHAPE.pattern}|[^\\<>\r\n])*+>"
+_MD_DESTINATION = rf"(?>{_MD_ANGLE}{_MD_NESTED}|(?![ \t]*<){_MD_NESTED})"
+_NESTED_HTML = re.compile(rf"(?<![\w-])(?:(?:srcdoc|style)\s*=|(?:{_URL}|{_SET})\(|{_IMPORT})", re.I)
+_ATTR_NAMES = r"href|src|srcset|imagesrcset|attributionsrc|action|formaction|poster|data|background|cite|ping|style|content|srcdoc"
+_REF_PREFIX = r"(?m:^)(?:[ ]{0,3}(?:>|[-+*]|\d{1,9}[.)])[ \t]*+)*+[ ]{0,3}\["
+_REF_LABEL = r"(?:\\[^\r\n]|[^\]\\\r\n]|\r?\n(?![ \t]*\r?\n)){0,999}+"
+_REF_START = rf"{_REF_PREFIX}{_REF_LABEL}\]:"
+_REF_BREAK = r"[ \t]*\r?\n(?:[ \t]*+>)*+"
 
 
 # Атрибут тянется и через строки до той же кавычки: браузер выбрасывает из адреса переводы строк.
@@ -112,7 +119,8 @@ _REF_BREAK = r"[ \t]*\r?\n"
 # считается, только если наши все адреса в ней при любом прочтении ссылок на знаки (_Restorer._is_own,
 # _readings).
 _LINK = re.compile(
-    rf"\]\((?P<md>{_MD_DESTINATION})\)"
+    rf"\]\((?P<md>{_MD_DESTINATION}(?=\))|[^\r\n]*)(?:\)|(?=[\r\n]|\Z))"
+    r"|(?P<stylesheet><style\b[^>]*>[\s\S]*?(?:</style\s*>|\Z))"
     rf"|{_REF_START}(?:{_REF_BREAK})?[ \t]*"
     r"(?:<(?P<ref>[^\r\n]*)>|(?P<dest>[^\x00-\x20<][^\x00-\x20]*))"
     rf"|(?<![\w-])(?P<name>{_ATTR_NAMES})"
@@ -142,7 +150,7 @@ _LINK = re.compile(
 _URL_HOSTS = re.compile(
     r"file:[/\\]{2}(?:[/\\](?![/\\])|[a-z][:|](?![^/\\?#]))"
     rf"|(?:(?:{_AUTHORITY})[/\\]*+(?:(?:(?!{_SPECIAL})[^/?#\\])*@)?|(?=www\.))"
-    r"(\[[^\]/\\?#\s]+\]|[^/\\:?#\s]+|(?=:))",
+    r"(\[[^\]/\\?#\s]+\](?=[/\\:?#\s]|\Z)|[^/\\:?#\s]+|(?=:))",
     re.IGNORECASE,
 )
 _MAILTO_SCHEME = re.compile(r"(?<![\w+.-])mailto:", re.IGNORECASE)
@@ -398,6 +406,12 @@ def retained_segments(before: str, after: str, segments: list[Segment]) -> list[
     return moved
 
 
+def _unbracket(host: str) -> str:
+    if host.startswith("[") and host.endswith("]") and not host.startswith("[["):
+        return host[1:-1]
+    return host
+
+
 def _nowhere(token: str) -> bool:
     """Адрес без схемы («//TODO:…» в коде, «//share/…», «\\\\fs01\\home\\…») после восстановления не ведёт на
     внешний узел: в нём нет ни точки, ни того, что браузер превратит в точку («%2E», «。»), ни «@», «[» и второго
@@ -514,7 +528,9 @@ def _split(pieces: list[Piece], pattern: re.Pattern[str] | surrogates.Finder, ha
 
 
 class _Restorer:
-    def __init__(self, state: ChatState, settings: Settings, *, allow_code_arguments: bool = True):
+    def __init__(self, state: ChatState, settings: Settings, *, allow_code_arguments: bool = True,
+                 max_bytes: int | None = None):
+        self.max_bytes = max_bytes
         self.state = state
         self.settings = settings
         self.exact = surrogates.Finder(state)
@@ -562,7 +578,7 @@ class _Restorer:
             domain = text in domains
             if domain or entity.type in _HOST_TYPES:
                 bare = text.strip("<>[]").lower()
-                variants = {bare, f"<{bare}>", f"&lt;{bare}&gt;"}
+                variants = {bare, f"[[{bare}]]", f"<{bare}>", f"&lt;{bare}&gt;"}
                 own_hosts |= variants
                 if domain:
                     label_domains |= variants
@@ -592,12 +608,23 @@ class _Restorer:
             pieces = _split(pieces, macsid.MAC, self._mac)
         return self._fuzzy(pieces) if links else pieces
 
-    def _inner(self, text: str) -> str:
+    def join(self, pieces: list[Piece]) -> str:
+        # Apply the same limit to look-ahead inside links as to the final result.
+        if self.max_bytes is not None:
+            size = 0
+            for piece, _, _ in pieces:
+                size += len(piece.encode("utf-8"))
+                if size > self.max_bytes:
+                    raise RestoreLimit("response_expansion_limit")
+        return "".join(piece for piece, _, _ in pieces)
+
+    def _inner(self, text: str, exact: bool = False) -> str:
         """Что получилось бы из text без учёта ссылок; счётчики не трогает."""
         saved = dict(self.counters)
-        result = "".join(piece for piece, _, _ in self.run([(text, None, text)], links=False))
-        self.counters = saved
-        return result
+        try:
+            return self.join(self.run([(text, None, text)], links=False, tolerant=not exact))
+        finally:
+            self.counters = saved
 
     def _fuzzy(self, pieces: list[Piece]) -> list[Piece]:
         """Голые адреса e-mail (_emails) и ссылки linkify-it без схемы и без «www.» (_FUZZY_NAME) — в уже восстановленном
@@ -838,7 +865,7 @@ class _Restorer:
         в доменах верхнего уровня их не бывает, и такой хост в DNS не найдётся. Наш он, если наше имя перед ними; метка
         («<IP_1>», «&lt;HOST_1&gt;») сама кончается такими знаками и проверяется как написана.
         """
-        host = host.strip("[]")
+        host = _unbracket(host)
         bare = _UNRESOLVABLE_TAIL.sub("", host)
         return self._reaches_end(host.lower().split(".")) or (
             bare != host and self._reaches_end(bare.lower().split("."))
@@ -881,6 +908,27 @@ class _Restorer:
             return False        # с <base href> адрес без узла уходит на узел из base — его не проверить
         return all(self._host_is_ours(host) for host in hosts if _ENCODED_BACKSLASH not in host)
 
+    def _same_hosts(self, target: str, markdown: bool, *, exact: bool = False, restored: str | None = None) -> bool:
+        """Подстановка, например почты после порта, не должна менять границы хоста."""
+        if restored is None:
+            restored = self._inner(target, exact)
+        if restored == target:
+            return True
+
+        def hosts(text: str, expand: bool) -> set[str]:
+            result = set()
+            for reading in _readings(text, markdown):
+                for match in _URL_HOSTS.finditer(re.sub(r"[\t\r\n]", "", reading)):
+                    host = match[1]
+                    if host and _ENCODED_BACKSLASH not in host:
+                        value = self._inner(host, exact) if expand else host
+                        result.add(value.lower().split(" ", 1)[0])
+            return result
+
+        return (not _MAILTO_SCHEME.search(restored) or bool(_MAILTO_SCHEME.search(target))) and (
+            hosts(restored, False) <= hosts(target, True)
+        )
+
     def _to_request_hosts(self, restored: str, markdown: bool, css: bool) -> bool:
         """Ведёт ли восстановленная цель ссылки при каждом прочтении (_readings) только на узлы, которые назвал сам
         пользователь (_original_hosts), — как домен адреса e-mail (_email_foreign): «https://<SECRET_1>.domain-1.example/…»,
@@ -893,15 +941,17 @@ class _Restorer:
                 return False
             hosts = [m.group(1) for m in _URL_HOSTS.finditer(reading) if m.group(1) is not None]
             if not hosts or not all(
-                not host or _ENCODED_BACKSLASH in host or host.strip("[]").lower() in self._original_hosts for host in hosts
+                not host or _ENCODED_BACKSLASH in host or _unbracket(host).lower() in self._original_hosts for host in hosts
             ):
                 return False
         return True
 
     def _outside_tags(self, text: str, position: int) -> bool:
         if self.tags is None or self.tags[0] is not text:
-            first = text.find("<")
-            spans = [(0, len(text) if first < 0 else first), *(m.span(1) for m in _OUTSIDE_TAGS.finditer(text))]
+            masked = labels.TOLERANT.sub(lambda m: "x" * len(m[0]), text)
+            masked = labels.SHAPE.sub(lambda m: "x" * len(m[0]), masked)
+            first = masked.find("<")
+            spans = [(0, len(text) if first < 0 else first), *(m.span(1) for m in _OUTSIDE_TAGS.finditer(masked))]
             self.tags = (text, spans, [start for start, _ in spans])
         _, spans, starts = self.tags
         i = bisect.bisect_right(starts, position) - 1
@@ -916,6 +966,16 @@ class _Restorer:
 
     def _foreign(self, m: re.Match[str]) -> bool:
         """Ведёт ли ссылка на чужой узел и есть ли в ней что восстанавливать."""
+        if m.group("stylesheet"):
+            # В SVG ссылки на знаки раскрываются перед разбором CSS.
+            body = m[0][1:]
+            if re.search(r"<style\b", body, re.I):
+                return self._inner(body) != body
+            for reading in _readings(body):
+                for inner in _LINK.finditer(reading):
+                    if inner.group("stylesheet") or self._foreign(inner):
+                        return True
+            return False
         if self.allow_code_arguments and m.group("attr") is not None and self._argument(m):
             # Значение аргумента — строка кода: ссылки в нём проверяются как в обычном тексте, а найденная
             # чужая оставляет метки во всём значении.
@@ -940,7 +1000,12 @@ class _Restorer:
         # Цель ссылки Markdown и голый адрес читают и Markdown-читатели: голый адрес они делают ссылкой (_readings).
         markdown = any(m.group(name) is not None for name in ("md", "ref", "dest", "url", "dq", "sq"))
         checked = not (css and any("\\" in reading for reading in _readings(m.group())))
-        if checked and self._is_own(target, markdown):
+        if markdown and any(m.group(name) is not None for name in ("md", "ref", "dest")):
+            if _NESTED_HTML.search(target) and (
+                re.search(r"\bsrcdoc\s*=", target, re.I) or any("\\" in s for s in _readings(target))
+            ):
+                return self._inner(m[0]) != m[0]
+        if checked and self._is_own(target, markdown) and self._same_hosts(target, markdown):
             return False        # ссылка на наш же узел восстанавливается как обычный текст
         restored = self._inner(m.group())
         if restored == m.group():
@@ -971,7 +1036,8 @@ class _Restorer:
         if len(_PROSE_START.findall(_md(word))) <= len(_PROSE_START.findall(word)):
             return None         # начало адреса записано как есть — такой адрес уже проверил _LINK
         restored = self._inner(word)
-        if restored == word or self._is_own(word, markdown=True) or self._to_request_hosts(restored, True, False):
+        if (restored == word or self._is_own(word, True) and self._same_hosts(word, True, restored=restored)
+                or self._to_request_hosts(restored, True, False)):
             return None         # восстанавливать нечего (так чаще всего) или ссылка наша
         self.counters["foreign_links"] += 1
         return word, "foreign_link"
@@ -1116,7 +1182,7 @@ class _Restorer:
         так, как его видела модель, или оно наше — подмена или метка (_host_is_ours), оригинал, адрес в фиктивной подсети
         (FR-7.6) — и собрано из замен, которые есть в их тексте. Замена, которую Cleaner выдал узлу из результата
         инструмента, узел известным не делает: враждебная страница сама называет внутренний адрес."""
-        written = host.strip("[]")
+        written = _unbracket(host)
         bare = written.lower()
         hits = self.exact.finditer(written)
         if not hits and guard.known(bare):
@@ -1159,8 +1225,13 @@ class _Restorer:
     def _guarded(self, m: re.Match[str], guard: SecretGuard) -> Replaced | None:
         """Адрес в аргументе инструмента: на чужой узел секрет и учётная запись остаются заменой (SecretGuard), прочие
         замены в нём восстанавливаются, как везде. Адрес без чужого узла или без таких замен — обычным путём."""
-        hosts = [found.group(1) for found in _URL_HOSTS.finditer(m.group()) if found.group(1) is not None]
-        if all(self._known_host(host, guard) for host in hosts):
+        address = m[0].replace("\t", "").replace('"', "").replace("'", "")
+        if not re.match(_START, address, re.I):
+            address = "//" + address.removeprefix("mailto:")
+        hosts = [found[1] for reading in _readings(address, True)
+                 for found in _URL_HOSTS.finditer(reading) if found[1] is not None]
+        if (hosts and all(self._known_host(host, guard) for host in hosts)
+                and self._same_hosts(address, True, exact=True)):
             return None
         held, self.hold = self.held, _GUARDED
         counters = self.counters.copy()
@@ -1172,7 +1243,7 @@ class _Restorer:
             self.counters = counters
             return None
         guard.held += self.held - held
-        return "".join(piece for piece, _, _ in pieces), "held"
+        return self.join(pieces), "held"
 
     def _mac(self, m: re.Match[str]) -> Replaced | None:
         key = self.macs.get(macsid.mac_key(m.group()))
@@ -1241,9 +1312,12 @@ class RestoreLimit(ValueError):
 
 # Замены, которые аргумент инструмента шлюза не восстанавливает внутри адреса чужого узла (SecretGuard).
 _GUARDED = frozenset({EntityType.SECRET, EntityType.ACCOUNT})
-# Адрес в аргументе — от начала со схемой, «//» или «www.» до пробела, кавычки или обратной кавычки: метки «<…>» внутри
-# адреса его не кончают.
-_ADDRESS = re.compile(rf"{_START}[^\s\"'`]*", re.IGNORECASE)
+# Проверяем аргумент с адресом целиком. Смежные кавычки и табуляция могут склеиваться, перевод строки — граница.
+_ADDRESS = re.compile(
+    rf"(?:{_START}|mailto:|(?:{labels.SHAPE.pattern})(?=@)|{_FUZZY_NAME.pattern}(?={_FUZZY_PATH_START.pattern}))"
+    r"\S*(?:\t+\S+)*",
+    re.IGNORECASE,
+)
 
 
 class SecretGuard:
@@ -1303,7 +1377,7 @@ def originals(
         nonlocal restorer
         if restorer is None:
             # У части ответа может не быть начала HTML-тега. Атрибут всегда проверяется целиком.
-            restorer = _Restorer(state, settings, allow_code_arguments=not links)
+            restorer = _Restorer(state, settings, allow_code_arguments=not links, max_bytes=max_bytes)
         pieces = [(value, None, value)]
         if guard is not None and exact:
             built = restorer
@@ -1312,15 +1386,7 @@ def originals(
             context.base = context.base or _BASE.search(value) is not None
             restorer.base = context.base
         pieces = restorer.run(pieces, links=links, tolerant=not exact)
-        # Repeated labels can refer to the same huge original. Check the referenced pieces before joining them into
-        # an expanded string: checking only after join would allocate the very object the limit must prevent.
-        if max_bytes is not None:
-            size = 0
-            for piece, _, _ in pieces:
-                size += len(piece.encode("utf-8"))
-                if size > max_bytes:
-                    raise RestoreLimit("response_expansion_limit")
-        return "".join(piece for piece, _, _ in pieces)
+        return restorer.join(pieces)
 
     # Счётчики восстановления всех значений (FR-11.4: событие restore ответа шлюза) или None — значений не было.
     original.counters = lambda: None if restorer is None else dict(restorer.counters)    # type: ignore[attr-defined]
@@ -1340,7 +1406,7 @@ _HOLD = 512
 _LINK_OPENER = re.compile(
     rf"(?<![\w-])(?:{_ATTR_NAMES})"
     r"\s*=\s*(?P<quote>[\"'])"
-    r"|\]\("
+    r"|\]\(|(?P<stylesheet><style\b)"
     rf"|{_REF_START}(?:{_REF_BREAK})?[ \t]*<"
     rf"|(?:{_URL}|{_SET})\("
     rf"|(?P<imp>{_IMPORT})",
@@ -1391,7 +1457,7 @@ def _css_prefix(name: str) -> str:
 # ссылкой бы не нашлось.
 _OPENER_TAIL = re.compile(
     rf"(?:(?<![\w-])(?:{_ATTR_NAMES})"
-    r"\s*(?:=\s*)?|(?m:^)[ ]{0,3}\[[^\]\r\n]*"
+    rf"\s*(?:=\s*)?|{_REF_PREFIX}{_REF_LABEL}"
     rf"|(?:{_css_name('-webkit-')})?{_css_prefix('image-set')}|{_css_prefix('-webkit-image-set')}"
     rf"|{_css_prefix('url')}|{_css_prefix('src')}|@{_css_prefix('import')})\Z",
     re.IGNORECASE,
@@ -1429,6 +1495,9 @@ def _link_end(text: str, m: re.Match[str], ahead: _Ahead) -> tuple[int | None, s
     if m.re is _REF_DEF:
         blank = _REF_BLANK.match(text, m.end())
         return ahead.find(LINE, blank.end() if blank else m.end()), LINE, False
+    if m.group("stylesheet"):
+        closing = re.compile(r"</style\s*>", re.I).search(text, m.end())
+        return closing.end() if closing else None, "", True
     if m.group("quote"):
         found = ahead.find(m.group("quote"), m.end())
         return (None if found is None else found + 1), m.group("quote"), found is not None

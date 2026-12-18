@@ -47,14 +47,16 @@ class RubertTagger:
         with _RUN:
             # Keep each window's offsets, reusing logits only for identical model inputs in this call.
             chunks = list(self._pipe.preprocess(text, **(self._pipe._preprocess_params | {"is_split_into_words": False})))
-            logits, outputs = {}, []
-            for chunk in chunks:
+        logits, outputs = {}, []
+        for chunk in chunks:
+            with _RUN:
                 key = tuple(chunk[k].numpy().tobytes() for k in self._pipe.tokenizer.model_input_names if k in chunk)
                 if key not in logits:
                     logits[key] = self._pipe.forward(chunk.copy())["logits"]
-                outputs.append(dict(chunk, logits=logits[key]))
-                if progress and len(chunks) > 1:
-                    progress("RuBERT", len(outputs), len(chunks))
+            outputs.append(dict(chunk, logits=logits[key]))
+            if progress and len(chunks) > 1:
+                progress("RuBERT", len(outputs), len(chunks))
+        with _RUN:
             entities = self._pipe.postprocess(outputs, **self._pipe._postprocess_params)
         return [Found(int(e["start"]), int(e["end"]), str(e["entity_group"]), float(e["score"])) for e in entities]
 

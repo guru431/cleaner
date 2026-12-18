@@ -11,6 +11,7 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from cleaner.core.detect.merge import NAME_WORDS, adjacent_name_parts
 from cleaner.core.detect.ner import ADDRESS_GAP, ADDRESS_GAP_MAX
@@ -153,6 +154,17 @@ def file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _write_atomic(path: Path, data: bytes) -> None:
+    with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.write(data)
+            handle.close()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
 def write_snapshot(out: Path, name: str, records: Sequence[dict], source: str, revision: str, pinned: bool) -> Path:
     """Примеры с разметкой — в <имя>.jsonl с манифестом. Если там уже другой снимок, он переносится рядом
     (<имя>-<начало его sha256>.jsonl, с манифестом, если он был): основное имя — у нового снимка, иначе снимок до
@@ -167,12 +179,12 @@ def write_snapshot(out: Path, name: str, records: Sequence[dict], source: str, r
         path.replace(moved)
         if manifest_path(path).exists():
             manifest_path(path).replace(manifest_path(moved))
-    path.write_bytes(data)
+    _write_atomic(path, data)
     manifest = {
         "name": name, "source": source, "revision": revision, "pinned": pinned, "sha256": digest,
         "converter": CONVERTER, "examples": len(kept),
     }
-    manifest_path(path).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    _write_atomic(manifest_path(path), json.dumps(manifest, ensure_ascii=False, indent=1).encode("utf-8"))
     return path
 
 

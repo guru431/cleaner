@@ -66,21 +66,25 @@ def retype(state: ChatState, entity_id: str, new_type: EntityType) -> None:
     # Правило ищет то же, что искали до смены типа: значение правила — как прежде (выделенное — где угодно),
     # остальное — с границами известных значений прежнего типа. Без границ часть имени «corp» скрывала бы
     # «Corporate», а «db-corp-02.contoso.ru» поглощала целиком (5.4).
+    if new_type is entity.type:
+        return
     kept = {rule.value.lower(): rule.bounds for rule in state.rules if rule.action == "mask"}
     bounds = "strict" if entity.type in STRICT_TYPES else "letters"
     for form in entity.forms or [_original(state, entity)]:
         mask(state, form, new_type, kept.get(form.lower(), bounds))
     if entity.forms and (entity.id in state.key_alias.values() or entity.restore_rank == FIXED_RANK):
-        from cleaner.core.entities.resolve import canonical_key
+        from cleaner.core.entities.resolve import entity_key
 
-        keys = [canonical_key(new_type, form) for form in entity.forms]
-        target = next((e for e in state.entities.values() if e.type is new_type and e.key == keys[0]), None)
+        keys = [entity_key(new_type, form, written=state.written) for form in entity.forms]
+        target = state.entities.get(state.key_alias.get(f"{new_type.value}:{keys[0]}", ""))
+        target = target or next((e for e in state.entities.values() if e.type is new_type and e.key == keys[0]), None)
         if target is None:
             number = state.counters.get(new_type.value, 0) + 1
             state.counters[new_type.value] = number
             target = Entity(uuid4().hex, new_type, number, keys[0], entity.restore_value, "manual")
             state.entities[target.id] = target
-        if entity.restore_rank == FIXED_RANK:
+        target = _final(state, target)
+        if entity.restore_rank == FIXED_RANK and target.restore_rank != FIXED_RANK:
             set_restore_value(state, target.id, entity.restore_value)
         for key in keys:
             state.key_alias[f"{new_type.value}:{key}"] = target.id

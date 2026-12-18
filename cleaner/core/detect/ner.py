@@ -140,23 +140,54 @@ _EDGE = " \t\r\n.,;:!?\"'«»„“”()"
 
 
 _SOFTWARE = re.compile(r"(?:Ubuntu|Excel|PostgreSQL|Microsoft Teams|Zoom)(?:\s+\d+(?:\.\d+)*)?", re.I)
-_COLUMN = re.compile(r"(?:столб(?:ец|ц[аеуы])\s+)?[A-Z]{1,3}(?:\.\s*Даты)?")
-_TABLE_WORDS = frozenset(("месяц продажи товар цена кресло количество стоимость сумма "
-                          "январь февраль март апрель май июнь июль август сентябрь октябрь ноябрь декабрь").split())
+_COLUMN = re.compile(r"(?:столб(?:ец|ц[аеуы])\s+)?(?P<column>[A-Z]{1,3})(?:\.\s*Даты)?")
+_TABLE_WORDS = frozenset("месяц продажи товар цена количество стоимость сумма".split())
+_MONTHS = frozenset("январь февраль март апрель май июнь июль август сентябрь октябрь ноябрь декабрь".split())
+_SEPARATOR = re.compile(r"\s*\|?\s*:?-{3,}:?\s*\|")
+
+
+def _table_cell(text: str, found: Found, value: str) -> bool:
+    # Only the generic English-model labels can be confused with ordinary cell contents.
+    if found.label not in ("name", "organization") or not (value.istitle() or value.islower()):
+        return False
+    if not (text[max(0, found.start - 10):found.start].rstrip().endswith("|")
+            and text[found.end:found.end + 10].lstrip().startswith("|")):
+        return False
+    end = text.find("\n", found.end, found.end + 4096)
+    if end >= 0 and _SEPARATOR.match(text, end + 1):
+        return value.lower() in _TABLE_WORDS
+    # A month or product only has this meaning under its own column heading.
+    lines = text[max(0, found.start - 4096):found.start].split("\n")
+    column = lines[-1].count("|")
+    for i in range(len(lines) - 2, 0, -1):
+        if _SEPARATOR.match(lines[i]):
+            header = lines[i - 1].split("|")
+            if column >= len(header):
+                return False
+            label = header[column].strip().lower()
+            return ((label == "месяц" and value.lower() in _MONTHS)
+                    or (label == "товар" and found.label == "organization" and common_nouns(value)
+                        and not animate(value.lower())))
+        if "|" not in lines[i]:
+            break
+    return False
 
 
 def _technical(text: str, found: Found) -> bool:
     value = text[found.start:found.end].strip(_EDGE)
-    if value.lower() in _TABLE_WORDS:
-        return text[max(0, found.start - 10):found.start].rstrip().endswith("|") and (
-            text[found.end:found.end + 10].lstrip().startswith("|"))
+    if _table_cell(text, found, value):
+        return True
     if not (_SOFTWARE.fullmatch(value) or _COLUMN.fullmatch(value) or value.lower() in ("найди", "дд.мм.гггг")):
         return False
     nearby = text[max(0, found.start - 120):found.end + 120].lower()
     if _SOFTWARE.fullmatch(value):
         return bool(re.search(r"устан[ао]|сравн|формул|столб|таблиц|верси", nearby)
                     or re.search(r"\d", value) or re.match(r"\s+\d", text[found.end:found.end + 6]))
-    if _COLUMN.fullmatch(value) and not value.startswith("столб"):
+    column = _COLUMN.fullmatch(value)
+    if column and len(column["column"]) == 3:
+        if column["column"] > "XFD" or not re.search("excel|ячейк|формул", nearby):
+            return False
+    if column and not value.startswith("столб"):
         return bool(re.search(r"столб(?:ец|ц[аеуы])\s*$", text[max(0, found.start - 16):found.start], re.I))
     return any(key in nearby for key in ("excel", "столбц", "столбец", "ячейк", "формат дат"))
 
@@ -257,7 +288,7 @@ class NerLayer:
         for tagger in self.taggers:
             results = tagger.tag(text, progress=self.progress) if self.progress else tagger.tag(text)
             found += [f for f in _joined([
-                f for f in results if f.label in _CATEGORY and f.score >= THRESHOLD and f.end > f.start
+                f for f in results if f.label in _CATEGORY and f.score >= THRESHOLD and 0 <= f.start < f.end <= len(text)
             ]) if not _technical(text, f) and not _common_words(text, f) and not _not_organisation(text, f)]
         russian = bytearray(len(text))          # картой, а не перебором: находок на длинном тексте тысячи
         for f in found:

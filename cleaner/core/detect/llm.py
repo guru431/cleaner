@@ -46,7 +46,7 @@ PROMPT = (
     '{"text": "qwerty12", "type": "SECRET"}]}. Выписывай только сами значения — имя, название, пароль, '
     "имя узла, — а не предложения и не весь текст."
 )
-_THINK = re.compile(r"<think>.*?</think>", re.DOTALL)
+_THINK = re.compile(r"^(?:<think>.*?</think>\s*)+", re.DOTALL)
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
 
 
@@ -81,11 +81,14 @@ def chunks(text: str, size: int = CHUNK, overlap: int = OVERLAP) -> list[tuple[i
 
 def load_json(raw: str) -> object:
     """JSON из ответа модели: без блока рассуждений и обёртки ```json. ValueError, если это не JSON."""
-    body = _THINK.sub("", raw).strip()
-    fenced = _FENCE.search(body)
-    if fenced:
-        body = fenced.group(1)
-    return json.loads(body)
+    body = _THINK.sub("", raw.strip())
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        fenced = _FENCE.fullmatch(body)
+        if not fenced:
+            raise
+        return json.loads(fenced.group(1))
 
 
 def parse_items(raw: str) -> list[tuple[str, str]]:
