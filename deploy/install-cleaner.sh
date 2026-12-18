@@ -79,9 +79,9 @@ HOST_NAME=${CLEANER_HOST:-$(hostname -s)}
 [[ "$HOST_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "неверное имя профиля"
 PROFILE="$SRC/deploy/hosts/$HOST_NAME.conf"
 [[ -f "$PROFILE" ]] || fail "нет профиля хоста $PROFILE — заведите его в deploy/hosts/ или задайте CLEANER_HOST"
-# shellcheck source=/dev/null
 [[ ! -L "$PROFILE" && $(stat -c %u "$PROFILE") == 0 ]] && (( (8#$(stat -c %a "$PROFILE") & 022) == 0 )) \
     || fail "небезопасный профиль $PROFILE"
+# shellcheck source=/dev/null
 . "$PROFILE"
 [[ -n "${HOST_IP:-}" && -n "${CLIENTS:-}" && -n "${INTERNAL:-}" && -n "${GATEWAY:-}" && -n "${CERT_NAME:-}" ]] \
     || fail "профиль $PROFILE неполон: нужны HOST_IP, CLIENTS, INTERNAL, GATEWAY, CERT_NAME"
