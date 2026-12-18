@@ -13,6 +13,7 @@ import threading
 import uuid
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
 from typing import Any
@@ -538,6 +539,7 @@ class ChatService:
         self._view_leaks: OrderedDict[bytes, tuple[Leak, ...]] = OrderedDict()
         self._view_found = 0                    # находок во всех запомненных итогах
         self._view_leaks_lock = threading.Lock()
+        self._view_stale: OrderedDict[bytes, bool] = OrderedDict()
 
     def _submit(self, submit: Submit, fn, *args) -> None:
         admission = getattr(self._admission, "current", None)
@@ -556,7 +558,11 @@ class ChatService:
                     self.repo.set_item_risk_status(chat_id, item_id, args[3], status, ("queued",))
                 elif self.repo.item(chat_id, item_id) is not None:
                     self.repo.set_item_status(chat_id, item_id, "failed", reason, cancelled=kind == "text")
-                self.repo.audit("job_cancelled", user_id, chat_id, item_id=item_id)
+                with self.repo.lock:
+                    if self.repo.chat(chat_id) is not None:
+                        self.repo.audit("job_cancelled", user_id, chat_id, item_id=item_id)
+            except KeyError:
+                pass  # Чат удалён.
             finally:
                 # ответ облака снят с очереди: страница и SSE не ждут его бесконечно. После записи состояния —
                 # иначе опрос увидит finished и отдаст окончательное done ещё со status=running (как в run_send)
@@ -651,8 +657,8 @@ class ChatService:
                             raw_digest: str | None = None, revision: str = "", limit_chat: bool = False) -> None:
         text = text.replace("\r\n", "\n")
         self._check_length(text)
-        with self.repo.lock:
-            entries = self.view(chat_id, item_id).items
+        with self.current_view(chat_id, item_id) as current:
+            entries = current.items
             if not entries:
                 raise KeyError(item_id)
             entry, = entries
@@ -915,7 +921,7 @@ class ChatService:
             result = sanitize(state, item.original, settings, layers, strict_config=item.strict_config, item_id=item_id)
             if result.leaks or result.blocked or result.blocked_surrogates or result.sanitized != item.sanitized:
                 raise EditRefused("Правила изменились. Очистите текст заново.")
-            meta = {k: v for k, v in item.meta.items() if k not in ("error", "retry_cancelled")}
+            meta = {k: v for k, v in item.meta.items() if k not in ("error", "retry_cancelled", "pattern_digest")} | _patterns(settings)
             return [], [replace(item, status="done", meta=meta, spans=_spans(result), notices=_notices(result.notices))]
 
         with self.repo.lock:
@@ -980,7 +986,7 @@ class ChatService:
             if not receipt or len(receipt) > 384:
                 raise ValueError
             blob = base64.b64decode(receipt, altchars=b"-_", validate=True)
-            data = json.loads(crypto.unseal(self.repo.chat_secret(chat_id), blob, f"manual:{chat_id}"))
+            data = json.loads(crypto.unseal_token(self.repo.chat_secret(chat_id), blob, f"manual:{chat_id}"))
             if len(data) not in (2, 3):
                 raise ValueError
             return data
@@ -992,8 +998,8 @@ class ChatService:
         return turn, count
 
     def remember_card(self, chat_id: str, item_id: str, digest: str) -> str:
-        with self.repo.lock:
-            view = self.view(chat_id, item_id).items
+        with self.current_view(chat_id, item_id) as current:
+            view = current.items
             if not view or not isinstance(view[0], InputView) or not view[0].deliverable:
                 raise EditRefused(_CHANGED)
             item = view[0].item
@@ -1001,7 +1007,7 @@ class ChatService:
                 raise EditRefused(_CHANGED)
             self.repo.remember_request(chat_id, {item.seq: item.sanitized})
             payload = json.dumps([manual_turn(self.repo.items(chat_id)), len(item.spans)]).encode()
-            blob = crypto.seal(self.repo.chat_secret(chat_id), payload, f"manual:{chat_id}")
+            blob = crypto.seal_token(self.repo.chat_secret(chat_id), payload, f"manual:{chat_id}")
             return base64.urlsafe_b64encode(blob).decode("ascii")
 
     def remember_manual_request(self, chat_id: str, receipt: str) -> None:
@@ -1128,6 +1134,42 @@ class ChatService:
                 self._view_found -= len(self._view_leaks.popitem(last=False)[1])
         return list(found)
 
+    def _stale(self, item: Item, state: ChatState, settings: Settings, inputs: bytes) -> bool:
+        if state.cache_lease is not None and not state.cache_lease.active:
+            raise KeyError(state.chat_id)
+        layers, _ = _cached_layers(item, self._enabled(state.chat_id))
+        key = hashlib.sha256(inputs + pickle.dumps((
+            item.id, item.original, item.sanitized, item.strict_config, layers.cached,
+        ))).digest()
+        with self._view_leaks_lock:
+            if key in self._view_stale:
+                self._view_stale.move_to_end(key)
+                return self._view_stale[key]
+        try:
+            checked = sanitize(copy.deepcopy(state), item.original, settings, layers,
+                               strict_config=item.strict_config, item_id=item.id)
+        except (DetectorError, ValueError):
+            return True
+        stale = checked.sanitized != item.sanitized or bool(checked.blocked or checked.blocked_surrogates)
+        with self._view_leaks_lock:
+            self._view_stale[key] = stale
+            if len(self._view_stale) > _VIEW_RESULTS:
+                self._view_stale.popitem(last=False)
+        return stale
+
+    @contextmanager
+    def current_view(self, chat_id: str, item_id: str | None = None):
+        """Пересчёт вне замка. Перед действием сверяем состояние и содержимое под замком."""
+        with self.repo.lock:
+            version, enabled = self.repo.chat_version(chat_id), self._enabled(chat_id)
+        view = self.view(chat_id, item_id)
+        with self.repo.lock:
+            rows = self.repo.items(chat_id) if item_id is None else [self.repo.item(chat_id, item_id)]
+            if (version != self.repo.chat_version(chat_id) or enabled != self._enabled(chat_id)
+                    or view.settings != self.repo.settings() or [v.item for v in view.items] != [r for r in rows if r]):
+                raise EditRefused(_CHANGED)
+            yield view
+
     def view(self, chat_id: str, item_id: str | None = None) -> ChatView:
         """item_id — вид одного входного текста (экраны проверки и выгрузки): проверка утечек других текстов и
         восстановление ответов им не нужны, а после нового текста состояние другое, и запомненные итоги не годятся."""
@@ -1177,13 +1219,7 @@ class ChatService:
                                    if _blocks(policies, notice.get("held", ())))
                 stale = False
                 if item.meta.get("pattern_digest") != _patterns(settings).get("pattern_digest"):
-                    layers, _ = _cached_layers(item, self._enabled(chat_id))
-                    try:
-                        checked = sanitize(copy.deepcopy(state), item.original, settings, layers,
-                                           strict_config=item.strict_config, item_id=item.id)
-                        stale = checked.sanitized != item.sanitized or bool(checked.blocked or checked.blocked_surrogates)
-                    except (DetectorError, ValueError):
-                        stale = True
+                    stale = self._stale(item, state, settings, inputs)
                 views.append(InputView(item, leaks, blocked, stale))
             elif item.source == STUDIO_MANUAL or item.meta.get("restored_edited"):
                 # Studio stores the snapshot-restored answer and any subsequent user revision here.
@@ -1315,7 +1351,7 @@ class ChatService:
         preview.stale = state_to_json(state) != before
         if preview.outgoing and preview.outgoing.sendable and not preview.stale:
             payload = json.dumps([manual_turn(items), preview.in_request, preview.outgoing.context.digest()]).encode()
-            blob = crypto.seal(self.repo.chat_secret(chat_id), payload, f"manual:{chat_id}")
+            blob = crypto.seal_token(self.repo.chat_secret(chat_id), payload, f"manual:{chat_id}")
             preview.manual_receipt = base64.urlsafe_b64encode(blob).decode("ascii")
         return preview
 
@@ -1336,13 +1372,19 @@ class ChatService:
                 result.append((seq, "changed", previous[seq], current[seq]))
         return result
 
-    def _queued_cloud_guard(self, provider: Provider, model: str, settings: Settings,
+    def _require_active_sender(self, user_id: str) -> None:
+        user = self.repo.user(user_id)
+        if not user or user.disabled or (user.auth_source == "studio" and not self.repo.studio_key_enabled(user_id)):
+            raise SendRefused("Доступ к отправке отозван")
+
+    def _queued_cloud_guard(self, user_id: str, provider: Provider, model: str, settings: Settings,
                             current: Callable[[], tuple[Provider, str]]) -> Callable[[], None]:
         binding = provider.binding()
         policies = dict(settings.policies)
 
         def validate() -> None:
             try:
+                self._require_active_sender(user_id)
                 active, active_model = current()
             except SendRefused:
                 raise SendRefused("Подключение изменилось: проверьте запрос ещё раз") from None
@@ -1376,7 +1418,7 @@ class ChatService:
                 raise SendRefused("В запросе найден оригинал или фрагмент запрещённого типа: отправка заблокирована")
             built["context"] = outgoing.context
             built["elements"] = preview.elements
-            built["validate"] = self._queued_cloud_guard(provider, model, settings, lambda: self._connection(chat_id))
+            built["validate"] = self._queued_cloud_guard(user_id, provider, model, settings, lambda: self._connection(chat_id))
             in_request, excluded = preview.in_request, len(preview.excluded)
             # Число — то, что ушло: вид чата пересчитать его не может, исключённые элементы запрос не хранит (FR-7.5).
             meta = {"provider": provider.name, "model": model, "in_request": in_request, "included": sorted(preview.elements)}
@@ -1513,29 +1555,34 @@ class ChatService:
             return
         live.stop(_STOPPED)
 
-    def stop_chat(self, chat_id: str) -> None:
-        """Перед удалением чата: его идущие ответы прерываются, чтобы поток провайдера не читался впустую."""
-        for item in self.repo.items(chat_id):
-            live = self.live.get(item.id) if item.kind == "answer" and item.source in ("api", "local") else None
-            if live is not None:
+    def stop_chat(self, chat_id: str, answers: list[str] | None = None) -> None:
+        """Соединения закрываем без блокировки БД. При удалении берём номера до каскадного DELETE."""
+        for item_id in self.repo.running_answers(chat_id) if answers is None else answers:
+            if live := self.live.get(item_id):
                 live.stop("Чат удалён")
 
     def delete_chat(self, chat_id: str, user_id: str, via: str | None = None, gold: bool = True, *,
-                    shown: str | None = None) -> None:
-        """FR-1.4: идущие ответы облака прерываются, чтобы поток провайдера не читался впустую, затем чат удаляется.
+                    shown: str | None = None, cleanup_digest: str | None = None) -> None:
+        """FR-1.4: удаление строк и проверка прав под замком, остановка потоков и усечение WAL после него.
         via — откуда удалён (api), для журнала. gold — удалить и примеры эталона из этого чата (по умолчанию): без него
         они остаются в наборе под общим ключом, и удаляет их администратор."""
+        with self.repo.lock:
+            chat = self.repo.chat(chat_id)
+            if chat is None:
+                return
+            if (via != "user_deleted" and chat.user_id != user_id
+                    or cleanup_digest is not None and self.repo.studio_manual_owner(chat_id, cleanup_digest) != user_id):
+                raise KeyError(chat_id)
+            answers = self.repo.running_answers(chat_id)
+            count = self.repo.remove_chat_rows(chat_id, gold=gold, shown=shown)
+        self.stop_chat(chat_id, answers)
+        for submit in (self.submit, self.file_submit, self.send_submit):
+            pool = getattr(submit, "__self__", None)
+            if hasattr(pool, "cancel_chat"):
+                pool.cancel_chat(chat_id)
         wal = "truncated"
         try:
-            with self.repo.lock:
-                if shown is not None and shown != self.repo.gold_links_digest(self.repo.gold_links(chat_id)):
-                    raise StaleState(chat_id)
-                self.stop_chat(chat_id)
-                for submit in (self.submit, self.file_submit, self.send_submit):
-                    pool = getattr(submit, "__self__", None)
-                    if hasattr(pool, "cancel_chat"):
-                        pool.cancel_chat(chat_id)
-                wal, count = self.repo.delete_chat_with_gold(chat_id, gold=gold, shown=shown)
+            wal = self.repo.finish_deletion(chat_id, count)
         except CheckpointBusy as exc:
             count = exc.gold_count
             # Удаление состоялось; копии страниц в журнале WAL сотрёт следующая контрольная точка — администратору в журнал.
@@ -1632,6 +1679,7 @@ class ChatService:
         try:
             self.repo.set_item_status(chat_id, item_id, "running")
             with self.repo.lock:
+                self._require_active_sender(user_id)
                 if local_settings(self.repo) != target:
                     raise DetectorError("Адрес или модель изменились. Подтвердите запрос заново.")
                 client = self.engines.client()
@@ -1648,7 +1696,7 @@ class ChatService:
         except KeyError:
             return                                        # чат удалили, пока ждали модель
         except Exception as exc:
-            reason = str(exc) if isinstance(exc, (DetectorError, CompletionError)) else _SEND_INTERNAL
+            reason = str(exc) if isinstance(exc, (DetectorError, CompletionError, SendRefused)) else _SEND_INTERNAL
             log.error("ответ локальной модели: %s", type(exc).__name__)
             try:
                 self.repo.finish_answer(chat_id, item_id, "", "failed", {"error": reason})
@@ -1810,14 +1858,14 @@ class ChatService:
         self._edit(chat_id, user_id, "refresh", lambda state, items: None)
 
     @admitted("rule")
-    def undo(self, chat_id: str, user_id: str, version: int | None = None, dry: bool = False) -> EditPreview | None:
+    def undo(self, chat_id: str, user_id: str, version: int | str | None = None, dry: bool = False) -> EditPreview | None:
         """Отменить последнюю правку из UNDOABLE: состояние — из снимка до неё (ops.revert: выданные ею замены остаются
         за своими сущностями), входные тексты очищаются заново, как при правке. Снимок действует, только пока после
         правки в чате ничего не записано: иначе он не содержит новых сущностей, и отмена отказывает. Уже переданное —
         скопированное, скачанное, отправленное облаку — отмена не возвращает."""
         snapshot = self.repo.undo_snapshot(chat_id)
         if snapshot is None:
-            if version is not None and self.repo.chat_version(chat_id) != version:
+            if version is not None and self.repo.chat_version(chat_id) != _edit_version(version)[0]:
                 raise EditRefused(_UNDO_STALE)
             raise EditRefused(_NOTHING_TO_UNDO)
         before, kind, made, current = snapshot

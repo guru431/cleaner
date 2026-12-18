@@ -372,10 +372,10 @@ def test_password_check_that_never_ran_is_not_a_failure(clock):
     assert throttle.attempt("Ivan") == 0.0
     assert throttle.wait("ivan") == 1.0
     throttle.cancel("ivan")
-    assert throttle.wait("ivan") == 0.0 and throttle.failures["ivan"][0] == auth.Throttle.FREE - 1
+    assert throttle.wait("ivan") == 0.0 and throttle.failures[auth.throttle_key("ivan")][0] == auth.Throttle.FREE - 1
     throttle.succeeded("ivan")
     throttle.cancel("ivan")                              # успех уже снял счёт: отрицательным он не становится
-    assert "ivan" not in throttle.failures
+    assert auth.throttle_key("ivan") not in throttle.failures
 
 
 def test_password_checks_over_the_limit_get_try_later_and_are_not_failures(browser, repo, monkeypatch):

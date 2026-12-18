@@ -380,12 +380,18 @@ class Repository:
     def users(self) -> list[User]:
         return [self._user(row) for row in self._all("SELECT * FROM users ORDER BY login")]
 
-    def set_password(self, user_id: str, password_hash: str) -> bool:
+    def set_password(self, user_id: str, password_hash: str, *,
+                     expected_hash: str | None = None, session_hash: str | None = None) -> bool:
         """Новый хэш и закрытие сессий — одной транзакцией: и для другого соединения (команда cleaner user)
         нет мгновения, когда пароль уже новый, а сессии по старому ещё действуют. Пароль — у локальных учёток."""
         with self.lock, transaction(self.conn):
-            changed = self._run("UPDATE users SET password_hash = ? WHERE id = ? AND auth_source = 'local'",
-                                password_hash, user_id) == 1
+            sql = "UPDATE users SET password_hash = ? WHERE id = ? AND auth_source = 'local'"
+            params = [password_hash, user_id]
+            if expected_hash is not None or session_hash is not None:
+                sql += (" AND disabled = 0 AND password_hash = ? AND EXISTS "
+                        "(SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = users.id)")
+                params.extend((expected_hash, session_hash))
+            changed = self._run(sql, *params) == 1
             if changed:
                 self._run("DELETE FROM sessions WHERE user_id = ?", user_id)
             return changed
@@ -527,7 +533,7 @@ class Repository:
                 return None
             if access["user_id"] is not None:
                 return access["user_id"] if not access["disabled"] and access["auth_source"] == "studio" else None
-        if not login or self.user_by_login(login):
+        if not login or any(user.login.strip().lower() == login.strip().lower() for user in self.users()):
             login = "studio-" + uuid.uuid4().hex
         user_id = self.create_user(login, "", "user", auth_source="studio")
         self._run("INSERT INTO studio_access (issuer, subject, user_id) VALUES (?, ?, ?) "
@@ -650,6 +656,10 @@ class Repository:
         return self.delete_chat_with_gold(chat_id, gold=None)[0]
 
     def delete_chat_with_gold(self, chat_id: str, *, gold: bool | None, shown: str | None = None) -> tuple[str, int]:
+        count = self.remove_chat_rows(chat_id, gold=gold, shown=shown)
+        return self.finish_deletion(chat_id, count), count
+
+    def remove_chat_rows(self, chat_id: str, *, gold: bool | None, shown: str | None) -> int:
         """Под одним замком SQLite учитывает примеры, а при gold=True удаляет их вместе с чатом."""
         with self.lock, transaction(self.conn):
             examples = self.gold_links(chat_id)
@@ -667,11 +677,14 @@ class Repository:
                         self._enc(self.global_key, json.dumps(meta), f"gold.metadata:{example}"), example,
                     ))
             self.conn.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
+        return len(examples)
+
+    def finish_deletion(self, chat_id: str, count: int) -> str:
         self._forget_chat(chat_id)
         wal = self.truncate_wal()
         if wal == "busy":
-            raise CheckpointBusy(chat_id, gold_count=len(examples))
-        return wal, len(examples)
+            raise CheckpointBusy(chat_id, gold_count=count)
+        return wal
 
     def chat_version(self, chat_id: str) -> int:
         """Версия состояния без расшифровки: по ней шлюз узнаёт, годится ли состояние, которое он держит в памяти."""
@@ -727,13 +740,14 @@ class Repository:
     def undo_snapshot(self, chat_id: str) -> tuple[ChatState, str, int, int] | None:
         """Снимок до правки, её вид, версия чата, которую дала правка, и нынешняя версия: снимок действует, только
         пока они равны. None — снимка нет."""
-        row = self._one("SELECT undo_enc, undo_action, undo_version, version FROM chats WHERE id = ?", chat_id)
-        if row is None:
-            raise KeyError(chat_id)
-        if row["undo_enc"] is None:
-            return None
-        raw = crypto.unseal(self._dek(chat_id), row["undo_enc"], f"chats.undo:{chat_id}")
-        return state_from_json(raw), row["undo_action"], row["undo_version"], row["version"]
+        with self.lock:
+            row = self._one("SELECT undo_enc, undo_action, undo_version, version FROM chats WHERE id = ?", chat_id)
+            if row is None:
+                raise KeyError(chat_id)
+            if row["undo_enc"] is None:
+                return None
+            raw = crypto.unseal(self._dek(chat_id), row["undo_enc"], f"chats.undo:{chat_id}")
+            return state_from_json(raw), row["undo_action"], row["undo_version"], row["version"]
 
     def clear_undo(self, chat_id: str, undo_version: int) -> None:
         self._run("UPDATE chats SET undo_enc = NULL, undo_action = NULL, undo_version = NULL "
@@ -751,13 +765,21 @@ class Repository:
             excluded=bool(row["excluded"]),
         )
 
+    def running_answers(self, chat_id: str) -> list[str]:
+        return [row["id"] for row in self._all(
+            "SELECT id FROM items WHERE chat_id = ? AND kind = 'answer' AND source IN ('api', 'local') "
+            "AND status IN ('queued', 'running')", chat_id,
+        )]
+
     def items(self, chat_id: str) -> list[Item]:
-        key = self._dek(chat_id)
-        return [self._item(row, key) for row in self._all("SELECT * FROM items WHERE chat_id = ? ORDER BY seq", chat_id)]
+        with self.lock:
+            key = self._dek(chat_id)
+            return [self._item(row, key) for row in self._all("SELECT * FROM items WHERE chat_id = ? ORDER BY seq", chat_id)]
 
     def item(self, chat_id: str, item_id: str) -> Item | None:
-        row = self._one("SELECT * FROM items WHERE id = ? AND chat_id = ?", item_id, chat_id)
-        return None if row is None else self._item(row, self._dek(chat_id))
+        with self.lock:
+            row = self._one("SELECT * FROM items WHERE id = ? AND chat_id = ?", item_id, chat_id)
+            return None if row is None else self._item(row, self._dek(chat_id))
 
     def next_ready_input(self, chat_id: str, seq: int) -> str:
         row = self._one(
@@ -827,9 +849,10 @@ class Repository:
         self._run("INSERT INTO studio_manual_cleanup (chat_id, digest) VALUES (?, ?)", chat_id, digest)
 
     def save_manual_transfer(self, chat_id: str, transfer_id: str, digest: str, count: int, state: ChatState) -> None:
-        encrypted = crypto.seal(self._dek(chat_id), state_to_json(state), f"manual-transfer:{chat_id}:{transfer_id}")
-        self._run("INSERT INTO manual_transfers VALUES (?, ?, ?, ?, ?)",
-                  chat_id, transfer_id, self.manual_digest(chat_id, digest), encrypted, count)
+        with self.lock:
+            encrypted = crypto.seal(self._dek(chat_id), state_to_json(state), f"manual-transfer:{chat_id}:{transfer_id}")
+            self._run("INSERT INTO manual_transfers VALUES (?, ?, ?, ?, ?)",
+                      chat_id, transfer_id, self.manual_digest(chat_id, digest), encrypted, count)
 
     def manual_transfer_state(self, chat_id: str, transfer: sqlite3.Row) -> ChatState:
         return state_from_json(crypto.unseal(self._dek(chat_id), transfer["state_enc"],
@@ -853,9 +876,9 @@ class Repository:
 
     def add_item(self, chat_id: str, item: Item, *, validate: Callable[[], None] | None = None) -> Item:
         """Элемент в очередь фоновой обработки: состояние чата не меняется. Возвращается с номером."""
-        key = self._dek(chat_id)
         now = self._now()
         with self.lock, transaction(self.conn):
+            key = self._dek(chat_id)
             if validate is not None:
                 validate()
             seq = self.conn.execute(
@@ -877,9 +900,9 @@ class Repository:
         «проверено пользователем»: проверяли прежний текст. Сравнение — здесь, а не у вызывающего:
         так его не обойти.
         """
-        key = self._dek(chat_id)
         now = self._now()
         with self.lock, transaction(self.conn):
+            key = self._dek(chat_id)
             if validate is not None:
                 validate()
             cursor = self.conn.execute(
@@ -974,7 +997,8 @@ class Repository:
                 item_id, chat_id,
             ) == 1
             if queued:
-                self._run("UPDATE chats SET version = version + 1 WHERE id = ?", chat_id)
+                self._run("UPDATE chats SET version = version + 1, undo_enc = NULL, undo_action = NULL, "
+                          "undo_version = NULL WHERE id = ?", chat_id)
             return queued
 
     def set_item_progress(self, chat_id: str, item_id: str, progress: str) -> None:
@@ -983,21 +1007,23 @@ class Repository:
 
     def set_item_original(self, chat_id: str, item_id: str, text: str, meta: dict) -> None:
         """Текст, извлечённый из файла, — сразу, до очистки: при сбое очистки его можно очистить заново."""
-        sealed = self._enc(self._dek(chat_id), text, f"items.original:{item_id}")
-        changed = self._run(
-            "UPDATE items SET original_enc = ?, meta = ? WHERE id = ? AND chat_id = ?",
-            sealed, json.dumps(meta, ensure_ascii=False), item_id, chat_id,
-        )
+        with self.lock:
+            sealed = self._enc(self._dek(chat_id), text, f"items.original:{item_id}")
+            changed = self._run(
+                "UPDATE items SET original_enc = ?, meta = ? WHERE id = ? AND chat_id = ?",
+                sealed, json.dumps(meta, ensure_ascii=False), item_id, chat_id,
+            )
         if changed != 1:
             raise KeyError(item_id)
 
     def finish_answer(self, chat_id: str, item_id: str, text: str, status: str, meta: dict) -> None:
         """Ответ модели по окончании потока: текст, как получен, состояние и meta — одной записью."""
-        sealed = self._enc(self._dek(chat_id), text, f"items.original:{item_id}")
-        changed = self._run(
-            "UPDATE items SET original_enc = ?, status = ?, meta = ? WHERE id = ? AND chat_id = ?",
-            sealed, status, json.dumps(meta, ensure_ascii=False), item_id, chat_id,
-        )
+        with self.lock:
+            sealed = self._enc(self._dek(chat_id), text, f"items.original:{item_id}")
+            changed = self._run(
+                "UPDATE items SET original_enc = ?, status = ?, meta = ? WHERE id = ? AND chat_id = ?",
+                sealed, status, json.dumps(meta, ensure_ascii=False), item_id, chat_id,
+            )
         if changed != 1:
             raise KeyError(item_id)
 
@@ -1049,9 +1075,9 @@ class Repository:
         Записываются, только пока идёт это задание и очищенный текст тот, что видела модель (sanitized); False —
         проверку отменила смена текста, её место заняла новая или чат удалён. Задание стирает commit_chat — он
         один меняет очищенный текст; сверка самого текста — на случай записи мимо него."""
-        key = self._dek(chat_id)
-        sealed = self._enc(key, json.dumps(risk, ensure_ascii=False), f"items.risk:{item_id}")
         with self.lock:
+            key = self._dek(chat_id)
+            sealed = self._enc(key, json.dumps(risk, ensure_ascii=False), f"items.risk:{item_id}")
             row = self.conn.execute(
                 "SELECT sanitized_enc FROM items WHERE id = ? AND chat_id = ? AND risk_job = ? AND risk_status = 'running'",
                 (item_id, chat_id, job),
@@ -1068,8 +1094,8 @@ class Repository:
         """Отметка «проверено пользователем» — только готовому входному тексту и только тому очищенному тексту,
         который пользователь видел (digest — sha256 показанного): если текст сменили, пока страница была открыта,
         отмечать нечего. False — отметки нет. Снимает её commit_chat при смене очищенного текста."""
-        key = self._dek(chat_id)
         with self.lock:
+            key = self._dek(chat_id)
             row = self.conn.execute(
                 "SELECT sanitized_enc FROM items WHERE id = ? AND chat_id = ? AND kind = 'input' AND status = 'done'",
                 (item_id, chat_id),
@@ -1105,10 +1131,11 @@ class Repository:
                 )
 
     def item_risk(self, chat_id: str, item_id: str) -> dict | None:
-        row = self._one("SELECT risk_enc FROM items WHERE id = ? AND chat_id = ?", item_id, chat_id)
-        if row is None or row["risk_enc"] is None:
-            return None
-        return json.loads(self._dec(self._dek(chat_id), row["risk_enc"], f"items.risk:{item_id}"))
+        with self.lock:
+            row = self._one("SELECT risk_enc FROM items WHERE id = ? AND chat_id = ?", item_id, chat_id)
+            if row is None or row["risk_enc"] is None:
+                return None
+            return json.loads(self._dec(self._dek(chat_id), row["risk_enc"], f"items.risk:{item_id}"))
 
     # --- слои 4 и 5 в чате (FR-3.8) -------------------------------------------------
 
@@ -1354,8 +1381,8 @@ class Repository:
 
     def add_ledger(self, chat_id: str, entries: Iterable[LedgerEntry]) -> list[LedgerEntry]:
         """Сохранить доставленные блоки или пары ответа без повторной записи состояния."""
-        key = self._dek(chat_id)
         with self.lock, transaction(self.conn):
+            key = self._dek(chat_id)
             return self._insert_ledger(key, entries, self._now())
 
     def _ledger_entry(self, row: sqlite3.Row, key: bytes) -> LedgerEntry:
@@ -1381,18 +1408,20 @@ class Repository:
 
     def ledger_get(self, chat_id: str, conversation: str, direction: str, digests: list[str]) -> dict[str, LedgerEntry]:
         """Записанные блоки разговора по отпечаткам; расшифровываются только найденные."""
-        key = self._dek(chat_id)
-        return {row["digest"]: self._ledger_entry(row, key) for row in self._ledger_rows("*", conversation, direction, digests)}
+        with self.lock:
+            key = self._dek(chat_id)
+            return {row["digest"]: self._ledger_entry(row, key) for row in self._ledger_rows("*", conversation, direction, digests)}
 
     def ledger_wire(self, chat_id: str, conversation: str, direction: str, digests: list[str]) -> dict[str, str]:
         """Для повтора у провайдера читается только уже отправленная копия блока."""
         if not digests:
             return {}
-        key = self._dek(chat_id)
-        return {
-            row["digest"]: self._dec(key, row["wire_enc"], self._ledger_aad("wire", conversation, direction, row["digest"]))
-            for row in self._ledger_rows("digest, wire_enc", conversation, direction, digests)
-        }
+        with self.lock:
+            key = self._dek(chat_id)
+            return {
+                row["digest"]: self._dec(key, row["wire_enc"], self._ledger_aad("wire", conversation, direction, row["digest"]))
+                for row in self._ledger_rows("digest, wire_enc", conversation, direction, digests)
+            }
 
     def touch_ledger(self, chat_id: str, conversation: str, direction: str, digests: list[str]) -> None:
         """Повторённые блоки — время последнего повтора (для просмотра)."""
@@ -1411,12 +1440,13 @@ class Repository:
 
     def ledger_page(self, chat_id: str, offset: int, limit: int) -> list[tuple[LedgerEntry, str]]:
         """Записи журнала чата шлюза — новые первыми — и время первой записи каждой; limit -1 — все."""
-        key = self._dek(chat_id)
-        rows = self._all(
-            "SELECT l.* FROM agent_ledger l JOIN agent_conversations c ON c.id = l.conversation WHERE c.chat_id = ? AND c.last_seen > ? "
-            "ORDER BY l.first_seen DESC, l.rowid DESC LIMIT ? OFFSET ?",
-            chat_id, self._ledger_cutoff(), limit, offset,
-        )
+        with self.lock:
+            key = self._dek(chat_id)
+            rows = self._all(
+                "SELECT l.* FROM agent_ledger l JOIN agent_conversations c ON c.id = l.conversation WHERE c.chat_id = ? AND c.last_seen > ? "
+                "ORDER BY l.first_seen DESC, l.rowid DESC LIMIT ? OFFSET ?",
+                chat_id, self._ledger_cutoff(), limit, offset,
+            )
         return [(self._ledger_entry(row, key), row["first_seen"]) for row in rows]
 
     def add_agent_receipt(self, chat_id: str, conversation: str, receipt: dict, receipt_id: str | None = None) -> str:
@@ -1425,11 +1455,12 @@ class Repository:
         клиенту до отправки (ключ client, X-Cleaner-Request); без него — новый."""
         request_id = receipt_id or uuid.uuid4().hex
         data = zlib.compress(json.dumps(receipt, ensure_ascii=False).encode("utf-8"))
-        self._run(
-            "INSERT INTO agent_receipts(id, conversation, created_at, content_enc) VALUES (?, ?, ?, ?)",
-            request_id, conversation, self._now(),
-            crypto.seal(self._dek(chat_id), data, f"agent_receipts.content:{request_id}"),
-        )
+        with self.lock:
+            self._run(
+                "INSERT INTO agent_receipts(id, conversation, created_at, content_enc) VALUES (?, ?, ?, ?)",
+                request_id, conversation, self._now(),
+                crypto.seal(self._dek(chat_id), data, f"agent_receipts.content:{request_id}"),
+            )
         return request_id
 
     @staticmethod
@@ -1440,19 +1471,21 @@ class Repository:
         return dict(json.loads(text), id=row["id"], conversation=row["conversation"], time=row["created_at"])
 
     def agent_receipts(self, chat_id: str, offset: int = 0, limit: int = 20) -> list[dict]:
-        key = self._dek(chat_id)
-        rows = self._all(
-            "SELECT r.* FROM agent_receipts r JOIN agent_conversations c ON c.id = r.conversation WHERE c.chat_id = ? AND c.last_seen > ? "
-            "ORDER BY r.created_at DESC, r.rowid DESC LIMIT ? OFFSET ?", chat_id, self._ledger_cutoff(), limit, offset,
-        )
+        with self.lock:
+            key = self._dek(chat_id)
+            rows = self._all(
+                "SELECT r.* FROM agent_receipts r JOIN agent_conversations c ON c.id = r.conversation WHERE c.chat_id = ? AND c.last_seen > ? "
+                "ORDER BY r.created_at DESC, r.rowid DESC LIMIT ? OFFSET ?", chat_id, self._ledger_cutoff(), limit, offset,
+            )
         return [self._agent_receipt(key, row) for row in rows]
 
     def agent_receipt(self, chat_id: str, request_id: str) -> dict | None:
-        row = self._one(
-            "SELECT r.* FROM agent_receipts r JOIN agent_conversations c ON c.id = r.conversation "
-            "WHERE c.chat_id = ? AND r.id = ? AND c.last_seen > ?", chat_id, request_id, self._ledger_cutoff(),
-        )
-        return None if row is None else self._agent_receipt(self._dek(chat_id), row)
+        with self.lock:
+            row = self._one(
+                "SELECT r.* FROM agent_receipts r JOIN agent_conversations c ON c.id = r.conversation "
+                "WHERE c.chat_id = ? AND r.id = ? AND c.last_seen > ?", chat_id, request_id, self._ledger_cutoff(),
+            )
+            return None if row is None else self._agent_receipt(self._dek(chat_id), row)
 
     def prune_agent(self, before: str) -> int:
         """Удаляет просроченные разговоры и осиротевшие чаты, включая просроченные текущие чаты ключей."""
@@ -1646,17 +1679,23 @@ class Repository:
 
     # --- словарь, шаблоны, политики -------------------------------------------
 
+    def dictionary_timestamps(self) -> Iterator[str]:
+        """Следующие отметки в порядке вставки внутри одной транзакции импорта."""
+        last = self.conn.execute("SELECT max(created_at) FROM dictionary").fetchone()[0]
+        stamp = self.clock.now()
+        if last:
+            stamp = max(stamp, datetime.fromisoformat(last) + timedelta(microseconds=1))
+        while True:
+            yield stamp.isoformat(timespec="microseconds")
+            stamp += timedelta(microseconds=1)
+
     def _insert_dictionary(
         self, list_: str, value: str, type_: EntityType | None, aliases: tuple[str, ...], comment: str,
         inflect: bool = False, *, entry_id: str = "", created_at: str = "",
     ) -> str:
         entry_id = entry_id or uuid.uuid4().hex
         if not created_at:
-            last = self.conn.execute("SELECT max(created_at) FROM dictionary").fetchone()[0]
-            now = self.clock.now()
-            if last:
-                now = max(now, datetime.fromisoformat(last) + timedelta(microseconds=1))
-            created_at = now.isoformat(timespec="microseconds")
+            created_at = next(self.dictionary_timestamps())
         key = self.global_key
         self.conn.execute(
             "INSERT INTO dictionary(id, list, type, value_enc, aliases_enc, comment_enc, created_at, inflect)"
@@ -1687,12 +1726,14 @@ class Repository:
         """Импорт из CSV: тысячи строк одной транзакцией, а не по записи на диск каждая."""
         with self.lock, transaction(self.conn):
             known = {row.value.lower() for row in self.dictionary() if row.list == list_}
+            stamps = self.dictionary_timestamps()
             count = 0
             for value in values:
                 norm = value.lower()
                 if norm in known:
                     continue
-                self._insert_dictionary(list_, value, type_, tuple((aliases or {}).get(value, ())), "", inflect)
+                self._insert_dictionary(list_, value, type_, tuple((aliases or {}).get(value, ())), "", inflect,
+                                        created_at=next(stamps))
                 known.add(norm)
                 count += 1
         return count
@@ -1705,6 +1746,7 @@ class Repository:
             self._enc(key, json.dumps(list(aliases), ensure_ascii=False), f"dictionary.aliases:{entry_id}"),
             self._enc(key, comment, f"dictionary.comment:{entry_id}"), int(inflect), entry_id,
         )
+        dictionary.inflected.cache_clear()
 
     def dictionary(self) -> list[DictionaryRow]:
         key = self.global_key
@@ -1729,6 +1771,7 @@ class Repository:
 
     def delete_dictionary(self, entry_id: str) -> None:
         self._run("DELETE FROM dictionary WHERE id = ?", entry_id)
+        dictionary.inflected.cache_clear()
 
     def add_pattern(self, name: str, regex: str, type_: EntityType) -> str:
         pattern_id = uuid.uuid4().hex

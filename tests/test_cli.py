@@ -136,6 +136,7 @@ def test_parallel_init_reserves_the_database_across_distinct_key_paths(home, mon
         repo.conn.close()
 
 
+@pytest.mark.integration
 def test_users_key_export_import_and_backup(home, monkeypatch, clock, capsys):
     # Repeated verification of the same synthetic export need not run scrypt again.
     from functools import lru_cache
@@ -294,6 +295,7 @@ def test_rehearse_recovery_from_separate_database_and_key(home, monkeypatch, clo
         assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION, "migration"
 
 
+@pytest.mark.integration
 def test_backup_verify_full_authenticates_the_encrypted_contents(home, monkeypatch, clock, capsys):
     key = init(home)
     monkeypatch.setenv(crypto.MASTER_KEY_ENV, key)
@@ -611,7 +613,9 @@ def test_serve_records_the_code_fingerprint_and_guards_the_settings_hosts(home, 
         repo.add_api_key(owner, "агент", auth.token_hash("ck_a"), "ck_a", "claude-subscription")
         repo.disable_api_key(repo.add_api_key(owner, "старый", auth.token_hash("ck_b"), "ck_b", "chatgpt-subscription"))
         # Выключенное подключение — тоже: его «Проверить» администратор запускает явно, адрес задал он же.
-        assert on and sorted(cli._egress_targets(repo)) == ["127.0.0.1", "api.anthropic.com", "llm.example", "off.example"]
+        assert on and sorted(cli._egress_targets(repo)) == [
+            ("127.0.0.1", 30000), ("api.anthropic.com", 443), ("llm.example", 443), ("off.example", 443),
+        ]
     finally:
         repo.conn.close()
 
@@ -632,9 +636,7 @@ def offline_env(monkeypatch):
 
 
 def test_serve_exits_without_waiting_for_jobs_the_stop_left_running(home, monkeypatch, offline_env):
-    """Находка «Small gaps left by the findings batch of 15.10»: когда uvicorn.run возвращается (Ctrl+C), интерпретатор
-    при выходе ждал поток пула, пока его задание не кончится, — скан идёт минуты, — а запись задания в закрытую базу
-    падала ошибкой. Недождавшиеся задания уже помечены прерванными: процесс выходит сразу, но после закрытия базы."""
+    """Если потоки ещё работают, соединение остаётся открытым вплоть до выхода процесса."""
     monkeypatch.setenv(crypto.MASTER_KEY_ENV, init(home))
     left, exits = [0], []
 
@@ -643,8 +645,7 @@ def test_serve_exits_without_waiting_for_jobs_the_stop_left_running(home, monkey
         exits.append(app.state.repo.conn)
 
     def exit_now():
-        with pytest.raises(sqlite3.ProgrammingError):
-            exits[-1].execute("SELECT 1")            # база уже закрыта
+        assert exits[-1].execute("SELECT 1").fetchone()[0] == 1
         exits.append("exit")
 
     monkeypatch.setattr(uvicorn, "run", run)
@@ -653,6 +654,8 @@ def test_serve_exits_without_waiting_for_jobs_the_stop_left_running(home, monkey
     left[0] = 1
     main(["serve"])
     assert exits[-1] == "exit"
+    with pytest.raises(sqlite3.ProgrammingError):
+        exits[-2].execute("SELECT 1")
 
 
 # Служба в отдельном процессе: задание идёт дольше ожидания остановки, сигнал — когда порт уже слушается.

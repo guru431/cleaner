@@ -685,3 +685,36 @@ def test_finish_answer_writes_text_status_and_meta(repo):
     assert (stored.original, stored.status, stored.meta) == ("Ответ <PERSON_1>", "partial", {"model": "m-1", "error": "обрыв"})
     with pytest.raises(KeyError):
         repo.finish_answer(chat, "нет", "x", "done", {})
+
+
+def test_self_password_change_requires_the_same_user_session_and_password(repo):
+    user, _ = new_chat(repo)
+    assert repo.create_session("active", user, "csrf", "hash")
+    assert not repo.set_password(user, "changed", expected_hash="different", session_hash="active")
+    assert not repo.set_password(user, "changed", expected_hash="hash", session_hash="expired")
+    assert repo.user(user).password_hash == "hash"
+    assert repo.set_password(user, "changed", expected_hash="hash", session_hash="active")
+    assert repo.session("active") is None
+
+
+def test_chat_snapshots_share_the_right_to_cache(repo):
+    import copy
+    from cleaner.core.cache import lease_of
+
+    _, chat_id = new_chat(repo)
+    state, _ = repo.load_state(chat_id)
+    lease = lease_of(state)
+    snapshot = copy.deepcopy(state)
+    repo.delete_chat(chat_id)
+    assert snapshot.cache_lease is lease and not lease.active
+
+
+def test_csv_import_reads_the_last_timestamp_only_once(repo):
+    queries = []
+    repo.conn.set_trace_callback(queries.append)
+    try:
+        assert repo.add_dictionary_many("never", ["alpha", "beta", "alpha", "gamma"]) == 3
+    finally:
+        repo.conn.set_trace_callback(None)
+    assert sum("max(created_at)" in query for query in queries) == 1
+    assert len({row.created_at for row in repo.dictionary()}) == 3

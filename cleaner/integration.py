@@ -74,7 +74,7 @@ class IntegrationService(ChatService):
         def validate() -> None:
             nonlocal receipt
             payload["version"] = self.repo.chat_version(chat_id) + 1
-            receipt = base64.urlsafe_b64encode(crypto.seal(
+            receipt = base64.urlsafe_b64encode(crypto.seal_token(
                 self.repo.chat_secret(chat_id),
                 json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(),
                 f"request:{chat_id}",
@@ -91,7 +91,7 @@ class IntegrationService(ChatService):
     def send_local_request(self, chat_id, user_id, key, receipt):
         try:
             sealed = base64.b64decode(receipt, altchars=b"-_", validate=True)
-            payload = json.loads(crypto.unseal(self.repo.chat_secret(chat_id),
+            payload = json.loads(crypto.unseal_token(self.repo.chat_secret(chat_id),
                                                sealed, f"request:{chat_id}"))
         except (ValueError, crypto.CryptoError):
             raise SendRefused("Предпросмотр недействителен") from None
@@ -225,7 +225,7 @@ class IntegrationService(ChatService):
                            provider=_binding(provider), model=model, messages=messages,
                            cached=prepared["cached"], digest=outgoing.context.digest(), deliverable=outgoing.sendable,
                            layer_snapshot={name: name in ran for name in LAYERS})
-            receipt = base64.urlsafe_b64encode(crypto.seal(
+            receipt = base64.urlsafe_b64encode(crypto.seal_token(
                 self.repo.chat_secret(chat_id),
                 json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(),
                 f"request:{chat_id}",
@@ -249,7 +249,7 @@ class IntegrationService(ChatService):
     def send_request(self, chat_id: str, user_id: str, key, receipt: str) -> tuple[str, str]:
         try:
             sealed = base64.b64decode(receipt, altchars=b"-_", validate=True)
-            payload = json.loads(crypto.unseal(
+            payload = json.loads(crypto.unseal_token(
                 self.repo.chat_secret(chat_id), sealed, f"request:{chat_id}",
             ))
         except (ValueError, crypto.CryptoError):
@@ -310,7 +310,7 @@ class IntegrationService(ChatService):
             if outgoing.context.digest() != payload["digest"] or not outgoing.sendable:
                 raise SendRefused("Запрос изменился или заблокирован: проверьте его ещё раз")
             built.update(context=outgoing.context, count=len(replacements),
-                         guard=self._queued_cloud_guard(provider, payload["model"], settings, current_provider))
+                         guard=self._queued_cloud_guard(user_id, provider, payload["model"], settings, current_provider))
             return [Item(item_id, 0, "answer", "", None, source="api", status="running",
                          meta={"provider": provider.name, "model": payload["model"], "in_request": len(replacements),
                                "receipt_hash": fingerprint})], []

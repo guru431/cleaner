@@ -78,13 +78,18 @@ def history_view(request: Request, chat_id: str, caller: ManualCaller = Depends(
         chat = repo.chat(chat_id)
         if chat is None or chat.kind != "chat" or chat.user_id != caller.user_id:
             raise HTTPException(404, "Чат не найден")
-        dialogue = service_of(request).view(chat_id)
-        entries = []
-        for entry in dialogue.items:
-            if isinstance(entry, InputView):
-                entries.append(_input_output(entry, dialogue.state))
-                continue
-            entries.append(_answer_output(entry.item, entry))
+    try:
+        with service_of(request).current_view(chat_id) as dialogue:
+            entries = []
+            for entry in dialogue.items:
+                if isinstance(entry, InputView):
+                    entries.append(_input_output(entry, dialogue.state))
+                    continue
+                entries.append(_answer_output(entry.item, entry))
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
+    except EditRefused as exc:
+        raise HTTPException(409, str(exc)) from None
     return {"title": chat.title, "items": entries}
 
 
@@ -185,9 +190,8 @@ def _preview(request: Request, chat_id: str, items) -> dict:
 @router.get("/chats/{chat_id}")
 def view(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner)) -> dict:
     repo = repo_of(request)
-    with repo.lock:
-        try:
-            dialogue = service_of(request).view(chat_id)
+    try:
+        with service_of(request).current_view(chat_id) as dialogue:
             transfer = repo.manual_transfer(chat_id)
             preview = _preview(request, chat_id, [entry.item for entry in dialogue.items])
             preview.pop("receipt", None)
@@ -201,8 +205,10 @@ def view(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner))
             chat = display_chat(request, repo.chat(chat_id))
             return {"title": chat.title, "items": entries, "preview": preview,
                     "transfer": transfer["id"] if transfer else None}
-        except KeyError:
-            raise HTTPException(404, "Чат не найден") from None
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
+    except EditRefused as exc:
+        raise HTTPException(409, str(exc)) from None
 
 
 def _input_output(entry: InputView, state) -> dict:
@@ -376,10 +382,10 @@ def _start_transfer(request: Request, chat_id: str, preview: dict, previous: str
 def copy_item(request: Request, chat_id: str, item_id: str, body: CopyItem,
               caller: ManualCaller = Depends(_owner)) -> dict:
     repo = repo_of(request)
-    with repo.lock:
-        try:
+    try:
+        with service_of(request).current_view(chat_id, item_id) as current:
             items = repo.items(chat_id)
-            entries = service_of(request).view(chat_id, item_id).items
+            entries = current.items
             if not entries or not isinstance(entries[0], InputView):
                 raise KeyError(item_id)
             entry, = entries
@@ -392,8 +398,10 @@ def copy_item(request: Request, chat_id: str, item_id: str, body: CopyItem,
                     raise HTTPException(409, _CHANGE)
                 transfer = _start_transfer(request, chat_id, preview, body.transfer)
             return {"transfer": transfer, "text": entry.item.sanitized}
-        except KeyError:
-            raise HTTPException(404, "Текст не найден") from None
+    except KeyError:
+        raise HTTPException(404, "Текст не найден") from None
+    except EditRefused as exc:
+        raise HTTPException(409, str(exc)) from None
 
 
 @router.post("/chats/{chat_id}/restore")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import os
 from collections.abc import Mapping
 
@@ -11,7 +12,9 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 MASTER_KEY_ENV = "CLEANER_MASTER_KEY"
 _NONCE = 12
-_EXPORT_MAGIC = b"CLEANERKEY1"
+_LEGACY_EXPORT = b"CLEANERKEY1"
+_EXPORT_MAGIC = b"CLEANERKEY2"
+_TOKEN_MAGIC = b"CLRTOK2\0"
 _SALT = 16
 
 
@@ -57,8 +60,20 @@ def master_key_from_env(environ: Mapping[str, str] = os.environ) -> bytes:
     return key
 
 
-def _from_passphrase(passphrase: str, salt: bytes) -> bytes:
-    return Scrypt(salt=salt, length=32, n=2**15, r=8, p=1).derive(passphrase.encode("utf-8"))
+def seal_token(secret: bytes, data: bytes, aad: str) -> bytes:
+    key = hmac.digest(secret, b"cleaner/chat-token/aead/v2", "sha256")
+    return _TOKEN_MAGIC + seal(key, data, aad)
+
+
+def unseal_token(secret: bytes, blob: bytes, aad: str) -> bytes:
+    if not blob.startswith(_TOKEN_MAGIC):
+        return unseal(secret, blob, aad)
+    key = hmac.digest(secret, b"cleaner/chat-token/aead/v2", "sha256")
+    return unseal(key, blob[len(_TOKEN_MAGIC):], aad)
+
+
+def _from_passphrase(passphrase: str, salt: bytes, *, legacy: bool = False) -> bytes:
+    return Scrypt(salt=salt, length=32, n=2**15 if legacy else 2**17, r=8, p=1).derive(passphrase.encode("utf-8"))
 
 
 def export_key(key: bytes, passphrase: str) -> bytes:
@@ -69,7 +84,8 @@ def export_key(key: bytes, passphrase: str) -> bytes:
 
 def import_key(blob: bytes, passphrase: str) -> bytes:
     offset = len(_EXPORT_MAGIC) + _SALT
-    if not blob.startswith(_EXPORT_MAGIC) or len(blob) != offset + _NONCE + 32 + 16:
+    if not blob.startswith((_EXPORT_MAGIC, _LEGACY_EXPORT)) or len(blob) != offset + _NONCE + 32 + 16:
         raise CryptoError("это не файл ключа Cleaner")
     salt = blob[len(_EXPORT_MAGIC):offset]
-    return unseal(_from_passphrase(passphrase, salt), blob[offset:], "key-export")
+    return unseal(_from_passphrase(passphrase, salt, legacy=blob.startswith(_LEGACY_EXPORT)),
+                  blob[offset:], "key-export")

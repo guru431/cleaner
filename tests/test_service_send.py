@@ -294,7 +294,10 @@ def test_deleting_a_chat_stops_its_running_answer(repo, chat, provider):
     jobs = []
     service = ready(repo, chat, provider, FakeCloud("x"), send_submit=lambda fn, *args: jobs.append((fn, args)))
     item = send(service, chat)
-    service.stop_chat(chat[1])
+    service.delete_chat(chat[1], chat[0])
+    service.stop_chat(chat[1])  # Already gone.
+    service.delete_chat(chat[1], chat[0])
+    assert len(repo.audit_events("chat_deleted")) == 1
     assert service.live.get(item.id).cancel.is_set() and service.live.get(item.id).reason == "Чат удалён"
 
 
@@ -325,7 +328,7 @@ def test_leak_at_send_fails_the_answer_and_is_audited(repo, chat, provider):
     assert repo.audit_events("cloud_send") == []
 
 
-@pytest.mark.parametrize("change", ["policy", "disabled", "credentials", "cancelled"])
+@pytest.mark.parametrize("change", ["policy", "disabled", "user_disabled", "credentials", "cancelled"])
 def test_queued_send_checks_the_current_permissions_at_the_network_boundary(repo, chat, provider, change):
     jobs = []
     fake = FakeCloud("Ответ")
@@ -336,6 +339,8 @@ def test_queued_send_checks_the_current_permissions_at_the_network_boundary(repo
         repo.set_policy(T.PHONE, Policy.BLOCK)
     elif change == "disabled":
         repo.update_provider(replace(provider, enabled=False), None)
+    elif change == "user_disabled":
+        repo.set_disabled(chat[0], True)
     elif change == "credentials":
         repo.update_provider(provider, "changed-test-key")
     else:

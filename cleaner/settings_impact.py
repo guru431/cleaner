@@ -247,6 +247,8 @@ def conflict_changes(before, after):
 
 
 def _trial(state, text, settings, layers=None, **options):
+    if state.cache_lease is not None and not state.cache_lease.active:
+        raise ValueError("Чат удалён")
     original = state
     if options["strict_config"]:
         state = copy.deepcopy(state)
@@ -375,9 +377,10 @@ def apply(repo, user_id, receipt):
                 repo.set_policy(EntityType(type_), Policy(policy))
             for row in changes["removed"]:
                 repo.delete_dictionary(row["id"])
+            stamps = repo.dictionary_timestamps()
             added = [repo._insert_dictionary(row["list"], row["value"], EntityType(row["type"]) if row["type"] else None,
                                              tuple(row["aliases"]), row["comment"], row.get("inflect", False),
-                                              entry_id=row["id"], created_at=row.get("created_at", ""))
+                                              entry_id=row["id"], created_at=row.get("created_at") or next(stamps))
                      for row in changes["added"]]
             for _, row in changes["edited"]:
                 repo.update_dictionary(row["id"], tuple(row["aliases"]), row["comment"], row.get("inflect", False))

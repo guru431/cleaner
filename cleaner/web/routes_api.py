@@ -351,18 +351,24 @@ def delete_chat(request: Request, chat_id: str) -> Response:
     """FR-1.4 без подтверждения: вызов и есть подтверждение."""
     token = bearer_token(request)
     if not _STUDIO_DELETE.fullmatch(token):
-        chat = api_chat(request, chat_id, get_api_caller(request), allow_manual=True)
+        caller = get_api_caller(request)
+        chat = api_chat(request, chat_id, caller,
+                        allow_manual=not caller.key.upstream or caller.key.upstream.startswith("provider:"))
         service_of(request).delete_chat(chat_id, chat.user_id, via="api")
         return Response(status_code=204)
     throttle, host = key_attempt(request)
     repo = repo_of(request)
     with repo.lock:
-        owner = repo.studio_manual_owner(chat_id, auth.token_hash(token))
+        digest = auth.token_hash(token)
+        owner = repo.studio_manual_owner(chat_id, digest)
         if owner is None:
             repo.audit("api_auth_failed")
             raise HTTPException(401, "Нужен действующий ключ удаления")
         throttle.succeeded(host)
-        service_of(request).delete_chat(chat_id, owner, via="api")
+    try:
+        service_of(request).delete_chat(chat_id, owner, via="api", cleanup_digest=digest)
+    except KeyError:
+        raise HTTPException(404, "Чат не найден") from None
     return Response(status_code=204)
 
 

@@ -103,6 +103,12 @@ class CacheLease:
     def __init__(self) -> None:
         self.active = True
 
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
 
 @dataclass
 class ChatState:

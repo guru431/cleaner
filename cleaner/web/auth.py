@@ -80,6 +80,10 @@ def verify_password(password_hash: str | None, password: str) -> bool:
         return False
 
 
+async def new_password_hash(password: str) -> str:
+    return await asyncio.wrap_future(_hashing.submit(_hasher.hash, password))
+
+
 async def check_password(password_hash: str | None, password: str) -> bool:
     """Проверка пароля при входе: место в пуле Argon2 ждётся в цикле событий, без потока."""
     job = _hashing.submit(verify_password, password_hash, password)
@@ -107,6 +111,10 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def throttle_key(login: str) -> bytes:
+    return hashlib.sha256(login.lower().encode("utf-8", "surrogatepass")).digest()
+
+
 class Throttle:
     """После пяти неудач подряд вход по логину откладывается: 1, 2, 4… секунды, не больше 5 минут.
 
@@ -121,10 +129,10 @@ class Throttle:
 
     def __init__(self, clock: Clock):
         self.clock = clock
-        self.failures: dict[str, tuple[int, datetime]] = {}
+        self.failures: dict[bytes, tuple[int, datetime]] = {}
         self.lock = threading.Lock()
 
-    def _wait(self, key: str) -> float:
+    def _wait(self, key: bytes) -> float:
         count, last = self.failures.get(key, (0, None))
         if count < self.FREE or last is None:
             return 0.0
@@ -133,13 +141,13 @@ class Throttle:
 
     def wait(self, login: str) -> float:
         with self.lock:
-            return self._wait(login.lower())
+            return self._wait(throttle_key(login))
 
     def failed(self, login: str) -> None:
         with self.lock:
-            self._fail(login.lower())
+            self._fail(throttle_key(login))
 
-    def _fail(self, key: str) -> None:
+    def _fail(self, key: bytes) -> None:
         count, _ = self.failures.pop(key, (0, None))
         if len(self.failures) >= self._KEEP:
             self._forget()
@@ -150,19 +158,19 @@ class Throttle:
         снимает счёт (succeeded), непроверенный возвращает попытку (cancel). Одновременных проверок
         одного логина поэтому не больше, чем последовательных: пять до первой паузы, затем по одной на паузу."""
         with self.lock:
-            wait = self._wait(login.lower())
+            wait = self._wait(throttle_key(login))
             if not wait:
-                self._fail(login.lower())
+                self._fail(throttle_key(login))
             return wait
 
     def cancel(self, login: str) -> None:
         """Попытка не состоялась (пароль не проверялся): одна неудача из счёта снимается."""
         with self.lock:
-            count, last = self.failures.get(login.lower(), (0, None))
+            count, last = self.failures.get(throttle_key(login), (0, None))
             if count > 1:
-                self.failures[login.lower()] = (count - 1, last)
+                self.failures[throttle_key(login)] = (count - 1, last)
             else:
-                self.failures.pop(login.lower(), None)
+                self.failures.pop(throttle_key(login), None)
 
     def _forget(self) -> None:
         """Место под новый логин. Забываются записи без действующей паузы и меньше чем с пятью неудачами:
@@ -177,4 +185,4 @@ class Throttle:
 
     def succeeded(self, login: str) -> None:
         with self.lock:
-            self.failures.pop(login.lower(), None)
+            self.failures.pop(throttle_key(login), None)

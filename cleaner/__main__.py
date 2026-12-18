@@ -216,7 +216,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
-def _egress_targets(repo: Repository) -> list[str]:
+def _egress_targets(repo: Repository) -> list[tuple[str, int]]:
     """Узлы, к которым службе можно: локальный шлюз (и распознавание на нём), все настроенные подключения, подписки
     действующих ключей шлюза. Читается из базы при каждой проверке сторожа: правка настроек действует сразу.
     Выключенное подключение — тоже: «Проверить» на странице подключений администратор запускает и для него, а адрес
@@ -230,7 +230,15 @@ def _egress_targets(repo: Repository) -> list[str]:
     urls += [url for access, (_, url) in SUBSCRIPTIONS.items() if access in used]
     if issuer := os.environ.get(ISSUER_ENV):
         urls.append(issuer)
-    return [urlsplit(url).hostname or "" for url in urls]
+    targets = []
+    for url in urls:
+        try:
+            parts = urlsplit(url)
+            if parts.hostname:
+                targets.append((parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)))
+        except ValueError:
+            continue
+    return targets
 
 
 def _guard_network(repo: Repository) -> None:
@@ -279,11 +287,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
             app, host=cfg.host, port=cfg.port, ssl_certfile=cfg.tls_cert or None, ssl_keyfile=cfg.tls_key or None,
             access_log=False, server_header=False, proxy_headers=False, timeout_graceful_shutdown=5,
         )
-    if app.state.unfinished_jobs:
-        # uvicorn.run вернулся (Ctrl+C; по SIGTERM процесс кончается раньше — uvicorn повторяет сигнал), а задания,
-        # которых остановка не дождалась, уже помечены прерванными, и база закрыта: их результат записать некуда.
-        # Иначе процесс жил бы до конца задания (скан — минуты) с запросами к шлюзу и ошибкой записи в журнале.
-        _exit_now()
+        if app.state.unfinished_jobs:
+            # До завершения процесса потоки могут обращаться к SQLite. Не закрывать соединение под ними.
+            _exit_now()
     return 0
 
 

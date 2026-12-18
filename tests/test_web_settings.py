@@ -345,7 +345,7 @@ def test_admin_changes_a_role_but_not_his_own(boss, browser, repo):
     assert events == [(petr, {"target": me, "role": "user"}), (me, {"target": petr, "role": "admin"})]
 
 
-def test_disabled_account_is_deleted_with_all_its_chats(boss, browser, repo, app):
+def test_disabled_account_is_deleted_with_all_its_chats(boss, browser, repo, monkeypatch):
     """Идея «Удаление учётной записи вместе с её чатами»: только отключённая запись, с подтверждением логином; чаты —
     через ChatService.delete_chat (ключи чатов стёрты, журнал WAL усечён), в журнал — событие без данных."""
     other = browser()
@@ -358,7 +358,13 @@ def test_disabled_account_is_deleted_with_all_its_chats(boss, browser, repo, app
     assert repo.user(petr) is not None and all(repo.chat(chat) for chat in chats)
     assert "Удалить вместе с чатами" in boss.get("/settings/users").text
     deleted = []
-    app.state.service.stop_chat = deleted.append              # путь ChatService.delete_chat, а не каскад схемы
+    finish = repo.finish_deletion
+
+    def record(chat_id, count):
+        deleted.append(chat_id)
+        return finish(chat_id, count)
+
+    monkeypatch.setattr(repo, "finish_deletion", record)
     assert boss.post(f"/settings/users/{petr}/delete", confirm="petr").status_code == 303
     assert sorted(deleted) == sorted(chats)
     assert repo.user(petr) is None and repo.chat_ids(petr) == [] and not any(repo.chat(chat) for chat in chats)

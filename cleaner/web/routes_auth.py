@@ -225,7 +225,8 @@ async def change_own_password(
     except auth.Busy:
         await run_in_threadpool(throttle.cancel, login)
         return await run_in_threadpool(_password_page, request, viewer, 503, "Сервер занят проверкой паролей — попробуйте позже")
-    return await run_in_threadpool(_change_own_password, request, viewer, password_ok, new)
+    hashed = await auth.new_password_hash(new) if password_ok else ""
+    return await run_in_threadpool(_change_own_password, request, viewer, password_ok, hashed)
 
 
 def _change_own_password(request: Request, viewer: Viewer, password_ok: bool, new: str) -> Response:
@@ -233,8 +234,10 @@ def _change_own_password(request: Request, viewer: Viewer, password_ok: bool, ne
     if not password_ok:
         repo.audit("login_failed", viewer.user.id, stage="password_change")
         return _password_page(request, viewer, 400, "Текущий пароль неверен")
-    throttle.succeeded(viewer.user.login)
-    if not repo.set_password(viewer.user.id, auth.hash_password(new)):
+    _drop_expired(request)
+    if not repo.set_password(viewer.user.id, new, expected_hash=viewer.user.password_hash,
+                             session_hash=viewer.session.token_hash):
         return _signed_out(request)
+    throttle.succeeded(viewer.user.login)
     repo.audit("password_changed", viewer.user.id, target=viewer.user.id, by="self")
     return _signed_out(request)

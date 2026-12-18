@@ -56,14 +56,16 @@ class Task:
         with self.lock:
             if self.state != "queued":
                 return
-            if self.deadline is not None and time.monotonic() >= self.deadline:
-                self.cancel(EXPIRED)
-                return
-            self.state = "running"
-            fn, args = self.fn, self.args
-            self.fn, self.args = None, ()
-            if self.timer:
-                self.timer.cancel()
+            expired = self.deadline is not None and time.monotonic() >= self.deadline
+            if not expired:
+                self.state = "running"
+                fn, args = self.fn, self.args
+                self.fn, self.args = None, ()
+                if self.timer:
+                    self.timer.cancel()
+        if expired:
+            self.cancel(EXPIRED)
+            return
         _run(fn, args)
 
     def cancel(self, reason):
