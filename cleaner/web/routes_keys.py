@@ -40,14 +40,14 @@ class IssuedKeys:
         self.pending = OrderedDict()
         self.lock = threading.Lock()
 
-    def put(self, session: str, key_id: str, key: str) -> str:
+    def put(self, session: str, key_id: str, key: str, *, user_id: str) -> str:
         ticket = auth.new_token()
         with self.lock:
             self._prune()
-            if len(self.pending) >= 256:
+            if len(self.pending) >= 256 or sum(row[4] == user_id for row in self.pending.values()) >= 16:
                 raise HTTPException(429, "Слишком много ключей ожидают показа. Покажите выпущенные ключи или повторите позже.")
             self.pending[ticket] = (session, self.clock.now() + timedelta(minutes=5), key_id,
-                                    crypto.seal(self.secret, key.encode("ascii"), session + ticket))
+                                    crypto.seal(self.secret, key.encode("ascii"), session + ticket), user_id)
         return ticket
 
     def take(self, session: str, ticket: str) -> tuple[str, str] | None:
@@ -257,7 +257,7 @@ def create_key(request: Request, form: dict[str, str] = Depends(get_form), viewe
     with repo.lock, transaction(repo.conn):
         key_id = repo.add_api_key(viewer.user.id, name, auth.token_hash(key), key[-4:], upstream, models, layers, hold_secrets)
         repo.audit("key_created", viewer.user.id, id=key_id)
-        ticket = request.app.state.issued_keys.put(viewer.session.token_hash, key_id, key)
+        ticket = request.app.state.issued_keys.put(viewer.session.token_hash, key_id, key, user_id=viewer.user.id)
     return RedirectResponse(f"/keys?issued={ticket}", status_code=303, headers={"cache-control": "no-store"})
 
 

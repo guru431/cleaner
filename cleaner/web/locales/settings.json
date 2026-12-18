@@ -292,9 +292,7 @@
   "Пусто — оставить прежний (…{p_key_tail})": "Leave blank to keep the current key (…{p_key_tail})",
   "Пусто — служба ocr-ru шлюза (cleaner-server); имя — модель зрения с ответом OpenAI на том же маршруте /pages/ocr (local-gateway: tencent/HunyuanOCR)": "Leave blank for the gateway's ocr-ru service (cleaner-server). Enter a vision model for an OpenAI-style response on /pages/ocr (local-gateway: tencent/HunyuanOCR).",
   "Разбор файлов и сканов": "File and scan processing",
-  "Разделитель": "Delimiter",
   "Разделы настроек": "Settings sections",
-  "Разметка": "Annotations",
   "Распознавание сканов": "OCR for scans",
   "Регулярное выражение": "Regular expression",
   "Регулярные выражения для своих видов данных. Найденное скрывается как фрагмент выбранного типа.": "Use regular expressions to detect custom data. Matches are masked as the selected entity type.",
@@ -346,7 +344,6 @@
   "Суффикс — части из латинских букв, цифр и дефиса через точку: «loc», «corp.example»": "Use dot-separated parts made of Latin letters, digits, and hyphens, such as “loc” and “corp.example”",
   "Суффикс, например loc": "Suffix, for example loc",
   "Суффиксы арендатора под общеизвестными доменами": "Tenant suffixes under well-known domains",
-  "Сущностей": "Entities",
   "Сущностей с повторными упоминаниями: {coverage_repeated}.": "Entities with repeated mentions: {coverage_repeated}.",
   "Схема ответа": "Response schema",
   "Счётчики по чатам других владельцев скрыты: правка затрагивает чаты меньше чем {min_owners} других владельцев (в том числе ни одного).": "Counts for other users' chats are hidden because the change affects fewer than {min_owners} other owners.",
@@ -520,5 +517,10 @@
   "Синтетический контроль цикла очистки и восстановления": "Synthetic clean and restore controls",
   "Точные восстановления": "Exact restorations",
   "Сохранено по политике": "Retained by policy",
-  "Неизвестные метки": "Unknown labels"
+  "Неизвестные метки": "Unknown labels",
+  "Разметка эталона": "Annotations",
+  "Выберите другую колонку вариантов": "Choose another column for variants",
+  "Исправьте спорные варианты или подтвердите их пропуск в предпросмотре": "Correct the conflicting variants or confirm that they can be skipped in the preview",
+  "На образце шаблон находит только пустые совпадения: скрывать нечего": "The pattern only matches empty strings in this sample. There is nothing to mask.",
+  "Такое значение уже есть в этом списке": "This list already contains the value"
 }

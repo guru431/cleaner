@@ -138,6 +138,7 @@
       </div>
     </form>
   </dialog>
+  <div data-transfer-actions>
   {% if transfer %}
   <form method="post" action="{{ url }}/manual/cancel" class="bar">
     {% include "_csrf.html" %}
@@ -146,6 +147,7 @@
     <button>{{ _("Отменить перенос") }}</button>
   </form>
   {% endif %}
+  </div>
   <footer class="conversation-columns conversation-compose">
     <form method="post" action="{{ url }}/input" data-conversation-form>
       {% include "_csrf.html" %}

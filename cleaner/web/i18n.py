@@ -20,15 +20,34 @@ _COOKIE_AGE = 365 * 24 * 60 * 60
 Translation = Callable[..., str]
 
 _directory = Path(__file__).with_name("locales")
-CLIENT_MESSAGES: dict[str, str] = json.loads((_directory / "client.json").read_text(encoding="utf-8"))
-_ENGLISH = CLIENT_MESSAGES.copy()
-for _catalog in sorted(_directory.glob("*.json")):
-    if _catalog.name != "client.json":
-        _ENGLISH.update(json.loads(_catalog.read_text(encoding="utf-8")))
+
+
+def _catalog(pairs):
+    messages = {}
+    for key, value in pairs:
+        if key in messages:
+            raise ValueError(f"Повтор перевода {key!r}")
+        messages[key] = value
+    return messages
+
+
+_ENGLISH: dict[str, str] = {}
+for _path in sorted(_directory.glob("*.json")):
+    _messages = json.loads(_path.read_text(encoding="utf-8"), object_pairs_hook=_catalog)
+    if _ENGLISH.keys() & _messages.keys():
+        raise ValueError(f"Повтор перевода в {_path.name}")
+    if _path.name == "client.json":
+        CLIENT_MESSAGES = _messages
+    _ENGLISH.update(_messages)
+
 
 # Numeric details in older stored errors and shared service errors are already formatted in Russian.
 _ERROR_DETAILS = tuple((re.compile(pattern), message) for pattern, message in (
     (r"Файл больше (?P<limit>\d+) МБ", _ENGLISH["Файл больше {limit} МБ"]),
+    (r"узла (?P<host>.+) нет в списке доверенных", "{host} is not on the trusted host list"),
+    (r"(?P<host>.+) — не петлевой и не частный адрес, и его нет в списке доверенных",
+     "{host} is neither a loopback nor a private address and is absent from the trusted host list"),
+    (r"Файл CSV не разбирается, строка (?P<index>\d+)", "Cannot parse the CSV file at line {index}"),
     (r"пароль короче (?P<limit>\d+) знаков", "Use a password of at least {limit} characters"),
     (r"Ответ длиннее (?P<limit>\d+) знаков: дальше он не читается",
      "The reply exceeds {limit} characters. The rest was discarded"),

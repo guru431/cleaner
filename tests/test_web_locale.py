@@ -113,3 +113,60 @@ def test_generated_titles_follow_the_web_language(ivan, repo, clock):
     agent = repo.create_chat(user.id, title, kind="agent")
     assert "Agent: my-key," in ivan.get(f"/chats/{agent}").text
     assert repo.chat(agent).title == title
+
+
+def test_locales_cover_browser_messages_and_preserve_parameters():
+    from pathlib import Path
+    from cleaner.web.i18n import CLIENT_MESSAGES
+
+    static = Path(__file__).resolve().parents[1] / "cleaner" / "web" / "static"
+    source = "\n".join(script.read_text(encoding="utf-8") for script in static.glob("*.js"))
+    literal = set(re.findall(r'uiText\("([^"]+)"', source))
+    for first, second in re.findall(r'(?:uiText\(|const message = )[^;?]*?\?\s*"([^"]+)"\s*:\s*"([^"]+)"', source):
+        literal.update((first, second))
+    assert literal == set(CLIENT_MESSAGES)
+    for key, translation in _ENGLISH.items():
+        assert sorted(re.findall(r"\{[\w.]+\}", key)) == sorted(re.findall(r"\{[\w.]+\}", translation)), key
+        assert sorted(re.findall(r"%\w", key)) == sorted(re.findall(r"%\w", translation)), key
+
+
+def test_server_error_literals_are_translated():
+    import ast
+    from pathlib import Path
+    from cleaner.web.routes_settings import SECTIONS
+
+    for group, links in SECTIONS:
+        assert group in _ENGLISH
+        for _, name, hint in links:
+            assert name in _ENGLISH and hint in _ENGLISH
+    root = Path(__file__).resolve().parents[1] / "cleaner"
+    missing = []
+    for path in [*root.joinpath("web").glob("routes_*.py"), root / "service.py"]:
+        if path.name in {"routes_agent.py", "routes_api.py", "routes_manual.py"}:
+            continue  # The JSON API keeps its own language contract.
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+                continue
+            index = {"HTTPException": 1, "EditRefused": 0}.get(call.func.id)
+            if index is None or len(call.args) <= index:
+                continue
+            node = call.args[index]
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.search("[А-Яа-я]", node.value):
+                if re.search("[А-Яа-я]", error_text(english, node.value)):
+                    missing.append((path.name, node.lineno, node.value))
+    assert not missing, "\n".join(map(str, missing))
+
+
+def test_dynamic_errors_and_dates_follow_the_language():
+    from datetime import timezone
+    from cleaner.web.deps import _local
+
+    for message in (
+        "Документ слишком большой: его текст заведомо длиннее 700 знаков. Разделите его на части",
+        "Файл больше 20 МБ", "пароль короче 12 знаков", "Слой 5: локальная модель ответила 502",
+        "Текст 3 ещё обрабатывается: дождитесь очистки", "Подключение «Example» выключено администратором",
+        "Строка 17 не подходит для строгой очистки .env", "шаблон «Example» выполняется слишком долго",
+    ):
+        assert not re.search("[А-Яа-я]", error_text(english, message)), message
+    assert _local("2025-01-02T03:04:00Z", timezone.utc, "en") == "2025-01-02 03:04"

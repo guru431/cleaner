@@ -17,7 +17,6 @@
   "Защита ослаблена. Секреты в чужих адресах восстанавливаются.": "Reduced protection. Secrets are restored in third-party URLs.",
   "Секреты в чужих адресах остаются скрытыми.": "Secrets in third-party URLs stay masked.",
   "Не удалось скачать текст": "Could not download the text",
-  "{index} из {count} (показаны первые — уточните запрос) · {panes}": "{index} of {count} (showing the first matches, refine your search) · {panes}",
   "{index} из {count} · {panes}": "{index} of {count} · {panes}",
   "{name} · {size} · готов к загрузке": "{name} · {size} · ready to upload",
   "{pane}: {index} из {count}": "{pane}: {index} of {count}",
@@ -28,8 +27,6 @@
   "Выберите до 10 файлов с общим объёмом в пределах лимита пакета.": "Select up to 10 files within the total upload size limit.",
   "Готово: {jobs}. Страница не обновлена, чтобы не сбросить ваш ввод.": "Finished: {jobs}. The page has stayed open to preserve your draft.",
   "На странице есть неотправленный ввод. Уйти и потерять изменения?": "You have unsent changes. Leave the page and discard them?",
-  "Найдено на этой странице: {shown} из {count}": "Matches on this page: {shown} of {count}",
-  "Найдено на этой странице: {shown} из {count}; другие страницы (всего {pages}) — отбором по типу или листанием": "Matches on this page: {shown} of {count}. Filter by type or browse the {pages} pages.",
   "Не найдено": "No matches",
   "Не удалось войти в Cleaner через Студию.": "Couldn't sign in to Cleaner through Studio.",
   "Не удалось обновить переписку. Обновите страницу после сохранения черновика.": "Couldn't update the conversation. Save your draft, then refresh the page.",
@@ -47,7 +44,6 @@
   "Сообщение добавлено": "Message added",
   "Изменения сохранены": "Changes saved",
   "Тип: {type}": "Type: {type}",
-  "Только очистка API. Слои по настройкам чата. Облачная модель ключом не подключена.": "API cleanup only. Layers follow the chat settings. This key has no cloud model attached.",
   "Файлов: {count}; всего {size} — превышен лимит пакета.": "Files: {count}. Total size: {size}. Upload limit exceeded.",
   "Файлов: {count}; всего {size}.": "Files: {count}. Total size: {size}.",
   "все модели выбранного доступа": "all models available through the selected connection",
@@ -57,5 +53,7 @@
   "{index} из {count} (переходы по первым совпадениям каждой панели) · {panes}": "{index} of {count} (navigation covers the first matches in each pane) · {panes}",
   "Автоматически": "Automatic",
   "Кодировка файла": "File encoding",
-  "Не удалось показать файл.": "The file preview could not be displayed."
+  "Не удалось показать файл.": "The file preview could not be displayed.",
+  "Файл пустой": "The file is empty",
+  "Разделитель": "Delimiter"
 }

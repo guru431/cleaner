@@ -35,7 +35,7 @@
 
 {# Отбор по списку и типу — коды в адресе (GET), поиск — формой POST: значение не попадает в адрес. Страницы — на сервере,
    по DICTIONARY_PAGE строк: выгрузка AD — тысячи строк, у каждой своя форма удаления. #}
-<form method="post" action="/settings/dictionary/search" class="inline-form table-bar">
+<form method="post" action="/settings/dictionary/search" data-no-draft class="inline-form table-bar">
   {% include "_csrf.html" %}
   <input name="q" value="{{ q }}" placeholder="{{ _("Значение или вариант") }}" aria-label="{{ _("Поиск по значению и вариантам") }}">
   <select name="list" aria-label="{{ _("Список") }}">

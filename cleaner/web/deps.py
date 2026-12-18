@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 
+from jinja2 import pass_context
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
@@ -37,11 +38,17 @@ AGENT_BODY_BYTES = 32 * 1024 * 1024
 templates = Jinja2Templates(directory=Path(__file__).with_name("templates"))
 
 
-def _local(iso: str, tz: tzinfo) -> str:
-    return datetime.fromisoformat(iso).astimezone(tz).strftime("%d.%m.%Y %H:%M")
+def _local(iso: str, tz: tzinfo, language: str = "ru") -> str:
+    fmt = "%Y-%m-%d %H:%M" if language == "en" else "%d.%m.%Y %H:%M"
+    return datetime.fromisoformat(iso).astimezone(tz).strftime(fmt)
 
 
-templates.env.filters["local"] = _local
+@pass_context
+def _local_filter(context, iso, tz):
+    return _local(iso, tz, context.get("language", "ru"))
+
+
+templates.env.filters["local"] = _local_filter
 templates.env.globals["build"] = version.current          # подвал страниц: отпечаток кода службы
 templates.env.globals["_"] = i18n.template_translation
 templates.env.globals["error_text"] = i18n.template_error_text
@@ -94,16 +101,18 @@ def display_chat(request: Request, chat: Chat) -> Chat:
     if chat.kind == STUDIO_MANUAL:
         title = chat.title
         if title == "Studio":
-            title = translate("Чат от {date}", date=_local(chat.created_at, request.app.state.tz))
+            title = translate("Чат от {date}", date=_local(chat.created_at, request.app.state.tz, "en" if translate is i18n.english else "ru"))
         return replace(chat, kind="chat", title=title)
     if chat.kind == "chat" and chat.created_at and chat.title.startswith(("Консультация от ", "Чат от ")):
         created = _local(chat.created_at, request.app.state.tz)
         if chat.title in {f"Консультация от {created}", f"Чат от {created}"}:
+            if translate is i18n.english:
+                created = _local(chat.created_at, request.app.state.tz, "en")
             return replace(chat, title=translate("Чат от {date}", date=created))
     if translate is i18n.english and chat.kind == "agent" and chat.created_at and chat.title.startswith("Агент: "):
         key, separator, date = chat.title.removeprefix("Агент: ").rpartition(", ")
         if separator and date == datetime.fromisoformat(chat.created_at).strftime("%d.%m.%Y"):
-            return replace(chat, title=translate("Агент: {name}, {date}", name=key, date=date))
+            return replace(chat, title=translate("Агент: {name}, {date}", name=key, date=datetime.fromisoformat(chat.created_at).strftime("%Y-%m-%d")))
     return chat
 
 

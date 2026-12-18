@@ -104,7 +104,6 @@
   "Отменять нечего: последнюю правку уже отменили или правок не было": "There are no edits left to undo",
   "Пароль": "Password",
   "Пароль этой учётной записи меняется в Студии": "Change this account’s password in Studio.",
-  "Переписка": "Correspondence",
   "Показаны 0 из 0": "Showing 0 of 0",
   "Показать": "Show",
   "Полнота извлечения проверена": "Extraction completeness reviewed",
@@ -140,7 +139,6 @@
   "Файл защищён паролем: снимите защиту и загрузите его снова": "Remove the file's password protection and upload it again",
   "Файл повреждён или его не удалось разобрать": "The file is corrupt or unreadable",
   "Файл повреждён или его расширение не соответствует содержимому": "The file is corrupt or its extension does not match its contents",
-  "Файл пустой": "The file is empty",
   "Форма устарела — обновите страницу": "This form has expired. Refresh the page",
   "Формат файла не поддерживается": "Unsupported file format",
   "Формат файла не поддерживается: RTF сохраните как .docx или .txt": "Save the RTF file as .docx or .txt",
@@ -230,6 +228,13 @@
   "Выберите вхождения одной замены человека": "Select occurrences of a single person replacement",
   "Оставьте хотя бы одно вхождение под прежней заменой": "Keep at least one occurrence under the original replacement",
   "Этот перенос уже завершён или отменён": "This transfer has already been completed or cancelled",
-  "Сначала восстановите ответ или отмените перенос": "Restore the reply or cancel the transfer first",
-  "Логин — не более 100 знаков без управляющих символов": "Use a login of at most 100 characters without control characters"
+  "Логин — не более 100 знаков без управляющих символов": "Use a login of at most 100 characters without control characters",
+  "Укажите CLEANER_GATEWAY_KEY в окружении службы": "Set CLEANER_GATEWAY_KEY in the service environment",
+  "скрытых фигур PowerPoint": "hidden PowerPoint shapes",
+  "Превышен размер страницы PDF": "The PDF page exceeds the size limit",
+  "Документ содержит слишком много частей": "The document contains too many parts",
+  "Таблица слишком большая. Разделите её на части": "The spreadsheet is too large. Split it into smaller files.",
+  "Превышен предел размера ответа локальной модели": "The local model response exceeds the size limit",
+  "Доступ к отправке отозван": "Permission to send messages has been revoked",
+  "Недопустимый адрес или порт": "Invalid address or port"
 }

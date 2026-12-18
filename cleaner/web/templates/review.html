@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% block head %}<script src="/static/review.js" defer></script>{% endblock %}
 {% from "_ui.html" import icon, readiness as readiness_badge, view_toggle with context %}
 {% block title %}{{ _("Проверка — {title} — Cleaner", title=chat.title) }}{% endblock %}
 {% block main_class %}page review-page{% endblock %}
@@ -296,8 +297,8 @@
           <input type="hidden" name="value" value="{{ guess.clue }}">
           <input type="hidden" name="repeat_risk" value="yes">
           {{ _("Позиции в оригинале") }}
-          {% for position in clues[guess.clue] %}<button type="button" data-original-offset="{{ position - 1 }}" data-length="{{ guess.clue|length }}">{{ position }}</button>{% endfor %}
-          <select name="type">{% for code, label in types.items() %}<option value="{{ code.value }}">{{ _(label) }}</option>{% endfor %}</select>
+          {% for position in clues[guess.clue] %}<button type="button" data-original-offset="{{ position - 1 }}" data-length="{{ guess.clue|replace("\r\n", "\n")|length }}">{{ position }}</button>{% endfor %}
+          <select name="type" aria-label="{{ _("Тип") }}">{% for code, label in types.items() %}<option value="{{ code.value }}">{{ _(label) }}</option>{% endfor %}</select>
           <button>{{ _("Скрыть во всём чате и повторить проверку") }}</button>
         </form></details>
         {% endif %}{% endif %}</li>

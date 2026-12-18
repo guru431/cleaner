@@ -109,7 +109,7 @@ def test_full_ticket_store_refuses_a_new_key_without_losing_existing_keys(ivan, 
     first = ivan.post("/keys", name="первый ключ")
     second = boss.post("/keys", name="второй ключ")
     for number in range(254):
-        issued.put("another-session", str(number), "ck_synthetic")
+        issued.put("another-session", str(number), "ck_synthetic", user_id=f"example-{number // 16}")
     refused = ivan.post("/keys", name="переполнение")
     assert refused.status_code == 429 and "показ" in refused.text
     assert len(repo.api_keys()) == len(repo.audit_events("key_created")) == 2
@@ -121,7 +121,7 @@ def test_full_ticket_store_refuses_a_new_key_without_losing_existing_keys(ivan, 
 def test_expired_tickets_free_capacity_before_issuing_a_key(ivan, app, clock):
     issued = app.state.issued_keys
     for number in range(256):
-        issued.put("expired-session", str(number), "ck_synthetic")
+        issued.put("expired-session", str(number), "ck_synthetic", user_id=f"example-{number // 16}")
     clock.advance(minutes=5)
     response = ivan.post("/keys", name="после истечения")
     assert response.status_code == 303 and len(issued.pending) == 1
@@ -404,3 +404,12 @@ def test_isolated_keys_only_act_on_own_contexts(ivan):
         assert ivan.client.delete(f"{path}/{chat}", headers=second).status_code == 404
     assert ivan.client.delete(f"{path}/{own}", headers=first).status_code == 204
     assert ivan.get(f"/chats/{personal}").status_code == 200
+
+
+def test_outstanding_tickets_are_limited_per_account_across_sessions(ivan, boss, app, repo):
+    issued = app.state.issued_keys
+    for i in range(16):
+        issued.put(f"session-{i}", str(i), "ck_synthetic", user_id=repo.user_by_login("ivan").id)
+    assert ivan.post("/keys", name="limit").status_code == 429
+    assert boss.post("/keys", name="available").status_code == 303
+    assert len(repo.api_keys()) == 1

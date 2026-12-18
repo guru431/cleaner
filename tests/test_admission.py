@@ -455,18 +455,22 @@ def test_personal_queue_hides_other_users_and_cancellation_needs_csrf(ivan, brow
     app.state.service.file_submit = pool.submit
     chat = ivan.chat()
     ivan.upload(f"/chats/{chat}/upload", "report.txt", b"a")
-    [job] = ivan.get("/jobs/status").json()["jobs"]
+    snapshot = ivan.get("/jobs/status").json()
+    [job] = snapshot["jobs"]
+    assert snapshot["queued_jobs"] == 1 and snapshot["active"]
+    assert "html" not in ivan.get("/jobs/status?since=" + snapshot["version"]).json()
     assert job["cancellable"] and job["position"] == 1
     assert "Извлечение файла" in ivan.get("/jobs").text
     other = browser()
     other.user("other")
     other.login("other")
-    assert other.get("/jobs/status").json() == {"jobs": []}
+    assert other.get("/jobs/status").json()["jobs"] == []
     assert other.post(f"/jobs/{job['id']}/cancel").status_code == 404
     assert ivan.client.post(f"/jobs/{job['id']}/cancel", data={"csrf": "bad"}).status_code == 403
     assert ivan.post(f"/jobs/{job['id']}/cancel").status_code == 303
     assert repo.items(chat)[0].status == "failed"
-    assert ivan.get("/jobs/status").json() == {"jobs": []}
+    final = ivan.get("/jobs/status?since=" + snapshot["version"]).json()
+    assert not final["active"] and not final["jobs"] and final["html"]
     assert pool.budget.usage() == (0, 0)
 
 

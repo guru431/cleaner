@@ -394,7 +394,8 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
                         places = clues.setdefault(clue, [])
                         offset = part.find(clue)
                         while offset >= 0 and len(places) < 30:
-                            places.append(original_start + offset + 1)
+                            position = original_start + offset
+                            places.append(position + 1 - item.original.count("\r\n", 0, position))
                             offset = part.find(clue, offset + len(clue))
             original_start = span["end"]
             clean_start += len(part) + len(span["surrogate"])
@@ -547,7 +548,7 @@ def search_entities(request: Request, chat_id: str, form: dict[str, str] = Depen
     token = ""
     if value:
         secret = repo_of(request).chat_secret(chat_id)
-        token = base64.urlsafe_b64encode(crypto.seal(secret, value.encode(), f"entities-search:{chat_id}")).decode()
+        token = base64.urlsafe_b64encode(crypto.seal_token(secret, value.encode(), f"entities-search:{chat_id}")).decode()
     return RedirectResponse(f"/chats/{chat_id}/entities" + _entities_query(type_, 1, token), status_code=303)
 
 
@@ -583,7 +584,7 @@ def entities(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer
             raise HTTPException(422, "Неверный фильтр поиска")
         try:
             blob = base64.b64decode(token, altchars=b"-_", validate=True)
-            search = crypto.unseal(repo.chat_secret(chat_id), blob, f"entities-search:{chat_id}").decode()
+            search = crypto.unseal_token(repo.chat_secret(chat_id), blob, f"entities-search:{chat_id}").decode()
         except (ValueError, crypto.CryptoError):
             raise HTTPException(422, "Неверный фильтр поиска") from None
         needle = search.casefold()

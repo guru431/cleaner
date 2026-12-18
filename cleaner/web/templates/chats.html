@@ -3,7 +3,7 @@
 {% block main_class %}split{% endblock %}
 {% block main %}
 {% include "_sidebar.html" %}
-{% if request.query_params.get("kind", request.cookies.get("cleaner-chat-kind", "all")) == "agent" %}
+{% if request.state.chat_kind | default("all") == "agent" %}
 {# Чат агента создаёт шлюз — с первым запросом агента по ключу с доступом к модели; здесь создать его нечем. #}
 <section class="work empty-state">
   <div class="agent-start">

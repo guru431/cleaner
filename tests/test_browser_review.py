@@ -32,7 +32,7 @@ def test_chat_layout_and_delivery(boss, app, repo, tmp_path, monkeypatch):
         req = route.request
         url = urlsplit(req.url)
         assert url.netloc == "localhost"
-        headers = {"Content-Type": req.headers["content-type"]} if "content-type" in req.headers else {}
+        headers = {k: v for k, v in req.headers.items() if k in ("content-type", "x-cleaner-back")}
         reply = boss.client.request(req.method, url.path + ("?" + url.query if url.query else ""),
                                     headers=headers, content=req.post_data_buffer, follow_redirects=True)
         route.fulfill(status=reply.status_code, body=reply.content,
@@ -111,7 +111,7 @@ def test_chat_layout_and_delivery(boss, app, repo, tmp_path, monkeypatch):
             page.locator('[data-message-edit^="original-"]').click()
             assert field.input_value() == "Contact a@example.org"
             field.fill("New contact b@example.org")
-            editor.locator(".primary").click()
+            field.press("Control+Enter")
             playwright.expect(editor).to_be_hidden()
             playwright.expect(page.locator('pre[id^="clean-"]')).to_have_text("New contact <EMAIL_2>")
             page.locator('[data-message-edit^="raw-"]').click()
@@ -185,6 +185,15 @@ def test_chat_layout_and_delivery(boss, app, repo, tmp_path, monkeypatch):
             playwright.expect(page.locator(".work.chat .feed .item")).to_have_count(3)
             page.locator('[data-tab="text"]').click()
             assert draft.input_value() == "Compare figures"
+            page.route(f"{origin}/chats/{upload}/input", lambda route: route.fulfill(
+                content_type="text/html", body='<main><form class="login-form" action="/login"></form></main>'))
+            instruction = page.locator('.composer [data-tab-panel="instruction"] textarea')
+            instruction.evaluate("field => field.value = 'Keep draft'")
+            draft.press("Control+Enter")
+            playwright.expect(page.locator('.composer .on [role="alert"]')).not_to_be_empty()
+            assert draft.input_value() == "Compare figures"
+            assert instruction.input_value() == "Keep draft"
+            instruction.evaluate("field => field.value = ''")
             draft.fill("")
             page.set_viewport_size({"width": 390, "height": 844})
             visit(base + "/entities")
@@ -233,13 +242,24 @@ def test_jobs_poll_preserves_a_draft_and_ignores_failed_responses(ivan):
             page.route("http://localhost/**", serve)
             page.add_init_script("""window.jobPolls = [];
                 const fetchOriginal = window.fetch.bind(window);
-                window.fetch = (url, options) => url === '/jobs'
+                window.fetch = (url, options) => url.startsWith('/jobs/status?')
                     ? new Promise(resolve => jobPolls.push(resolve)) : fetchOriginal(url, options);
                 window.finishJobPoll = async status => {
-                    jobPolls.shift()(new Response('<main><div data-job-batches>Updated jobs</div></main>', {status}));
+                    jobPolls.shift()(new Response(JSON.stringify({
+                        html: '<div data-job-batches>Updated jobs</div>', active: false, queued_jobs: 0
+                    }), {status}));
                     await new Promise(resolve => setTimeout(resolve, 0));
                 };""")
             assert page.goto("http://localhost/jobs").ok
+            page.clock.run_for(4000)
+            assert page.evaluate("jobPolls.length") == 0
+
+            def active(route):
+                body = ivan.get("/jobs").text.replace('id="job-list"', 'id="job-list" data-jobs-active="old"')
+                route.fulfill(status=200, content_type="text/html", body=body)
+
+            page.route("http://localhost/jobs", active)
+            page.reload()
             page.clock.run_for(4000)
             assert page.evaluate("jobPolls.length") == 1
             page.locator("main").evaluate("node => node.insertAdjacentHTML('beforeend', '<form method=post><input></form>')")
@@ -256,5 +276,7 @@ def test_jobs_poll_preserves_a_draft_and_ignores_failed_responses(ivan):
             page.clock.run_for(4000)
             page.evaluate("finishJobPoll(200)")
             assert page.locator("[data-job-batches]").inner_text() == "Updated jobs"
+            page.clock.run_for(4000)
+            assert page.evaluate("jobPolls.length") == 0
         finally:
             browser.close()

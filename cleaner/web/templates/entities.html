@@ -35,7 +35,7 @@
   </nav>
   {% endif %}
 </form>
-<form method="post" action="/chats/{{ chat.id }}/entities/search" class="table-bar inline-form entities-find">
+<form method="post" action="/chats/{{ chat.id }}/entities/search" data-no-draft class="table-bar inline-form entities-find">
   {% include "_csrf.html" %}
   <input type="hidden" name="type" value="{{ shown_type.value if shown_type else '' }}">
   <span class="search">{{ icon("search") }}<input type="search" name="search" value="{{ search }}" maxlength="200" autocomplete="off" placeholder="{{ _("Найти замену или оригинал") }}" aria-label="{{ _("Найти замену, оригинал или вариант во всём чате") }}"></span>

@@ -38,7 +38,7 @@ log = logging.getLogger("cleaner.web")
 SECURITY_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'self'; img-src 'self' data:; connect-src 'self'; "
-        "frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+        "frame-ancestors 'none'; object-src 'none'; form-action 'self'; base-uri 'none'"
     ),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
@@ -164,7 +164,8 @@ class BodyLimit:
             return message
 
         writing = scope.get("method") in ("POST", "PUT", "PATCH")
-        slots = scope["app"].state.agent_slots if writing and scope["path"].startswith("/agent/") else None
+        network_get = scope.get("method") == "GET" and scope["path"].endswith(("/models", "/cleaner/check"))
+        slots = scope["app"].state.agent_slots if (writing or network_get) and scope["path"].startswith("/agent/") else None
         if slots is not None and not slots.acquire():
             await _agent_busy(scope, slots.limit)(scope, receive, send)
             return
@@ -253,7 +254,6 @@ def _signed_in(request: Request) -> Viewer | None:
 
 
 # Разделы настроек со своей страницей: ошибка формы раздела возвращает к нему.
-_SETTINGS_PAGES = frozenset({"providers", "local-llm", "policies", "labels", "dictionary", "patterns", "builtin", "gold", "users", "audit"})
 
 
 def _back(request: Request, viewer: Viewer | None) -> tuple[str, str] | None:
@@ -270,8 +270,8 @@ def _back(request: Request, viewer: Viewer | None) -> tuple[str, str] | None:
             return None
         target, label = f"/chats/{parts[1]}", "Вернуться в чат"
     elif parts[0] == "settings" and viewer.is_admin:
-        section = parts[1] if len(parts) > 1 and parts[1] in _SETTINGS_PAGES else ""
-        target, label = f"/settings/{section}".rstrip("/"), "Вернуться в настройки"
+        section = parts[1] if len(parts) > 1 else ""
+        target, label = routes_settings.PAGES.get(section, "/settings"), "Вернуться в настройки"
     elif parts[0] == "keys":
         target, label = "/keys", "Вернуться к ключам"
     elif parts[0] == "account" and len(parts) > 1:
@@ -328,6 +328,14 @@ class UpdateAdmission:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
+            return
+        access = scope["app"].state.network_access
+        client = scope.get("client")
+        if access is not None and not access.permits(client[0] if client else ""):
+            headers = dict(SECURITY_HEADERS)
+            if self.secure:
+                headers["Strict-Transport-Security"] = HSTS
+            await Response(status_code=403, headers=headers)(scope, receive, send)
             return
         checking_startup = (
             self.startup_gate is not None and self.startup_gate.exists()
@@ -417,9 +425,9 @@ def create_app(
         # Остановка: соединение с базой закрывается после этого (__main__). Недождавшиеся задания помечаются
         # здесь, пока оно открыто, — а не случайной ошибкой записи в закрытую базу и пометкой при следующем старте.
         # Их потоки процесс не ждёт: по SIGTERM uvicorn сразу после этого повторяет сигнал, и процесс кончается,
-        # а если uvicorn.run вернулся (Ctrl+C), serve выходит по unfinished_jobs, закрыв базу (раздел 14).
+        # а если uvicorn.run вернулся (Ctrl+C), serve выходит по unfinished_jobs, сохраняя соединение до выхода (раздел 14).
         service.live.cancel_all()            # идущие ответы облака сохраняются неполными
-        app.state.unfinished_jobs = shutdown(jobs, sends, files, measures)
+        app.state.unfinished_jobs = shutdown(jobs, sends, files, measures) + agent_pool.pending()
         _interrupt(repo)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -441,6 +449,7 @@ def create_app(
     app.state.agent_pool = agent_pool
     app.state.agent_slots = AgentSlots(AGENT_WORKERS)
     app.state.throttle = auth.Throttle(clock)
+    app.state.workspace_throttle = auth.Throttle(clock)
     app.state.key_throttle = auth.Throttle(clock)            # неверные ключи доступа — по адресу клиента
     app.state.secure_cookies = secure_cookies
     app.state.studio_oidc = studio_oidc
@@ -543,11 +552,6 @@ def create_app(
 
     @app.middleware("http")
     async def guard(request: Request, call_next) -> Response:
-        access = app.state.network_access
-        if access is not None and not access.permits(request.client.host if request.client else ""):
-            response = Response(status_code=403)
-            _secure_response(request, response, secure_cookies)
-            return response
         try:
             response = await call_next(request)
         except Exception as exc:

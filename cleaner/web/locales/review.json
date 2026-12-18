@@ -47,7 +47,6 @@
   "Ваши чаты": "My chats",
   "Другие владельцы": "Other owners",
   "Строгая очистка недоступна": "Strict cleaning unavailable",
-  "Эталон": "Reference set",
   "Написание": "Spelling",
   "Цифровой ключ": "Numeric key",
   "Пересечения словаря · первые 100": "Dictionary overlaps · first 100",
@@ -143,5 +142,10 @@
   "Счётчики восстановления рассчитаны при получении ответа.": "Restoration counters were computed when the reply arrived.",
   "Меток в исправленном тексте": "Labels in the edited reply",
   "Пустых совпадений: {count}. При очистке они пропускаются.": "Empty matches: {count}. They are skipped during cleaning.",
-  "Повторить обновление чата": "Retry refreshing the chat"
+  "Повторить обновление чата": "Retry refreshing the chat",
+  "Для отдельного вхождения снятие замены недоступно. Сначала отмените разделение или объедините его.": "You cannot unmask an individual occurrence. Undo the split or merge the occurrence first.",
+  "Не удалось однозначно перенести разделение вхождений. Исходник сохранён. Проверьте разделение перед изменением текста.": "The split occurrences could not be matched reliably. The original was preserved. Check the split before editing the text.",
+  "Для отдельного вхождения смена типа недоступна. Сначала отмените разделение или объедините его.": "You cannot change the type of an individual occurrence. Undo the split or merge the occurrence first.",
+  "Выберите вхождения одной замены": "Select occurrences of a single replacement",
+  "Выберите вхождения человека или организации с разными правовыми формами": "Select occurrences of a person or of an organization with different legal forms"
 }

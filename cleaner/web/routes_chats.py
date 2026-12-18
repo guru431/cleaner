@@ -49,7 +49,8 @@ def partial_extraction(meta: dict[str, object], *, tr=identity) -> str:
             listed = ", ".join(map(str, pages))
             parts.append(tr("страница {pages}" if len(pages) == 1 else "страницы {pages}", pages=listed))
     missing = meta.get("omissions", {})
-    for key, label in (("rows", "скрытых строк"), ("columns", "скрытых столбцов"), ("runs", "скрытых фрагментов Word")):
+    for key, label in (("rows", "скрытых строк"), ("columns", "скрытых столбцов"), ("runs", "скрытых фрагментов Word"),
+                       ("shapes", "скрытых фигур PowerPoint")):
         if key in missing:
             parts.append(f"{tr(label)} — {missing[key]}")
     if "slides" in missing:
@@ -658,6 +659,8 @@ def add_input(request: Request, chat_id: str, form: dict[str, str] = Depends(get
         raise HTTPException(413, str(exc)) from None
     except EditRefused as exc:
         raise HTTPException(400, str(exc)) from None
+    if request.headers.get("x-cleaner-back") == "advanced":
+        return RedirectResponse(f"/chats/{chat_id}/advanced#item-{item.id}", status_code=303)
     if form.get("back") == "conversation":
         return RedirectResponse(f"/chats/{chat_id}#item-{item.id}", status_code=303)
     return RedirectResponse(f"/chats/{chat_id}/items/{item.id}", status_code=303)
@@ -678,6 +681,8 @@ def upload(request: Request, chat_id: str, upload: list[Upload] = Depends(get_up
             upload.pop(0)                # зависимости больше не держат копию исходных bytes принятого задания
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
+    if request.headers.get("x-cleaner-back") == "advanced":
+        return RedirectResponse(f"/chats/{chat_id}/advanced#item-{items[-1].id}", status_code=303)
     target = f"/chats/{chat_id}/items/{items[0].id}" if len(items) == 1 else f"/chats/{chat_id}/advanced"
     return RedirectResponse(target, status_code=303)
 
@@ -709,12 +714,19 @@ def _my_jobs(request: Request, viewer: Viewer) -> list[dict]:
     return rows
 
 
-@router.get("/jobs")
-def my_jobs(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
+def _jobs_snapshot(request: Request, viewer: Viewer) -> dict:
     batches = {}
     for row in repo_of(request).recent_batches(viewer.user.id):
         batches.setdefault(row["batch"], []).append(dict(row) | {"cancelled": (row["error"] or "").startswith("Отменено")})
-    return page(request, "jobs.html", viewer, jobs=_my_jobs(request, viewer), batches=batches)
+    jobs = _my_jobs(request, viewer)
+    active = bool(jobs) or any(row["status"] in ("queued", "running") for rows in batches.values() for row in rows)
+    version = hashlib.sha256(json.dumps([jobs, batches], sort_keys=True).encode()).hexdigest()
+    return dict(jobs=jobs, batches=batches, active=active, version=version)
+
+
+@router.get("/jobs")
+def my_jobs(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
+    return page(request, "jobs.html", viewer, **_jobs_snapshot(request, viewer))
 
 
 @router.post("/jobs/batch/{batch}/cancel")
@@ -740,7 +752,15 @@ def resume(request: Request, chat_id: str, item_id: str, form=Depends(get_form),
 
 @router.get("/jobs/status")
 def my_jobs_status(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
-    return JSONResponse({"jobs": _my_jobs(request, viewer)})
+    snapshot = _jobs_snapshot(request, viewer)
+    batches = snapshot.pop("batches")
+    snapshot["queued_jobs"] = queued_jobs(request, viewer)
+    snapshot["batches"] = {key: Counter("cancelled" if r["cancelled"] else r["status"] for r in rows)
+                           for key, rows in batches.items()}
+    since = request.query_params.get("since")
+    if since and since != snapshot["version"]:
+        snapshot["html"] = page(request, "_job_list.html", viewer, jobs=snapshot["jobs"], batches=batches).body.decode()
+    return JSONResponse(snapshot, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/jobs/{job_id}/cancel")

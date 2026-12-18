@@ -43,12 +43,18 @@ def workspace_session(request: Request, body: WorkspaceGrant) -> Response:
     oidc = _provider(request)
     if not is_workspace(request) or request.headers.get("sec-fetch-dest") != "empty":
         raise HTTPException(403)
+    throttle = request.app.state.workspace_throttle
+    address = request.client.host if request.client else ""
+    if wait := throttle.attempt(address):
+        raise HTTPException(429, headers={"Retry-After": str(int(wait) + 1)})
     try:
         identity = oidc.workspace_identity(body.grant)
     except studio_oidc.Refused:
         raise HTTPException(403, "Studio не подтвердила вход в Cleaner") from None
     except studio_oidc.Unavailable:
+        throttle.cancel(address)
         raise HTTPException(503, "Studio пока недоступна для входа") from None
+    throttle.succeeded(address)
     repo = repo_of(request)
     login = identity.login if studio_oidc.PROFILE_LOGIN.fullmatch(identity.login) else ""
     routes_auth._drop_expired(request)

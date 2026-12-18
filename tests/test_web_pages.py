@@ -106,7 +106,7 @@ def test_theme_is_three_buttons_on_login_and_in_the_view_menu(browser, ivan):
 def test_browser_storage_keeps_only_the_theme_and_the_tab():
     """Хранилища браузера — только оформление и выбор вкладки (раздел 6 спецификации вида): ни текстов форм, ни данных
     чатов. Запись — только по ключам темы, вида рабочего места, синхронной прокрутки проверки и вкладки."""
-    script = (WEB / "static" / "app.js").read_text(encoding="utf-8")
+    script = "\n".join(p.read_text(encoding="utf-8") for p in (WEB / "static").glob("*.js"))
     keys = re.findall(r"(?:local|session)Storage\.setItem\(([^,]+),", script)
     assert sorted(set(keys)) == ['"cleaner-sync-scroll"', '"cleaner-theme"', '"cleaner-view"', "key"]
     assert 'const key = `tab:${window.location.pathname}`' in script
@@ -226,7 +226,8 @@ def test_chat_composer_is_one_action_per_step(ivan, repo):
     script = (WEB / "static" / "app.js").read_text(encoding="utf-8")
     assert "html.js .auto-submit > button { display: none; }" in css
     assert 'addEventListener("paste"' in script and "form.requestSubmit()" in script and "event.ctrlKey || event.metaKey" in script
-    assert 'field.dataset.fromSelection = ""' in script and '"fromSelection" in field.dataset' in script
+    review_script = (WEB / "static" / "review.js").read_text(encoding="utf-8")
+    assert 'field.dataset.fromSelection = ""' in review_script and '"fromSelection" in field.dataset' in script
 
 
 def test_layer_switch_states_its_layer_and_state(ivan):
@@ -319,7 +320,7 @@ def current(page: str) -> list[str]:
 def test_every_settings_page_opens_with_its_menu_item_current(boss):
     index = boss.get("/settings")
     assert index.status_code == 200 and current(index.text) == []
-    assert all(f'href="{path}"' in index.text for path in SETTINGS)          # карточки девяти разделов
+    assert all(f'href="{path}"' in index.text for path in SETTINGS)          # карточки всех разделов
     for path in SETTINGS:
         response = boss.get(path)
         assert response.status_code == 200, path

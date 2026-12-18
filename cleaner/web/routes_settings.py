@@ -37,14 +37,46 @@ from cleaner.eval.metrics import CLASSES
 from cleaner.storage.db import transaction
 from cleaner.storage.repo import SUFFIXES_KEY, CheckpointBusy, Provider, User
 from cleaner.web import auth, render
-from cleaner.web.deps import Viewer, get_admin, get_form, page, repo_of, service_of
+from cleaner.web.deps import templates, Viewer, get_admin, get_form, page, repo_of, service_of
 from cleaner.web.deps import _local as local_time
-from cleaner.web.i18n import Translation, error_text, for_request, identity
+from cleaner.web.i18n import Translation, english, error_text, for_request, identity
 from cleaner.web.network_access import SETTING as NETWORKS_KEY
 from cleaner.web.routes_chats import LAYER_LABELS, LAYER_NAMES, gateway_ready
 from cleaner.web.routes_keys import SUBSCRIPTION_NAMES
 
 router = APIRouter(prefix="/settings")
+
+SECTIONS = (
+  ("Модели и подключения", (
+    ("/settings/providers", "Облачные подключения", "Отправка очищенного чата облачной модели из чата; соединение проверяется запросом без данных пользователя"),
+    ("/settings/local-llm", "Локальная модель", "Допроверка локальной моделью, проверка остаточного риска и сканы через шлюз сервера; проверки чатов по умолчанию"),
+  )),
+  ("Правила очистки", (
+    ("/settings/policies", "Политики типов", "Каждый найденный тип скрывается, остаётся открытым или блокирует выдачу — во всех чатах"),
+    ("/settings/dictionary", "Словарь и импорт", "Свои значения скрываются или остаются открытыми во всех чатах; CSV — после предпросмотра"),
+    ("/settings/patterns", "Шаблоны", "Свои виды данных скрываются по регулярному выражению; шаблон сохраняется после проверки на примере"),
+    ("/settings/builtin", "Встроенные списки", "Общеизвестные домены и учётные записи остаются открытыми, имена с внутренними суффиксами доменов скрываются; свои исключения и суффиксы — здесь"),
+  )),
+  ("Качество", (
+    ("/settings/gold", "Эталонный набор", "Полнота по слоям на проверенных примерах; замер — кнопкой, когда в наборе есть примеры"),
+    ("/settings/labels", "Сохранность меток", "Как облачные модели возвращают метки: восстановлено, искажено, неизвестно — по модели и виду метки за период"),
+  )),
+  ("Доступ и аудит", (
+    ("/settings/users", "Пользователи", "Кто входит и с какой ролью; смена пароля и отключение закрывают сессии пользователя"),
+    ("/settings/networks", "Сетевой доступ", "Разрешить или отозвать доступ к Cleaner для адреса или подсети"),
+    ("/settings/audit", "Журнал", "Кто и что делал в службе — с отбором по событию, пользователю и дням"),
+  )),
+)
+PAGES = {href.split("/")[-1]: href for _, links in SECTIONS for href, _, _ in links}
+PAGES.update({"layers": PAGES["local-llm"], "label-style": PAGES["labels"]})
+
+
+def _sections(tr):
+    return [(tr(group), [(url, tr(label), tr(hint)) for url, label, hint in links]) for group, links in SECTIONS]
+
+
+templates.env.globals["settings_sections"] = _sections
+
 
 POLICY_NAMES = {
     Policy.MASK: "скрывать и восстанавливать",
@@ -110,7 +142,11 @@ def _impact(request, viewer, operation, **shown):
         raise HTTPException(409, "Не удалось выполнить оценку. Проверьте шаблоны.") from None
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
-    return page(request, "settings_impact.html", viewer, **result, **shown, lists=LIST_NAMES, shown_rows=_SHOWN,
+    section = "policies" if operation["kind"] in ("policies", "undo") else "dictionary"
+    if (operation.get("return") or {}).get("builtin"):
+        section = "builtin"
+    return page(request, "settings_impact.html", viewer, **result, **shown, cancel_url=PAGES[section],
+                lists=LIST_NAMES, shown_rows=_SHOWN,
                 type_names={t.value: name for t, name in render.TYPE_NAMES.items()},
                 policy_names={p.value: name for p, name in POLICY_NAMES.items()})
 
@@ -210,7 +246,8 @@ def _gold_state(request: Request) -> dict:
     count, matrix = repo.gold_overview()
     empty = [_(row["title"]) for row in matrix["rows"] if not sum(row["cells"])]
     stored = runner.passport(repo).get(runner.GOLD)
-    measured = (_("последний замер — {date}", date=local_time(stored["measured_at"], request.app.state.tz)) if stored
+    measured = (_("последний замер — {date}", date=local_time(
+        stored["measured_at"], request.app.state.tz, "en" if _ is english else "ru")) if stored
                 else _("замера не было"))
     detail = _("пустых классов — {count}: {names}", count=len(empty), names=", ".join(empty)) if empty else measured
     state = "good" if count >= GOLD_TARGET and not empty else "warn"
@@ -828,11 +865,14 @@ def update_provider(request: Request, provider_id: str, form: dict[str, str] = D
     provider, key = _provider_form(request, form, provider_id)
     # Ключ уходит туда, куда указывает адрес: без нового ключа сменой адреса его можно было бы увести на свой узел
     # кнопкой «Проверить соединение» (FR-8.10). Схема — тоже: у адреса без порта она задаёт порт (443 или 80).
-    new, before = urlsplit(provider.base_url), urlsplit(old.base_url)
-    moved = (
-        (new.scheme, new.hostname, new.port) != (before.scheme, before.hostname, before.port)
-        or provider.auth_style != old.auth_style
-    )
+    try:
+        new, before = urlsplit(provider.base_url), urlsplit(old.base_url)
+        moved = (
+            (new.scheme, new.hostname, new.port) != (before.scheme, before.hostname, before.port)
+            or provider.auth_style != old.auth_style
+        )
+    except ValueError:
+        moved = True
     if moved and key is None:
         raise HTTPException(400, "Адрес или способ передачи ключа изменился: укажите ключ заново")
     repo_of(request).update_provider(provider, key)
