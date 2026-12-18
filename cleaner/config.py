@@ -26,9 +26,21 @@ class Config:
 
 def load(path: Path) -> Config:
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    sections = {
+        "server": {"host": str, "port": int, "tls_cert": str, "tls_key": str},
+        "paths": {"data_dir": str, "models_dir": str},
+        "limits": {"max_text_chars": int, "max_file_mb": int},
+        "ui": {"utc_offset_hours": int},
+    }
+    for name, section in raw.items():
+        if name not in sections or not isinstance(section, dict):
+            raise ValueError(f"Недопустимый раздел cleaner.toml [{name}]")
+        for key, value in section.items():
+            if type(value) is not sections[name].get(key):
+                raise ValueError(f"Недопустимый параметр cleaner.toml {name}.{key}")
     server, paths, limits, ui = (raw.get(name, {}) for name in ("server", "paths", "limits", "ui"))
     defaults = Config()
-    return Config(
+    config = Config(
         host=str(server.get("host", defaults.host)),
         port=int(server.get("port", defaults.port)),
         tls_cert=str(server.get("tls_cert", "")),
@@ -39,6 +51,11 @@ def load(path: Path) -> Config:
         max_file_mb=int(limits.get("max_file_mb", defaults.max_file_mb)),
         utc_offset_hours=int(ui.get("utc_offset_hours", defaults.utc_offset_hours)),
     )
+    if not 1 <= config.port <= 65535 or min(config.max_file_mb, config.max_text_chars) <= 0:
+        raise ValueError("Недопустимый порт или ограничение размера в cleaner.toml")
+    if not -24 < config.utc_offset_hours < 24:
+        raise ValueError("Недопустимое смещение времени в cleaner.toml")
+    return config
 
 
 def check_transport(config: Config) -> None:

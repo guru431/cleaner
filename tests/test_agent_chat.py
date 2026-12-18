@@ -449,3 +449,16 @@ def test_interleaved_fragments_and_late_tool_names_hold_the_right_arguments(chat
     assert json.loads(calls_of(out)[-2]["function"]["arguments"])["email"] == value
     assert stream.pairs[0][0]["id"] == "call_0" and stream.pairs[0][0]["function"]["name"] == "web_search"
     assert stream.pairs[1][0]["function"]["arguments"]["email"] == "Ivan.Petrov@Contoso.RU"
+
+
+def test_repeated_tool_head_without_index_keeps_one_held_call(state, settings):
+    from cleaner.core.pipeline import sanitize
+
+    token = sanitize(state, "sample@example.test", settings).sanitized
+    stream = ChatStream(state, settings)
+    stream.hold = frozenset({"search"})
+    for part in ('{"q":"', token, '"}'):
+        stream.feed(chunk({"tool_calls": [{"id": "c1", "function": {"name": "search", "arguments": part}}]}))
+    stream.feed(chunk({}, "tool_calls"))
+    (local, _), = stream.pairs
+    assert local["id"] == "c1" and local["function"] == {"name": "search", "arguments": {"q": token}}

@@ -249,10 +249,17 @@ def anthropic_usage(event: dict) -> dict[str, int]:
     return usage_numbers(found, _ANTHROPIC_USAGE)
 
 
+def event_name(event: dict) -> str:
+    name = event.get("type", "message")
+    if not isinstance(name, str) or "\n" in name or "\r" in name:
+        raise ValueError("invalid event name")
+    return name
+
+
 def named_sse(event: dict) -> bytes:
     """Событие с именем — «event: <type>» и «data: …» (Anthropic, Responses)."""
     data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
-    return f"event: {event.get('type', 'message')}\ndata: {data}\n\n".encode("utf-8")
+    return f"event: {event_name(event)}\ndata: {data}\n\n".encode("utf-8")
 
 
 def anthropic_error(message: str) -> dict:
@@ -307,7 +314,7 @@ class AnthropicStream:
         return event.get("type") == "message_stop"
 
     def feed(self, event: dict) -> list[dict]:
-        type_ = event.get("type")
+        type_ = event_name(event)
         index = event.get("index")
         if type_ == "message_stop" and self.blocks:
             raise ValueError("unfinished block")
@@ -351,7 +358,9 @@ class AnthropicStream:
                 block.parts.append(text)
                 return self._text_delta(block, index, block.restorer.feed(text))
             if block.kind == "tool_use" and delta.get("type") == "input_json_delta":
-                block.parts.append(delta.get("partial_json", ""))
+                if not isinstance(delta.get("partial_json"), str):
+                    raise ValueError("partial_json")
+                block.parts.append(delta["partial_json"])
                 return []
             return [event]
         del self.blocks[index]

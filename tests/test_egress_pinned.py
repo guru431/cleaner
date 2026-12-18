@@ -205,3 +205,14 @@ def test_get_connection_errors_hide_the_key(error, kind):
         get(f"https://{NAME}/v1/models", {"Authorization": f"Bearer {KEY}"}, TARGET, limit=1024,
             transport=httpx.MockTransport(fail))
     assert KEY not in str(caught.value) and KEY not in repr(caught.value)
+
+
+@pytest.mark.parametrize("suffix", [":0/v1", ":65536/v1", ":bad/v1", "/v1?debug=1", "/v1#fragment", "/v1\n"])
+def test_invalid_provider_endpoints_are_rejected_before_connection(suffix):
+    from cleaner.egress.cloud import check_url
+    from cleaner.egress.pinned import upstream_address
+
+    url = f"https://{NAME}{suffix}"
+    for check in (check_url, upstream_address, lambda s: egress._pin(s, TARGET)):
+        with pytest.raises(ValueError):
+            check(url)

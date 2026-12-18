@@ -144,7 +144,10 @@ def test_code_mode_tools_in_input_take_a_step(capture):
 
 def test_headers_only_keeps_no_body_and_no_token(capture, tmp_path):
     url = capture([], headers_only=True)
-    _post(f"{url}/v1/messages", {"messages": [{"role": "user", "content": "личное"}]}, {"authorization": "Bearer secret-token-1"})
+    _post(f"{url}/v1/messages?token=secret-token-1", {"messages": [{"role": "user", "content": "личное"}]},
+          {"authorization": "Bearer secret-token-1", "Cookie": "secret-token-1",
+           "X-Cleaner-Key": "secret-token-1", "X-Codex-Turn-Metadata": "личное".encode().hex()})
     record = (tmp_path / "001.json").read_text(encoding="utf-8")
     assert "личное" not in record and "secret-token-1" not in record
+    assert "x-codex-turn-metadata" not in json.loads(record)["headers"]
     assert json.loads(record)["headers"]["authorization"] == "Bearer (14)"

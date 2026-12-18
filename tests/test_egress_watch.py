@@ -271,3 +271,19 @@ def test_audit_hook_refuses_in_a_real_process():
     )
     assert done.returncode == 0, done.stderr.decode(errors="replace")[-2000:]
     assert done.stdout.decode().split() == ["['name',", "'name',", "'private',", "'private']"]
+
+
+def test_sendmsg_checks_the_configured_port_and_dns_expiry(monkeypatch):
+    stamp = [1]
+    guard = Watch(lambda: [("local.example", 8443)], lambda *args: None, now=lambda: stamp[0])
+    guard._remember("local.example", {"192.0.2.3"})
+    guard.hook("socket.sendmsg", (None, None))
+    guard.hook("socket.sendmsg", (None, ("192.0.2.3", 8443)))
+    monkeypatch.setattr(watch, "_KEEP_REPORTS", 1)
+    for port in (443, 8000):
+        with pytest.raises(EgressRefused):
+            guard.hook("socket.sendmsg", (None, ("192.0.2.3", port)))
+    assert len(guard._reported) == 1
+    stamp[0] += 601
+    with pytest.raises(EgressRefused):
+        guard.hook("socket.connect", (None, ("192.0.2.3", 8443)))

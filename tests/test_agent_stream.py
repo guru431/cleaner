@@ -249,3 +249,12 @@ def test_complete_message_restores_text_and_tool_input(chat):
     assert out["content"][1]["text"] == "Узел srv-dc01.corp.contoso.ru, password=<SECRET_1>"
     assert out["content"][2]["input"] == {"command": "ssh srv-dc01.corp.contoso.ru password=Hunter2Hunter2"}
     assert [wire for _, wire in stream.pairs] == message["content"]
+
+
+def test_invalid_tool_delta_is_not_stored_or_replayed_on_cut(chat):
+    stream = AnthropicStream(*chat)
+    stream.feed({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "name": "Edit"}})
+    with pytest.raises(ValueError, match="partial_json"):
+        stream.feed({"type": "content_block_delta", "index": 0,
+                     "delta": {"type": "input_json_delta", "partial_json": ["bad"]}})
+    assert not stream.cut()

@@ -183,7 +183,7 @@ def _snapshot(state: ChatState) -> ChatState:
         state, entities=entities,
         surrogates=dict(state.surrogates), issued=dict(state.issued),
         rules=list(state.rules), key_alias=dict(state.key_alias), foreign_labels=set(state.foreign_labels),
-        reserved_names=set(state.reserved_names),
+        reserved_names=set(state.reserved_names), person_splits={k: dict(v) for k, v in state.person_splits.items()},
         counters=dict(state.counters), net6=dict(state.net6), surrogate_held=dict(state.surrogate_held),
     )
 
@@ -320,6 +320,8 @@ class AgentService:
             with self._guard:
                 self._pruned = now
         except CheckpointBusy:
+            with self._guard:
+                self._pruned = now - PRUNE_EVERY + timedelta(minutes=5)
             return
         finally:
             with self._guard:
@@ -417,7 +419,7 @@ class AgentService:
             except DetectorError:
                 add("layers", False, "включённый для ключа слой очистки недоступен — запросы получат 503")
         add("tls", True if tls else None, "соединение по TLS: сертификат службы принят" if tls else "служба работает без TLS")
-        if key.upstream == CLIENT and upstream:
+        if key.upstream == CLIENT and upstream and family == "openai":
             self._check_client(add, upstream, authorization if login else "")
         if url:
             try:
@@ -634,6 +636,20 @@ class AgentService:
 
     def handle(self, call: AgentCall) -> AgentReply:
         started = time.perf_counter()
+        def check_list(obj: dict, key: str) -> list:
+            value = obj.get(key)
+            if value is not None and not isinstance(value, list):
+                raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный список блоков", "body")
+            return value or []
+
+        check_list(call.body, "tools")
+        for message in check_list(call.body, "messages"):
+            if isinstance(message, dict):
+                check_list(message, "tool_calls")
+        if isinstance(call.body.get("input"), list):
+            for item in call.body["input"]:
+                if isinstance(item, dict):
+                    check_list(item, "tools")
         self._prune()
         proto = PROTOCOLS[call.protocol]
         if call.key.upstream != CLIENT:
@@ -806,6 +822,10 @@ class AgentService:
         legacy: dict[walk.Path, str] = {}
         for unit in units:
             node = proto.ledger_node(unit.role, unit.kind, unit.node)
+            if unit.keyed:
+                # A legacy digest cannot attest to the name. Recheck once, then freeze the complete pair.
+                digests[unit.path] = ledger.block_digest(secret, proto.name, unit.role, "field", [unit.path[-1], node])
+                continue
             digests[unit.path] = ledger.block_digest(secret, proto.name, unit.role, unit.kind, node)
             if node is not unit.node:
                 legacy[unit.path] = ledger.block_digest(secret, proto.name, unit.role, unit.kind, unit.node)
@@ -860,7 +880,7 @@ class AgentService:
                     checked += walk.checked_strings(unit.kind, node)
                 # The unfamiliar envelope name is outside unit.node. Check it for new units, while a frozen
                 # unit (including its original field name) retains the conversation's existing exception.
-                if unit.kind == "other" and isinstance(unit.path[-1], str):
+                if unit.keyed:
                     checked.append(unit.path[-1])
                 entries.append(LedgerEntry(
                     conv_id, direction, digests[unit.path], _json(unit.node), _json(node), withheld, counts,
@@ -877,7 +897,9 @@ class AgentService:
             string_input_repeated = proto.name == "responses" and ("input",) in repeated and isinstance(body.get("input"), str)
             body = proto.add_instruction(body, instruction)
             for unit in proto.units(body):
-                if unit.kind == "text" and isinstance(unit.node, dict) and unit.node.get("text") == instruction:
+                if (unit.kind == "text" and unit.role in ("system", "developer")
+                        and isinstance(unit.node, dict) and set(unit.node) == {"type", "text"}
+                        and unit.node["type"] in ("text", "input_text") and unit.node["text"] is instruction):
                     frozen.append(coverage.identity(unit))
                 elif proto.name == "anthropic" and unit.path == ("system",) and unit.path in repeated:
                     frozen.append(coverage.identity(unit))
@@ -905,7 +927,7 @@ class AgentService:
             )
         result.out = out
         result.unfamiliar = sorted({_shape(unit) for unit in units if unit.kind == "other"} | {
-            _shape(replace(unit, path=(*unit.path, *extra))) for unit in units for extra in walk.extra_paths(unit)
+            _shape(replace(unit, path=(*unit.path, *extra))) for unit in units for extra in walk.extra_paths(unit, proto.name)
         })
         result.model_blocks = len(groups["out"])
         result.model_fresh = sum(1 for direction, _ in fresh if direction == "out")
@@ -1054,21 +1076,26 @@ class AgentService:
         if passthrough:
             self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=upstream.status)
             return AgentReply(upstream.status, dict(upstream.headers), body=raw)
-        stream = proto.stream(prepared.state, prepared.settings)
-        if isinstance(stream, chat.ChatStream):
-            n = call.body.get("n")
-            if type(n) is int and n > 0:
-                stream.expected_choices = n
-            stream.tool_names = frozenset(
-                unit.node["function"]["name"] for unit in proto.units(call.body)
-                if unit.kind == "tool_def" and isinstance(unit.node, dict)
-                and isinstance(unit.node.get("function"), dict) and isinstance(unit.node["function"].get("name"), str)
-            )
-        if access.id == CLIENT:
-            # Studio (спецификация Studio 6.2 п. 5–6): веб-инструменты получают аргументы с заменами, текст — браузеру.
-            stream.hold, stream.links = access.hold, True
-        if call.key.hold_secrets or access.id == CLIENT:
-            stream.budget.guard = prepared.guard = SecretGuard(prepared.trusted)
+        try:
+            stream = proto.stream(prepared.state, prepared.settings)
+            if isinstance(stream, chat.ChatStream):
+                n = call.body.get("n")
+                if type(n) is int and n > 0:
+                    stream.expected_choices = n
+                stream.tool_names = frozenset(
+                    unit.node["function"]["name"] for unit in proto.units(call.body)
+                    if unit.kind == "tool_def" and isinstance(unit.node, dict)
+                    and isinstance(unit.node.get("function"), dict) and isinstance(unit.node["function"].get("name"), str)
+                )
+            if access.id == CLIENT:
+                # Studio (спецификация Studio 6.2 п. 5–6): веб-инструменты получают аргументы с заменами, текст — браузеру.
+                stream.hold, stream.links = access.hold, True
+            if call.key.hold_secrets or access.id == CLIENT:
+                stream.budget.guard = prepared.guard = SecretGuard(prepared.trusted)
+        except BaseException:
+            if raw is None:
+                upstream.close()
+            raise
         if raw is not None:
             try:
                 reply = json.loads(raw)

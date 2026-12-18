@@ -15,8 +15,22 @@ _ENVELOPE = frozenset({"model", "system", "messages", "input", "instructions", "
 
 
 def identity(unit: walk.Unit) -> str:
-    raw = json.dumps([unit.role, unit.kind, unit.node], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(raw.encode()).hexdigest()
+    # Large results are already strings. Hash their bytes without re-escaping the full log
+    # at each boundary. The canonical header includes the field name and every other field.
+    node = unit.node
+    field, payload = None, ""
+    if isinstance(node, dict):
+        for key in ("content", "output", "text"):
+            value = node.get(key)
+            if isinstance(value, str) and len(value) >= 4096:
+                node = node.copy()
+                field, payload = key, node.pop(key)
+                break
+    header = [unit.role, unit.kind, unit.path[-1] if unit.keyed else None, field, node]
+    digest = hashlib.sha256(json.dumps(header, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode())
+    if field:
+        digest.update(payload.encode())
+    return digest.hexdigest()
 
 
 def validate(body: object, path=(), *, schema: bool = False, names: bool = False) -> None:
@@ -34,7 +48,7 @@ def validate(body: object, path=(), *, schema: bool = False, names: bool = False
             tool_schema = len(path) in (2, 3) and path[0] == "tools" and (
                 key in ("input_schema", "parameters") and (len(path) == 2 or path[2] == "function")
             )
-            root_schema = child_path in (("text", "format", "schema"), ("response_format", "json_schema", "schema"))
+            root_schema = child_path in walk.SCHEMA_ROOTS
             validate(value, child_path, schema=schema or tool_schema or root_schema,
                      names=schema and not names and key in walk._SCHEMA_MAPS)
 
@@ -59,13 +73,14 @@ def checked(body: dict, protocol: str, frozen: tuple[str, ...] = ()) -> list[str
     validate(body)
     proto = PROTOCOLS[protocol]
     units = proto.units(body)
+    frozen_ids = frozenset(frozen)
     skipped = {unit.path for unit in units}
     out = list(proto.structural(body))
     for unit in units:
         validate_opaque(unit)
-        if identity(unit) not in frozen:
+        if not frozen_ids or identity(unit) not in frozen_ids:
             out.extend(walk.checked_strings(unit.kind, unit.node))
-            if unit.kind == "other" and isinstance(unit.path[-1], str):
+            if unit.keyed:
                 out.append(unit.path[-1])
         # Rebuild keeps these fields outside the ledger's canonical node.
         raw = body
@@ -90,8 +105,8 @@ def checked(body: dict, protocol: str, frozen: tuple[str, ...] = ()) -> list[str
         elif isinstance(node, list):
             for i, value in enumerate(node):
                 envelope(value, (*path, i))
-        elif isinstance(node, str):
-            out.append(node)
+        else:
+            out.extend(walk.strings_of(node))
 
     # Parameter schemas have their own protocol exceptions (property names and required).
     params = {"anthropic": walk.PARAMS, "chat": chat.PARAMS, "responses": responses.PARAMS}[protocol]

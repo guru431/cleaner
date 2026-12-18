@@ -358,3 +358,49 @@ def test_agent_gone_while_the_first_read_waits_for_a_thread_frees_the_pooled_con
 def test_session_cookie_does_not_open_the_gateway(ivan, agent):
     response = ivan.client.post(BASE + "/v1/messages", content=json.dumps(body(SECRET_TASK)).encode())
     anthropic_error(response, 401, "authentication_error")
+
+
+def test_invalid_list_fields_are_refused_before_provider(agent, stub):
+    for fields in ({"messages": "invalid"}, {"tools": 2}, {"messages": [{"role": "user", "tool_calls": {}}]}):
+        result = post(agent, json={"model": "m-1", **fields})
+        anthropic_error(result, 400, "invalid_request_error")
+    assert not stub.requests
+
+
+def test_cancel_before_headers_tracks_close_until_the_provider_is_released(app, monkeypatch):
+    from types import SimpleNamespace
+    from cleaner.web.drain import AgentExecutor
+
+    entered, finish, closed = threading.Event(), threading.Event(), threading.Event()
+    pool = AgentExecutor(1)
+    request = SimpleNamespace(app=app, headers={}, url=SimpleNamespace(query=""))
+
+    async def read(_):
+        return {"model": "m-1"}
+
+    def handle(_):
+        entered.set()
+        assert finish.wait(5)
+        return AgentReply(200, {}, events=iter(()), close=closed.set)
+
+    monkeypatch.setattr(routes_agent, "_body", read)
+    monkeypatch.setattr(app.state, "agent_pool", pool)
+    monkeypatch.setattr(app.state.agent, "handle", handle)
+
+    async def cancel():
+        task = asyncio.create_task(routes_agent._handle(request, SimpleNamespace(key=None, user=None), "/v1/messages"))
+        await asyncio.sleep(0)
+        assert entered.wait(5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert pool.pending()
+        finish.set()
+        assert closed.wait(5)
+
+    try:
+        asyncio.run(cancel())
+    finally:
+        finish.set()
+        pool.shutdown()
+    assert pool.pending() == 0

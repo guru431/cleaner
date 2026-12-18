@@ -67,13 +67,13 @@ def upstream_address(url: str) -> tuple[str, int]:
     check_url(url)
     try:
         parsed = httpx.URL(url)
-        port = parsed.port or 443
+        port = 443 if parsed.port is None else parsed.port
         host = parsed.raw_host.decode("ascii").lower()
     except (httpx.InvalidURL, UnicodeError):
         raise ValueError("нужен адрес вида https://узел/путь") from None
     if parsed.scheme != "https":
         raise ValueError("адрес провайдера — только https://")
-    if not host:
+    if not host or not 1 <= port <= 65535 or parsed.query or parsed.fragment:
         raise ValueError("нужен адрес вида https://узел/путь")
     if _literal_ip(host) and not _public(host):
         raise ValueError("адрес провайдера — не публичный")

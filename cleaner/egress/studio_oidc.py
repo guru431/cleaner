@@ -30,6 +30,7 @@ MANUAL_PREFIX = "sm1_"
 _MANUAL = re.compile(r"(sm1_[A-Za-z0-9_-]{43})\.([a-f0-9]{64})")
 RECHECK = timedelta(minutes=5)
 _REMOTE_SLOTS = BoundedSemaphore(4)
+_WORKSPACE_SLOTS = BoundedSemaphore(2)
 
 
 class Refused(Exception):
@@ -52,8 +53,8 @@ def _https(value: str, path: str) -> bool:
         url = urlsplit(value)
         return bool(url.hostname and url.scheme == "https" and url.path == path and url.port != 0
                     and url.username is None and not url.query and not url.fragment
-                    and not re.search(r"[\s\\?#]", value))
-    except ValueError:
+                    and not re.search(r"[\s\\?#;,]", value) and httpx.URL(value).host)
+    except (ValueError, httpx.InvalidURL):
         return False
 
 
@@ -88,7 +89,8 @@ class StudioOIDC:
         })
 
     def _request(self, method: str, path: str, **options: object) -> dict:
-        if not _REMOTE_SLOTS.acquire(blocking=False):
+        slots = _WORKSPACE_SLOTS if path == "/oidc/workspace-token" else _REMOTE_SLOTS
+        if not slots.acquire(blocking=False):
             raise Unavailable()
         try:
             started = time.monotonic()
@@ -107,7 +109,7 @@ class StudioOIDC:
         except (httpx.HTTPError, OSError, ValueError):
             raise Unavailable() from None
         finally:
-            _REMOTE_SLOTS.release()
+            slots.release()
         if not isinstance(payload, dict):
             raise Unavailable()
         return payload

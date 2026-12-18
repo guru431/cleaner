@@ -24,6 +24,7 @@ from cleaner.core.detect.llm import CompletionError
 
 OCR_MODEL = "ocr-ru"
 OCR_TIMEOUT = 1300.0                    # у сквозного маршрута шлюза — 1260 с (CURRENT-STATE.md vLLM)
+_BODY_BYTES = 32 * 1024 * 1024
 _OCR_MAX_BYTES = 20 * 1024 * 1024       # предел ocr-ru на поле image
 _OCR_ATTEMPTS = 10                      # очередь ocr-ru — две задачи, дальше 503 с Retry-After
 _OCR_MIMES = frozenset({"image/png", "image/jpeg"})
@@ -70,7 +71,15 @@ def check_address(url: str, trusted: frozenset[str]) -> None:
     """SEC-12: только петлевой, частный или доверенный адрес. ValueError с причиной, если нет.
     Логин и пароль в адресе — тоже отказ: адрес уходит владельцам ключей в /api/v1, а httpx по ним заменил бы
     Bearer с ключом шлюза на Basic, и шлюз ответил бы 401."""
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        parsed = httpx.URL(url)
+        if (any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
+                or any(c in url for c in "\\?#") or parts.netloc.endswith(":")
+                or parts.port == 0 or not parsed.host):
+            raise ValueError
+    except (ValueError, httpx.InvalidURL):
+        raise ValueError("Недопустимый адрес или порт") from None
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError("нужен адрес вида http://узел:порт/v1")
     if "@" in parts.netloc:
@@ -82,7 +91,9 @@ def check_address(url: str, trusted: frozenset[str]) -> None:
         address = ipaddress.ip_address(host)
     except ValueError:
         raise ValueError(f"узла {host} нет в списке доверенных") from None
-    if not (address.is_loopback or address.is_private):
+    address = getattr(address, "ipv4_mapped", None) or address
+    if (address.is_unspecified or address.is_link_local or address in ipaddress.ip_network("2001:db8::/32")
+            or not (address.is_loopback or address.is_private)):
         raise ValueError(f"{host} — не петлевой и не частный адрес, и его нет в списке доверенных")
 
 
@@ -133,7 +144,15 @@ class LocalLLM:
 
     def _post(self, url: str, body: dict, timeout: float) -> httpx.Response:
         try:
-            return self._client.post(url, json=body, timeout=timeout)
+            with self._client.stream("POST", url, json=body, timeout=httpx.Timeout(30, read=timeout)) as response:
+                data = bytearray()
+                for chunk in response.iter_bytes():
+                    if len(data) + len(chunk) > _BODY_BYTES:
+                        raise LocalLLMError("bad_response", "Превышен предел размера ответа локальной модели")
+                    data.extend(chunk)
+                headers = {key: value for key, value in response.headers.items()
+                           if key not in ("content-length", "content-encoding", "transfer-encoding")}
+                return httpx.Response(response.status_code, headers=headers, content=bytes(data))
         except httpx.TimeoutException:
             raise LocalLLMError("unavailable", "локальная модель не ответила вовремя") from None
         except httpx.HTTPError:
@@ -168,7 +187,7 @@ class LocalLLM:
         )
         try:
             with client_scope as client, client.stream(
-                "POST", f"{self._base}/chat/completions", json=body, timeout=self.config.timeout,
+                "POST", f"{self._base}/chat/completions", json=body, timeout=httpx.Timeout(30, read=self.config.timeout),
             ) as response:
                 def abort():
                     if response.is_closed:

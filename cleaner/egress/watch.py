@@ -16,7 +16,7 @@ request_scope и только в потоке этого запроса (реш�
   socket.getaddrinfo (Watch.wrap): при балансировке DNS он отличается от ответа сторожу.
 - socket.gethostbyname (и gethostbyname_ex — событие у них одно): как getaddrinfo. Имя разрешается в коде C мимо
   обёртки, поэтому его адреса сторож узнаёт своим запросом.
-- socket.connect и socket.sendto: петля (и IPv4 в IPv6), адрес из списка или адрес разрешённого имени; иначе отказ.
+- socket.connect, socket.sendto и socket.sendmsg проверяют узел и порт, записи DNS действуют десять минут.
 - socket.gethostbyaddr и socket.getnameinfo: обратный запрос DNS отдаёт адрес серверу DNS, а адрес может прийти из
   документа, — проверка та же, что у connect: петля, адрес из списка или адрес разрешённого имени. Имя в gethostbyaddr
   сначала разрешается — как имя в connect: из списка или отказ. Флагов getnameinfo событие не видит, поэтому и
@@ -33,11 +33,12 @@ import ipaddress
 import socket
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 
 _LOOKUPS = frozenset({"socket.getaddrinfo", "socket.gethostbyname"})        # аргументы: имя, (порт, …)
-_EVENTS = _LOOKUPS | {"socket.connect", "socket.sendto", "socket.gethostbyaddr", "socket.getnameinfo"}
+_EVENTS = _LOOKUPS | {"socket.connect", "socket.sendto", "socket.sendmsg", "socket.gethostbyaddr", "socket.getnameinfo"}
 # Модули, через которые идёт соединение: источник — первый модуль вне их.
 _PLUMBING = (
     "socket", "ssl", "selectors", "asyncio", "concurrent", "threading", "anyio", "httpx", "httpcore", "h11", "h2",
@@ -96,20 +97,22 @@ class Watch:
     resolve — getaddrinfo для адресов разрешённых имён."""
 
     def __init__(
-        self, targets: Callable[[], Iterable[str]], report: Callable[[str, object, str], None],
-        resolve: Callable[..., list] = socket.getaddrinfo,
+        self, targets: Callable[[], Iterable[str | tuple[str, int]]], report: Callable[[str, object, str], None],
+        resolve: Callable[..., list] = socket.getaddrinfo, *, now: Callable[[], float] = time.monotonic,
     ):
         self._targets = targets
         self._report = report
         self._resolve = resolve
-        self._resolved: dict[str, dict[str, None]] = {}      # имя → адреса в порядке получения (старые — первыми)
+        self._now = now
+        self._resolved: dict[str, dict[str, float]] = {}      # имя → адреса в порядке получения (старые — первыми)
         self._reported: set[tuple[str, object, str]] = set()
         self._lock = threading.Lock()
         self._inside = threading.local()
         self._scope = threading.local()                      # name, addresses — запрос с адресом провайдера клиента
 
-    def _hosts(self) -> frozenset[str]:
-        return frozenset(name for name in map(_name, self._targets()) if name)
+    def _hosts(self, port: object = None) -> frozenset[str]:
+        return frozenset(_name(t[0] if isinstance(t, tuple) else t) for t in self._targets()
+                         if t and (not isinstance(t, tuple) or port is None or t[1] == port))
 
     def _scoped(self, name: str) -> bool:
         """Имя из request_scope этого потока: его DNS-запрос пускается, адреса ответа — нет (только pin)."""
@@ -151,7 +154,7 @@ class Watch:
             known = self._resolved.setdefault(name, {})
             for address in found:
                 known.pop(address, None)
-                known[address] = None
+                known[address] = self._now() + 600
             for address in list(known)[:max(0, len(known) - _KEEP_ADDRESSES)]:
                 del known[address]
 
@@ -187,18 +190,18 @@ class Watch:
             return None                                         # AF_UNIX: путь к файлу сокета
         name = _name(address[0])
         ip = _ip(name)
-        if ip is None:                                          # имя в connect разрешается внутри, без события
-            return None if name == "localhost" or name in self._hosts() else "name"
-        if ip.is_loopback:
+        if name == "localhost" or ip is not None and ip.is_loopback:
             return None
-        hosts = self._hosts()
+        hosts = self._hosts(address[1] if len(address) > 1 else None)
+        if ip is None:                                          # имя в connect разрешается внутри, без события
+            return None if name in hosts else "name"
         if any(_ip(host) == ip for host in hosts):
             return None
         if event == "socket.connect" and len(address) > 1 and address[1] == 443 \
                 and str(ip) in (getattr(self._scope, "addresses", None) or ()):     # проверенный адрес request_scope
             return None
         with self._lock:
-            if any(str(ip) in self._resolved.get(host, ()) for host in hosts):
+            if any(self._resolved.get(host, {}).get(str(ip), 0) > self._now() for host in hosts):
                 return None
         return _kind(ip)
 
@@ -217,7 +220,8 @@ class Watch:
         key = (kind, port if isinstance(port, (int, str)) else None, origin)
         with self._lock:
             fresh = key not in self._reported and len(self._reported) < _KEEP_REPORTS
-            self._reported.add(key)
+            if fresh:
+                self._reported.add(key)
         if fresh:
             try:
                 self._report(*key)

@@ -152,3 +152,24 @@ def test_unsupported_page_format_is_refused_without_a_request():
     with pytest.raises(LocalLLMError) as raised:
         client(handler).ocr_page(b"GIF89a", "image/gif")
     assert raised.value.code == "ocr_format"
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:0", "http://127.0.0.1:99999", "http://localhost/a?b",
+                                 "http://169.254.1.1", "http://[::]", "http://[2001:db8::1]", "http://[::ffff:0.0.0.0]"])
+def test_address_requires_a_usable_endpoint(url):
+    with pytest.raises(ValueError):
+        check_address(url, frozenset())
+
+
+def test_model_response_is_bounded_after_decoding(monkeypatch):
+    from cleaner import local_llm
+
+    def oversized(request):
+        assert request.extensions["timeout"]["connect"] == 30
+        assert request.extensions["timeout"]["read"] == 450
+        return httpx.Response(200, content=b"123456789")
+
+    monkeypatch.setattr(local_llm, "_BODY_BYTES", 8)
+    with pytest.raises(LocalLLMError) as error:
+        LocalLLM(CONFIG, httpx.MockTransport(oversized))._post("http://localhost/", {}, 450)
+    assert error.value.code == "bad_response"

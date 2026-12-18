@@ -23,14 +23,15 @@ def _decode(line: bytes) -> str:
 
 
 def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BYTES, max_lines=None):
-    pending, total, count = b"", 0, 0
+    pending, total, count = bytearray(), 0, 0
     for chunk in chunks:
         total += len(chunk)
         if total > response_bytes:
             raise ResponseLimit()
-        pending += chunk
+        previous = len(pending)
+        pending.extend(chunk)
         start = 0
-        for boundary in _LINEBREAK.finditer(pending):
+        for boundary in _LINEBREAK.finditer(pending, max(0, previous - 1)):
             if boundary.group() == b"\r" and boundary.end() == len(pending):
                 break  # CRLF may span two chunks.
             count += 1
@@ -38,7 +39,7 @@ def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BY
                 raise ResponseLimit()
             yield _decode(pending[start:boundary.start()])
             start = boundary.end()
-        pending = pending[start:]
+        del pending[:start]
         if len(pending) - pending.endswith(b"\r") > event_bytes:
             raise ResponseLimit()
     if pending:

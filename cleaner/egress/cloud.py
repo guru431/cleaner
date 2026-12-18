@@ -72,7 +72,15 @@ class Connection:
 def check_url(url: str) -> None:
     """SEC-13: HTTPS для любого узла, HTTP — только для петли. ValueError с причиной.
     Логин и пароль в адресе — тоже отказ: httpx по ним заменил бы заголовок Authorization с ключом на Basic."""
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        parsed = httpx.URL(url)
+        if (any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
+                or any(c in url for c in "\\?#") or parts.netloc.endswith(":")
+                or parts.port == 0 or not parsed.host):
+            raise ValueError
+    except (ValueError, httpx.InvalidURL):
+        raise ValueError("Недопустимый адрес или порт") from None
     host = (parts.hostname or "").lower()
     if not host or parts.scheme not in ("https", "http"):
         raise ValueError("нужен адрес вида https://узел/путь")

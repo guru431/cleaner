@@ -728,3 +728,25 @@ def test_close_after_terminal_event_records_success(protocol, event, state, sett
             reply.close()
             break
     assert outcomes == [True]
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_a_different_key_with_the_same_value_is_not_a_repeat(gateway, protocol):
+    make, sent = gateway
+    service, call = make(protocol, safe=True)
+    service.handle(call)
+    changed = dict(call.body)
+    changed[EMAIL] = changed.pop("safe")
+    with pytest.raises(AgentRefused) as refused:
+        service.handle(replace(call, body=changed))
+    assert refused.value.status == 400 and len(sent) == 1
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_numeric_original_cannot_leave_in_metadata(gateway, repo, protocol):
+    make, sent = gateway
+    repo.add_dictionary("always", "123456789012", T.TERM)
+    service, call = make(protocol, text="Simple", metadata={"ref": 123456789012})
+    with pytest.raises(AgentRefused) as refused:
+        service.handle(call)
+    assert refused.value.status == 400 and not sent

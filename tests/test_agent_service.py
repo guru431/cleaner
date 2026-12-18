@@ -630,3 +630,20 @@ def test_parallel_request_waits_only_for_cleaning(gw):
     assert gw.chat_of(body(TASK)) == gw.chat_of(body(f"Второй: {TASK}"))
     assert events_of(first["raw"])[-1]["type"] == events_of(second)[-1]["type"] == "message_stop"
     assert "Первый" in first["raw"].decode("utf-8") and "Второй" in second.decode("utf-8")
+
+
+def test_checkpoint_contention_delays_the_next_attempt(gw, clock, monkeypatch):
+    from cleaner.storage.repo import CheckpointBusy
+    attempts = []
+
+    def busy(before):
+        attempts.append(before)
+        raise CheckpointBusy("test")
+
+    monkeypatch.setattr(gw.repo, "prune_agent", busy)
+    gw.service._prune()
+    gw.service._prune()
+    assert len(attempts) == 1
+    clock.advance(minutes=5)
+    gw.service._prune()
+    assert len(attempts) == 2

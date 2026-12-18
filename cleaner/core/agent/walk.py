@@ -36,6 +36,10 @@ class Unit:
     kind: str                  # text | reasoning | tool_result | tool_use | tool_def | opaque | media | other
     node: object               # блок без cache_control; строковое содержимое — блок text с этой строкой
 
+    @property
+    def keyed(self) -> bool:
+        return self.kind == "other" and isinstance(self.path[-1], str)
+
 
 def bare(block: object) -> object:
     return {key: value for key, value in block.items() if key != "cache_control"} if isinstance(block, dict) else block
@@ -54,9 +58,9 @@ def is_media(block: object) -> bool:
 # Изображение и файл на любой глубине (8.3, FR-8.8): части медиа всех трёх протоколов, строка data: с base64 и длинная
 # строка целиком из знаков base64. Подписи и шифротекст рассуждений — тоже base64, но их трогать нельзя.
 _MEDIA_PARTS = MEDIA | frozenset({"input_image", "input_file", "input_audio", "image_url", "computer_screenshot"})
-_DATA_URL = re.compile(r"\s*data:[\w.+-]+/[\w.+-]+(?:;[\w.+-]+=[^;,]*)*;base64,", re.IGNORECASE)
-_BASE64 = re.compile(r"[A-Za-z0-9+/_=-]{4096,}")
-_SIGNED = ("signature", "encrypted")
+_DATA_URL = re.compile(r"data:[\w.+-]+/[\w.+-]+(?:;[\w.+-]+=[^;,]*)*;base64,", re.IGNORECASE)
+_BASE64 = re.compile(r"[A-Za-z0-9+/_=\r\n-]{4096,}")
+_SIGNED = ("signature", "encrypted_content")
 
 
 def hold_media(node: object, text_type: str = "text") -> tuple[object, bool]:
@@ -64,14 +68,16 @@ def hold_media(node: object, text_type: str = "text") -> tuple[object, bool]:
     text_type с пометкой, строка data: или base64 — самой пометкой. Второе — было ли что заменить; без замен узел тот же."""
     text = ledger.placeholder(ledger.REASONS["media"])
     if isinstance(node, str):
-        return (text, True) if _DATA_URL.match(node) or _BASE64.fullmatch(node) else (node, False)
+        return (text, True) if _DATA_URL.search(node) or (
+            _BASE64.fullmatch(node) and len(node.replace("\r", "").replace("\n", "")) >= 4096
+        ) else (node, False)
     if isinstance(node, dict):
         kind = node.get("type")
         if (isinstance(kind, str) and kind in _MEDIA_PARTS) or is_media(node):
             return {"type": text_type, "text": text}, True
         out, held = {}, False
         for key, value in node.items():
-            if any(word in key.lower() for word in _SIGNED):
+            if key in _SIGNED and isinstance(value, str) and not _DATA_URL.search(value):
                 out[key] = value
                 continue
             out[key], found = hold_media(value, text_type)
@@ -144,7 +150,11 @@ def first_user(body: dict) -> object:
 
 
 def strings_of(value: object, *, keys: bool = True) -> Iterator[str]:
-    if isinstance(value, str):
+    if type(value) in (float, int):
+        yield str(value)
+        if isinstance(value, float) and value.is_integer():
+            yield str(int(value))
+    elif isinstance(value, str):
         yield value
     elif isinstance(value, list):
         for item in value:
@@ -168,11 +178,13 @@ def structural(body: dict) -> list[str]:
                 out.append(block["name"])
     for key, value in body.items():
         if key in PARAMS:
-            out += parameter_strings(value, data=key == "metadata")
+            out += parameter_strings(value, (key,), data=key == "metadata")
     return out
 
 
-_UNCHECKED_SCHEMA_KEYS = frozenset({"required", "type"})
+SCHEMA_ROOTS = (("text", "format", "schema"), ("response_format", "json_schema", "schema"),
+                ("output_config", "format", "schema"))
+_SCHEMA_TYPES = ("string", "number", "integer", "boolean", "object", "array", "null")
 _SCHEMA_MAPS = frozenset({"properties", "patternProperties", "definitions", "$defs", "dependentSchemas"})
 _TOOL_FIELDS = frozenset({"name", "type", "description", "input_schema", "parameters", "function", "strict", "format", "cache_control"})
 _SCHEMA_FIELDS = frozenset({
@@ -184,7 +196,7 @@ _SCHEMA_FIELDS = frozenset({
     "maxProperties", "dependentRequired", "allOf", "anyOf", "oneOf", "not", "if", "then", "else", "readOnly", "writeOnly",
 })
 _UNIT_FIELDS = {
-    "text": frozenset({"type", "text", "annotations", "logprobs", "cache_control"}),
+    "text": frozenset({"type", "text", "cache_control"}),
     "tool_use": frozenset({"type", "id", "call_id", "status", "name", "input", "function", "arguments", "action"}),
     "tool_result": frozenset({"type", "id", "call_id", "tool_use_id", "tool_call_id", "status", "role", "content", "output", "is_error"}),
     "reasoning": frozenset({"type", "id", "status", "text", "summary", "content"}),
@@ -197,22 +209,20 @@ _PARAM_FIELDS = _SCHEMA_FIELDS | _TOOL_FIELDS | frozenset({
 })
 
 
-def parameter_strings(node: object, *, data: bool = False) -> Iterator[str]:
-    """Parameter envelopes have protocol/schema field names; metadata and unfamiliar names are user data."""
-    if data or not isinstance(node, (dict, list)):
+def parameter_strings(node: object, path: Path = (), *, data: bool = False) -> Iterator[str]:
+    """Only protocol-defined schema roots get the JSON Schema exceptions."""
+    if path in SCHEMA_ROOTS:
+        yield from checked_strings("tool_def", node, schema=True)
+    elif data or not isinstance(node, (dict, list)):
         yield from strings_of(node)
     elif isinstance(node, list):
-        for item in node:
-            yield from parameter_strings(item)
+        for index, item in enumerate(node):
+            yield from parameter_strings(item, (*path, index))
     else:
         for key, item in node.items():
             if key not in _PARAM_FIELDS:
                 yield key
-            if key in _SCHEMA_MAPS and isinstance(item, dict):
-                for schema in item.values():
-                    yield from parameter_strings(schema)
-            elif key != "required" or isinstance(item, dict):
-                yield from parameter_strings(item, data=key == "metadata")
+            yield from parameter_strings(item, (*path, key), data=key == "metadata")
 
 
 def checked_strings(kind: str, node: object, *, schema: bool = False, names: bool = False) -> Iterator[str]:
@@ -235,8 +245,8 @@ def checked_strings(kind: str, node: object, *, schema: bool = False, names: boo
                     yield from checked_strings(nested, part)
             else:
                 yield from strings_of(item)
-    elif isinstance(node, str):
-        yield node
+    elif not isinstance(node, (list, dict)):
+        yield from strings_of(node)
     elif isinstance(node, list):
         for item in node:
             yield from checked_strings(kind, item, schema=schema)
@@ -248,9 +258,13 @@ def checked_strings(kind: str, node: object, *, schema: bool = False, names: boo
             if key == "metadata" and not names:
                 yield from strings_of(item)
                 continue
-            if key not in _UNCHECKED_SCHEMA_KEYS or isinstance(item, dict):
-                yield from checked_strings(kind, item, schema=schema or key in ("input_schema", "parameters"),
-                                           names=key in _SCHEMA_MAPS and (schema or key in ("input_schema", "parameters")))
+            if schema and not names:
+                if key == "required" and isinstance(item, list) and all(isinstance(s, str) for s in item):
+                    continue
+                if key == "type" and (item in _SCHEMA_TYPES or isinstance(item, list) and all(t in _SCHEMA_TYPES for t in item)):
+                    continue
+            yield from checked_strings(kind, item, schema=schema or key in ("input_schema", "parameters"),
+                                       names=schema and not names and key in _SCHEMA_MAPS)
 
 
 def strings(value: object, clean: Callable[[str], str], skip: frozenset[str]) -> object:
@@ -268,30 +282,57 @@ def strings(value: object, clean: Callable[[str], str], skip: frozenset[str]) ->
     return value
 
 
-def extra_fields(kind: str, node: dict, clean: Callable[[str], str], skip: frozenset[str]) -> dict:
+def _fields(kind: str, protocol: str, node: dict) -> set[str] | frozenset[str]:
+    if kind == "tool_use":
+        if protocol == "chat":
+            return {"type", "id", "function"}
+        if protocol == "function":
+            return {"name", "arguments"}
+        if protocol == "responses":
+            return {"type", "id", "status", "call_id", "name", "arguments" if "arguments" in node else "input"}
+        return {"type", "id", "name", "input"}
+    if kind == "tool_result":
+        if protocol == "chat":
+            return {"role", "tool_call_id", "content"}
+        if protocol == "responses":
+            return {"type", "id", "call_id", "status", "output"}
+        return {"type", "tool_use_id", "is_error", "content"}
+    return _UNIT_FIELDS[kind]
+
+
+def extra_fields(kind: str, node: dict, clean: Callable[[str], str], protocol: str = "anthropic") -> dict:
     """Блок, в котором значения ключей вне известных полей вида очищены как текст (8.3, риск 7): строка под незнакомым
     ключом — текст. Служебные значения skip (type, id…) не трогаются; без незнакомых ключей — тот же блок копией."""
-    fields = _UNIT_FIELDS[kind]
-    return {**node, **strings({key: value for key, value in node.items() if key not in fields}, clean, skip)}
+    fields = _fields(kind, protocol, node)
+    return {key: value if key in fields else strings(value, clean, frozenset()) for key, value in node.items()}
 
 
-def known_fields(kind: str, node: dict) -> dict:
+def known_fields(kind: str, node: dict, protocol: str = "anthropic") -> dict:
     """Блок без ключей вне известных полей вида — основа пометки удержания: значение под незнакомым ключом не уходит."""
-    return {key: value for key, value in node.items() if key in _UNIT_FIELDS[kind]}
+    keep = _fields(kind, protocol, node) - {"content", "input", "arguments", "output", "function"}
+    return {key: value for key, value in node.items() if key in keep and isinstance(value, (str, bool))}
 
 
-def extra_paths(unit: Unit) -> list[Path]:
+def extra_paths(unit: Unit, protocol: str = "anthropic") -> list[Path]:
     """Пути незнакомых полей блока известного вида (относительно блока) — для квитанции: ключи вне известных полей,
     у вызова Chat Completions — и в function, содержимое результата инструмента не строкой и не списком."""
     node = unit.node
     if unit.kind not in ("text", "tool_result", "tool_use") or not isinstance(node, dict):
         return []
-    fields = _UNIT_FIELDS[unit.kind]
+    fields = _fields(unit.kind, protocol, node)
     out: list[Path] = [(key,) for key in node if key not in fields]
-    if unit.kind == "tool_use" and isinstance(node.get("function"), dict):
+    if protocol == "chat" and unit.kind == "tool_use" and isinstance(node.get("function"), dict):
+        fields = _fields("tool_use", "function", node)
         out += [("function", key) for key in node["function"] if key not in fields]
     if unit.kind == "tool_result":
-        out += [(key,) for key in ("content", "output") if node.get(key) is not None and not isinstance(node[key], (str, list))]
+        key = "output" if protocol == "responses" else "content"
+        parts = node.get(key)
+        if isinstance(parts, list):
+            for i, part in enumerate(parts):
+                if isinstance(part, dict) and part.get("type") in ("text", "input_text", "output_text"):
+                    out += [(key, i, name) for name in part if name not in _UNIT_FIELDS["text"]]
+        elif parts is not None and not isinstance(parts, str):
+            out.append((key,))
     return out
 
 
@@ -299,7 +340,7 @@ def _result_part(part: object, clean: Callable[[str], str]) -> object:
     if is_media(part):
         return text_block(ledger.placeholder(ledger.REASONS["media"]))       # снимок экрана в результате инструмента (7.4)
     if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
-        return dict(part, text=clean(part["text"]))
+        return dict(extra_fields("text", part, clean), text=clean(part["text"]))
     return strings(part, clean, OTHER_KEYS)
 
 
@@ -315,7 +356,7 @@ def sanitize_unit(unit: Unit, clean: Callable[[str], str]) -> object:
     """Новый узел с очищенным текстом; строение блока не меняется."""
     node = unit.node
     if unit.kind in ("text", "tool_result", "tool_use"):
-        node = extra_fields(unit.kind, node, clean, OTHER_KEYS)
+        node = extra_fields(unit.kind, node, clean)
     if unit.kind == "text":
         return dict(node, text=clean(node["text"]))
     if unit.kind == "tool_result":

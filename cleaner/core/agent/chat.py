@@ -26,7 +26,7 @@ PARAMS = frozenset({
     "model", "stream", "stream_options", "temperature", "top_p", "max_tokens", "max_completion_tokens", "tool_choice",
     "parallel_tool_calls", "response_format", "reasoning_effort", "metadata", "user", "seed", "stop", "n",
 })
-_MESSAGE_KEYS = frozenset({"role", "content", "tool_calls", "tool_call_id", "reasoning_content"})
+_MESSAGE_KEYS = frozenset({"role", "content", "tool_calls", "reasoning_content"})
 _USAGE = {
     "prompt_tokens": "input", "completion_tokens": "output", "prompt_tokens_details.cached_tokens": "cache_read",
     "prompt_cache_hit_tokens": "cache_read",            # DeepSeek
@@ -97,7 +97,7 @@ def structural(body: dict) -> list[str]:
         out += [name for call in calls or () if (name := _name(call))]
     for key, value in body.items():
         if key in PARAMS:
-            out += parameter_strings(value, data=key == "metadata")
+            out += parameter_strings(value, (key,), data=key == "metadata")
     return out
 
 
@@ -105,7 +105,7 @@ def _result_part(part: object, clean: Callable[[str], str]) -> object:
     if _media(part):
         return text_block(ledger.placeholder(ledger.REASONS["media"]))
     if _part_kind(part) == "text":
-        return dict(part, text=clean(part["text"]))
+        return dict(extra_fields("text", part, clean), text=clean(part["text"]))
     return strings(part, clean, OTHER_KEYS)
 
 
@@ -130,7 +130,7 @@ def sanitize_unit(unit: Unit, clean: Callable[[str], str]) -> object:
     node = unit.node
     call = unit.kind == "tool_use" and isinstance(node, dict) and isinstance(node.get("function"), dict)
     if unit.kind in ("text", "tool_result") or call:
-        node = extra_fields(unit.kind, node, clean, OTHER_KEYS)
+        node = extra_fields(unit.kind, node, clean, "chat")
     if unit.kind == "text":
         return dict(node, text=clean(node["text"]))
     if unit.kind == "tool_result":
@@ -141,7 +141,7 @@ def sanitize_unit(unit: Unit, clean: Callable[[str], str]) -> object:
             return dict(node, content=[_result_part(part, clean) for part in content])
         return dict(node, content=strings(content, clean, OTHER_KEYS)) if "content" in node else node
     if call:
-        function = extra_fields("tool_use", node["function"], clean, OTHER_KEYS)
+        function = extra_fields("tool_use", node["function"], clean, "function")
         arguments = function.get("arguments")
         if isinstance(arguments, str):
             arguments = clean(arguments)
@@ -169,10 +169,10 @@ def placeholder(unit: Unit, reason: str) -> object:
     if unit.kind == "reasoning":
         return text
     if unit.kind == "tool_result":
-        return dict(known_fields(unit.kind, node), content=text)
+        return dict(known_fields(unit.kind, node, "chat"), content=text)
     if unit.kind == "tool_use" and isinstance(node.get("function"), dict):
-        function = dict(known_fields(unit.kind, node["function"]), arguments=json.dumps({"cleaner": text}, ensure_ascii=False))
-        return dict(known_fields(unit.kind, node), function=function)
+        function = dict(known_fields(unit.kind, node["function"], "function"), arguments=json.dumps({"cleaner": text}, ensure_ascii=False))
+        return dict(known_fields(unit.kind, node, "chat"), function=function)
     if unit.kind == "tool_def" and isinstance(node.get("function"), dict):
         # Удерживается целиком: прочие ключи описания уходили бы с удержанным значением.
         def service(part: dict) -> dict:
@@ -209,7 +209,8 @@ def usage(event: dict) -> dict[str, int]:
 
 @dataclass
 class _Call:
-    head: dict                                          # первая часть: index, id, type, function.name
+    head: dict
+    names: set[str] = field(default_factory=set)
     parts: list[str] = field(default_factory=list)      # части arguments
 
 
@@ -284,26 +285,39 @@ class ChatStream:
         known = next((index for index, call in slot.calls.items() if call.head.get("id") == call_id), None)
         return known if known is not None else max(slot.calls, default=-1) + 1
 
-    @classmethod
-    def _heads(cls, slot: _Choice, parts: object) -> list[dict]:
+    def _heads(self, slot: _Choice, parts: object) -> list[dict]:
         """Части вызовов: первая часть каждого уходит сразу с пустыми аргументами, аргументы копятся."""
         heads = []
         for part in parts if isinstance(parts, list) else ():
             if not isinstance(part, dict):
                 raise ValueError("tool call")
             function = part.get("function") if isinstance(part.get("function"), dict) else {}
-            index = slot.last = cls._index(slot, part)
+            name, identifier = function.get("name", ""), part.get("id", "")
+            if not isinstance(name, str) or not isinstance(identifier, str):
+                raise ValueError("tool name or id")
+            index = slot.last = self._index(slot, part)
+            if type(index) is not int or index < 0:
+                raise ValueError("tool index")
             if index not in slot.calls:
                 slot.calls[index] = _Call(dict(part, index=index, function=dict(function, arguments="")))
                 heads.append(dict(slot.calls[index].head, function=dict(function, arguments="")))
             else:
                 head = slot.calls[index].head
-                name = function.get("name") or ""
-                identifier = part.get("id") or ""
+                if identifier == head.get("id"):
+                    identifier = ""
+                if name == head["function"].get("name") and (name in self.tool_names or name in self.hold):
+                    name = ""
                 if name or identifier:
-                    head["function"]["name"] = (head["function"].get("name") or "") + name
-                    head["id"] = (head.get("id") or "") + identifier
-                    heads.append(dict(part, index=index, function=dict(function, arguments="")))
+                    delta = {"index": index, "function": {"arguments": ""}}
+                    if name:
+                        head["function"]["name"] = head["function"].get("name", "") + name
+                        delta["function"]["name"] = name
+                    if identifier:
+                        head["id"] = head.get("id", "") + identifier
+                        delta["id"] = identifier
+                    heads.append(delta)
+            if name:
+                slot.calls[index].names.add(name)
             arguments = function.get("arguments")
             slot.calls[index].parts.append(arguments if isinstance(arguments, str) else "")
         return heads
@@ -322,8 +336,9 @@ class ChatStream:
                 continue
             name = (call.head.get("function") or {}).get("name")
             if self.hold and (
-                not name or name in self.hold
-                or (not complete and name not in self.tool_names and any(tool.startswith(name) for tool in self.hold))
+                not name or name in self.hold or self.hold.intersection(call.names)
+                or (not complete and any(tool.startswith(part) for part in call.names | {name}
+                                         if part not in self.tool_names for tool in self.hold))
             ):
                 restored = arguments
                 out.append({"index": index, "function": {"arguments": raw}})
@@ -456,7 +471,7 @@ class ChatStream:
                 for index, call in enumerate(message["tool_calls"]):
                     function = call.get("function") if isinstance(call, dict) else None
                     if isinstance(function, dict):
-                        slot.calls[index] = _Call(dict(call, function=dict(function, arguments="")), [function.get("arguments") or ""])
+                        slot.calls[index] = _Call(dict(call, function=dict(function, arguments="")), parts=[function.get("arguments") or ""])
                 restored = {part["index"]: part["function"]["arguments"] for part in self._close(slot, complete=True)}
                 message["tool_calls"] = [
                     dict(call, function=dict(call["function"], arguments=restored[index])) if index in restored else call

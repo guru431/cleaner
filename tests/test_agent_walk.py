@@ -173,3 +173,67 @@ def test_structural_strings_list_names_and_metadata():
     ]
     units = walk.anthropic_units({"model": "m", "stream": True, "unknown_field": {"note": "заметка"}})
     assert [(u.path, u.role, u.kind) for u in units] == [(("unknown_field",), "params", "other")]
+
+
+def test_other_key_participates_in_frozen_identity():
+    from cleaner.core.agent import coverage
+    from cleaner.core.agent.protocol import PROTOCOLS
+
+    for name, proto in PROTOCOLS.items():
+        first = proto.units({"safe": True})[0]
+        changed = {"sample@example.test": True}
+        assert "sample@example.test" in coverage.checked(changed, name, (coverage.identity(first),))
+
+
+def test_extra_content_is_cleaned_or_discarded():
+    from cleaner.core.agent import chat, responses
+    for module, key, wrong in ((walk, "content", "output"), (chat, "content", "output"), (responses, "output", "content")):
+        part = {"type": "input_text" if module == responses else "text", "text": "a", "annotations": ["private"]}
+        unit = walk.Unit(("tools", 0), "tool", "tool_result", {key: [part], wrong: "private"})
+        assert "private" not in repr(module.sanitize_unit(unit, str.upper))
+        assert "private" not in repr(module.placeholder(unit, "hidden"))
+
+
+def test_checked_schema_exemptions_and_numbers():
+    from cleaner.core.agent import coverage
+    body = {"tools": [{"type": "unknown", "parameters": {"type": "nonstandard"}}],
+            "tool_choice": {"required": ["custom"], "properties": {"field": 12345678}}}
+    assert {"unknown", "nonstandard", "custom", "field", "12345678"} <= set(coverage.checked(body, "chat"))
+    assert not list(walk.checked_strings("tool_def", {"parameters": {"type": ["integer", "null"]}}))
+
+
+def test_agent_snapshot_owns_mutable_codec_fields(state):
+    from cleaner.agent_service import _snapshot
+    from cleaner.storage.codec import FIELDS
+
+    state.person_splits["x"] = {"person": "form"}
+    other = _snapshot(state)
+    for field in FIELDS:
+        value = getattr(state, field)
+        if isinstance(value, (dict, set, list)):
+            assert value == getattr(other, field) and value is not getattr(other, field)
+    assert other.person_splits["x"] is not state.person_splits["x"]
+
+
+def test_media_and_stream_boundaries():
+    import pytest
+    from cleaner.core.agent.stream import named_sse
+    from cleaner.egress.streaming import bounded_lines
+
+    for s in ("inline data:image/png;base64,abab", ("A" * 64 + "\r\n") * 64):
+        assert walk.hold_media({"signature_extra": s})[1]
+    with pytest.raises(ValueError):
+        named_sse({"type": "invalid\nframe"})
+    assert list(bounded_lines([b"a", b"\r", b"\n", b"b", b"\rc"])) == ["a", "b", "c"]
+
+
+def test_long_frozen_content_keeps_all_fields_in_the_identity():
+    from cleaner.core.agent.coverage import identity
+    payload = "я" * 10_000
+    def digest(node):
+        return identity(walk.Unit(("input", 1), "tool", "tool_result", node))
+    original = digest({"id": "test", "content": payload})
+    assert digest({"content": payload, "id": "test"}) == original
+    assert digest({"content": payload + "!", "id": "test"}) != original
+    assert digest({"content": payload, "id": "other"}) != original
+    assert digest({"output": payload, "id": "test"}) != original

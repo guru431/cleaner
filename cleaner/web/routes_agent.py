@@ -21,6 +21,7 @@ from starlette.types import Receive, Scope, Send
 
 from cleaner.agent_service import CLIENT, SUBSCRIPTIONS, AgentCall, AgentRefused, AgentReply, AgentService
 from cleaner.web.deps import AGENT_BODY_BYTES, ApiCaller, get_api_caller, repo_of
+from cleaner.web.drain import AgentExecutor
 
 router = APIRouter(prefix="/agent/anthropic")
 openai_router = APIRouter(prefix="/agent/openai")
@@ -106,6 +107,13 @@ def _agent(request: Request) -> AgentService:
     return request.app.state.agent
 
 
+def _on_done(pool: Executor, future: Future, callback) -> None:
+    if isinstance(pool, AgentExecutor):
+        pool.on_done(future, callback)
+    else:
+        future.add_done_callback(callback)
+
+
 class _Stream(StreamingResponse):
     """Поток ответа агенту. Агент ушёл раньше первого чтения (Starlette отменил отправку, пока шлюз очищал запрос или ждал
     заголовков провайдера): _in_pool не начинался, и поток закрывается здесь — в пуле, ждать в finally нельзя."""
@@ -139,7 +147,7 @@ class _Stream(StreamingResponse):
         except RuntimeError:                     # пул уже остановлен, чтения в этот момент нет
             self._close_safely()
         else:
-            closing.add_done_callback(self._close_if_cancelled)
+            _on_done(self._pool, closing, self._close_if_cancelled)
 
     def _close_after_read(self, reading: Future) -> None:
         if reading.cancelled():
@@ -177,7 +185,7 @@ class _Stream(StreamingResponse):
                     if self._stop is not None:
                         self._stop()
                 finally:
-                    reading.add_done_callback(self._close_after_read)
+                    _on_done(self._pool, reading, self._close_after_read)
             elif not exhausted:
                 self._schedule_close()
 
@@ -195,7 +203,19 @@ async def _handle(request: Request, caller: ApiCaller, path: str, protocol: str 
         caller.key, caller.user, protocol, path, request.url.query, dict(request.headers.items()), body,
     )
     pool = request.app.state.agent_pool
-    reply: AgentReply = await asyncio.get_running_loop().run_in_executor(pool, _agent(request).handle, call)
+    future = pool.submit(_agent(request).handle, call)
+
+    def close_unused(done: Future) -> None:
+        if not done.cancelled() and done.exception() is None:
+            unused = done.result()
+            if unused.events is not None:
+                _Stream(pool, unused)._schedule_close()
+
+    try:
+        reply: AgentReply = await asyncio.wrap_future(future)
+    except BaseException:
+        _on_done(pool, future, close_unused)
+        raise
     if reply.events is not None:
         return _Stream(pool, reply)
     return Response(reply.body or b"", status_code=reply.status, headers=reply.headers)

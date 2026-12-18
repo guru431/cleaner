@@ -29,6 +29,19 @@ class AgentExecutor(ThreadPoolExecutor):
         future.add_done_callback(self._finished)
         return future
 
+    def on_done(self, future, callback):
+        """Keep drain busy until the follow-up close has been scheduled, even if the read finishes first."""
+        with self._work_lock:
+            self._pending_work += 1
+
+        def done(result):
+            try:
+                callback(result)
+            finally:
+                self._finished()
+
+        future.add_done_callback(done)
+
     def _finished(self, _future=None) -> None:
         with self._work_lock:
             self._pending_work -= 1

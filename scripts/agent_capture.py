@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import itertools
+import os
 import json
 import re
 import threading
@@ -40,7 +41,10 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-DROPPED = {"authorization", "x-api-key"}
+DROPPED = {
+    "authorization", "x-api-key", "api-key", "cookie", "proxy-authorization", "x-cleaner-key",
+    "x-goog-api-key", "x-auth-token", "x-oai-attestation", "chatgpt-account-id", "x-codex-turn-metadata",
+}
 _MAX_BODY_BYTES = 64 * 1024 * 1024
 _JSON_STRINGS = ("partial_json", "arguments")      # строки JSON: подставленное в них экранируется
 
@@ -198,17 +202,17 @@ def sse(events: list[dict], protocol: str = "anthropic") -> bytes:
 def _scheme(value: str) -> str:
     """Значение authorization для записи: схема и длина, без самого токена."""
     scheme, _, token = value.partition(" ")
-    return f"{scheme} ({len(token)})" if token else f"({len(value)})"
+    return f"{scheme} ({len(token)})" if token and scheme.lower() in ("basic", "bearer") else f"({len(value)})"
 
 
 def make_handler(out: Path, steps: list[list[dict]], *, headers_only: bool = False) -> type[BaseHTTPRequestHandler]:
-    counter = itertools.count(1)
+    counter = itertools.count(1 + max((int(p.stem) for p in out.glob("*.json") if p.stem.isdigit()), default=0))
     cycle = itertools.cycle(range(len(steps)))
     lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: object) -> None:
-            print(f"{self.command} {self.path} -> {args[1] if len(args) > 1 else ''}")
+            print(f"{self.command} {self.path.partition('?')[0]} -> {args[1] if len(args) > 1 else ''}")
 
         def _record(self, body: bytes, step: int | None, raw: bytes | None = None) -> None:
             raw = body if raw is None else raw
@@ -219,12 +223,14 @@ def make_handler(out: Path, steps: list[list[dict]], *, headers_only: bool = Fal
             headers = {k.lower(): v for k, v in self.headers.items() if k.lower() not in DROPPED}
             if headers_only and "authorization" in self.headers:
                 headers["authorization"] = _scheme(self.headers["authorization"])
-            record = {"method": self.command, "path": self.path, "headers": headers, "body_bytes": len(body), "step": step}
+            record = {"method": self.command, "path": self.path.partition("?")[0], "headers": headers, "body_bytes": len(body), "step": step}
             if not headers_only:
                 record["body"] = parsed
             with lock:
                 n = next(counter)
-            (out / f"{n:03d}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+            with open(out / f"{n:03d}.json", "x", encoding="utf-8",
+                      opener=lambda path, flags: os.open(path, flags, 0o600)) as handle:
+                json.dump(record, handle, ensure_ascii=False, indent=2)
 
         def _send(self, code: int, ctype: str = "", payload: bytes = b"") -> None:
             self.send_response(code)
@@ -298,7 +304,7 @@ def main(argv: list[str] | None = None) -> int:
         not isinstance(step, list) or any(not isinstance(event, dict) for event in step) for step in steps
     ):
         parser.error("Сценарий должен быть списком шагов, каждый шаг — список объектов событий")
-    args.out.mkdir(parents=True, exist_ok=True)
+    args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
     server = ThreadingHTTPServer(
         ("127.0.0.1", args.port), make_handler(args.out, steps, headers_only=args.headers_only),
     )

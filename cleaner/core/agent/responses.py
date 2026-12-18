@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from cleaner.core.agent import ledger, walk
-from cleaner.core.agent.stream import DeltaRestorer, RestorationBudget, map_strings, usage_numbers
+from cleaner.core.agent.stream import DeltaRestorer, RestorationBudget, event_name, map_strings, usage_numbers
 from cleaner.core.agent.walk import (
     OTHER_KEYS, SCHEMA_KEYS, Unit, bare, extra_fields, known_fields, parameter_strings, parsed_arguments, strings,
     text_block,
@@ -148,7 +148,7 @@ def structural(body: dict) -> list[str]:
             out.append(item["name"])
     for key, value in body.items():
         if key in PARAMS:
-            out += parameter_strings(value, data=key == "metadata")
+            out += parameter_strings(value, (key,), data=key == "metadata")
     return out
 
 
@@ -157,7 +157,7 @@ def _result_part(part: object, clean: Callable[[str], str]) -> object:
     if kind == "media":
         return {"type": "input_text", "text": ledger.placeholder(ledger.REASONS["media"])}   # снимок view_image (7.4)
     if kind == "text":
-        return dict(part, text=clean(part["text"]))
+        return dict(extra_fields("text", part, clean), text=clean(part["text"]))
     return strings(part, clean, OTHER_KEYS)
 
 
@@ -169,7 +169,7 @@ def _tool_def(node: dict, clean: Callable[[str], str]) -> dict:
         if key in _TOOL_SERVICE:
             out[key] = value
         elif key == "tools" and isinstance(value, list):
-            out[key] = [_tool_def(tool, clean) if isinstance(tool, dict) else tool for tool in value]
+            out[key] = [_tool_def(tool, clean) if isinstance(tool, dict) else strings(tool, clean, _ITEM_KEYS) for tool in value]
         else:
             out[key] = strings(value, clean, SCHEMA_KEYS if key == "parameters" else OTHER_KEYS)
     return out
@@ -179,21 +179,21 @@ def sanitize_unit(unit: Unit, clean: Callable[[str], str]) -> object:
     """Новый узел с очищенным текстом в виде запроса: аргументы вызова — снова строкой JSON."""
     node = unit.node
     if unit.kind == "text":
-        return dict(extra_fields(unit.kind, node, clean, _ITEM_KEYS), text=clean(node["text"]))
+        return dict(extra_fields(unit.kind, node, clean, "responses"), text=clean(node["text"]))
     if unit.kind == "tool_result":
         output = node.get("output")
         if isinstance(output, str):
-            return dict(extra_fields(unit.kind, node, clean, _ITEM_KEYS), output=clean(output))
+            return dict(extra_fields(unit.kind, node, clean, "responses"), output=clean(output))
         if isinstance(output, list):
-            return dict(extra_fields(unit.kind, node, clean, _ITEM_KEYS), output=[_result_part(part, clean) for part in output])
+            return dict(extra_fields(unit.kind, node, clean, "responses"), output=[_result_part(part, clean) for part in output])
         return strings(node, clean, _ITEM_KEYS)
     if unit.kind == "tool_use":
         if "arguments" in node:
             arguments = node["arguments"]
             cleaned = clean(arguments) if isinstance(arguments, str) else json.dumps(strings(arguments, clean, frozenset()), ensure_ascii=False)
-            return dict(extra_fields(unit.kind, node, clean, _ITEM_KEYS), arguments=cleaned)
+            return dict(extra_fields(unit.kind, node, clean, "responses"), arguments=cleaned)
         if isinstance(node.get("input"), str):
-            return dict(extra_fields(unit.kind, node, clean, _ITEM_KEYS), input=clean(node["input"]))
+            return dict(extra_fields(unit.kind, node, clean, "responses"), input=clean(node["input"]))
         return strings(node, clean, _ITEM_KEYS)
     if unit.kind == "tool_def" and isinstance(node, dict):
         return _tool_def(node, clean)
@@ -216,16 +216,17 @@ def placeholder(unit: Unit, reason: str) -> object:
     if unit.kind == "reasoning":
         return [{"type": "summary_text", "text": text}]
     if unit.kind == "tool_result":
-        return dict(known_fields(unit.kind, node), output=text)
+        return dict(known_fields(unit.kind, node, "responses"), output=text)
     if unit.kind == "tool_use":
-        call = known_fields(unit.kind, node)
+        call = known_fields(unit.kind, node, "responses")
         if "arguments" in node:
             return dict(call, arguments=json.dumps({"cleaner": text}, ensure_ascii=False))
         if "input" in node:
             return dict(call, input=text)
         return dict(call, action={"type": "exec", "command": ["echo", text]})
     if unit.kind == "tool_def":     # удерживается целиком: прочие ключи описания уходили бы с удержанным значением
-        return {**{key: value for key, value in node.items() if key in _TOOL_SERVICE}, "description": text,
+        return {**{key: value for key, value in node.items() if key in ("type", "name") and isinstance(value, str)},
+                "description": text,
                 **({"parameters": {"type": "object"}} if "parameters" in node else {}), **({"tools": []} if "tools" in node else {})}
     if node.get("type") == "text":                  # строкой: instructions, input, content
         return text_block(text)
@@ -468,7 +469,7 @@ class ResponsesStream:
         return restored
 
     def feed(self, event: dict) -> list[dict]:
-        type_ = event.get("type")
+        type_ = event_name(event)
         item_id = event.get("item_id")
         key = self._item_key(item_id, event.get("output_index"))
         if type_ == "response.output_text.delta":
@@ -485,7 +486,9 @@ class ResponsesStream:
             out = self._whole(event, event["part"].get("text"))
             return out + [dict(event, part=dict(event["part"], text="".join(self._slot(event)[1].shown)))]
         if type_ in ("response.function_call_arguments.delta", "response.custom_tool_call_input.delta"):
-            self.inputs.setdefault(key, []).append(event.get("delta") or "")
+            if not isinstance(event.get("delta"), str):
+                raise ValueError("tool delta")
+            self.inputs.setdefault(key, []).append(event["delta"])
             return []                                    # Codex их только показывает: копятся до done
         if type_ == "response.function_call_arguments.done":
             raw = event.get("arguments") if isinstance(event.get("arguments"), str) else "".join(self.inputs.get(key, ()))

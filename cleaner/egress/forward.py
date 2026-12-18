@@ -156,8 +156,11 @@ def _passed_headers(response: httpx.Response, passed: tuple[str, ...], secrets: 
 def _pin(url: str, target: Target) -> tuple[httpx.URL, dict[str, str], dict[str, str]]:
     """Адрес запроса → тот же адрес с проверенным IP, заголовок Host и SNI — имя. Имя или порт не те, что проверены, —
     ValueError: запрос иначе ушёл бы на адрес, проверенный для другого имени."""
+    check_url(url)
     parsed = httpx.URL(url)
-    port = parsed.port or 443
+    port = 443 if parsed.port is None else parsed.port
+    if not 1 <= port <= 65535 or parsed.fragment:
+        raise ValueError("invalid upstream")
     if parsed.scheme != "https" or parsed.raw_host.decode("ascii").lower() != target.host or port != target.port:
         raise ValueError("адрес запроса не совпадает с проверенным адресом провайдера")
     name = f"[{target.host}]" if ":" in target.host else target.host
@@ -304,21 +307,21 @@ def get(
     secrets = _wire_secrets((*logins, *(login.partition(" ")[2].strip() for login in logins)))
     try:
         sent = {name: value for name, value in headers.items() if name.lower() != "host"}
-        request = client.build_request("GET", pinned, headers={**sent, **host}, extensions=extensions)
+        request = client.build_request("GET", pinned, headers={**sent, **host}, extensions=extensions, timeout=_REACH_TIMEOUT)
         response = client.send(request, stream=True)
         try:
             if 300 <= response.status_code < 400:
                 raise ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code)
-            raw = b""
+            raw = bytearray()
             for chunk in response.iter_bytes():
-                raw += chunk
+                raw.extend(chunk)
                 if len(raw) > limit:
                     raise ProviderLimit()
         finally:
             response.close()
         for secret in secrets:
             raw = raw.replace(secret, b"***")
-        return response.status_code, _passed_headers(response, _PASSED, secrets), raw
+        return response.status_code, _passed_headers(response, _PASSED, secrets), bytes(raw)
     except httpx.TimeoutException:
         raise ProviderTimeout() from None
     except (httpx.HTTPError, httpx.StreamError):
@@ -342,16 +345,18 @@ def forward(
     if leaks:
         raise LeakDetected(len(leaks))
     check_url(connection.base_url)
-    url = f"{connection.base_url.rstrip('/')}{out.path}" + (f"?{query}" if query else "")
+    url = f"{connection.base_url.rstrip('/')}{out.path}"
     headers = {**dict(out.headers), **_headers(connection)}
     extensions: dict[str, str] = {}
     release: Callable[[], None] | None = None
     if target is not None:
         pinned, host, extensions = _pin(url, target)
+        if query:
+            pinned = pinned.copy_with(query=query.encode("ascii"))
         client, release = _pinned_client(url, target, transport)
         headers = {name: value for name, value in headers.items() if name.lower() != "host"} | host
     else:
-        pinned = url
+        pinned = url + (f"?{query}" if query else "")
         if transport is not None:
             client = httpx.Client(transport=transport, trust_env=False, follow_redirects=False, timeout=_TIMEOUT,
                                  verify=urlsplit(url).scheme != "http")

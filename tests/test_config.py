@@ -41,3 +41,12 @@ def test_models_directory_and_file_limit(tmp_path):
     cfg = config.load(path)
     assert (cfg.models_dir, cfg.max_file_mb) == (Path("/opt/cleaner/models"), 20)
     assert (Config().models_dir, Config().max_file_mb) == (Path("models"), 50)
+
+
+@pytest.mark.parametrize("broken", ["server = 7", "[server]\nport = true", "[server]\nport = 65536",
+                                    "[limits]\nmax_file_mb = 0", "[paths]\ndat_dir = 'files'", "[unknown]"])
+def test_invalid_config_is_rejected(tmp_path, broken):
+    path = tmp_path / "cleaner.toml"
+    path.write_text(broken, encoding="utf-8")
+    with pytest.raises(ValueError):
+        config.load(path)
