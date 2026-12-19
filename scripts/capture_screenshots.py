@@ -10,7 +10,7 @@ import sys
 from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -116,7 +116,11 @@ def capture(output: Path, user: Browser, provider: StubProvider, clock: FakeCloc
 
     output.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True, executable_path=os.getenv("CLEANER_TEST_CHROMIUM"))
+        try:
+            browser = pw.chromium.launch(headless=True, executable_path=os.getenv("CLEANER_TEST_CHROMIUM") or None)
+        except PlaywrightError as exc:
+            raise SystemExit("Не удалось запустить Chromium. Выполните python -m playwright install chromium "
+                             "или задайте CLEANER_TEST_CHROMIUM с путём к браузеру.\n" + str(exc)) from None
         for width, height in ((1440, 1000), (768, 1024), (390, 844)):
             mobile = width < 1000
             page = browser.new_page(viewport=dict(width=width, height=height), device_scale_factor=2,

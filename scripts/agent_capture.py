@@ -24,7 +24,8 @@ OpenCode — `http://127.0.0.1:8765/v1`). Каждый запрос пишетс
 `…_output`), начиная с последнего: `{{line:<начало>}}` — строка, которая так начинается (без номера строки, который
 ставит Read у Claude Code), `{{re:<выражение>}}` — первое совпадение. Так сценарий «прочитать файл → правка» берёт строку
 файла в том виде, в каком её увидела модель за шлюзом. В `partial_json` и `arguments` (строки JSON) подставленное
-экранируется для JSON. Подставить нечего — строка остаётся как есть.
+экранируется для JSON. Квантификатор в конце выражения допустим: `{{re:ID[0-9]{2}}}`.
+Для двух буквальных закрывающих скобок в аргументе используйте `\\}\\}`. Подставить нечего — строка остаётся как есть.
 
 Только стандартная библиотека: заглушка идёт и системным python3 сервера. Сеть — только 127.0.0.1.
 """
@@ -124,7 +125,7 @@ def _plain(text: str, stream: bool, protocol: str = "anthropic") -> tuple[str, b
     return "text/event-stream", sse(events)
 
 
-_SUBSTITUTION = re.compile(r"\{\{(line|re):(.+?)\}\}")
+_SUBSTITUTION = re.compile(r"\{\{(line|re):((?:\\\}|\{\d+(?:,\d*)?\}|(?!\}\}).)++)\}\}")
 _LINE_NUMBER = re.compile(r"^\s*\d+\t")
 
 
@@ -179,6 +180,8 @@ def render(step: list[dict], request: dict) -> list[dict]:
                         argument = json.loads(f'"{argument}"')
                     except ValueError:
                         pass
+                if m.group(1) == "line":
+                    argument = argument.replace(r"\}", "}")
                 found = _find(m.group(1), argument, results)
                 if found is None:
                     return m.group()

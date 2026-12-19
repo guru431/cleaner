@@ -61,6 +61,14 @@ REQUEST = {"messages": [
 ]}
 
 
+def test_step_arguments_with_closing_braces_and_adjacent_substitutions():
+    request = {"messages": [{"role": "tool", "content": "ID: 456\nname}}suffix"}]}
+    pair = r"{{re:\d{2}}} / {{line:name\}\}}}"
+    step = [{"text": pair, "arguments": json.dumps({"value": pair})}]
+    [rendered] = agent_capture.render(step, request)
+    assert rendered["text"] == json.loads(rendered["arguments"])["value"] == "45 / name}}suffix"
+
+
 def test_steps_take_lines_and_matches_from_the_last_tool_result():
     step = [
         {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps(
