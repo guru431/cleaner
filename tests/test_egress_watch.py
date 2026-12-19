@@ -41,6 +41,14 @@ def guard():
     return Fixture()
 
 
+def test_dns_lookup_preserves_zero_port():
+    ports = []
+    guard = Watch(lambda: [PROVIDER], lambda *_: None, lambda name, port, **kw: ports.append(port) or [])
+    for port in (None, 0):
+        guard.hook("socket.getaddrinfo", (PROVIDER, port, 0, 0, 0))
+    assert ports == [443, 0]
+
+
 def test_settings_hosts_loopback_and_local_sockets_pass(guard):
     for host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "10.20.0.5"):
         guard.connect(host)

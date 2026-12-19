@@ -1456,14 +1456,16 @@ def _css_prefix(name: str) -> str:
 # определения ссылки без «]» (в ней бывают пробелы) и имя CSS с экранированием и пробелом. Продолжение без него
 # ссылкой бы не нашлось.
 _OPENER_TAIL = re.compile(
-    rf"(?:(?<![\w-])(?:{_ATTR_NAMES})"
-    rf"\s*(?:=\s*)?|{_REF_PREFIX}{_REF_LABEL}"
+    rf"(?:(?<![\w-])(?P<attr>{_ATTR_NAMES})"
+    rf"\s*(?:(?P<equal>=)\s*)?|{_REF_PREFIX}{_REF_LABEL}"
     rf"|(?:{_css_name('-webkit-')})?{_css_prefix('image-set')}|{_css_prefix('-webkit-image-set')}"
     rf"|{_css_prefix('url')}|{_css_prefix('src')}|@{_css_prefix('import')})\Z",
     re.IGNORECASE,
 )
 LINE = "\r\n"           # ссылку кончает перевод строки (цель и определение Markdown)
 REF_NEXT_LINE = "reference"     # после двоеточия ещё может прийти цель на следующей строке
+ATTR_EQUAL = "attribute"
+ATTR_VALUE = "value"
 
 
 class _Ahead:
@@ -1550,11 +1552,10 @@ def link_spans(text: str, end: int, limit: int) -> list[tuple[int, int | None, s
     return spans
 
 
-def open_ends(text: str, limit: int) -> list[str]:
+def open_ends(text: str, spans: list[tuple[int, int | None, str]] | None) -> list[str]:
     """Что должно прийти, чтобы кончились все ссылки, открытые в text и, может быть, ещё не кончившиеся (для «сырого»
-    показа сверх предела): каждый вид — один раз, по порядку; "" — только конец ответа. Начал больше limit — концы не
+    показа сверх предела): каждый вид — один раз, по порядку; "" — только конец ответа. Начал сверх лимита — концы не
     ищутся, в счёт идут все начала."""
-    spans = link_spans(text, len(text), limit)
     pending = 0 if spans is None else next((start for start, stop, _ in spans if stop is None), None)
     if pending is None:
         return []
@@ -1564,6 +1565,18 @@ def open_ends(text: str, limit: int) -> list[str]:
         if m.start() >= pending and (by := _end_by(m, whitespace_start)) not in ends:
             ends.append(by)
     return [""] if "" in ends else ends
+
+
+def pending_opener(text: str) -> tuple[int, str] | None:
+    """Где начинается недописанная ссылка и можно ли следить за ней без хранения всего начала."""
+    tail = _OPENER_TAIL.search(text)
+    if tail is None:
+        return None
+    if tail["equal"]:
+        return tail.start(), ATTR_VALUE
+    if tail["attr"] and text[-1].isspace():    # без пробела имя ещё может продолжиться: src → srcset
+        return tail.start(), ATTR_EQUAL
+    return tail.start(), ""
 
 
 def opener_tail(text: str, end: int) -> int | None:

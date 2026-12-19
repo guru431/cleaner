@@ -12,7 +12,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 from cleaner.core.restore import (
-    LINE, REF_NEXT_LINE, LinkContext, RestoreLimit, SecretGuard, link_spans, open_ends, opener_tail, originals, safe_cut,
+    ATTR_EQUAL, ATTR_VALUE, LINE, REF_NEXT_LINE, LinkContext, RestoreLimit, SecretGuard, link_spans, open_ends,
+    opener_tail, originals, pending_opener, safe_cut,
 )
 from cleaner.core.types import ChatState, EntityType, Settings
 
@@ -92,7 +93,7 @@ def _run_start(text: str, pos: int) -> int:
 
 class DeltaRestorer:
     """Текст модели по частям: feed отдаёт прирост восстановленного текста до границы, где замена не может оборваться,
-    finish — остаток. Склейка отданного равна восстановлению всего текста одним куском.
+    finish — остаток. В пределах буфера склейка отданного равна восстановлению всего текста одним куском.
 
     links — текст для браузера (ключ client, FR-7.8): оригинал не должен попасть внутрь адреса чужого узла ни при каком
     разрезе потока. Поэтому граница стоит только после пробельного знака и не внутри ссылки, которая может продолжиться
@@ -100,9 +101,9 @@ class DeltaRestorer:
     restore.link_spans), и не перед незаконченным началом ссылки; голый адрес пробелов не содержит и не режется вовсе.
     Провайдера выбирает пользователь, поэтому удержание ограничено: без пробела в дельте удержанное не разбирается
     заново, разбор с пробелом — не больше PARSE_FACTOR знаков на знак удержанного, удержанного — не больше LINK_BYTES,
-    ссылок в нём — не больше LINK_OPENERS. Сверх предела удержанное отдаётся как прислала модель, без восстановления, и
-    так — до конца каждой открытой ссылки (кавычка, конец строки, у CSS — конец текста) и затем до пробельного знака:
-    метки остаются метками."""
+    ссылок в нём — не больше LINK_OPENERS. При переполнении последнее слово или начало ссылки остаётся в буфере,
+    если помещается целиком и отделяется от предыдущих ссылок. Остальное отдаётся без восстановления до конца
+    открытых ссылок (кавычка, конец строки, у CSS — конец текста) и затем до пробельного знака."""
 
     def __init__(
         self, state: ChatState, settings: Settings, original: Callable[[str], str] | None = None, *, links: bool = False,
@@ -185,19 +186,52 @@ class DeltaRestorer:
         return shown + self.original(piece)
 
     def _overflow(self) -> str:
-        """Предел удержания: удержанное — как прислала модель; дальше «сыро» до конца каждой ссылки, открытой в нём, и
-        до пробельного знака."""
+        """Отдать превышение без восстановления и определить, где можно возобновить разбор."""
         held = self.text + "".join(self._parts)
         self.text, self._parts, self._held, self._spent = "", [], 0, 0
         self._link_context.base = True                  # в пропущенной разметке мог быть <base>
-        # У незаконченного начала ссылки ещё нет разделителя, по которому можно продолжить восстановление.
-        self._raw = [""] if opener_tail(held, len(held)) is not None else open_ends(held, LINK_OPENERS)
+        spans = link_spans(held, len(held), LINK_OPENERS)
+        self._raw = open_ends(held, spans)
+        pending = pending_opener(held)
+        if not self._raw and spans is not None:
+            # Последнее слово может продолжиться до начала ссылки («sr» + «c=…»). Не отрываем
+            # его от «src= » перед значением. После пробела без открытых ссылок можно читать сразу.
+            start = _run_start(held, pending[0] if pending else len(held))
+            if start and (opener := opener_tail(held, start)) is not None:
+                start = _run_start(held, opener)
+            # Даже закрытый в этой дельте атрибут может содержать пробел перед меткой.
+            if start and len(held) - start <= LINK_BYTES and all(end is not None and end <= start for _, end, _ in spans):
+                tail = held[start:]
+                size = len(tail.encode("utf-8"))
+                if size <= LINK_BYTES:
+                    self._raw = None
+                    self.text, self._held = tail, size
+                    return held[:start]
+        if pending:
+            # В сколь угодно длинных пробелах перед значением достаточно помнить этап разбора.
+            # Если рядом осталась другая незакрытая ссылка, безопасная граница неизвестна.
+            self._raw = [""] if self._raw else [pending[1]]
         return held
 
     def _raw_part(self, chunk: str) -> tuple[str, str]:
         """Часть дельты, которая ещё идёт «сырой», и остаток для обычного разбора."""
         at = 0
         while self._raw:
+            if self._raw[0] in (ATTR_EQUAL, ATTR_VALUE):
+                while at < len(chunk) and chunk[at].isspace():
+                    at += 1
+                if at == len(chunk):
+                    return chunk, ""
+                if self._raw.pop(0) == ATTR_EQUAL:
+                    if chunk[at] != "=":
+                        self._raw = None
+                        return chunk[:at], chunk[at:]
+                    self._raw.append(ATTR_VALUE)
+                    at += 1
+                elif chunk[at] in "\"'":
+                    self._raw.append(chunk[at])
+                    at += 1
+                continue
             if self._raw[0] == REF_NEXT_LINE:
                 newline = chunk.find("\n", at)
                 if newline < 0:
@@ -205,7 +239,7 @@ class DeltaRestorer:
                 self._raw[0] = LINE
                 at = newline + 1
                 continue
-            found = [i for i in (chunk.find(ch, at) for ch in self._raw[0]) if i >= 0] if self._raw[0] else []
+            found = [i for i in (chunk.find(ch, at) for ch in self._raw[0]) if i >= 0]
             if not found:
                 return chunk, ""
             at = min(found)

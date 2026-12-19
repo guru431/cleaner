@@ -264,9 +264,10 @@ def test_cancel_stops_reading():
 @pytest.mark.parametrize("protocol, body", [
     ("openai", sse({"choices": [{"delta": {"content": "половина"}}]}, done=False)),
     ("anthropic", sse({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "половина"}}, done=False)),
+    ("responses", sse({"type": "response.output_text.delta", "delta": "половина"})),
 ])
 def test_stream_cut_without_its_end_marker_is_an_error(protocol, body):
-    """Раздел 16: соединение закрылось без [DONE] или message_stop — обрыв, а не весь ответ."""
+    """В частности, для Responses один [DONE] не подтверждает завершение ответа."""
     pieces = []
     with pytest.raises(ProviderError, match="оборвался"):
         for piece in send(probe_context("p", "m"), connection(protocol), None, None,

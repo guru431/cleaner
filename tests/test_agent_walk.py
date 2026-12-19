@@ -218,13 +218,16 @@ def test_agent_snapshot_owns_mutable_codec_fields(state):
 def test_media_and_stream_boundaries():
     import pytest
     from cleaner.core.agent.stream import named_sse
-    from cleaner.egress.streaming import bounded_lines
+    from cleaner.egress.streaming import ResponseLimit, bounded_lines
 
     for s in ("inline data:image/png;base64,abab", ("A" * 64 + "\r\n") * 64):
         assert walk.hold_media({"signature_extra": s})[1]
     with pytest.raises(ValueError):
         named_sse({"type": "invalid\nframe"})
-    assert list(bounded_lines([b"a", b"\r", b"\n", b"b", b"\rc"])) == ["a", "b", "c"]
+    chunks = [b"a", b"\r", b"\n", b"b", b"\rc"]
+    assert list(bounded_lines(chunks, max_lines=3)) == ["a", "b", "c"]
+    with pytest.raises(ResponseLimit):
+        list(bounded_lines(chunks, max_lines=2))
 
 
 def test_long_frozen_content_keeps_all_fields_in_the_identity():

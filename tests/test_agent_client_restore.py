@@ -380,11 +380,17 @@ def test_link_protection_at_every_single_cut(chat, template):
 @pytest.mark.parametrize("before, after", [
     ('<base href="https://external.example/{padding}"> ', '<img src="relative?q={label}"> '),
     ('[1]:{padding}', '\r\n  <https://external.example/a {label}>\n'),
+    ('{padding}\n[ref', ' name]: <https://external.example/a {label}>\n'),
+    ('{padding} <img sr', 'c="https://external.example/a {label}"> '),
+    ('{padding} <img ', 'src="https://external.example/a {label}"> '),
+    ('{padding} <img src', 'set="https://external.example/a {label}"> '),
+    ('{padding} u\\72 ', 'l("https://external.example/a {label}") '),
+    ('<img src="https://external.example/{padding} {label}">', ' '),
 ])
 def test_link_protection_after_overflow(chat, before, after):
     label = fake(chat, EMAIL)
     padding = " " if before.startswith("[") else "x"
-    head = before.format(padding=padding * stream_module.LINK_BYTES)
+    head = before.format(padding=padding * stream_module.LINK_BYTES, label=label)
     tail = after.format(label=label) + f"Почта {label}"
     stream = ChatStream(*chat)
     stream.links = True
@@ -392,12 +398,19 @@ def test_link_protection_after_overflow(chat, before, after):
     assert content_of(out) == head + after.format(label=label) + f"Почта {EMAIL}"
 
 
-def test_attribute_opener_after_overflow_keeps_its_value_masked(chat):
+@pytest.mark.parametrize("opener, tail", [
+    ("src=", '  "https://external.example/a {label}">'),
+    ("src", " = 'https://external.example/a {label}'>"),
+    ("src=", " https://external.example/a?x={label}>"),
+])
+def test_attribute_opener_after_overflow_keeps_its_value_masked(chat, opener, tail):
     label = fake(chat, EMAIL)
-    head = "<img src=" + " " * stream_module.LINK_BYTES
-    body = head + f'"https://external.example/a {label}">'
-    restorer = DeltaRestorer(*chat, links=True)
-    assert restorer.feed(head) + feed_all(restorer, body[len(head):]) == body
+    head = "<img " + opener + " " * stream_module.LINK_BYTES
+    value = tail.format(label=label)
+    for size in (1, 200):
+        restorer = DeltaRestorer(*chat, links=True)
+        out = restorer.feed(head) + feed_all(restorer, value + f" Почта {label}", size)
+        assert out == head + value + f" Почта {EMAIL}"
 
 
 def test_short_unclosed_link_is_still_decided_whole(chat):

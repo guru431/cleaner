@@ -343,8 +343,11 @@ class ResponsesStream:
             if cached[0] != raw:
                 if name != "arguments":
                     raise ValueError("conflicting tool input")
-                old = json.dumps(json.loads(cached[0]), sort_keys=True)
-                new = json.dumps(json.loads(raw), sort_keys=True)
+                try:
+                    old = json.dumps(json.loads(cached[0]), sort_keys=True)
+                    new = json.dumps(json.loads(raw), sort_keys=True)
+                except ValueError:
+                    raise ValueError("conflicting tool arguments") from None
                 if old != new:
                     raise ValueError("conflicting tool arguments")
             return cached[1]

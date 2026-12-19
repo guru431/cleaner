@@ -140,7 +140,8 @@ class Watch:
             return
         self._inside.active = True
         try:
-            found = {str(_ip(str(info[4][0]))) for info in self._resolve(name, port or 443, proto=socket.IPPROTO_TCP)}
+            found = {str(_ip(str(info[4][0]))) for info in self._resolve(name, 443 if port is None else port,
+                                                                         proto=socket.IPPROTO_TCP)}
         except OSError:
             return              # имя не разрешилось — не разрешится и у вызывающего, он получит свою ошибку
         finally:

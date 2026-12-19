@@ -59,6 +59,15 @@ def run(stream: ResponsesStream, events: list[dict]) -> list[dict]:
     return out
 
 
+@pytest.mark.parametrize("first, second", [("{", "{}"), ("{}", "{")])
+def test_repeated_truncated_arguments_are_a_conflict(chat, first, second):
+    stream = ResponsesStream(*chat)
+    event = {"type": "response.function_call_arguments.done", "item_id": "call_1"}
+    assert stream.feed(dict(event, arguments=first))[0]["arguments"] == first
+    with pytest.raises(ValueError, match="conflicting tool arguments"):
+        stream.feed(dict(event, arguments=second))
+
+
 def message(item_id: str, *texts: str) -> dict:
     return {"type": "message", "id": item_id, "role": "assistant", "status": "completed",
             "content": [{"type": "output_text", "text": text, "annotations": []} for text in texts]}
