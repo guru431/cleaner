@@ -516,7 +516,7 @@ document.addEventListener("paste", (event) => {
 
 // Выбор облачной модели — одним действием: список отправляет свою форму (кнопка «Выбрать» видна только без JS).
 document.addEventListener("change", (event) => {
-  event.target.closest("[data-auto-submit]")?.requestSubmit();
+  if (event.target.matches("select[name=choice]")) event.target.closest("[data-auto-submit]")?.requestSubmit();
 });
 
 // Ctrl+Enter (⌘+Enter) в поле редактора чата отправляет его форму — с проверкой обязательных полей, как кнопка.
@@ -582,15 +582,19 @@ function watchStream(element) {
     element.textContent = JSON.parse(event.data).text;
   };
   source.addEventListener("done", () => { source.close(); if (element.isConnected) reload(finishedName(element)); });
-  source.onerror = () => {
-    if (element.isConnected === false) { source.close(); return; }
-    if (source.readyState !== EventSource.CLOSED && ++failures < 3) return;
+  const interrupted = () => {
     source.close();
+    if (element.isConnected === false) return;
     const message = document.createElement("p");
     message.className = "muted";
     message.setAttribute("role", "status");
     message.textContent = uiText("Поток ответа прерван. Обновите страницу, чтобы проверить результат.");
     element.after(message);
+  };
+  source.addEventListener("timeout", interrupted);
+  source.onerror = () => {
+    if (element.isConnected !== false && source.readyState !== EventSource.CLOSED && ++failures < 3) return;
+    interrupted();
   };
 }
 document.querySelectorAll("[data-stream]").forEach(watchStream);
@@ -946,7 +950,9 @@ document.querySelectorAll("main").forEach((main) => {
 document.querySelectorAll("[data-change-examples]").forEach((box) => {
   const button = box.querySelector("[data-next-change]");
   const examples = box.querySelectorAll("pre");
-  const [before, after] = [...box.parentElement.querySelectorAll(":scope > pre")].map((pre) => pre.textContent);
+  const versions = box.parentElement.querySelectorAll(":scope > pre");
+  if (!button || examples.length !== 2 || versions.length !== 2) return;
+  const [before, after] = [...versions].map((pre) => pre.textContent);
   let left = 0, right = 0;
   function next() {
     while (left < before.length && before[left] === after[right]) { left++; right++; }

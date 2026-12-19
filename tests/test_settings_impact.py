@@ -10,7 +10,7 @@ from cleaner import settings_impact
 from cleaner.core.types import EntityType as T, Policy, default_policies
 from cleaner.service import ChatService
 from cleaner.storage import crypto
-from cleaner.storage.repo import SUFFIXES_KEY
+from cleaner.storage.repo import SUFFIXES_KEY, Item
 from cleaner.web import routes_settings
 
 
@@ -33,6 +33,18 @@ def test_impact_is_read_only_private_and_can_be_rolled_back(repo):
     undo = settings_impact.preview(repo, admin, {"kind": "undo"})
     settings_impact.apply(repo, admin, undo["receipt"])
     assert repo.policies()[T.EMAIL] is Policy.MASK
+
+
+def test_refused_strict_item_does_not_shift_later_numbers_in_one_preview(repo):
+    admin = repo.create_user("admin", "hash", "admin")
+    chat = repo.create_chat(admin, "Own")
+    repo.add_item(chat, Item("first", 0, "input", "TOKEN=synthetic_first", "", meta={"strict_config": True}))
+    repo.add_item(chat, Item("second", 0, "input", "password=synthetic_second", ""))
+    repo.set_policy(T.SECRET, Policy.OFF)
+    shown = settings_impact.preview(repo, admin, {"kind": "policies", "policies": {"SECRET": "mask"}})
+    assert shown["mine"]["unavailable"] == [1, 0]
+    assert shown["mine"]["items"] == 2
+    assert shown["own"][0]["after"] == "password=<SECRET_1>"
 
 
 def test_preview_skips_studio_contexts(repo):

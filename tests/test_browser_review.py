@@ -1,5 +1,6 @@
 """Synthetic Chromium checks. The browser only sees responses from the in-process test app."""
 import os
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -7,6 +8,34 @@ import pytest
 from cleaner.storage.repo import Provider
 
 pytestmark = pytest.mark.integration
+
+
+def test_incomplete_diff_and_file_selection_do_not_break_the_page():
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, executable_path=os.getenv("CLEANER_TEST_CHROMIUM"))
+        page = browser.new_page()
+        errors = []
+        page.on("pageerror", errors.append)
+        page.set_content("""<main>
+            <section><details data-change-examples><button data-next-change hidden></button><pre></pre></details>
+              <pre>before</pre></section>
+            <input data-try-label="test" data-value="ready" value="test"><span data-try-result></span>
+            <form data-auto-submit><input type="file"><input type="checkbox">
+              <select name="choice"><option>first</option><option>second</option></select></form>
+            </main>""")
+        page.add_script_tag(path=str(Path(__file__).parents[1] / "cleaner/web/static/app.js"))
+        assert not errors and page.locator("[data-try-result]").text_content() == "ready"
+        page.evaluate("""() => {
+            window.submissions = 0;
+            document.querySelector("form").requestSubmit = () => window.submissions++;
+            document.querySelector("input[type=file]").dispatchEvent(new Event("change", { bubbles: true }));
+        }""")
+        page.check("input[type=checkbox]")
+        assert page.evaluate("submissions") == 0
+        page.select_option("select", "second")
+        assert page.evaluate("submissions") == 1
+        browser.close()
 
 
 @pytest.mark.timeout(180)

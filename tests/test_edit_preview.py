@@ -48,6 +48,14 @@ def test_example_is_a_window_around_the_first_difference(repo, chat):
     assert change.after == "…" + "а" * 39 + " <TERM_1> " + "б" * 39 + "…"
 
 
+def test_long_change_keeps_the_context_after_it():
+    from cleaner.service import _example
+
+    before, after = _example("start " + "x" * 300 + " end", "start <TERM_1> end")
+    assert before.startswith("start x") and before.endswith(" end") and "…" in before
+    assert len(before) <= 131 and after == "start <TERM_1> end"
+
+
 def test_edit_after_a_preview_is_refused_when_the_chat_changed(repo, chat):
     user, chat_id = chat
     service = ChatService(repo)

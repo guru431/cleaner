@@ -107,6 +107,26 @@ def test_stream_sends_the_restored_text_then_done(ivan, app, repo, provider):
     assert ivan.get(f"/chats/{chat_id}/items/{'b' * 32}/stream").status_code == 404
 
 
+def test_stream_stops_waiting_for_a_stranded_queue_entry(ivan, app, repo, monkeypatch):
+    chat_id = ivan.chat()
+    repo.add_item(chat_id, Item("answer", 0, "answer", "", None, source="api", status="queued"))
+    live = app.state.service.live.start("answer")
+    polls = []
+
+    def status(*args):
+        polls.append(1)
+        if len(polls) > 2:
+            live.finished = True
+        return "queued"
+
+    monkeypatch.setattr(repo, "item_status", status)
+    monkeypatch.setattr(routes_send, "_TICK", 0)
+    monkeypatch.setattr(routes_send, "MAX_WAIT", 0)
+    response = ivan.get(f"/chats/{chat_id}/items/answer/stream")
+    assert "event: timeout" in response.text and len(polls) <= 2
+    assert not live.cancel.is_set()
+
+
 def test_stream_of_a_chat_deleted_during_lookup_is_not_found(ivan, repo, monkeypatch):
     chat_id = ivan.chat()
     item_id = "a" * 32
@@ -376,6 +396,16 @@ def test_route_leads_from_review_to_transfer_and_the_mark_is_cleared_by_an_edit(
     assert "анонимн" not in page.lower() and "безопасн" not in page.lower()
     ivan.post(f"/chats/{chat_id}/mask", item_id=item_id, value="Заря", type="TERM")
     assert "требуется проверка" in ivan.get(f"/chats/{chat_id}/advanced").text
+
+
+@pytest.mark.parametrize("status", ["done", "partial"])
+def test_empty_final_answer_offers_a_confirmed_retry(ivan, repo, provider, status):
+    chat_id = chat_with_question(ivan, provider)
+    repo.add_item(chat_id, Item("answer", 0, "answer", "", None, source="api", status=status))
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
+    assert "Ответ не получен" in page and f'href="/chats/{chat_id}/send">Повторить</a>' in page
+    assert "Последним в чате стоит ответ" not in page
+    assert digest(ivan.get(f"/chats/{chat_id}/send").text)
 
 
 def test_route_of_a_chat_with_a_disabled_connection_says_so_instead_of_offering_to_send(ivan, repo, provider):

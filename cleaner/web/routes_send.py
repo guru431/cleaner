@@ -6,6 +6,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterable
 from datetime import timedelta
+from time import monotonic
 
 import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -16,6 +17,7 @@ from cleaner.service import EditRefused, Preview, _example
 from cleaner.web import render
 from cleaner.web.deps import Viewer, get_form, get_viewer, own_chat, page, repo_of, service_of, writable_chat
 from cleaner.web.i18n import error_text, for_request, identity
+from cleaner.web.jobs import MAX_WAIT
 
 router = APIRouter()
 _TICK = 1.0           # как часто поток ответа показывает новые фрагменты, секунды: каждый показ — восстановление префикса
@@ -244,13 +246,23 @@ def stream(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
     async def events() -> AsyncIterator[str]:
         seen = 0
         waiting = item.status == "queued"
+        deadline = monotonic() + MAX_WAIT
         while True:
             if await request.is_disconnected():
                 return
             if live is not None:
-                if waiting and await anyio.to_thread.run_sync(repo_of(request).item_status, chat_id, item_id) == "running":
-                    waiting = False
-                    yield "event: started\ndata: {}\n\n"
+                if waiting:
+                    status = await anyio.to_thread.run_sync(repo_of(request).item_status, chat_id, item_id)
+                    waiting = status == "queued"
+                    if status == "running":
+                        yield "event: started\ndata: {}\n\n"
+                    elif not waiting:
+                        yield "event: done\ndata: {}\n\n"
+                        return
+                    elif not live.finished and monotonic() >= deadline:
+                        # Аварийный предел для потерянного задания. Читатель не отменяет отправку.
+                        yield "event: timeout\ndata: {}\n\n"
+                        return
                 text = live.text()
                 if len(text) > seen:
                     # Восстановление всего показанного префикса — в потоке, не в цикле событий: на длинном ответе

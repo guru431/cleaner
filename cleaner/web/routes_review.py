@@ -279,9 +279,15 @@ def _edit(
     адресе ему не место. Подтверждение повторяет поля формы и добавляет версию чата: изменился чат — отказ."""
     chat = own_chat(request, chat_id, viewer)
     dry = request.url.path.endswith("/preview")
+    target = request.url.path.removesuffix("/preview")
+    example = None
     try:
         preview = action(service_of(request), version=_version(form), dry=dry)
         title = what() if dry else ""
+        if preview is not None and target.endswith("/restore-value"):
+            entity_id = request.path_params["entity_id"]
+            state, _ = repo_of(request).load_state(chat_id)
+            example = (_labels(state, entity_id), state.entities[entity_id].restore_value, form.get("value", "").strip())
     except EditRefused as exc:
         raise HTTPException(400, str(exc)) from None
     except KeyError:
@@ -289,17 +295,13 @@ def _edit(
     if preview is None:
         if form.get("repeat_risk") == "yes" and request.url.path.endswith("/mask"):
             try:
-                service_of(request).check_risk(chat_id, viewer.user.id, form["item_id"])
+                service_of(request).check_risk(chat_id, viewer.user.id, form.get("item_id", ""))
             except EditRefused as exc:
                 raise HTTPException(409, str(exc)) from None
+            except KeyError:
+                raise HTTPException(404, "Текст не найден") from None
         return RedirectResponse(_back(chat_id, form), status_code=303)
     fields = [(key, value) for key, value in form.items() if key not in ("csrf", "version")]
-    target = request.url.path.removesuffix("/preview")
-    example = None
-    if target.endswith("/restore-value"):
-        entity_id = request.path_params["entity_id"]
-        state, _ = repo_of(request).load_state(chat_id)
-        example = (_labels(state, entity_id), state.entities[entity_id].restore_value, form["value"].strip())
     return page(
         request, "edit_preview.html", viewer, chat=chat, preview=preview, what=title, fields=fields,
         target=target, back=_back(chat_id, form), example=example,
@@ -364,6 +366,7 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
     last = last_included(items)
     unchecked = [i for i in items if i.kind == "input" and i.status == "done" and not i.excluded
                  and not i.reviewed_at and i.id != item_id]
+    # «К следующему непроверенному» идёт по порядку чата и после последнего возвращается к первому.
     unchecked.sort(key=lambda i: i.seq < item.seq)
     hints = []
     grouped = {}

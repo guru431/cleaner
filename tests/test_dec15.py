@@ -14,6 +14,8 @@ def test_preview_preserves_the_original_and_never_appends_a_trial_answer(ivan, r
     item, = repo.items(cid)
     address = item.spans[0]["entity_id"]
     path = f"{url}/entities/{address}/restore-value"
+    assert ivan.post(path + "/preview").status_code == 400
+    assert ivan.post(url + "/mask", type="TERM", value="Contact", repeat_risk="yes").status_code == 400
     preview = ivan.post(path + "/preview", value="Отдел").text
     assert "mail@demo.example" in preview and "data-try-label" in preview
     assert repo.load_state(cid)[0].entities[address].restore_value == "mail@demo.example"

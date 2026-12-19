@@ -96,6 +96,10 @@ const permanent = load();
 permanent.source.readyState = 2;
 permanent.source.onerror();
 assert.equal(permanent.source.closed, true);
+const expired = load();
+expired.source.dispatchEvent({ type: "timeout" });
+assert.equal(expired.source.closed, true);
+assert.equal(expired.stream.messages.length, 1);
 
 const manualCopy = new Element();
 manualCopy.dataset = { copy: "manual-text", manualCopied: "/chats/chat/manual/copied", manualCsrf: "csrf", manualReceipt: "sealed" };

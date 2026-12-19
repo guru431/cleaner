@@ -265,15 +265,19 @@ def test_answer_longer_than_the_text_limit_is_cut(repo, chat, provider):
 
 def test_answer_over_the_limit_is_not_read_further_by_the_service_itself(repo, chat, provider):
     """Ревью 26.10.2026: на пределе чтение кончает сама служба, а не только проверка остановки в egress."""
+    closed = []
 
     def deaf(ctx, connection, state, settings, **kwargs):
         kwargs["before_send"]()
-        yield from ["слово "] * 50                 # остановку не проверяет
+        kwargs["on_open"](lambda: closed.append(True))
+        yield "а" * 55
+        yield "б" * 50
+        pytest.fail("Запрошен ещё один фрагмент после превышения лимита")
 
     service = ready(repo, chat, provider, deaf, max_text_chars=60)
     send(service, chat)
     stored = answer(repo, chat)
-    assert stored.status == "partial" and len(stored.original) <= 66
+    assert stored.status == "partial" and stored.original == "а" * 55 + "б" * 5 and closed == [True]
 
 
 def test_service_stop_saves_running_answers_as_partial_with_its_own_reason(repo, chat, provider):

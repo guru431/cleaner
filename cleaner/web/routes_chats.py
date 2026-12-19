@@ -134,10 +134,9 @@ def chat_list(request: Request, viewer: Viewer, query: str = "") -> list[ListedC
     keys = {key.id: key.name for key in repo.api_keys(viewer.user.id)}
     states = repo.item_states(viewer.user.id)
     chats = []
-    stored_chats = repo.chats(viewer.user.id, skip_kind=CLIENT)
-    titles = Counter(display_chat(request, chat).title for chat in stored_chats)
-    for stored in stored_chats:
-        chat = display_chat(request, stored)
+    displayed = [display_chat(request, chat) for chat in repo.chats(viewer.user.id, skip_kind=CLIENT)]
+    titles = Counter(chat.title for chat in displayed)
+    for chat in displayed:
         if selected != "all" and chat.kind != selected:
             continue
         conversations = repo.chat_conversations(chat.id) if chat.kind == "agent" else []
@@ -225,14 +224,13 @@ def route(view: ChatView, chat_id: str, chosen: bool, off: str = "") -> dict[str
         skipped = (1,) if any(entry.readiness not in ("reviewed", "failed") for entry in inputs) else ()
         if last.status in ("queued", "running"):
             return {"stage": 3, "state": "", "action": None, "hint": "Модель отвечает…", "skipped": skipped}
-        if last.original:
-            return {"stage": 3, "state": "", "action": None, "hint": "Продолжить — следующий текст или вопрос ниже",
-                    "skipped": skipped}
-        # Ответ не получен — вопрос уходит снова (FR-8.9): этап передачи.
+        return {"stage": 3, "state": "", "action": None, "hint": "Продолжить — следующий текст или вопрос ниже",
+                "skipped": skipped}
     ready = [entry.readiness for entry in inputs]
     if "processing" in ready:
         return {"stage": 0, "state": "processing", "action": None, "hint": "Дождитесь очистки"}
-    if entries[-1].item.kind == "answer" and (entries[-1].item.status == "failed" or entries[-1].item.meta.get("aborted")):
+    # Пустой или оборванный ответ не входит в историю. Предлагаем снова подтвердить вопрос (FR-8.9).
+    if entries[-1].item.kind == "answer" and last is not None:
         return {"stage": 2, "state": "failed", "action": ("Повторить", f"/chats/{chat_id}/send") if chosen else None,
                 "hint": "Ответ не получен"}
     for state in ("blocked", "review"):

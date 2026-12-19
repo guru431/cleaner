@@ -18,9 +18,9 @@
     <li><p class="sub">{{ _("Настройки агента.") }}</p>
     {% for kind, text in agent_settings %}
     {% if kind == "claude_code" %}
-    <p class="sub">{{ _("Claude Code — блок") }} <code>env</code> {{ _("в") }} <code>.claude/settings.local.json</code> {{ _("проекта.") }}</p>
+    <p class="sub">{{ _("Для Claude Code добавьте блок") }} <code>env</code> {{ _("в файл проекта") }} <code>.claude/settings.local.json</code>.</p>
     {% elif kind == "claude_sub" %}
-    <p class="sub">{{ _("Claude Code со входом claude.ai — блок") }} <code>env</code> {{ _("в") }} <code>.claude/settings.local.json</code> {{ _("проекта. Без") }} <code>ANTHROPIC_AUTH_TOKEN</code> {{ _("и") }} <code>ANTHROPIC_API_KEY</code>{{ _(": они заменили бы вход подписки.") }}</p>
+    <p class="sub">{{ _("Для Claude Code со входом через claude.ai добавьте блок") }} <code>env</code> {{ _("в файл проекта") }} <code>.claude/settings.local.json</code>. {{ _("Чтобы сохранить вход по подписке, не указывайте") }} <code>ANTHROPIC_AUTH_TOKEN</code> {{ _("и") }} <code>ANTHROPIC_API_KEY</code>.</p>
     {% elif kind == "codex" %}
     <p class="sub">{{ _("Codex — свой провайдер в") }} <code>~/.codex/config.toml</code> {{ _("(или") }} <code>-c</code> {{ _("в командной строке); ключ — в переменной") }} <code>CLEANER_KEY</code>{{ _(", сертификат — в") }} <code>CODEX_CA_CERTIFICATE</code>.</p>
     {% elif kind == "opencode" %}

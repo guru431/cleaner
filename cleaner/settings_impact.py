@@ -298,8 +298,8 @@ def preview(repo, user_id, operation):
                         continue
                     layers, _ = _cached_layers(item, on)
                     options = {"strict_config": item.strict_config, "item_id": item.id}
-                    a, was_refused, old = _trial(old, item.original, before, layers, **options)
-                    b, is_refused, new = _trial(new, item.original, after, layers, **options)
+                    a, was_refused, old_trial = _trial(old, item.original, before, layers, **options)
+                    b, is_refused, new_trial = _trial(new, item.original, after, layers, **options)
                     if was_refused or is_refused:
                         for index, reason in enumerate((was_refused, is_refused)):
                             if reason:
@@ -309,6 +309,8 @@ def preview(repo, user_id, operation):
                             counts["items"] += 1
                             touched = True
                         continue
+                    # Строгий текст меняет историю обеих проб только при успехе обеих.
+                    old, new = old_trial, new_trial
                     if (a.sanitized, bool(a.blocked), bool(a.blocked_surrogates)) != (b.sanitized, bool(b.blocked), bool(b.blocked_surrogates)):
                         touched = True
                         counts["items"] += 1

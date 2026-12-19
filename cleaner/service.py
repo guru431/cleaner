@@ -98,6 +98,8 @@ def admitted(kind: str):
                 return fn(self, *args, **kwargs)
             supplied = kwargs.pop("reservation", None)
             values = signature.bind(self, *args, **kwargs).arguments
+            # Две строки по 4 байта на знак (оригинал и рабочая копия) даже для короткой
+            # вставки. Буфер файла и его копия при разборе учитываются сверх этого.
             size = len(values.get("data", b"")) * 2 + self.max_text_chars * 8
             reservation = supplied or self.budget.reserve(values["user_id"], size)
             previous = getattr(self._admission, "current", None)
@@ -271,7 +273,8 @@ def _settings_digest(settings, layers):
 
 def last_included(items):
     return next((i for i in reversed(items) if not i.excluded and i.source not in ("instruction", "local")
-                 and not i.meta.get("aborted") and i.status != "failed"), None)
+                 and not i.meta.get("aborted") and i.status != "failed"
+                 and (i.kind != "answer" or i.status in ("queued", "running") or i.original)), None)
 
 
 def _in_request(items: list[Item], exclude: frozenset[int] = frozenset(), replacements=None) -> list[int]:
@@ -392,7 +395,7 @@ def _example(before: str, after: str) -> tuple[str, str]:
     def window(text: str) -> str:
         middle = text[start:len(text) - tail]
         if len(middle) > _EXAMPLE_WIDTH:
-            return lead + middle[:_EXAMPLE_WIDTH] + "…"
+            middle = middle[:_EXAMPLE_WIDTH - 1] + "…"
         rest = text[len(text) - tail:]
         return lead + middle + rest[:_EXAMPLE_CONTEXT] + ("…" if len(rest) > _EXAMPLE_CONTEXT else "")
 
