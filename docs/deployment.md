@@ -102,7 +102,9 @@ systemd при старте, а интерфейс показывает его �
 в таком запросе публичному HTTPS-провайдеру по TCP 443 после проверки адреса. См. [контракт Studio](studio-api.md).
 Остальные соединения и запросы DNS отклоняются,
 а в журнал пишется `egress_refused` с портом и модулем, без адреса.
-Имена внутренних HTTPS-провайдеров, шлюза и Studio должны разрешаться в сети из `INTERNAL`. После запуска и перезагрузки nftables дополнение [cleaner-egress.conf](../deploy/cleaner-egress.conf) сразу восстанавливает таблицу. Резервный таймер
+Имена внутренних HTTPS-провайдеров, шлюза и Studio должны разрешаться в сети из `INTERNAL`. После запуска и перезагрузки nftables дополнение [cleaner-egress.conf](../deploy/cleaner-egress.conf) сразу восстанавливает таблицу.
+Если применить правила не удалось, systemd сообщает об ошибке запуска или перезагрузки `nftables.service`.
+Проверьте `journalctl -u nftables.service` и `sudo /usr/local/sbin/cleaner-egress.sh check`. Резервный таймер
 `cleaner-egress-watch.timer` раз в 5 минут ставит её заново и пишет предупреждение в журнал
 (`journalctl -u cleaner-egress-watch.service`).
 

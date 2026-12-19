@@ -111,3 +111,7 @@ class UpdateDrain:
             if self.client is writer:
                 self.client = None
             writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass

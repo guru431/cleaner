@@ -626,7 +626,7 @@ log "служба отвечает: https://${HOST_IP}:${PORT}/login"
 # Имя страховки постоянное: ai-ctl boot-readiness и панель ищут ровно ufw-failsafe.timer.
 # После правки ufw — рестарт ai-egress-guard, как у install-step8-perimeter.sh.
 RULES="$(LC_ALL=C ufw status 2>/dev/null)" || fail "не удалось определить состояние ufw"
-allowed=$(python3 "$EGRESS_RULES" --ufw "$PORT" <<< "$RULES")
+allowed=$(python3.12 "$EGRESS_RULES" --ufw "$PORT" <<< "$RULES")
 missing=()
 for net in $CLIENTS; do
     shown=${net%/32}                    # ufw пишет адрес узла без /32: иначе правило «не находилось» на каждом прогоне

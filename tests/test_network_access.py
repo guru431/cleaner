@@ -52,6 +52,8 @@ def test_network_access_applies_to_web_api_and_agents_and_survives_restart(manag
 
 def test_network_access_prevents_lockout_and_changes_outside_host_profile(managed, boss, ivan, repo):
     admin, app = managed
+    with TestClient(app, client=("2001:db8::1", 5010), cookies=boss.client.cookies) as ipv6:
+        assert ipv6.get(PATH).status_code == 403
     version = _revision(admin)
     form = dict(csrf=boss.csrf, network="198.51.100.4", revision=version, action="revoke")
     assert admin.post(PATH, data={**form, "csrf": ""}).status_code == 403
@@ -84,6 +86,9 @@ def test_restored_rules_cannot_expand_the_profile_or_open_new_networks(repo):
     assert access.permits("192.0.2.100") and access.permits("127.0.0.1")
     assert not any(access.permits(ip) for ip in ("192.0.2.200", "198.51.100.4", "203.0.113.5"))
     assert list(map(str, access.blocked)) == ["203.0.113.5/32"]
+    repo.set_setting(SETTING, "192.0.2.128/26")
+    wider = NetworkAccess.load(repo, "192.0.2.1", CLIENTS)
+    assert list(map(str, wider.allowed)) == ["192.0.2.128/26"]
     with pytest.raises(ValueError, match="CLIENTS"):
         NetworkAccess.load(repo, "192.0.2.1", None)
     repo.set_setting(SETTING, "")

@@ -16,6 +16,7 @@ class Installer:
     def __init__(self):
         self.status = asyncio.Queue()
         self.reader = asyncio.StreamReader()
+        self.closed = False
 
     def write(self, data):
         self.status.put_nowait(data)
@@ -25,6 +26,10 @@ class Installer:
 
     def close(self):
         self.reader.feed_eof()
+
+    async def wait_closed(self):
+        assert self.reader.at_eof()
+        self.closed = True
 
 
 @pytest.mark.integration
@@ -64,6 +69,7 @@ def test_installation_waits_for_accepted_work_and_reopens_admission_on_disconnec
 
                 second = Installer()
                 await drain._serve(second.reader, second)
+                assert second.closed
                 assert await second.status.get() == b"busy\n"
 
                 stream_done.set()
@@ -82,6 +88,7 @@ def test_installation_waits_for_accepted_work_and_reopens_admission_on_disconnec
                 connection_done.set()
                 await accepted
                 await preparing
+            assert installer.closed
             assert (await http.get("/login")).status_code == 200
 
             # Установщик может уйти по таймауту до готовности. Приём снова

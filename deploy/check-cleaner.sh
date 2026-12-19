@@ -115,7 +115,7 @@ fingerprint=$(openssl x509 -in "$CERT" -noout -fingerprint -sha256 2>/dev/null |
 echo "4. Экран"
 rules=$(LC_ALL=C ufw status 2>/dev/null || true)
 # Входящие правила порта: и без протокола, и IPv6 («(v6)») — они тоже открывают порт; ALLOW OUT и FWD — не к службе.
-port_rules=$(python3 /usr/local/sbin/cleaner_egress_rules.py --ufw "$PORT" <<< "$rules")
+port_rules=$(python3.12 /usr/local/sbin/cleaner_egress_rules.py --ufw "$PORT" <<< "$rules")
 wanted=$(for net in $CLIENTS; do echo "${net%/32}"; done | LC_ALL=C sort -u)
 if [[ -n "$wanted" && "$port_rules" == "$wanted" ]]; then
     ok "порт ${PORT} открыт только для ${CLIENTS}"
@@ -291,7 +291,7 @@ if [[ -z "$CANARY" ]]; then
 elif [[ -z "$DB" ]]; then
     miss "не удалось определить путь базы для проверки канарейки"
 else
-    CLEANER_CHECK_CANARY="$CANARY" python3 - "$DB" <<'PY'
+    CLEANER_CHECK_CANARY="$CANARY" python3.12 - "$DB" <<'PY'
 import os
 import sys
 from pathlib import Path
@@ -341,7 +341,7 @@ fi
 
 echo "8. Этапы 2 и 4: ключ шлюза и модели"
 # Сравниваются только локальные значения, без вывода и без передачи ключа в аргументах процессов.
-python3 - "$ETC/cleaner.env" "${pid:-0}" <<'PY'
+python3.12 - "$ETC/cleaner.env" "${pid:-0}" <<'PY'
 from pathlib import Path
 import sys
 

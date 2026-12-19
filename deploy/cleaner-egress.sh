@@ -35,7 +35,7 @@ check() {
     local installed
     installed=$(nft -sy list table inet "$TABLE" 2>/dev/null) \
         || { echo "cleaner-egress: нет таблицы $TABLE — выход наружу не ограничен" >&2; return 1; }
-    if ! python3 "$(dirname "$0")/cleaner_egress_rules.py" "$(ruleset)" "$installed"; then
+    if ! python3.12 "$(dirname "$0")/cleaner_egress_rules.py" "$(ruleset)" "$installed"; then
         echo "cleaner-egress: правила таблицы $TABLE не совпадают с профилем" >&2
         return 1
     fi
@@ -78,7 +78,7 @@ EOF
 
 uid=$(id -u "$USER_NAME") || { echo "нет пользователя $USER_NAME" >&2; exit 1; }
 # Сверяем множества адресов. Убираем дубликаты петли и перекрывающиеся сети перед передачей nft.
-networks=$(python3 - "$INTERNAL" "$CLIENTS 127.0.0.0/8" "$HOST_IP" <<'PY'
+networks=$(python3.12 - "$INTERNAL" "$CLIENTS 127.0.0.0/8" "$HOST_IP" <<'PY'
 import ipaddress
 import sys
 

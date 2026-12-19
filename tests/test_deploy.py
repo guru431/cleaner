@@ -101,6 +101,9 @@ def test_installer_sets_the_egress_chain_before_the_service_restarts():
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
     assert 'install -o root -g root -m 0755 "$SRC/deploy/cleaner-egress.sh" "$EGRESS"' in text
     assert text.index("systemctl restart cleaner-egress.service") < text.index("systemctl restart cleaner.service\ncode=")
+    dropin = (DEPLOY / "cleaner-egress.conf").read_text(encoding="utf-8").splitlines()
+    for action in ("ExecStartPost", "ExecReload"):
+        assert f"{action}=/usr/local/sbin/cleaner-egress.sh" in dropin
 
 
 def test_timer_restores_the_egress_table_after_a_ruleset_flush():
@@ -348,6 +351,8 @@ def test_ufw_rules_of_a_single_host_client_are_found_without_its_slash_32():
     check = (DEPLOY / "check-cleaner.sh").read_text(encoding="utf-8")
     for text in (installer, check):
         assert '--ufw "$PORT"' in text and "net%/32" in text
+    for text in (installer, check, EGRESS.read_text(encoding="utf-8")):
+        assert not re.search(r"\bpython3\s", text)
     assert "sudo ufw delete <номер>" in installer
     from deploy.cleaner_egress_rules import ufw_sources
     assert ufw_sources("""
@@ -811,7 +816,7 @@ WORK="$TEST_DIR" DB="$TEST_DIR/cleaner.db" UNIT=cleaner.service BAD=0 INCOMPLETE
 ok() { :; }
 bad() { BAD=1; }
 miss() { INCOMPLETE=2; }
-python3() { "$PYTHON_EXEC" "$@"; }
+python3.12() { "$PYTHON_EXEC" "$@"; }
 journalctl() {
     case "$JOURNAL" in
         unreadable) return 1 ;;
@@ -823,6 +828,21 @@ journalctl() {
         tmp_path, CANARY=canary, JOURNAL=journal,
     )
     assert result.returncode == status, result.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("code, expected", [(1, "не подтвердила готовность"), (3, "не остановилась")])
+def test_drain_exit_code_selects_the_rollback_reason(tmp_path, code, expected):
+    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    stop = text[text.index("stop_service() {"):text.index("schema_version() {")]
+    result = _run_bash(r"""
+set -euo pipefail
+INITIAL_STATE="" STOPPED=0 DRAIN_SOCKET="" SRC="$TEST_DIR"
+systemctl() { echo active; }
+python3.12() { return "$CODE"; }
+rollback() { echo "$1"; exit 1; }
+""" + stop + "stop_service\n", tmp_path, CODE=str(code))
+    assert result.returncode == 1 and expected in result.stdout, result.stderr
 
 
 @pytest.mark.integration
