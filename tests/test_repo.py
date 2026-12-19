@@ -32,6 +32,15 @@ def test_content_is_not_stored_in_clear(tmp_path, repo):
         assert secret.encode("utf-8") not in raw and secret.encode("utf-16-le") not in raw, secret
 
 
+def test_backup_reports_missing_key_without_disclosing_chat_id(repo):
+    from cleaner.storage.backup import verify_content
+
+    _, chat = new_chat(repo)
+    with pytest.raises(ValueError, match="chats.title") as error:
+        verify_content(repo.conn, db.SCHEMA_VERSION, repo.global_key, {})
+    assert chat not in str(error.value)
+
+
 def test_chat_round_trip(repo):
     user, chat = new_chat(repo, "Тестовый чат")
     state, version = repo.load_state(chat)
@@ -690,6 +699,10 @@ def test_finish_answer_writes_text_status_and_meta(repo):
 def test_self_password_change_requires_the_same_user_session_and_password(repo):
     user, _ = new_chat(repo)
     assert repo.create_session("active", user, "csrf", "hash")
+    with pytest.raises(ValueError):
+        repo.set_password(user, "changed", expected_hash="hash")
+    with pytest.raises(ValueError):
+        repo.set_password(user, "changed", session_hash="active")
     assert not repo.set_password(user, "changed", expected_hash="different", session_hash="active")
     assert not repo.set_password(user, "changed", expected_hash="hash", session_hash="expired")
     assert repo.user(user).password_hash == "hash"

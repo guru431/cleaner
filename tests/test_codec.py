@@ -1,6 +1,8 @@
 import json
 from dataclasses import fields
 
+import pytest
+
 from cleaner.core.pipeline import sanitize
 from cleaner.core.types import ChatRule, ChatState, Settings
 from cleaner.core.types import EntityType as T
@@ -37,6 +39,13 @@ def test_state_after_sanitizing_survives_the_round_trip(state):
     )
     sanitize(state, text, Settings())
     assert codec.state_from_json(codec.state_to_json(state)) == state
+
+
+def test_issued_values_must_be_replacement_strings(state):
+    data = json.loads(codec.state_to_json(state))
+    data["issued"] = {"test|dns": 12}
+    with pytest.raises(ValueError, match="Повреждено состояние чата"):
+        codec.state_from_json(json.dumps(data).encode())
 
 
 def test_written_mode_is_stored_and_old_records_read_as_ordinary(state):

@@ -384,10 +384,12 @@ class Repository:
                      expected_hash: str | None = None, session_hash: str | None = None) -> bool:
         """Новый хэш и закрытие сессий — одной транзакцией: и для другого соединения (команда cleaner user)
         нет мгновения, когда пароль уже новый, а сессии по старому ещё действуют. Пароль — у локальных учёток."""
+        if (expected_hash is None) != (session_hash is None):
+            raise ValueError("expected_hash и session_hash указываются вместе")
         with self.lock, transaction(self.conn):
             sql = "UPDATE users SET password_hash = ? WHERE id = ? AND auth_source = 'local'"
             params = [password_hash, user_id]
-            if expected_hash is not None or session_hash is not None:
+            if expected_hash is not None:
                 sql += (" AND disabled = 0 AND password_hash = ? AND EXISTS "
                         "(SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = users.id)")
                 params.extend((expected_hash, session_hash))

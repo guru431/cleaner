@@ -67,13 +67,16 @@ def _state_from_json(raw: bytes) -> ChatState:
                         row["origin"], forms, parts, words, int(row.get("restore_rank", 0)))
         entities[entity.id] = entity
     held = data.get("surrogate_held")
+    issued = data["issued"]
+    if not isinstance(issued, dict) or not all(isinstance(value, str) for value in issued.values()):
+        raise ValueError("invalid issued replacements")
     return ChatState(
         chat_id=data["chat_id"],
         net_key=base64.b64decode(data["net_key"], validate=True),
         label_style=data["label_style"],
         entities=entities,
         surrogates={text: Surrogate(v[0], v[1], v[2]) for text, v in data["surrogates"].items()},
-        issued=dict(data["issued"]),
+        issued=issued,
         # Правило до 15.10.2026 — тройка без границ: оно ищется где угодно, как и искалось.
         rules=rules,
         key_alias=dict(data["key_alias"]),
