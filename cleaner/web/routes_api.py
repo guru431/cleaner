@@ -19,12 +19,14 @@ from cleaner.core.detect.llm import CompletionError
 from cleaner.service import STUDIO_MANUAL, EditRefused, InputView, SendRefused, TextTooLong
 from cleaner.integration import IntegrationService, provider_for
 from cleaner.core.restore import StreamRestorer, restore as restore_text
+from cleaner.storage.crypto import CryptoError
 from cleaner.web import auth, render
 from cleaner.web.deps import (
     MAX_BODY_BYTES, ApiCaller, Upload, api_chat, api_writable_chat, bearer_token, get_api_caller, get_api_upload,
     key_attempt, repo_of, service_of,
 )
 from cleaner.web.routes_chats import extraction_ocr_pages, input_view
+from cleaner.web.jobs import MAX_WAIT
 
 def _client_scope(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> None:
     """Ключ client (Studio) на /api/v1 только создаёт и удаляет контексты: прочие маршруты — 403 до разбора тела и до
@@ -181,6 +183,9 @@ def answer_events(request: Request, chat_id: str, item_id: str,
     def event(kind, data):
         return f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
+    def failed(message):
+        return event("done", {"status": "failed", "text": "", "raw": "", "counters": {}, "error": message})
+
     def final_result(text):
         with repo.lock:
             current, _ = repo.load_state(chat_id)
@@ -190,28 +195,41 @@ def answer_events(request: Request, chat_id: str, item_id: str,
     async def events():
         seen = 0
         live = None
+        deadline = time.monotonic() + MAX_WAIT if item.status == "queued" else None
         while True:
             if await request.is_disconnected():
                 return
             if live is None:
                 live = service.live.get(item_id)
+            if deadline is not None and time.monotonic() >= deadline:
+                if await run_in_threadpool(repo.item_status, chat_id, item_id) == "queued":
+                    yield failed("Истекло время ожидания ответа в очереди. Проверьте состояние запроса.")
+                    return
+                deadline = None
             if live is not None:
                 text = live.text()
                 if len(text) > seen:
                     # Весь префикс, а не прирост (контракт docs/studio-api.md): клиент заменяет показанный текст.
-                    shown = text if item.source == "local" else await run_in_threadpool(restorer.feed, text[seen:])
+                    try:
+                        shown = text if item.source == "local" else await run_in_threadpool(restorer.feed, text[seen:])
+                    except ValueError:
+                        yield failed("Не удалось восстановить ответ")
+                        return
                     seen = len(text)
                     yield event("text", {"text": shown})
             if live is None or live.finished:
                 final = await run_in_threadpool(repo.item, chat_id, item_id)
                 if final is None:
-                    yield event("done", {"status": "failed", "text": "", "raw": "", "counters": {}, "error": "Ответ удалён"})
+                    yield failed("Ответ удалён")
                     return
                 if final.status not in _WORKING:
                     try:
                         result = None if item.source == "local" else await run_in_threadpool(final_result, final.original)
                     except KeyError:
-                        yield event("done", {"status": "failed", "text": "", "raw": "", "counters": {}, "error": "Ответ удалён"})
+                        yield failed("Ответ удалён")
+                        return
+                    except (ValueError, CryptoError):
+                        yield failed("Не удалось восстановить ответ")
                         return
                     yield event("done", {"status": final.status, "text": result.text if result else final.original, "raw": final.original,
                                          "counters": result.counters if result else {}, "error": final.meta.get("error", "")})

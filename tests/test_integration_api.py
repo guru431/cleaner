@@ -62,6 +62,36 @@ def test_preview_has_no_cloud_side_effect_and_send_restores_browser_safely(integ
     assert len(calls) == 1
 
 
+def test_queued_answer_events_time_out_without_cancelling_the_request(integration, repo, monkeypatch):
+    from cleaner.storage.repo import Item
+
+    client, cid, _ = integration
+    repo.add_item(cid, Item("pending", 0, "answer", "", None, source="api", status="queued"))
+    monkeypatch.setattr("cleaner.web.routes_api.MAX_WAIT", 0)
+    response = client.get(f"/api/v1/chats/{cid}/answers/pending/events")
+    assert response.text.startswith("event: done\n")
+    done = json.loads(response.text.split("data: ")[1])
+    assert done["status"] == "failed" and "очереди" in done["error"]
+    assert repo.item_status(cid, "pending") == "queued"
+
+
+def test_answer_events_end_without_text_on_failed_restoration(integration, monkeypatch):
+    from cleaner.core.restore import RestoreLimit
+
+    client, cid, _ = integration
+    item = send(integration, preview(integration).json()["receipt"]).json()["item_id"]
+
+    def refuse(*args):
+        raise RestoreLimit("synthetic-private-detail")
+
+    monkeypatch.setattr("cleaner.web.routes_api.restore_text", refuse)
+    response = client.get(f"/api/v1/chats/{cid}/answers/{item}/events")
+    assert response.text.startswith("event: done\n")
+    done = json.loads(response.text.split("data: ")[1])
+    assert done["status"] == "failed" and done["error"] and not done["text"] and not done["raw"]
+    assert "synthetic-private-detail" not in response.text
+
+
 def test_concurrent_acceptance_of_one_receipt_dispatches_once(integration, monkeypatch):
     from cleaner.integration import IntegrationService
 

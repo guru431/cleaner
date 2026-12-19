@@ -171,6 +171,17 @@ def test_sent_returns_the_cleaned_request(studio):
     assert NAME not in response.text
 
 
+@pytest.mark.parametrize("field, number", [("blocks", -1), ("calls", 999), ("reasoning", False)])
+def test_invalid_receipt_reference_does_not_return_another_block(studio, monkeypatch, field, number):
+    receipt = studio.repo.agent_receipt(studio.id, studio.request)
+    receipt["sent"]["messages"][-1][field] = number if field == "reasoning" else [number]
+    monkeypatch.setattr(studio.repo, "agent_receipt", lambda *_: receipt)
+    response = studio.sent()
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "journal_unavailable"
+    assert SYSTEM not in response.text
+
+
 def test_sent_counts_only_this_request(studio):
     second = studio.send([{"role": "user", "content": f"Позвони {NAME}, потом Петров"}])
     body = studio.sent(request_id=second).json()

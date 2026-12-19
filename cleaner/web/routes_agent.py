@@ -341,15 +341,22 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
     if not isinstance(outline, dict):
         return JSONResponse({"messages": [], "tools": 0, "counts": {}, "delivery": delivery}, headers={"cache-control": "no-store"})
     blocks = receipt.get("blocks", [])
-    wanted = {"in": [block["digest"] for block in blocks if block["direction"] == "in"],
-              "out": [blocks[number]["digest"] for message in outline["messages"]
-                      for number in (*message.get("blocks", ()), *message.get("calls", ()), message.get("reasoning"))
-                      if number is not None and blocks[number]["direction"] == "out"]}
+
+    def referenced(number: int) -> dict:
+        if type(number) is not int or not 0 <= number < len(blocks):
+            raise _client_refused(503, "journal_unavailable", "квитанция содержит неверную ссылку на блок")
+        return blocks[number]
+
+    wanted = {"in": [block["digest"] for block in blocks if block["direction"] == "in"], "out": []}
+    for message in outline["messages"]:
+        for number in (*message.get("blocks", ()), *message.get("calls", ()), message.get("reasoning")):
+            if number is not None and (block := referenced(number))["direction"] == "out":
+                wanted["out"].append(block["digest"])
     entries = {direction: repo.ledger_get(chat_id, receipt["conversation"], direction, digests)
                for direction, digests in wanted.items()}
 
     def wire(number: int) -> object:
-        block = blocks[number]
+        block = referenced(number)
         entry = entries[block["direction"]].get(block["digest"])
         if entry is None:
             raise _client_refused(404, "journal_gone", "журнал Cleaner удалён за давностью")

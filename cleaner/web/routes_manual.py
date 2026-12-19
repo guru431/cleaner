@@ -49,7 +49,8 @@ def _personal(request: Request) -> ManualCaller:
         return ManualCaller(user_id, studio=True)
     caller = get_api_caller(request)
     if caller.key.upstream and not caller.key.upstream.startswith("provider:"):
-        raise HTTPException(403, "Для ручной очистки нужен личный ключ Cleaner")
+        raise HTTPException(403, "Для ручной очистки выберите ключ Cleaner «Личный API» или «Агент через подключение». "
+                                 "Ключи подписок, Studio client и изолированной очистки не подходят.")
     return ManualCaller(caller.user.id)
 
 

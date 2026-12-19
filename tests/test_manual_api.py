@@ -7,6 +7,16 @@ from cleaner.core.types import EntityType, Policy
 from cleaner.storage.repo import Item, Repository
 
 
+@pytest.mark.parametrize("upstream", ["chatgpt-subscription", "client", "isolated"])
+def test_manual_access_lists_supported_key_modes(api, repo, upstream):
+    client = api(role="admin")
+    repo.conn.execute("UPDATE api_keys SET upstream = ? WHERE id = ?", (upstream, client.key_id))
+    response = client.get("/api/v1/manual/access")
+    assert response.status_code == 403
+    message = response.json()["error"]["message"]
+    assert "Личный API" in message and "Агент через подключение" in message
+
+
 def create(client):
     chat_id = uuid.uuid4().hex
     url = f"/api/v1/manual/chats/{chat_id}"
