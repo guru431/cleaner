@@ -16,7 +16,7 @@ def test_incomplete_diff_and_file_selection_do_not_break_the_page():
         browser = pw.chromium.launch(headless=True, executable_path=os.getenv("CLEANER_TEST_CHROMIUM"))
         page = browser.new_page()
         errors = []
-        page.on("pageerror", errors.append)
+        page.on("pageerror", lambda error: errors.append(error))
         page.set_content("""<main>
             <section><details data-change-examples><button data-next-change hidden></button><pre></pre></details>
               <pre>before</pre></section>
