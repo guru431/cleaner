@@ -1777,17 +1777,29 @@ class Repository:
 
     def add_pattern(self, name: str, regex: str, type_: EntityType) -> str:
         pattern_id = uuid.uuid4().hex
-        self._run("INSERT INTO patterns(id, name, regex, type, enabled) VALUES (?, ?, ?, ?, 1)", pattern_id, name, regex, type_.value)
+        self._run(
+            "INSERT INTO patterns(id, name_enc, regex_enc, type, enabled) VALUES (?, ?, ?, ?, 1)", pattern_id,
+            self._enc(self.global_key, name, f"patterns.name:{pattern_id}"),
+            self._enc(self.global_key, regex, f"patterns.regex:{pattern_id}"), type_.value,
+        )
         return pattern_id
 
     def patterns(self) -> list[PatternRow]:
-        return [
-            PatternRow(row["id"], row["name"], row["regex"], EntityType(row["type"]), bool(row["enabled"]))
-            for row in self._all("SELECT * FROM patterns ORDER BY name, rowid")
+        rows = [
+            PatternRow(
+                row["id"], self._dec(self.global_key, row["name_enc"], f"patterns.name:{row['id']}"),
+                self._dec(self.global_key, row["regex_enc"], f"patterns.regex:{row['id']}"),
+                EntityType(row["type"]), bool(row["enabled"]),
+            )
+            for row in self._all("SELECT * FROM patterns ORDER BY rowid")
         ]
+        return sorted(rows, key=lambda pattern: pattern.name)
 
     def delete_pattern(self, pattern_id: str) -> bool:
-        return self._run("DELETE FROM patterns WHERE id = ?", pattern_id) == 1
+        deleted = self._run("DELETE FROM patterns WHERE id = ?", pattern_id) == 1
+        if deleted and self.truncate_wal() == "busy":
+            self.audit("error", kind=CheckpointBusy.__name__, stage="pattern_delete")
+        return deleted
 
     def policies(self) -> dict[EntityType, Policy]:
         result = default_policies()

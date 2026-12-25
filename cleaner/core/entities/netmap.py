@@ -42,6 +42,12 @@ def parse(token: str) -> tuple[Address, int | None]:
     Запись с нулями впереди читается как обычная (unpadded): у неё та же сущность и та же подмена,
     а восстанавливается обычная запись адреса. «\\.» и «\\\\.» — точка: адрес в регулярном выражении («^10\\.1\\.2\\.5$»)."""
     address, _, prefix = hostmap.dotted(token).partition("/")
+    if " " in address or "\t" in address:
+        address = ".".join(part.strip(" \t") for part in address.split("."))
+    if address.startswith(("0x", "0X")) and address.count(".") == 3:
+        address = ".".join(str(int(part, 16)) for part in address.split("."))
+    elif 8 <= len(address) <= 10 and address.isdecimal():
+        address = str(ipaddress.IPv4Address(int(address)))
     return ipaddress.ip_address(unpadded(address.split("%")[0])), (int(prefix) if prefix else None)
 
 

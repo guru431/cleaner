@@ -12,6 +12,7 @@ _TABLES = (
     ("chats", "id", "id", {"title": 1, "state": 1, "undo": 5, "last_request": 20}),
     ("items", "id", "chat_id", {"original": 1, "sanitized": 1, "risk": 2}),
     ("dictionary", "id", None, {"value": 1, "aliases": 1, "comment": 1}),
+    ("patterns", "id", None, {"name": 22, "regex": 22}),
     ("gold", "id", None, {"text": 2, "spans": 2, "metadata": 9}),
     ("providers", "id", None, {"api_key": 3}),
     ("api_keys", "id", None, {"name": 7}),

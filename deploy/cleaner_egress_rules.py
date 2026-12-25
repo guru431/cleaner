@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import subprocess
 import sys
 
 _IP = r"(?:\d{1,3}\.){3}\d{1,3}"
@@ -55,7 +56,26 @@ def ufw_sources(status: str, port: str) -> set[str]:
             for row in status.splitlines() if (match := rule.match(row.strip()))}
 
 
+def rollback_ufw(port: str, tag: str, networks: list[str]) -> None:
+    """Only withdraw rules still carrying this installation's comment."""
+    ufw = "/usr/sbin/ufw"
+    status = subprocess.check_output([ufw, "status"], env={"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}, text=True)
+    tagged = "\n".join(line for line in status.splitlines() if line.partition("#")[2].strip() == tag)
+    current = ufw_sources(tagged, port)
+    failed = False
+    for network in networks:
+        if network.removesuffix("/32") in current:
+            result = subprocess.run([ufw, "--force", "delete", "allow", "proto", "tcp", "from", network,
+                                     "to", "any", "port", port])
+            failed |= result.returncode != 0
+    if failed:
+        raise SystemExit(1)
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "--rollback-ufw":
+        rollback_ufw(sys.argv[2], sys.argv[3], sys.argv[4:])
+        sys.exit(0)
     if sys.argv[1] == "--ufw":
         for net in sorted(ufw_sources(sys.stdin.read(), sys.argv[2])):
             print(net)

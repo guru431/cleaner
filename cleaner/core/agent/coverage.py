@@ -76,6 +76,9 @@ def checked(body: dict, protocol: str, frozen: tuple[str, ...] = ()) -> list[str
     frozen_ids = frozenset(frozen)
     skipped = {unit.path for unit in units}
     out = list(proto.structural(body))
+    for run in walk.adjacent_user_text(units):
+        if any(identity(unit) not in frozen_ids for unit in run):
+            out.append("".join(unit.node["text"] for unit in run))
     for unit in units:
         validate_opaque(unit)
         if not frozen_ids or identity(unit) not in frozen_ids:

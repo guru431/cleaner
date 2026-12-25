@@ -4,7 +4,7 @@
  "input": [
   {
    "type": "message",
-   "id": "msg_8c0c4fca-c5d4-5959-8f2b-6e66e3efbc82",
+   "id": "msg_00000000-0000-4000-8000-000000000014",
    "role": "developer",
    "content": [
     {
@@ -15,7 +15,7 @@
   },
   {
    "type": "message",
-   "id": "msg_01a1876e-93e3-7fa2-86bf-eda84c19547e",
+   "id": "msg_00000000-0000-4000-8000-000000000015",
    "role": "developer",
    "content": [
     {
@@ -30,7 +30,7 @@
   },
   {
    "type": "message",
-   "id": "msg_01a1876e-93e3-7fa2-86bf-edb94dd7b35b",
+   "id": "msg_00000000-0000-4000-8000-000000000016",
    "role": "user",
    "content": [
     {
@@ -41,7 +41,7 @@
   },
   {
    "type": "message",
-   "id": "msg_01a1876e-93f1-7551-8e72-6110f4ec853d",
+   "id": "msg_00000000-0000-4000-8000-000000000017",
    "role": "user",
    "content": [
     {
@@ -85,7 +85,7 @@
   },
   {
    "type": "function_call_output",
-   "id": "fco_01a1876e-b7c8-74a1-aba6-ca6f2923ff94",
+   "id": "fco_00000000-0000-4000-8000-000000000018",
    "call_id": "call_cap_1",
    "output": "Chunk ID: 91948b\nWall time: 0.1493 seconds\nProcess exited with code 0\nOriginal token count: 58\nOutput:\nКонтакты: ivan.petrov@contoso.ru (он же Ivan.Petrov@Contoso.RU)\r\nКонтроллер домена: srv-dc01.corp.contoso.ru, адрес 10.1.2.5\r\nУчётная запись: CONTOSO\\ivanov\r\npassword=Hunter2Hunter2\r\n"
   },
@@ -111,7 +111,7 @@
   },
   {
    "type": "custom_tool_call_output",
-   "id": "ctco_01a1876e-c340-79e2-b0af-5651fd5df9a9",
+   "id": "ctco_00000000-0000-4000-8000-000000000019",
    "call_id": "call_cap_2",
    "output": "Exit code: 0\nWall time: 2.9 seconds\nOutput:\nSuccess. Updated the following files:\nM notes.txt\n"
   },
@@ -130,7 +130,7 @@
   },
   {
    "type": "message",
-   "id": "msg_01a1876e-c9be-7aa0-8a5d-902dd7fb7dfe",
+   "id": "msg_00000000-0000-4000-8000-000000000020",
    "role": "user",
    "content": [
     {
@@ -435,17 +435,17 @@
  "include": [
   "reasoning.encrypted_content"
  ],
- "prompt_cache_key": "01a1876e-92b0-7942-86c9-877797339a5f",
+ "prompt_cache_key": "00000000-0000-4000-8000-000000000013",
  "text": {
   "verbosity": "low"
  },
  "client_metadata": {
-  "x-codex-window-id": "01a1876e-92b0-7942-86c9-877797339a5f:0",
-  "x-codex-turn-metadata": "{\"installation_id\":\"e6d5ccba-9de2-4e65-8475-ebf1e50aa39a\",\"session_id\":\"01a1876e-92b0-7942-86c9-877797339a5f\",\"thread_id\":\"01a1876e-92b0-7942-86c9-877797339a5f\",\"agent_name\":\"/root\",\"turn_id\":\"01a1876e-c9a4-7b62-95cd-0c7b3c84c91b\",\"window_id\":\"01a1876e-92b0-7942-86c9-877797339a5f:0\",\"window_number\":0,\"context_window_id\":\"01a1876e-92b4-75c1-abc8-cc4ce6c62d84\",\"request_kind\":\"turn\",\"history_initialization\":\"cold_resume\",\"root_turn_id\":\"01a1876e-c9a4-7b62-95cd-0c7b3c84c91b\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"windows_sandbox\",\"sandbox_mode\":\"workspace-write\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1793273547181,\"analytics_enabled\":true,\"model\":\"gpt-5.5\",\"reasoning_effort\":\"medium\"}",
-  "session_id": "01a1876e-92b0-7942-86c9-877797339a5f",
-  "root_turn_id": "01a1876e-c9a4-7b62-95cd-0c7b3c84c91b",
-  "turn_id": "01a1876e-c9a4-7b62-95cd-0c7b3c84c91b",
-  "thread_id": "01a1876e-92b0-7942-86c9-877797339a5f",
-  "x-codex-installation-id": "e6d5ccba-9de2-4e65-8475-ebf1e50aa39a"
+  "x-codex-window-id": "00000000-0000-4000-8000-000000000013:0",
+  "x-codex-turn-metadata": "{\"request_kind\":\"turn\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\"}",
+  "session_id": "00000000-0000-4000-8000-000000000013",
+  "root_turn_id": "00000000-0000-4000-8000-000000000021",
+  "turn_id": "00000000-0000-4000-8000-000000000021",
+  "thread_id": "00000000-0000-4000-8000-000000000013",
+  "x-codex-installation-id": "00000000-0000-4000-8000-000000000022"
  }
 }

@@ -34,6 +34,7 @@ from cleaner.core.restore import RestoreResult, Segment, restore, restore_answer
 from cleaner.core.types import STRICTNESS, ChatState, EntityType, Policy, Settings, Span
 from cleaner.egress import ProviderError, cloud
 from cleaner.engines import local_settings
+from cleaner.local_llm import is_loopback
 from cleaner.queueing import Budget, Reservation
 from cleaner.storage import crypto
 from cleaner.storage.codec import state_to_json
@@ -321,6 +322,10 @@ def _cached_layers(item: Item, on: dict[str, bool]) -> tuple[Layers, list[str]]:
 
 class SendRefused(EditRefused):
     """Отправка невозможна; причина без данных пользователя."""
+
+    def __init__(self, message: str, *, code: str = "conflict"):
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass
@@ -1650,7 +1655,7 @@ class ChatService:
         return self._local_digest(target, messages), seqs
 
     @admitted("local")
-    def ask_local(self, chat_id: str, user_id: str, shown: str | None = None) -> Item:
+    def ask_local(self, chat_id: str, user_id: str, shown: str | None = None, *, confirm_originals: bool = False) -> Item:
         """FR-9.4: вопрос локальной модели вместо облачной. Текст не очищается: оригиналы уходят только по адресу
         локальной модели — петлевому, частному или доверенному (SEC-12); при частном или доверенном это другой сервер.
 
@@ -1660,6 +1665,8 @@ class ChatService:
         if self.engines is None:
             raise SendRefused("Локальная модель не подключена")
         target = local_settings(self.repo)
+        if not is_loopback(target.url) and not (confirm_originals and shown):
+            raise SendRefused("Подтвердите отправку оригиналов на указанный узел")
         built: dict[str, list[dict[str, str]]] = {}
 
         def work(state: ChatState, items: list[Item], settings: Settings) -> tuple[list[Item], list[Item]]:

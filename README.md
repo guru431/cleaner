@@ -51,7 +51,7 @@ Cleaner uses **pseudonymization**. Each chat has its own encrypted table of repl
 
 - **Manual transfer.** Copy a single cleaned message or assemble a whole conversation with role labels. Paste it into the model of your choice, then paste the reply back into the same Cleaner chat.
 - **Connected provider.** Choose a connection and model in **Advanced mode**. Inspect the system instructions and messages, exclude anything unnecessary and confirm the request. Compare the streaming restored answer with the text the model returned.
-- **Local model.** An explicit local request sends original text to your configured local gateway. That gateway can also provide OCR, an extra detection pass and a residual risk check.
+- **Local model.** An explicit local request sends original text to your configured local gateway. Gateways outside loopback require HTTPS. Check the host and confirm sending originals before asking a model on another server. The same gateway can also provide OCR, an extra detection pass and a residual risk check.
 
 ### Studio, API and coding agents
 

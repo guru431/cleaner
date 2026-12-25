@@ -220,20 +220,19 @@ def _client_refused(request: Request, status: int, code: str, message: str) -> E
     return HTTPException(status, message[:1].upper() + message[1:])
 
 
-def key_attempt(request: Request) -> tuple[auth.Throttle, str]:
+def failed_key_attempt(request: Request) -> None:
     throttle: auth.Throttle = request.app.state.key_throttle
     host = request.client.host if request.client else ""
     wait = throttle.attempt(host)
     if wait > 0:
         raise HTTPException(429, "Слишком много неверных ключей", headers={"Retry-After": str(math.ceil(wait))})
-    return throttle, host
+    repo_of(request).audit("api_auth_failed")
 
 
 def get_api_caller(request: Request) -> ApiCaller:
     """Ключ из X-Cleaner-Key или Authorization: Bearer; cookie сессии /api/v1 не открывает. После пяти неверных
-    ключей с одного адреса — нарастающая пауза, как у входа; в паузе ключ не проверяется. Ключ отозван или его
+    ключей с одного адреса — нарастающая пауза для неверных ключей. Ключ отозван или его
     владелец отключён — тот же отказ, что у неизвестного (спецификация 2026-10-28, раздел 6.1)."""
-    throttle, host = key_attempt(request)
     repo = repo_of(request)
     presented = _presented_key(request)
     key = repo.api_key_by_hash(auth.token_hash(presented)) if presented.startswith(auth.API_KEY_PREFIX) else None
@@ -242,9 +241,8 @@ def get_api_caller(request: Request) -> ApiCaller:
     if key is None or user is None or user.disabled or (
         user.auth_source == "studio" and (studio is None or not repo.studio_key_enabled(user.id, studio.issuer))
     ):
-        repo.audit("api_auth_failed")          # без адреса и ключа: присланное — не для журнала (FR-11.2)
+        failed_key_attempt(request)
         raise HTTPException(401, "Нужен действующий ключ доступа")
-    throttle.succeeded(host)
     if key.upstream == CLIENT:
         # Ключ Studio — только в X-Cleaner-Key: Authorization и x-api-key принадлежат провайдеру (спецификация Studio
         # 6.2 п. 1). Роль администратора — на момент запроса, как у подписки (SEC-20): учётка без роли ключ теряет.

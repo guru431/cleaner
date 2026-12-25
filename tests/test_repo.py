@@ -32,6 +32,33 @@ def test_content_is_not_stored_in_clear(tmp_path, repo):
         assert secret.encode("utf-8") not in raw and secret.encode("utf-16-le") not in raw, secret
 
 
+def test_pattern_migration_protects_existing_and_new_rows_and_truncates_wal(tmp_path, clock):
+    """AC-1.8. Проверяем миграцию с существующим ключом и последующую запись."""
+    from cleaner.storage.backup import verify_content
+
+    conn = db.connect(tmp_path / "cleaner.db")
+    try:
+        db.migrate(conn, target=21)
+        key = crypto.new_key()
+        old = Repository(conn, key, clock)
+        conn.execute("INSERT INTO patterns VALUES ('p', 'TestZx91', 'CodeQq77', 'ORG', 0)")
+        conn.execute("PRAGMA wal_checkpoint(FULL)")
+        db.migrate(conn, global_key=old.global_key)
+        repo = Repository(conn, key, clock, create_key=False)
+        repo.add_pattern("BeforeRr22", "MatchDd66", T.ORG)
+        assert [(p.name, p.regex, p.enabled) for p in repo.patterns()] == [
+            ("BeforeRr22", "MatchDd66", True), ("TestZx91", "CodeQq77", False),
+        ]
+        assert verify_content(conn, db.SCHEMA_VERSION, repo.global_key, {})["patterns.regex"] == 2
+        raw = b"".join(path.read_bytes() for path in tmp_path.glob("cleaner.db*"))
+        for secret in (b"TestZx91", b"CodeQq77", b"BeforeRr22", b"MatchDd66"):
+            assert secret not in raw
+        assert repo.delete_pattern("p")
+        assert not (tmp_path / "cleaner.db-wal").stat().st_size
+    finally:
+        conn.close()
+
+
 def test_backup_reports_missing_key_without_disclosing_chat_id(repo):
     from cleaner.storage.backup import verify_content
 

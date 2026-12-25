@@ -296,7 +296,8 @@ def ask_local(request: Request, chat_id: str, form: dict[str, str] = Depends(get
     (петлевой, частный или доверенный, SEC-12), не облаку."""
     writable_chat(request, chat_id, viewer)
     try:
-        item = service_of(request).ask_local(chat_id, viewer.user.id, form.get("selection"))
+        item = service_of(request).ask_local(chat_id, viewer.user.id, form.get("selection"),
+                                             confirm_originals=form.get("confirm_originals") == "yes")
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     except EditRefused as exc:

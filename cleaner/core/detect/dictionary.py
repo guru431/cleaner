@@ -109,7 +109,7 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
                 if m.end() > m.start():
                     spans.append(Span(m.start(), m.end(), pattern.type, name))
         except TimeoutError as exc:
-            raise DetectorError(f"шаблон «{pattern.name}» выполняется слишком долго") from exc
+            raise DetectorError("Пользовательский шаблон выполняется слишком долго") from exc
     return spans
 
 

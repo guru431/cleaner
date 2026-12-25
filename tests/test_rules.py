@@ -100,6 +100,7 @@ def test_inn_with_correct_checksum_needs_no_context():
 
 
 def test_number_with_wrong_checksum_is_not_inn():
+    """AC-1.2. Неверная контрольная сумма без подсказки ИНН."""
     assert T.INN not in types("Заказ 500100732258 отправлен")
 
 

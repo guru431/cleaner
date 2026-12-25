@@ -164,7 +164,8 @@ def test_accepted_receipt_is_bound_to_the_original_key_and_expiry(integration, a
     other_key = api()
     assert other_key.post(f"/api/v1/chats/{cid}/requests/send", json={"receipt": receipt}).status_code == 409
     clock.advance(seconds=601)
-    assert send(integration, receipt).status_code == 409
+    expired = send(integration, receipt)
+    assert expired.status_code == 409 and expired.json()["error"]["code"] == "receipt_expired"
     assert len(calls) == 1
 
 
@@ -172,7 +173,8 @@ def test_new_preview_expires_previous_one_and_tampering_never_sends(integration)
     old = preview(integration).json()["receipt"]
     newer = preview(integration, "Ещё ivan@contoso.ru").json()["receipt"]
     assert send(integration, old).status_code == 409
-    assert send(integration, "!" + newer).status_code == 409
+    invalid = send(integration, "!" + newer)
+    assert invalid.status_code == 409 and invalid.json()["error"]["code"] == "receipt_invalid"
     assert integration[2] == []
     assert send(integration, newer).status_code == 202
 
@@ -194,7 +196,8 @@ def test_block_policy_and_unscoped_model_cannot_send(integration, repo):
     shown = preview(integration).json()
     assert not shown["deliverable"] and shown["blocked"]
     assert shown["messages"] == []
-    assert send(integration, shown["receipt"]).status_code == 409
+    blocked = send(integration, shown["receipt"])
+    assert blocked.status_code == 409 and blocked.json()["error"]["code"] == "receipt_blocked"
     assert preview(integration, model="other-model").status_code == 409
     assert integration[2] == []
 

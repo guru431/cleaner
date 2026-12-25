@@ -244,6 +244,24 @@ def clock() -> FakeClock:
     return FakeClock()
 
 
+@pytest.fixture
+def waiting_for_provider(monkeypatch):
+    """Signal entry into the reader thread's socket wait before cancelling a stream."""
+    import socket
+    import threading
+
+    reading = threading.Event()
+    recv = socket.socket.recv
+
+    def observed(sock, *args, **kwargs):
+        if threading.current_thread().name == "provider-reader":
+            reading.set()
+        return recv(sock, *args, **kwargs)
+
+    monkeypatch.setattr(socket.socket, "recv", observed)
+    return reading
+
+
 @pytest.fixture(scope="session")
 def migrated(tmp_path_factory):
     """База со схемой и всеми миграциями — один раз на прогон: схема и миграции, каждая своей транзакцией с записью

@@ -156,7 +156,14 @@ _XML = re.compile(
 # Выражение начинается с «://», а схема — проверка назад переменной длины (её умеет regex, но не re): начатое со схемы,
 # оно пробовалось с каждой буквы текста — 17 мс на 160 КБ текста с точками, теперь 0,1 мс; находки те же.
 _URL = regex.compile(
-    r"""(?<=\b[a-z][a-z0-9+.-]{0,31})://[^\s:/@?#"'<>]*:(?P<bare>[^\s/@?#"'<>]+)@""", regex.IGNORECASE
+    r"""(?<=\b[a-z][a-z0-9+.-]{0,31})://[^\s:/@?#"'<>]*:(?P<bare>[^\s/?#"'<>]+)@""", regex.IGNORECASE
+)
+_ORACLE = re.compile(r"""\bjdbc:oracle:thin:[^\s/@]+/(?P<bare>[^\s/"'<>]+)@""", re.IGNORECASE)
+_SPACE_KEY = re.compile(
+    r"(?<![\w.-])(?:api[_-]?key|access[_-]?key|(?:auth|signing|encryption|master)[_-]?key|(?:access[_-]?)?token"
+    r"|secret|passwd|passphrase|pwd|ключ|токен|секрет|(?P<wifi>psk|wpa[23]?|wep|wi-?fi))"
+    r"(?:[ \t]*+[:=][ \t]*+|[ \t]++)(?![-/:=])" + _VALUE,
+    re.IGNORECASE,
 )
 # Слово после пробела, начатое с «-», — следующий параметр («--password --verbose»), а «/p:имя=значение» —
 # свойство MSBuild («/p:Configuration=Release»; пароль в нём находит правило ключа). Пароль из base64
@@ -179,6 +186,8 @@ _CURL = re.compile(
     rf"""|(?P<blogin>[^\s:"']*+):{_BARE})"""
 )
 _COMMANDS = (
+    re.compile(r"\brequirepass[ \t]++" + _VALUE, re.IGNORECASE),
+    re.compile(r"\bconnect\s+to\s+\S+\s+user\s+\S+\s+using\s+" + _QUOTED_VALUE, re.IGNORECASE),
     re.compile(
         r"n(?<![\w-]n)et[ \t]+use[ \t]+(?:(?:[a-z]:|\*)[ \t]+)?\\\\[^\s\\]+\\\S+(?:[ \t]+/\S+)*[ \t]+(?![/*])"
         + _VALUE,
@@ -844,7 +853,12 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
         if bounds and not _not_a_value(m.group("key"), text[bounds[0]:bounds[1]]):
             spans.append(Span(*bounds, EntityType.SECRET, name))
     xml_names = set()
-    for pattern in (_XML, _URL, _CLI, _SECURE, _AUTH, _BEARER, *_COMMANDS):
+    for pattern in (_URL, _ORACLE):
+        for m in pattern.finditer(text):
+            # В URL конец пароля задаёт последний @ в реквизитах, включая пароль с точкой на конце.
+            if not _TEMPLATE.match(m["bare"]):
+                spans.append(Span(*m.span("bare"), EntityType.SECRET, name))
+    for pattern in (_XML, _CLI, _SECURE, _AUTH, _BEARER, *_COMMANDS):
         for m in pattern.finditer(text):
             if pattern is _XML:
                 xml_names.add(m.start("tag") + m["tag"].rfind(":") + 1)
@@ -877,6 +891,16 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
             spans.append(Span(*bounds, EntityType.SECRET, name))
         elif bounds and _DIGIT_PASSWORD.fullmatch(text, *bounds):
             spans.append(Span(*bounds, EntityType.SECRET, name, searchable=False))
+    for m in _SPACE_KEY.finditer(text):
+        if bounds := _value(m):
+            value = text[slice(*bounds)]
+            if m["wifi"] and _DIGIT_PASSWORD.fullmatch(value):
+                spans.append(Span(*bounds, EntityType.SECRET, name, searchable=False))
+                continue
+            if (_looks_like_password(value) and not value.startswith("(") and not any(c.isspace() for c in value)
+                    and not _HYPHENATED_WORD.fullmatch(value) and not _code(text, *bounds)
+                    and not (_IDENTIFIER.fullmatch(value) and not _key_groups(value))):
+                spans.append(Span(*bounds, EntityType.SECRET, name))
     for m in _TOKEN_PHRASE.finditer(text):
         value = m.group("bare")
         # Код ошибки — не секрет; имя из слов — не токен, но после «пароль» это пароль из слов.

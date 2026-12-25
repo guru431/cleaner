@@ -40,6 +40,9 @@ def test_unit_declares_what_the_spec_and_the_server_checks_expect():
         "ReadWritePaths=/var/lib/cleaner", "Restart=always", "After=network-online.target cleaner-egress.service",
         "Wants=network-online.target cleaner-egress.service", "WantedBy=multi-user.target",
         "ExecStartPre=+/usr/local/sbin/cleaner-egress.sh check",
+        "SystemCallFilter=@system-service", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        "ProtectClock=yes", "ProtectHostname=yes", "RestrictRealtime=yes", "ProtectProc=invisible",
+        "MemoryDenyWriteExecute=yes",
     ):
         assert line in lines, line
     # Этап 3: выход наружу ограничивает цепочка CLEANER-EGRESS; IPAddressDeny= закрыл бы и порт 443.
@@ -250,14 +253,14 @@ def test_perimeter_keeps_the_port_open_to_the_profile_clients():
     perimeter = _profile(Path(nets))
     cfg = config.load(DEPLOY / "cleaner.toml")
     assert (perimeter["CLEANER_PORT"], perimeter["CLEANER_NETS"]) == (str(cfg.port), _profile(profile)["CLIENTS"])
-    assert "comment 'cleaner'" in (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    assert 'comment "$tag"' in (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
 
 
 def test_installer_renders_the_service_address_from_the_profile():
     """Адрес службы в /etc/cleaner/cleaner.toml берётся из профиля, и установщик проверяет подстановку."""
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
     assert 's|^host = .*|host = \\"${HOST_IP}\\"' in text
-    assert 'grep -q "^host = \\"${HOST_IP}\\"" "$CONF"' in text
+    assert 'grep -q "^host = \\"${HOST_IP}\\"" "$AUX_PREV/new.toml"' in text
 
 
 def test_installer_refuses_a_profile_address_the_config_and_certificate_do_not_carry():
@@ -277,7 +280,7 @@ def test_installer_refuses_a_profile_address_the_config_and_certificate_do_not_c
     assert '|| log "ВНИМАНИЕ:' in dns and "|| fail" not in dns and "${REISSUE_HINT}" in dns
     # Ревью 12.11.2026: до ловушки сбой openssl в $(…) под set -e завершал установщик без сообщения.
     assert "| tr -d ' ') || true" in san
-    assert text.index("-ext subjectAltName") < text.index('cp -a "$TLS/$f" "$TLS/$f.prev-$STAMP"')
+    assert text.index("-ext subjectAltName") < text.index('cp -a "$TLS/$f" "$AUX_PREV/$f"')
     # Профиль, выбранный CLEANER_HOST, подсказка называет: без неё перевыпуск искал бы профиль по hostname.
     assert 'REISSUE_HINT="sudo ${CLEANER_HOST:+CLEANER_HOST=$HOST_NAME }CLEANER_REISSUE_CERT=1 bash ' in text
     docs = (ROOT / "docs" / "deployment.md").read_text(encoding="utf-8")
@@ -320,6 +323,40 @@ def test_failed_first_install_leaves_the_next_run_a_first_install():
     assert "$ENVF" not in first and "cleaner.db" not in first
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("existing", ["0", "1"])
+def test_failed_initial_setup_preserves_database_key_and_preexisting_files(tmp_path, existing):
+    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    rollback = text[text.index("rollback() {"):text.index("trap 'rollback")]
+    saved = tmp_path / "saved"
+    saved.mkdir()
+    files = ("key.pem", "cert.pem", "host.env", "cleaner.toml")
+    for name in files:
+        (tmp_path / name).write_bytes(b"new")
+        if existing == "1":
+            (saved / name).write_bytes(b"old")
+    for name in ("cleaner.env", "cleaner.db"):
+        (tmp_path / name).write_bytes(b"keep")
+    result = _run_bash(r'''
+set -euo pipefail
+APP="$TEST_DIR/app" TLS="$TEST_DIR" AUX_PREV="$TEST_DIR/saved" HOST_ENV="$TEST_DIR/host.env"
+UNIT="$TEST_DIR/cleaner.service" CONF="$TEST_DIR/cleaner.toml" conf_host=127.0.0.1
+DB="$TEST_DIR/cleaner.db" ENVF="$TEST_DIR/cleaner.env" CONF_CREATED=$((1 - EXISTING))
+PREV_CODE="" PREV_VENV="" PREV_UNIT="" EGRESS_UNIT="" DB_BACKUP="" TLS_SWAP=1 FIRST_INSTALL=1
+log() { :; }
+restore_aux() { return 1; }
+journalctl() { :; }
+systemctl() { :; }
+''' + rollback + "rollback failed\n", tmp_path, EXISTING=existing)
+    assert result.returncode == 1 and not result.stderr, result.stderr
+    for name in files:
+        if existing == "1":
+            assert (tmp_path / name).read_bytes() == b"old"
+        else:
+            assert not (tmp_path / name).exists()
+    assert (tmp_path / "cleaner.db").read_bytes() == (tmp_path / "cleaner.env").read_bytes() == b"keep"
+
+
 def test_installer_rollback_returns_the_egress_files_with_the_code_and_keeps_the_checked_profile():
     """Находка 12.11.2026: откат возвращал код, окружение и юнит, а новые сценарий таблицы и юниты оставались;
     сломанный новый сценарий не дал бы стартовать и прежней службе. Копия снимается до первой записи этих файлов.
@@ -341,6 +378,46 @@ def test_installer_rollback_returns_the_egress_files_with_the_code_and_keeps_the
     assert "if restore_aux; then" in rollback
     assert rollback.index("restore_aux") < rollback.index("systemctl daemon-reload") < rollback.index(
         "systemctl restart cleaner-egress.service")
+
+
+def test_ufw_failsafe_withdraws_only_new_rules_still_tagged_for_this_run(monkeypatch):
+    from deploy.cleaner_egress_rules import rollback_ufw
+
+    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    assert "--force disable" not in text
+    assert text.index('--rollback-ufw "$PORT" "$tag" "${missing[@]}"') < text.index("ufw allow proto")
+    status = """Status: active
+22/tcp                     ALLOW IN     Anywhere          # SSH
+5464/tcp                   ALLOW IN     192.0.2.1         # cleaner-test
+5464/tcp                   ALLOW IN     192.0.2.0/25      # cleaner-earlier
+5464/tcp                   ALLOW IN     192.0.2.128/25    # cleaner-test
+"""
+    commands = []
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: status)
+    monkeypatch.setattr(subprocess, "run", lambda args: commands.append(args) or subprocess.CompletedProcess(args, 0))
+    rollback_ufw("5464", "cleaner-test", ["192.0.2.1/32", "192.0.2.0/25"])
+    assert commands == [["/usr/sbin/ufw", "--force", "delete", "allow", "proto", "tcp", "from",
+                         "192.0.2.1/32", "to", "any", "port", "5464"]]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("installed", ["0", "1"])
+def test_inactive_ufw_requires_the_profile_nft_table(tmp_path, installed):
+    text = (DEPLOY / "check-cleaner.sh").read_text(encoding="utf-8")
+    firewall = text[text.index('echo "4. Экран"'):text.index('echo "5. Исходящие')]
+    table = text[text.index("if bash /usr/local/sbin/cleaner-egress.sh check"):text.index("if nft -j list table")]
+    result = _run_bash(r'''
+set -uo pipefail
+PORT=5464 CLIENTS=192.0.2.0/24 WORK="$TEST_DIR"
+ufw() { echo 'Status: inactive'; }
+python3.12() { :; }
+systemctl() { echo inactive; }
+bash() { [[ "$2" == check && "$INSTALLED" == 1 ]]; }
+ok() { :; }
+bad() { exit 3; }
+''' + firewall + table, tmp_path, INSTALLED=installed)
+    assert result.returncode == (0 if installed == "1" else 3), result.stderr
+    assert "ufw неактивен" in result.stdout
 
 
 def test_ufw_rules_of_a_single_host_client_are_found_without_its_slash_32():
@@ -384,7 +461,8 @@ def test_installer_issues_a_certificate_claude_code_trusts():
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
     command = text[text.index("openssl req -x509"):text.index('fail "сертификат не выпущен')]
     assert '-addext "keyUsage=digitalSignature,keyEncipherment,keyCertSign"' in command
-    assert 'cp -a "$TLS/$f" "$TLS/$f.prev-$STAMP"' in text
+    assert text.index('[[ "$code" == "200" ]] || rollback') < text.index('cp -a "$AUX_PREV/$f" "$TLS/$f.prev-$STAMP"')
+    assert '"${previous[@]:3}"' in text and 'shred -u -- "$old"' in text
 
 
 def test_installer_returns_the_previous_certificate_when_the_reissue_fails():
@@ -410,11 +488,41 @@ def test_installer_copies_the_database_before_the_new_version_and_rollback_resto
     Копия снимается до перезапуска службы, откат возвращает её, если схема успела измениться."""
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
     rollback = text[text.index("rollback() {"):text.index("trap 'rollback")]
-    assert 'install -o cleaner -g cleaner -m 0600 "$DB_BACKUP" "$restored"' in rollback
-    assert 'mv -T -- "$restored" "$DB"' in rollback
-    assert text.index('DB_BACKUP="$DB.bak-$STAMP"') < text.index("systemctl restart cleaner.service\ncode=")
-    assert 'runuser -u cleaner -- python3.12 - "$DB" "$DB_BACKUP"' in text
+    assert 'install -d -o root -g root -m 0700 "$BACKUP_DIR"' in text
+    assert 'BACKUP_DIR=/var/backups/cleaner-rollback' in text
+    assert text.index('DB_BACKUP=$(mktemp "$BACKUP_DIR/cleaner.db.bak-') < text.index("systemctl restart cleaner.service\ncode=")
+    assert 'runuser -u cleaner -- python3.12 -I -c "$DB_TOOL" backup "$DB" > "$DB_BACKUP"' in text
+    assert 'runuser -u cleaner -- python3.12' in rollback and '< "$DB_BACKUP"' in rollback
+    assert 'db_copies=("$BACKUP_DIR"/cleaner.db.bak-*)' in text
+    assert 'db_copies=("$DB".bak-' not in text
     assert 'runuser -u cleaner -- python3.12 -c' in text[text.index("schema_version() {"):text.index("login_status() {")]
+
+
+def test_rollback_database_stream_includes_wal_and_checks_snapshot_before_switch(tmp_path):
+    import io
+    import sqlite3
+    from contextlib import closing
+    from deploy.rollback_db import backup, restore
+
+    db = tmp_path / "cleaner.db"
+    snapshot = io.BytesIO()
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA user_version=21")
+        conn.execute("CREATE TABLE example (value TEXT)")
+        conn.execute("INSERT INTO example VALUES ('sample')")
+        conn.commit()
+        backup(db, snapshot)
+        conn.execute("PRAGMA user_version=22")
+    with pytest.raises((ValueError, sqlite3.DatabaseError)):
+        restore(db, io.BytesIO(b"damaged"))
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 22
+    snapshot.seek(0)
+    restore(db, snapshot)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 21
+        assert conn.execute("SELECT value FROM example").fetchone()[0] == "sample"
 
 
 def test_check_compares_the_code_on_disk_with_the_code_the_service_started_with():
@@ -658,7 +766,7 @@ journalctl() { :; }
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("signal", "status"), [("INT", 130), ("TERM", 143)])
+@pytest.mark.parametrize(("signal", "status"), [("HUP", 129), ("INT", 130), ("TERM", 143)])
 def test_interrupt_after_code_swap_restores_code_and_auxiliary_files(tmp_path, signal, status):
     text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
     rollback = text[text.index("restore_aux() {"):text.index("# Код готовится целиком")]

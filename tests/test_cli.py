@@ -254,6 +254,10 @@ def test_rehearse_recovery_from_separate_database_and_key(home, monkeypatch, clo
         repo.add_api_key(user.id, "Recovery rehearsal", auth.token_hash(api_key), api_key[-4:])
         legacy = 19  # Последняя схема без last_request_enc (миграция 0020).
         repo.conn.execute("ALTER TABLE chats DROP COLUMN last_request_enc")
+        repo.conn.execute("DROP TABLE patterns")
+        repo.conn.execute("CREATE TABLE patterns(id TEXT PRIMARY KEY, name TEXT NOT NULL, regex TEXT NOT NULL, "
+                          "type TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)")
+        repo.conn.execute("INSERT INTO patterns VALUES ('test', 'Synthetic', 'TestMarker42', 'TERM', 1)")
         repo.conn.execute(f"PRAGMA user_version = {legacy}")
 
         data_copy, key_copy, recovered = (home / component for component in ("data-copy", "key-copy", "recovered"))
@@ -293,6 +297,7 @@ def test_rehearse_recovery_from_separate_database_and_key(home, monkeypatch, clo
     assert main(["--config", str(config), "serve"]) == 0 and checked, "service startup"
     with sqlite3.connect(database) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION, "migration"
+        assert conn.execute("SELECT typeof(name_enc), typeof(regex_enc) FROM patterns").fetchone() == ("blob", "blob")
 
 
 @pytest.mark.integration

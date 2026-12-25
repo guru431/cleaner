@@ -23,10 +23,17 @@ from cleaner.storage.crypto import CryptoError
 from cleaner.web import auth, render
 from cleaner.web.deps import (
     MAX_BODY_BYTES, ApiCaller, Upload, api_chat, api_writable_chat, bearer_token, get_api_caller, get_api_upload,
-    key_attempt, repo_of, service_of,
+    failed_key_attempt, repo_of, service_of,
 )
 from cleaner.web.routes_chats import extraction_ocr_pages, input_view
 from cleaner.web.jobs import MAX_WAIT
+
+
+class RequestConflict(HTTPException):
+    def __init__(self, exc: Exception):
+        super().__init__(409, str(exc))
+        self.reason = exc.code if isinstance(exc, SendRefused) else "conflict"
+
 
 def _client_scope(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> None:
     """Ключ client (Studio) на /api/v1 только создаёт и удаляет контексты: прочие маршруты — 403 до разбора тела и до
@@ -143,7 +150,7 @@ def prepare_request(request: Request, chat_id: str, body: RequestIn,
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
     except (SendRefused, EditRefused) as exc:
-        raise HTTPException(409, str(exc)) from None
+        raise RequestConflict(exc) from None
     except (DetectorError, CompletionError):
         raise HTTPException(503, "Очистка не выполнена: запрос не отправлен облачной модели") from None
     except KeyError:
@@ -159,7 +166,7 @@ def send_request(request: Request, chat_id: str, body: SendRequestIn,
             chat_id, caller.user.id, caller.key, body.receipt,
         )
     except (SendRefused, EditRefused) as exc:
-        raise HTTPException(409, str(exc)) from None
+        raise RequestConflict(exc) from None
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     return JSONResponse({"item_id": item_id, "status": status}, status_code=202)
@@ -266,7 +273,7 @@ def prepare_local_request(request: Request, chat_id: str, body: LocalRequestIn,
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
     except (SendRefused, EditRefused, DetectorError) as exc:
-        raise HTTPException(409, str(exc)) from None
+        raise RequestConflict(exc) from None
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     return JSONResponse(result)
@@ -280,7 +287,7 @@ def send_local_request(request: Request, chat_id: str, body: SendRequestIn,
             chat_id, caller.user.id, caller.key, body.receipt,
         )
     except (SendRefused, EditRefused, DetectorError) as exc:
-        raise HTTPException(409, str(exc)) from None
+        raise RequestConflict(exc) from None
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     return JSONResponse({"item_id": item_id, "status": status}, status_code=202)
@@ -374,15 +381,13 @@ def delete_chat(request: Request, chat_id: str) -> Response:
                         allow_manual=not caller.key.upstream or caller.key.upstream.startswith("provider:"))
         service_of(request).delete_chat(chat_id, chat.user_id, via="api")
         return Response(status_code=204)
-    throttle, host = key_attempt(request)
     repo = repo_of(request)
     with repo.lock:
         digest = auth.token_hash(token)
         owner = repo.studio_manual_owner(chat_id, digest)
         if owner is None:
-            repo.audit("api_auth_failed")
+            failed_key_attempt(request)
             raise HTTPException(401, "Нужен действующий ключ удаления")
-        throttle.succeeded(host)
     try:
         service_of(request).delete_chat(chat_id, owner, via="api", cleanup_digest=digest)
     except KeyError:

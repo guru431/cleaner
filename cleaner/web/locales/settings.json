@@ -206,6 +206,8 @@
   "Новые значения": "New values",
   "Новый пароль для {u_login}": "New password for {u_login}",
   "Новый шаблон": "New pattern",
+  "Вне петли требуется HTTPS.": "HTTPS is required outside the loopback interface.",
+  "Для конкретных значений используйте словарь. Шаблон задаёт общий вид совпадений.": "Use the dictionary for specific values. A pattern describes the general form of a match.",
   "Облачные подключения": "Cloud connections",
   "Общеизвестные домены": "Well-known domains",
   "Общеизвестные домены и учётные записи остаются открытыми, имена с внутренними суффиксами доменов скрываются; свои исключения и суффиксы — здесь": "Well-known domains and accounts stay visible. Names with internal domain suffixes are masked. Manage your exceptions and suffixes here.",

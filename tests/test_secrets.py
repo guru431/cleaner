@@ -17,6 +17,18 @@ def found(text: str) -> set[str]:
     return {text[span.start:span.end] for span in secrets.detect(text, CTX)}
 
 
+@pytest.mark.parametrize("password", ["P@ssw0rd", "p@ss@word", "@x", "Z@", "P@ss."])
+def test_url_password_uses_the_last_at_in_the_authority(password):
+    """AC-1.1. Даже если учётные записи и почта разрешены, пароль остаётся секретом."""
+    from cleaner.core.types import Policy
+
+    text = f"https://demo:{password}@portal.example/path?name=a@b"
+    settings = Settings(policies={EntityType.ACCOUNT: Policy.OFF, EntityType.EMAIL: Policy.OFF})
+    result = sanitize(ChatState("test", bytes(32)), text, settings)
+    assert "demo:<SECRET_1>@" in result.sanitized
+    assert password in found(text)
+
+
 def test_key_value_forms():
     assert found("password=Qwerty123!") == {"Qwerty123!"}
     assert found('{"db_password": "s3cr3t-Value"}') == {"s3cr3t-Value"}

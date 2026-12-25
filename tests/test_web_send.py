@@ -211,6 +211,25 @@ def test_ask_local_hint_names_the_remote_gateway(ivan, repo):
     assert "secret" not in page
 
 
+def test_remote_local_gateway_requires_consent_for_the_displayed_request(ivan, repo, engines):
+    repo.set_setting("local_llm.url", "https://10.0.0.5:4000/v1")
+    chat_id = ivan.chat()
+    ivan.post(f"/chats/{chat_id}/input", text="Вопрос: почта a@x.example")
+    path = f"/chats/{chat_id}/ask-local"
+    page = ivan.get(f"/chats/{chat_id}/advanced").text
+    assert 'name="confirm_originals"' in page
+    selection = re.search(r'name="selection" value="([^"]+)"', page)[1]
+    assert ivan.post(path, selection=selection).status_code == 400
+    assert ivan.post(path, confirm_originals="yes").status_code == 400
+    repo.set_setting("local_llm.url", "https://10.0.0.6:4000/v1")
+    assert ivan.post(path, selection=selection, confirm_originals="yes").status_code == 400
+    assert not engines.completer.requests
+    repo.set_setting("local_llm.url", "https://10.0.0.5:4000/v1")
+    engines.completer.answers = ["Ответ"]
+    assert ivan.post(path, selection=selection, confirm_originals="yes").status_code == 303
+    assert len(engines.completer.requests) == 1
+
+
 def test_ask_local_is_off_while_a_local_answer_is_pending(ivan, repo):
     """Аудит 21.10.2026: пока ответ локальной модели в очереди, кнопка неактивна, а повтор формы — отказ с причиной."""
     chat_id = ivan.chat()

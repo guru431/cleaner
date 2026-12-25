@@ -100,14 +100,15 @@ def _repository(cfg: Config, master: bytes | None = None, create: bool = False) 
         raise ValueError(f"базы нет: {cfg.db_path}; сначала выполните init")
     key = master if master is not None else crypto.master_key_from_env()
     clock = SystemClock()
+    global_key = None
     if not create:
         with closing(db.connect(cfg.db_path, read_only=True)) as existing:
             if db.schema_version(existing) == 0:
                 raise db.SchemaError("база пуста или не инициализирована; проверьте путь или восстановите копию")
-            Repository(existing, key, clock, read_only=True)
+            global_key = Repository(existing, key, clock, read_only=True).global_key
     conn = db.connect(cfg.db_path)
     try:
-        db.migrate(conn)
+        db.migrate(conn, global_key=global_key)
         yield Repository(conn, key, clock, create_key=create)
     finally:
         conn.close()

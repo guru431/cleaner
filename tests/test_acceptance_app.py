@@ -92,7 +92,7 @@ def test_ac_1_11_only_the_login_page_is_open_without_a_session(app, browser):
             if path.startswith("/api/"):
                 # Программам — отказ JSON без ключа; после пяти отказов с адреса — пауза (план 5А).
                 assert response.status_code in (401, 429), (method, path)
-                assert response.json()["error"]["code"] == response.status_code, (method, path)
+                assert response.json()["error"]["code"] == {401: "invalid_key", 429: "rate_limited"}[response.status_code]
                 continue
             if path.startswith("/agent/"):
                 # Шлюз агентов (планы 5Б, 5В): проверка связи — без ключа (9.1), остальное — отказ в виде протокола.

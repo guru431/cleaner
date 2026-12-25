@@ -15,7 +15,7 @@
       {% include "_csrf.html" %}
       <label class="field"><span>{{ _("Адрес") }}</span><span class="control">
         <input name="url" value="{{ current.url }}" required>
-        <small class="hint">{{ _("OpenAI-совместимый, до /v1") }}</small>
+        <small class="hint">{{ _("OpenAI-совместимый, до /v1") }}. {{ _("Вне петли требуется HTTPS.") }}</small>
       </span></label>
       <label class="field"><span>{{ _("Модель") }}</span><input name="model" value="{{ current.model }}" required></label>
       <label class="field"><span>{{ _("Доверенные узлы") }}</span><span class="control">

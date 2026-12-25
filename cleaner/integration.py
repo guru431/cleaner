@@ -94,10 +94,11 @@ class IntegrationService(ChatService):
             payload = json.loads(crypto.unseal_token(self.repo.chat_secret(chat_id),
                                                sealed, f"request:{chat_id}"))
         except (ValueError, crypto.CryptoError):
-            raise SendRefused("Предпросмотр недействителен") from None
-        if (payload.get("mode") != "local" or payload["key"] != key.id or
-                payload["expires"] <= self.repo.clock.now().timestamp()):
-            raise SendRefused("Локальный предпросмотр недействителен или истёк")
+            raise SendRefused("Предпросмотр недействителен", code="receipt_invalid") from None
+        if payload.get("mode") != "local" or payload["key"] != key.id:
+            raise SendRefused("Предпросмотр недействителен", code="receipt_invalid")
+        if payload["expires"] <= self.repo.clock.now().timestamp():
+            raise SendRefused("Предпросмотр истёк: проверьте запрос ещё раз", code="receipt_expired")
         fingerprint = hashlib.sha256(sealed).hexdigest()
         accepted = self.repo.accepted_request(chat_id, fingerprint, source="local")
         if accepted is not None:
@@ -125,7 +126,7 @@ class IntegrationService(ChatService):
         self.require_no_transfer(chat_id)
         client = self._local_client()
         if payload["local"] != self._local_binding(client):
-            raise SendRefused("Локальное подключение или предпросмотр изменились: проверьте запрос ещё раз")
+            raise SendRefused("Локальное подключение или предпросмотр изменились: проверьте запрос ещё раз", code="receipt_changed")
         messages = payload["messages"]
         context = local_context(chat_id, client.config.model, messages)
         item_id = uuid.uuid4().hex
@@ -135,14 +136,14 @@ class IntegrationService(ChatService):
             try:
                 active_client = self._local_client()
             except DetectorError:
-                raise SendRefused("Локальное подключение изменилось: проверьте запрос ещё раз") from None
+                raise SendRefused("Локальное подключение изменилось: проверьте запрос ещё раз", code="receipt_changed") from None
             if payload["local"] != self._local_binding(active_client):
-                raise SendRefused("Локальное подключение изменилось: проверьте запрос ещё раз")
+                raise SendRefused("Локальное подключение изменилось: проверьте запрос ещё раз", code="receipt_changed")
             return active_client
 
         def work(state, items, settings):
             if any(i.kind == "answer" and i.status in ("running", "queued") for i in items):
-                raise SendRefused("Предыдущий ответ ещё идёт")
+                raise SendRefused("Предыдущий ответ ещё идёт", code="answer_pending")
             return [Item(item_id, 0, "answer", "", None, source="local", status="running",
                          meta={"model": client.config.model, "receipt_hash": fingerprint})], []
 
@@ -253,17 +254,19 @@ class IntegrationService(ChatService):
                 self.repo.chat_secret(chat_id), sealed, f"request:{chat_id}",
             ))
         except (ValueError, crypto.CryptoError):
-            raise SendRefused("Предпросмотр недействителен: проверьте запрос ещё раз") from None
-        if payload["key"] != key.id or payload["expires"] <= self.repo.clock.now().timestamp():
-            raise SendRefused("Предпросмотр истёк: проверьте запрос ещё раз")
+            raise SendRefused("Предпросмотр недействителен: проверьте запрос ещё раз", code="receipt_invalid") from None
+        if payload["key"] != key.id:
+            raise SendRefused("Предпросмотр недействителен", code="receipt_invalid")
+        if payload["expires"] <= self.repo.clock.now().timestamp():
+            raise SendRefused("Предпросмотр истёк: проверьте запрос ещё раз", code="receipt_expired")
         if payload.get("mode") == "local":
-            raise SendRefused("Локальный предпросмотр нельзя отправить в облако")
+            raise SendRefused("Локальный предпросмотр нельзя отправить в облако", code="receipt_invalid")
         fingerprint = hashlib.sha256(sealed).hexdigest()
         accepted = self.repo.accepted_request(chat_id, fingerprint)
         if accepted is not None:
             return accepted
         if not payload.get("deliverable"):
-            raise SendRefused("Предпросмотр не разрешал отправку: проверьте запрос ещё раз")
+            raise SendRefused("Предпросмотр не разрешал отправку: проверьте запрос ещё раз", code="receipt_blocked")
         try:
             item = self._send_prepared(chat_id, user_id, key, payload, fingerprint)
         except (EditRefused, SendRefused, StaleState):
@@ -279,7 +282,7 @@ class IntegrationService(ChatService):
         self.require_no_transfer(chat_id)
         provider, _ = provider_for(self.repo, key, payload["model"])
         if payload["provider"] != _binding(provider):
-            raise SendRefused("Подключение или слои изменились: проверьте запрос ещё раз")
+            raise SendRefused("Подключение или слои изменились: проверьте запрос ещё раз", code="receipt_changed")
         built = {}
         item_id = uuid.uuid4().hex
 
@@ -289,7 +292,7 @@ class IntegrationService(ChatService):
 
         def validate_layers() -> None:
             if payload.get("layer_snapshot") != self._enabled(chat_id):
-                raise SendRefused("Подключение или слои изменились: проверьте запрос ещё раз")
+                raise SendRefused("Подключение или слои изменились: проверьте запрос ещё раз", code="receipt_changed")
 
         validate_layers()
 
@@ -303,12 +306,12 @@ class IntegrationService(ChatService):
 
         def work(state, items, settings):
             if any(item.kind == "answer" and item.status in ("running", "queued") for item in items):
-                raise SendRefused("Предыдущий ответ ещё идёт")
+                raise SendRefused("Предыдущий ответ ещё идёт", code="answer_pending")
             outgoing, _, replacements = self._build_request(
                 state, settings, payload["messages"], provider, payload["model"], Layers(), payload["cached"],
             )
             if outgoing.context.digest() != payload["digest"] or not outgoing.sendable:
-                raise SendRefused("Запрос изменился или заблокирован: проверьте его ещё раз")
+                raise SendRefused("Запрос изменился или заблокирован: проверьте его ещё раз", code="receipt_changed")
             built.update(context=outgoing.context, count=len(replacements),
                          guard=self._queued_cloud_guard(user_id, provider, payload["model"], settings, current_provider))
             return [Item(item_id, 0, "answer", "", None, source="api", status="running",

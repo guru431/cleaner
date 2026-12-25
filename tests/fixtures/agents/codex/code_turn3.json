@@ -4,7 +4,7 @@
  "input": [
   {
    "type": "additional_tools",
-   "id": "at_56ef6ee1-86e2-5b1a-91e6-9b0880f51eca",
+   "id": "at_00000000-0000-4000-8000-000000000001",
    "role": "developer",
    "tools": [
     {
@@ -336,7 +336,7 @@
   },
   {
    "type": "message",
-   "id": "msg_76f0039e-357c-5c80-9f6a-f6c4c50b9b2b",
+   "id": "msg_00000000-0000-4000-8000-000000000002",
    "role": "developer",
    "content": [
     {
@@ -347,7 +347,7 @@
   },
   {
    "type": "message",
-   "id": "msg_01a18770-3e5d-71c2-847f-a5cb45ccc8aa",
+   "id": "msg_00000000-0000-4000-8000-000000000003",
    "role": "developer",
    "content": [
     {
@@ -366,7 +366,7 @@
   },
   {
    "type": "message",
-   "id": "msg_01a18770-3e5d-71c2-847f-a5de789b0766",
+   "id": "msg_00000000-0000-4000-8000-000000000004",
    "role": "developer",
    "content": [
     {
@@ -377,7 +377,7 @@
   },
   {
    "type": "message",
-   "id": "msg_01a18770-3e5d-71c2-847f-a5e099c18576",
+   "id": "msg_00000000-0000-4000-8000-000000000005",
    "role": "developer",
    "content": [
     {
@@ -388,7 +388,7 @@
   },
   {
    "type": "message",
-   "id": "msg_01a18770-3e5d-71c2-847f-a5f1192e8ba9",
+   "id": "msg_00000000-0000-4000-8000-000000000006",
    "role": "user",
    "content": [
     {
@@ -399,7 +399,7 @@
   },
   {
    "type": "message",
-   "id": "msg_01a18770-3e6a-7d62-bf7a-773889a03caa",
+   "id": "msg_00000000-0000-4000-8000-000000000007",
    "role": "user",
    "content": [
     {
@@ -443,7 +443,7 @@
   },
   {
    "type": "custom_tool_call_output",
-   "id": "ctco_01a18770-68ff-7670-998e-cee4126ce668",
+   "id": "ctco_00000000-0000-4000-8000-000000000008",
    "call_id": "call_cap_1",
    "output": [
     {
@@ -466,7 +466,7 @@
   },
   {
    "type": "custom_tool_call_output",
-   "id": "ctco_01a18770-8b74-7890-b729-208f10e05206",
+   "id": "ctco_00000000-0000-4000-8000-000000000009",
    "call_id": "call_cap_2",
    "output": [
     {
@@ -490,17 +490,17 @@
  "include": [
   "reasoning.encrypted_content"
  ],
- "prompt_cache_key": "01a18770-3cfa-73c3-9b75-841337c04d8a",
+ "prompt_cache_key": "00000000-0000-4000-8000-000000000010",
  "text": {
   "verbosity": "low"
  },
  "client_metadata": {
-  "x-codex-turn-metadata": "{\"installation_id\":\"5370c48e-7770-4fb5-a9fa-09258c121b52\",\"session_id\":\"01a18770-3cfa-73c3-9b75-841337c04d8a\",\"thread_id\":\"01a18770-3cfa-73c3-9b75-841337c04d8a\",\"agent_name\":\"/root\",\"turn_id\":\"01a18770-3da2-70c0-b34a-edd9f31379ff\",\"window_id\":\"01a18770-3cfa-73c3-9b75-841337c04d8a:0\",\"window_number\":0,\"context_window_id\":\"01a18770-3cfe-71f2-af56-90621d66beb4\",\"request_kind\":\"turn\",\"history_initialization\":\"new\",\"root_turn_id\":\"01a18770-3da2-70c0-b34a-edd9f31379ff\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"windows_sandbox\",\"sandbox_mode\":\"workspace-write\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":true,\"node_repl_disabled\":false,\"workspaces\":{\"C:\\\\cleaner-capture\\\\contoso-repo\":{\"latest_git_commit_hash\":\"6950e5581e90edc6903c5173abe8cd4491da1845\",\"has_changes\":false}},\"turn_started_at_unix_ms\":1793273642417,\"analytics_enabled\":true,\"model\":\"gpt-6.1-sol\",\"reasoning_effort\":\"low\"}",
-  "root_turn_id": "01a18770-3da2-70c0-b34a-edd9f31379ff",
-  "thread_id": "01a18770-3cfa-73c3-9b75-841337c04d8a",
-  "session_id": "01a18770-3cfa-73c3-9b75-841337c04d8a",
-  "x-codex-window-id": "01a18770-3cfa-73c3-9b75-841337c04d8a:0",
-  "turn_id": "01a18770-3da2-70c0-b34a-edd9f31379ff",
-  "x-codex-installation-id": "5370c48e-7770-4fb5-a9fa-09258c121b52"
+  "x-codex-turn-metadata": "{\"request_kind\":\"turn\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\"}",
+  "root_turn_id": "00000000-0000-4000-8000-000000000011",
+  "thread_id": "00000000-0000-4000-8000-000000000010",
+  "session_id": "00000000-0000-4000-8000-000000000010",
+  "x-codex-window-id": "00000000-0000-4000-8000-000000000010:0",
+  "turn_id": "00000000-0000-4000-8000-000000000011",
+  "x-codex-installation-id": "00000000-0000-4000-8000-000000000012"
  }
 }

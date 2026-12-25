@@ -8,6 +8,7 @@ import json
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from itertools import groupby
 
 from cleaner.core.agent import ledger
 
@@ -240,6 +241,8 @@ def checked_strings(kind: str, node: object, *, schema: bool = False, names: boo
             if kind == "tool_use" and key == "function":
                 yield from checked_strings("tool_use", item)
             elif kind == "tool_result" and key in ("content", "output") and isinstance(item, list):
+                for _, texts in text_runs(item):
+                    yield "".join(texts)
                 for part in item:
                     nested = "text" if isinstance(part, dict) and part.get("type") in ("text", "input_text", "output_text") else "other"
                     yield from checked_strings(nested, part)
@@ -267,16 +270,32 @@ def checked_strings(kind: str, node: object, *, schema: bool = False, names: boo
                                        names=schema and not names and key in _SCHEMA_MAPS)
 
 
-def strings(value: object, clean: Callable[[str], str], skip: frozenset[str]) -> object:
+_NUMBER_FIELDS = {
+    "kpp": "КПП ", "кпп": "КПП ", "bik": "БИК ", "бик": "БИК ",
+    "phone": "Телефон ", "телефон": "Телефон ", "passport": "Паспорт ", "паспорт": "Паспорт ",
+}
+
+
+def strings(value: object, clean: Callable[[str], str], skip: frozenset[str], field: str = "") -> object:
     """Все строки на любой глубине через clean; ключи не трогаются, значения ключей skip — тоже (кроме объектов: свойство
     схемы по имени «type» — схема, и её описание — текст)."""
     if isinstance(value, str):
         return clean(value)
+    if type(value) in (int, float) and abs(value) >= 100_000_000:
+        # A JSON number has no leading zeroes or '+'. Keep its type unless a detector replaces it.
+        digits = str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
+        prefix = _NUMBER_FIELDS.get(field.lower(), "")
+        if len(digits) == 11 and digits.startswith("7") and (prefix == "Телефон " or digits.startswith("79")):
+            digits = "+" + digits
+        masked = clean(prefix + digits)
+        if masked != prefix + digits:
+            return masked.removeprefix(prefix)
+        return value
     if isinstance(value, list):
-        return [strings(item, clean, skip) for item in value]
+        return [strings(item, clean, skip, field) for item in value]
     if isinstance(value, dict):
         return {
-            key: item if key in skip and not isinstance(item, dict) else strings(item, clean, skip)
+            key: item if key in skip and not isinstance(item, dict) else strings(item, clean, skip, key)
             for key, item in value.items()
         }
     return value
@@ -334,6 +353,34 @@ def extra_paths(unit: Unit, protocol: str = "anthropic") -> list[Path]:
         elif parts is not None and not isinstance(parts, str):
             out.append((key,))
     return out
+
+
+def adjacent_user_text(units: list[Unit]) -> Iterator[list[Unit]]:
+    """Keep distinct messages, tool calls and signed model history separate."""
+    def parent(unit: Unit):
+        if (unit.role == "user" and unit.kind == "text" and len(unit.path) >= 2
+                and unit.path[-2] == "content" and isinstance(unit.path[-1], int)):
+            return unit.path[:-1]
+        return None
+
+    for path, group in groupby(units, parent):
+        if path is not None and len(run := list(group)) > 1:
+            yield run
+
+
+def text_runs(parts: list) -> Iterator[tuple[int, list[str]]]:
+    """Adjacent text parts of one result. A file or another structured part ends the run."""
+    texts = []
+    for i, part in enumerate(parts):
+        if (isinstance(part, dict) and part.get("type") in (None, "text", "input_text", "output_text")
+                and isinstance(part.get("text"), str)):
+            texts.append(part["text"])
+        else:
+            if len(texts) > 1:
+                yield i - len(texts), texts
+            texts = []
+    if len(texts) > 1:
+        yield len(parts) - len(texts), texts
 
 
 def _result_part(part: object, clean: Callable[[str], str]) -> object:

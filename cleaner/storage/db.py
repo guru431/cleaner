@@ -83,7 +83,10 @@ def _apply(conn: sqlite3.Connection, script: str, version: int) -> None:
         conn.execute(f"PRAGMA user_version = {version}")
 
 
-def migrate(conn: sqlite3.Connection, directory: Path | None = None, *, target: int | None = None) -> None:
+def migrate(
+    conn: sqlite3.Connection, directory: Path | None = None, *, target: int | None = None,
+    global_key: bytes | None = None,
+) -> None:
     """Пустая база получает схему версии 1, затем все миграции по порядку, каждую — своей транзакцией."""
     steps = migrations(directory)
     latest = max((number for number, _ in steps), default=1)
@@ -95,7 +98,26 @@ def migrate(conn: sqlite3.Connection, directory: Path | None = None, *, target: 
         version = 1
     for number, path in steps:
         if version < number <= latest:
-            _apply(conn, path.read_text(encoding="utf-8"), number)
+            script = path.read_text(encoding="utf-8")
+            if number != 22:
+                _apply(conn, script, number)
+                continue
+
+            # На новой базе общего ключа ещё нет, но и шифровать в ней нечего.
+            def seal_pattern(value: str, aad: str) -> bytes:
+                from cleaner.storage import crypto
+
+                if global_key is None:
+                    raise SchemaError("Для переноса шаблонов нужен общий ключ")
+                return crypto.seal(global_key, value.encode("utf-8"), aad)
+
+            conn.create_function("seal_pattern", 2, seal_pattern)
+            try:
+                _apply(conn, script, number)
+            finally:
+                conn.create_function("seal_pattern", 2, None)
+            if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                raise SchemaError("После переноса шаблонов не удалось усечь WAL")
 
 
 

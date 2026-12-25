@@ -168,6 +168,21 @@ def _pin(url: str, target: Target) -> tuple[httpx.URL, dict[str, str], dict[str,
     return parsed.copy_with(host=target.address), {"Host": host}, {"sni_hostname": target.host}
 
 
+def _utf8_prefix(data: bytes, limit: int) -> bytes:
+    """Keep an incomplete final character out of a size-limited provider error."""
+    data = data[:limit]
+    if data and data[-1] >= 128:
+        start = len(data) - 1
+        while start > 0 and data[start] & 0xC0 == 0x80:
+            start -= 1
+        try:
+            data[start:].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if exc.reason == "unexpected end of data":
+                return data[:start]
+    return data
+
+
 class Upstream:
     """Ответ провайдера: код, разрешённые заголовки и тело — строками потока или байтами. owns_client — клиент свой
     (тесты с transport) и закрывается с ответом; клиент пула общий и не закрывается. release — конец ответа для
@@ -219,7 +234,7 @@ class Upstream:
         if strict and len(raw) > limit:
             raise ProviderLimit()
         if not self._secrets:
-            return bytes(raw[:limit])
+            return bytes(raw) if strict else _utf8_prefix(bytes(raw), limit)
         # Запас нужен только для распознавания секрета, пересекающего исходную границу.
         # После сокращения заменой он не должен подтянуть в вывод хвост следующего секрета.
         parts, copied = [], 0
@@ -231,7 +246,8 @@ class Upstream:
             copied = max(copied, start + len(self._secrets[index]))
             positions[index] = raw.find(self._secrets[index], start + 1)
         parts.append(raw[copied:limit])
-        return b"".join(parts)[:limit]
+        result = b"".join(parts)
+        return result[:limit] if strict else _utf8_prefix(result, limit)
 
     def abort(self) -> None:
         """Агент ушёл: оборвать ответ из другого потока. Поток, который ждёт молчащего провайдера, получает обрыв сразу, а

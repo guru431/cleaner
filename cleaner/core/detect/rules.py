@@ -35,13 +35,13 @@ _EMAIL = re.compile(
 )
 # «схема://» прямо перед «…@хост»: то, что до «@», — пользователь адреса, а не e-mail. Знаки «?#=»
 # в нём значат, что это уже параметры адреса («?mail=ivanov@contoso.ru»), — тогда это e-mail.
-_USERINFO_BEFORE = re.compile(r"""[a-z][a-z0-9+.-]{0,31}://(?P<user>[^\s/@?#"'<>]*)$""", re.IGNORECASE)
+_USERINFO_BEFORE = re.compile(r"""[a-z][a-z0-9+.-]{0,31}://(?P<user>[^\s/?#"'<>]*)$""", re.IGNORECASE)
 _NOT_USERINFO = re.compile(r"""[?#="'<>]""")
 _REMOTE_COMMAND = re.compile(r"(?:^|[;&|\r\n])\s*(?:sudo\s+)?(?:ssh|scp|sftp|rsync)\b[^;&|\r\n]*$", re.IGNORECASE)
 # Вход в адресе: «схема://логин@хост» и «схема://логин:пароль@хост». Ищется сам, а не через шаблон
 # e-mail: пароль бывает с «!$=», хост — без точки. Пароль найдёт слой секретов, хост — слой 3.
 _URL_LOGIN = re.compile(
-    r"""\b[a-z][a-z0-9+.-]{0,31}://(?P<login>[^\s/:@?#"'<>]*)(?::[^\s/@?#"'<>]*)?@(?=[\w\[])""",
+    r"""\b[a-z][a-z0-9+.-]{0,31}://(?P<login>[^\s/:@?#"'<>]*)(?::[^\s/?#"'<>]*)?@(?=[\w\[])""",
     re.IGNORECASE,
 )
 # Служебные входы и подстановки человека не выдают: ssh://git@…, https://login:password@…
@@ -106,9 +106,17 @@ _NUMBER = re.compile(r"(?<![\w.])\d{9,20}(?!\w|\.\d)")
 _SNILS = re.compile(r"(?<![\w.-])\d{3}(-| - |\.)\d{3}\1\d{3}(?:[ -]| - |\.)\d{2}(?!\d|\.\d)")
 _BIK = re.compile(r"(?<!\d)04\d{7}(?!\d)")
 _IBAN = re.compile(
-    r"(?<![A-Za-z0-9])[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?(?![A-Za-z0-9])",
+    re.IGNORECASE | re.ASCII,
 )
-_PASSPORT = re.compile(r"(?<![\w-])\d{2} ?\d{2} ?(?:№ ?)?\d{6}(?![\w-])")
+_PASSPORT = re.compile(r"(?<![\w-])\d{2}[ -]?\d{2}[ -]?(?:№ ?)?\d{6}(?![\w-])")
+_INN_FIELD = re.compile(r"\bинн\s*[:=№]?\s*$", re.IGNORECASE)
+_BIK_FIELD = re.compile(r"\b(?:бик|bik)\s*[:=№]?\s*$", re.IGNORECASE)
+_TRANSLITERATED = re.compile(
+    r"\b(?i:фио|fio|full[ _]name)[ \t]*[:=][ \t]*([A-Z][a-z]{1,30}(?:[ \t]+[A-Z][a-z]{1,30}){1,2})\b"
+    r"|\b([A-Z][a-z]{1,30}(?:[ \t]+[A-Z][a-z]{1,25}(?:ovich|evich|ovna|evna))?"
+    r"[ \t]+[A-Z][a-z]{1,25}(?:ova?|eva?|skiy|skaya|enko))\b"
+)
 _PASSPORT_WORDS = re.compile(
     r"сери[яи]\s*(\d{2}\s?\d{2})\s*,?\s*(?:номер|№|n)\s*(\d{6})(?!\d)", re.IGNORECASE
 )
@@ -312,6 +320,8 @@ def _cards(text: str, m: re.Match[str], add: Add) -> None:
         windows = _unlisted(groups, windows)
     for first, last in windows:
         start, end = groups[first][0], groups[last][1]
+        if first == last and end - start == 15 and _near(text, start, end, ("огрнип",)) and validators.ogrn(text[start:end]):
+            continue
         # Контрольный разряд полиса ОМС единого образца — Mod10 (ISO/HL7 27931), тот же алгоритм Луна. Шестнадцать
         # цифр рядом со словом о полисе — полис: иначе подтверждённая карта брала бы верх над ним при слиянии.
         oms = sum(len(group[2]) for group in groups[first:last + 1]) == 16 and _policy(text, start, end)
@@ -332,10 +342,13 @@ def _grouped(text: str, m: re.Match[str], add: Add) -> None:
         return
     passport = [len(group) for group in _DIGIT_GROUP.findall(value)] in ([4, 6], [2, 2, 6])
     if (
-        len(digits) in (10, 12) and not passport and validators.inn(digits)
+        len(digits) in (10, 12) and validators.inn(digits)
+        and (not passport or _INN_FIELD.search(text, max(0, m.start() - 24), m.start()))
         and _near(text, m.start(), m.end(), ("инн",))
     ):
         add(m.start(), m.end(), EntityType.INN, True)
+    elif len(digits) == 9 and re.fullmatch(r"\d{3}[ -]\d{3}[ -]\d{3}", value) and _near(text, m.start(), m.end(), ("кпп",)):
+        add(m.start(), m.end(), EntityType.KPP)
     elif len(digits) == 11 and validators.snils(digits) and _near(text, m.start(), m.end(), ("снилс",)):
         add(m.start(), m.end(), EntityType.SNILS, True)
 
@@ -354,6 +367,8 @@ def _number(text: str, m: re.Match[str], add: Add) -> None:
             add(start, end, EntityType.BANK_ACCOUNT, True)
         elif _near(text, start, end, _ACCOUNT_WORDS):
             add(start, end, EntityType.BANK_ACCOUNT)
+    elif len(digits) == 9 and _BIK_FIELD.search(text, max(0, start - 24), start):
+        add(start, end, EntityType.BANK_ACCOUNT)
     elif len(digits) == 9 and _near(text, start, end, ("кпп",)):
         add(start, end, EntityType.KPP)
     elif len(digits) == 16 and _near(text, start, end, _OMS_WORDS):
@@ -432,6 +447,8 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
     for m in _IBAN.finditer(text):
         if validators.iban(m.group()):
             add(m.start(), m.end(), EntityType.BANK_ACCOUNT, True)
+    for m in _TRANSLITERATED.finditer(text):
+        add(*m.span(m.lastindex), EntityType.PERSON)
     for m in _PASSPORT.finditer(text):
         # Слитные десять цифр с верной суммой ИНН рядом с правами — ИНН из тех же реквизитов (_number).
         document = _document_near(text, m.start(), m.end()) and not (m.group().isdigit() and validators.inn(m.group()))

@@ -199,8 +199,16 @@ def _for_program(request: Request) -> bool:
     return request.url.path.startswith("/api/")
 
 
-def _json_error(code: int, message: str, headers: dict[str, str] | None = None) -> Response:
-    return JSONResponse({"error": {"code": code, "message": message}}, status_code=code, headers=headers)
+_API_CODES = {
+    400: "bad_request", 401: "invalid_key", 403: "forbidden", 404: "not_found", 405: "method_not_allowed",
+    408: "body_timeout", 409: "conflict", 413: "request_too_large", 415: "unsupported_media_type",
+    422: "invalid_input", 429: "rate_limited", 500: "internal_error", 503: "unavailable",
+}
+
+
+def _json_error(status: int, message: str, headers: dict[str, str] | None = None, reason: str = "") -> Response:
+    code = reason or _API_CODES.get(status, "request_failed")
+    return JSONResponse({"error": {"code": code, "message": message}}, status_code=status, headers=headers)
 
 
 def _for_agent(request: Request) -> bool:
@@ -530,7 +538,7 @@ def create_app(
             # Своё сообщение маршрута («Чат не найден») — как есть; стандартное английское Starlette — по-русски.
             standard = exc.detail == HTTPStatus(exc.status_code).phrase
             message = _STATUS_TEXT.get(exc.status_code, exc.detail) if standard else exc.detail
-            return _json_error(exc.status_code, message, exc.headers)
+            return _json_error(exc.status_code, message, exc.headers, getattr(exc, "reason", ""))
         # Странице — так же: причина маршрута («Текст не найден») видна, стандартная фраза Starlette — по-русски.
         standard = exc.detail == HTTPStatus(exc.status_code).phrase
         detail = str(exc.detail)

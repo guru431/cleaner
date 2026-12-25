@@ -6,6 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -21,6 +22,37 @@ ACCESS = "b" * 43
 TOKEN_HASH = base64.urlsafe_b64encode(hashlib.sha256(ACCESS.encode()).digest()[:16]).decode().rstrip("=")
 CALLBACK = studio_oidc.CALLBACK_PATH
 FLOW_COOKIE = "__Host-cleaner_studio_login"
+
+
+@pytest.mark.parametrize("status,length,elapsed,error", [
+    (400, 2, 0, studio_oidc.Refused), (401, 2, 0, studio_oidc.Refused), (403, 2, 0, studio_oidc.Refused),
+    (500, 2, 0, studio_oidc.Unavailable), (200, 16_385, 0, studio_oidc.Unavailable),
+    (200, 2, 5.01, studio_oidc.Unavailable), (200, 16_384, 5, None),
+])
+def test_oidc_request_enforces_status_size_and_deadline(monkeypatch, status, length, elapsed, error):
+    client = httpx.Client
+    transport = httpx.MockTransport(lambda request: httpx.Response(status, content=b"{}".ljust(length)))
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(transport=transport, **kwargs))
+    ticks = iter([0, elapsed])
+    oidc = studio_oidc.StudioOIDC("https://127.0.0.1", OIDC.redirect_uri, "test", monotonic=ticks.__next__)
+    if error:
+        with pytest.raises(error):
+            oidc._request("GET", "/oidc/userinfo")
+    else:
+        assert oidc._request("GET", "/oidc/userinfo") == {}
+
+
+@pytest.mark.parametrize("slots,path", [
+    ("_REMOTE_SLOTS", "/oidc/userinfo"), ("_WORKSPACE_SLOTS", "/oidc/workspace-token"),
+])
+def test_oidc_busy_issuer_rejects_before_opening_connection(monkeypatch, slots, path):
+    from threading import BoundedSemaphore
+
+    occupied = BoundedSemaphore(0)
+    monkeypatch.setattr(studio_oidc, slots, occupied)
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: pytest.fail("unexpected request"))
+    with pytest.raises(studio_oidc.Unavailable):
+        OIDC._request("GET", path)
 
 
 @dataclass

@@ -21,6 +21,7 @@
 
 <section class="panel">
   <header class="panel-head"><h2 class="title">{{ _("Новый шаблон") }}</h2></header>
+  <p>{{ _("Для конкретных значений используйте словарь. Шаблон задаёт общий вид совпадений.") }}</p>
   <div class="panel-body">
     <form method="post" action="/settings/patterns" class="form">
       {% include "_csrf.html" %}

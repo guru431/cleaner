@@ -67,6 +67,17 @@ class LocalLLMConfig:
         return f"LocalLLMConfig(base_url={self.base_url!r}, model={self.model!r}, ocr_model={self.ocr_model!r})"
 
 
+def is_loopback(url: str) -> bool:
+    host = urlsplit(url).hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
+
+
 def check_address(url: str, trusted: frozenset[str]) -> None:
     """SEC-12: только петлевой, частный или доверенный адрес. ValueError с причиной, если нет.
     Логин и пароль в адресе — тоже отказ: адрес уходит владельцам ключей в /api/v1, а httpx по ним заменил бы
@@ -85,6 +96,8 @@ def check_address(url: str, trusted: frozenset[str]) -> None:
     if "@" in parts.netloc:
         raise ValueError("логин и пароль в адресе не указываются: ключ шлюза задаётся окружением службы")
     host = parts.hostname.lower()
+    if parts.scheme == "http" and not is_loopback(url):
+        raise ValueError("без TLS (http://) допускается только петлевой адрес")
     if host == "localhost" or host in trusted:
         return
     try:

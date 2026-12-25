@@ -149,7 +149,7 @@ def test_upgrade_erases_only_expired_undo_snapshots(repo):
         repo.save_undo(chat, state_to_json(state), version, "mask")
     repo.conn.execute("UPDATE chats SET version = version + 1 WHERE id = ?", (stale,))
     repo.conn.execute("PRAGMA user_version = 20")
-    db.migrate(repo.conn)
+    db.migrate(repo.conn, target=21)
     assert repo.undo_snapshot(valid) is not None
     assert repo.undo_snapshot(stale) is None
 

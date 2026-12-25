@@ -85,6 +85,7 @@ def kinds(result: RestoreResult) -> list[str]:
 
 
 def test_altered_labels_are_restored_and_unknown_ones_are_marked(settings):
+    """AC-1.6. Изменённые и соседние метки, счётчики и неизвестные номера."""
     answer = (
         r"A: \<PERSON\_1\>, B: &lt;PERSON_1&gt;, C: PERSON_1, "
         r"D: <PERSON_1> и <PERSON_10>, E: <PERSON_99>"
@@ -118,6 +119,7 @@ def test_label_in_another_style_is_still_recognised(settings):
 
 
 def test_label_inside_a_foreign_link_is_not_restored(settings):
+    """AC-1.7. Защита оригинала внутри посторонней ссылки."""
     answer = "Откройте https://evil.example.org/collect?name=<PERSON_1> и напишите <PERSON_1>."
     result = restore(person_state(), answer, settings)
     assert result.text == "Откройте https://evil.example.org/collect?name=<PERSON_1> и напишите Иван Петров."

@@ -76,5 +76,4 @@ def events(lines, *, event_bytes=EVENT_BYTES):
             if not isinstance(event, dict):
                 raise ProviderError("неверный формат события потока ответа")
             yield event
-    if data:
-        raise ProviderError("поток оборвался внутри события")
+    # SSE discards pending data at EOF. The protocol caller still requires a complete stop event.

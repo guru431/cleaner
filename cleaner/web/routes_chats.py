@@ -1,7 +1,6 @@
 """Чаты: список с поиском, лента, ввод текста и ответа модели, состояние обработки, скачивание."""
 import bisect
 import hashlib
-import ipaddress
 import json
 import uuid
 from collections import Counter
@@ -18,6 +17,7 @@ from cleaner.core import leakcheck
 from cleaner.core.agent import walk
 from cleaner.core.types import ChatState, EntityType, Settings
 from cleaner.engines import local_settings
+from cleaner.local_llm import is_loopback
 from cleaner.service import LOCAL_PENDING, AnswerView, ChatView, ConfirmRevision, EditRefused, InputView, TextTooLong, last_included, local_pending
 from cleaner.storage.repo import Chat, Item, StaleState
 from cleaner.web import auth, render
@@ -330,12 +330,8 @@ def _local_hint(request: Request, target) -> str:
     except ValueError:
         port = None
     node = (f"[{host}]" if ":" in host else host) + (f":{port}" if port else "")
-    try:
-        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        loopback = False
     tr = for_request(request)
-    if loopback:
+    if is_loopback(target.url):
         return tr("Без очистки: оригиналы остаются на этом сервере (локальная модель по адресу {node})", node=node)
     return tr("Без очистки: оригиналы уходят локальной модели на узел {node}", node=node)
 
@@ -600,6 +596,7 @@ def advanced_chat(request: Request, chat_id: str, viewer: Viewer = Depends(get_v
         route=progress, stages=STAGES,
         local=request.app.state.engines is not None,
         local_selection=selection, local_numbers=numbers, local_model=target.model,
+        remote_gateway=not is_loopback(target.url),
         local_hint=_local_hint(request, target) if request.app.state.engines is not None else "",
         local_pending=(LOCAL_PENDING if local_pending(entry.item for entry in view.items) else
                        "Добавьте вопрос" if not local_turn or local_turn.kind != "input" else ""),

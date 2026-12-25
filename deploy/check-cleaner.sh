@@ -117,7 +117,9 @@ rules=$(LC_ALL=C ufw status 2>/dev/null || true)
 # Входящие правила порта: и без протокола, и IPv6 («(v6)») — они тоже открывают порт; ALLOW OUT и FWD — не к службе.
 port_rules=$(python3.12 /usr/local/sbin/cleaner_egress_rules.py --ufw "$PORT" <<< "$rules")
 wanted=$(for net in $CLIENTS; do echo "${net%/32}"; done | LC_ALL=C sort -u)
-if [[ -n "$wanted" && "$port_rules" == "$wanted" ]]; then
+if grep -qx 'Status: inactive' <<< "$rules"; then
+    echo "ufw неактивен — действует таблица cleaner_egress, сверка с профилем в разделе 5"
+elif grep -qx 'Status: active' <<< "$rules" && [[ -n "$wanted" && "$port_rules" == "$wanted" ]]; then
     ok "порт ${PORT} открыт только для ${CLIENTS}"
 else
     bad "правила ufw для ${PORT}: ${port_rules:-нет}"

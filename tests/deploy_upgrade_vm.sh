@@ -49,7 +49,18 @@ installed() {
     cmp "$1/deploy/cleaner-egress-watch.timer" /etc/systemd/system/cleaner-egress-watch.timer
 }
 
+# Одноразовая ВМ, в том числе при запуске через SSH на нестандартном порту.
+connection=${SSH_CONNECTION:-}
+ssh_port=${CLEANER_DEPLOY_SSH_PORT:-${connection##* }}
+ssh_port=${ssh_port:-22}
+[[ "$ssh_port" =~ ^[0-9]+$ && "$ssh_port" -ge 1 && "$ssh_port" -le 65535 ]]
+systemd-run --on-active=10m --unit=ufw-failsafe /usr/sbin/ufw --force disable
+ufw allow "$ssh_port/tcp"
 ufw --force enable
+LC_ALL=C ufw status | grep -Eq "^$ssh_port/tcp +ALLOW"
+systemctl stop ufw-failsafe.timer
+stock_reload=$(systemctl show nftables.service --property=ExecReload --value)
+[[ "$stock_reload" == *'nft -f /etc/nftables.conf'* ]]
 printf '%s\n' 'Invented-vm-password-456' 'Invented-vm-password-456' |
     setsid --wait bash "$WORK/old/deploy/install-cleaner.sh" "$WORK/old" test-admin
 systemctl stop ufw-failsafe.timer
@@ -75,6 +86,12 @@ check_chat() {
 bash "$WORK/new/deploy/install-cleaner.sh" "$WORK/new"
 installed "$WORK/new"
 check_chat
+reload=$(systemctl show nftables.service --property=ExecReload --value)
+[[ "$reload" == *'nft -f /etc/nftables.conf'*'/usr/local/sbin/cleaner-egress.sh'* ]]
+[[ "$(systemctl show cleaner.service --property=MemoryDenyWriteExecute --value)" == yes ]]
+[[ "$(systemctl show cleaner.service --property=SystemCallFilter --value)" != "" ]]
+[[ "$(stat -c '%U:%G:%a' /var/backups/cleaner-rollback)" == root:root:700 ]]
+if runuser -u cleaner -- test -x /var/backups/cleaner-rollback; then exit 1; fi
 new_schema=$(schema)
 [[ "$new_schema" -ge "$old_schema" && "$(sha256sum "$CERT")" == "$cert_digest" ]]
 expected=$(find "$WORK/new/cleaner/storage/migrations" -name '*.sql' -printf '%f\n' | sort | tail -n 1)
@@ -95,6 +112,7 @@ for target in key.pem cert.pem; do
     fi
     grep -q 'получен SIGTERM' "$WORK/signal.log"
     [[ "$(sha256sum "$CERT")" == "$cert_digest" ]]
+    if compgen -G "/etc/cleaner/tls/key.pem.prev-*" >/dev/null; then exit 1; fi
     installed "$WORK/new"
     check_chat
 done
@@ -119,7 +137,8 @@ write_code=$(curl --silent --show-error --max-time 10 --cacert "$TLS/cert.pem" -
     -d '{"title":"Synthetic request during upgrade"}' "https://$HOST_IP:$PORT/api/v1/chats")
 [[ "$write_code" == "503" ]] || rollback "приём записи открыт до конца проверки (код $write_code)"
 log "запись до конца проверки отклонена по HTTPS"
-kill -TERM "$$"
+[[ "$(stat -c '%U:%G:%a' "$DB_BACKUP")" == root:root:600 ]] || rollback "права копии базы"
+kill -HUP "$$"
 ''')
 path.write_text(script)
 PY
@@ -129,7 +148,9 @@ if CLEANER_REISSUE_CERT=1 CLEANER_DEPLOY_TEST_KEY="$key" bash "$WORK/fail/deploy
 fi
 cat "$WORK/rollback.log"
 grep -q 'запись до конца проверки отклонена по HTTPS' "$WORK/rollback.log"
-grep -q 'получен SIGTERM' "$WORK/rollback.log"
+grep -q 'получен SIGHUP' "$WORK/rollback.log"
+[[ ! -e /etc/cleaner/.startup-check ]]
+if compgen -G "/var/backups/cleaner-rollback/cleaner.db.bak-*" >/dev/null; then exit 1; fi
 grep -q 'новая версия успела изменить её схему' "$WORK/rollback.log"
 installed "$WORK/new"
 check_chat

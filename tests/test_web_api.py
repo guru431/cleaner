@@ -27,7 +27,7 @@ def test_no_key_is_401_json(api):
     program = api()
     response = program.client.get("/api/v1/chats")
     assert response.status_code == 401
-    assert response.json() == {"error": {"code": 401, "message": "Нужен действующий ключ доступа"}}
+    assert response.json() == {"error": {"code": "invalid_key", "message": "Нужен действующий ключ доступа"}}
 
 
 def test_manual_handoff_prevents_other_writes_until_cancelled(api, repo):
@@ -120,7 +120,7 @@ def test_status_poll_does_not_decrypt_the_item(repo, monkeypatch):
 
 def test_session_cookie_does_not_open_the_api(ivan):
     response = ivan.get("/api/v1/chats")
-    assert response.status_code == 401 and response.json()["error"]["code"] == 401
+    assert response.status_code == 401 and response.json()["error"]["code"] == "invalid_key"
 
 
 def test_key_in_either_header_with_spaces_works(api):
@@ -137,7 +137,7 @@ def test_malformed_keys_are_401_not_500(api):
     ):
         response = client.get("/api/v1/chats", headers=headers)
         assert response.status_code == 401, headers
-        assert response.json()["error"]["code"] == 401
+        assert response.json()["error"]["code"] == "invalid_key"
 
 
 def test_wrong_keys_are_throttled_by_address(api, repo, clock):
@@ -147,8 +147,9 @@ def test_wrong_keys_are_throttled_by_address(api, repo, clock):
         assert program.client.get("/api/v1/chats", headers=wrong).status_code == 401
     refused = program.client.get("/api/v1/chats", headers=wrong)
     assert refused.status_code == 429 and refused.headers["retry-after"] == "1"
-    assert refused.json()["error"]["code"] == 429
-    assert program.get("/api/v1/chats").status_code == 429          # пауза проверяется раньше ключа
+    assert refused.json()["error"]["code"] == "rate_limited"
+    assert program.get("/api/v1/chats").status_code == 200
+    assert program.client.get("/api/v1/chats", headers=wrong).status_code == 429
     clock.advance(seconds=1)
     assert program.get("/api/v1/chats").status_code == 200
     assert len(repo.audit_events("api_auth_failed")) == 5
@@ -195,7 +196,7 @@ def test_api_errors_are_json_without_request_values(api):
     for response in responses:
         assert response.headers["content-type"].startswith("application/json")
         assert "Заря-Восток" not in response.text and "12345" not in response.text
-        assert response.json()["error"]["code"] == response.status_code
+        assert response.json()["error"]["code"] == {422: "invalid_input", 404: "not_found"}[response.status_code]
 
 
 # --- очистка текста и файла (задача 3) -----------------------------------------------------
@@ -260,7 +261,7 @@ class TestSlowJobs:
         item_id = clean(program, chat_id, wait=0).json()["item_id"]
         assert program.delete(f"/api/v1/chats/{chat_id}").status_code == 204
         response = program.get(f"/api/v1/chats/{chat_id}/items/{item_id}")
-        assert response.status_code == 404 and response.json()["error"]["code"] == 404
+        assert response.status_code == 404 and response.json()["error"]["code"] == "not_found"
         deferred.run_all()
         assert repo.audit_events("error") == []
 
@@ -286,8 +287,7 @@ def test_text_limits_are_json_errors(api):
     chat_id = chat(program)
     responses = [clean(program, chat_id, ""), clean(program, chat_id, "   "), clean(program, chat_id, "я" * 500_001)]
     assert [r.status_code for r in responses] == [422, 422, 413]
-    for response in responses:
-        assert response.json()["error"]["code"] == response.status_code
+    assert [r.json()["error"]["code"] for r in responses] == ["invalid_input", "invalid_input", "request_too_large"]
     assert responses[0].json()["error"]["message"] == "Пустой текст"
 
 
@@ -303,7 +303,7 @@ def test_strings_that_are_not_utf_8_are_422_not_500(api, repo):
         (f"/api/v1/chats/{chat_id}/rules", f'{{"action": "mask", "value": "x\\ud800", "type": "TERM", "item_id": "{item_id}"}}'),
     ):
         response = program.post(path, content=body.encode("utf-8"), headers={"Content-Type": "application/json"})
-        assert (response.status_code, response.json()["error"]["code"]) == (422, 422), path
+        assert (response.status_code, response.json()["error"]["code"]) == (422, "invalid_input"), path
     assert repo.audit_events("error") == []
 
 
@@ -327,7 +327,7 @@ def test_items_of_other_chats_and_users_are_404(api, app):
     ):
         response = program.get(path)
         assert response.status_code == 404, path
-        assert response.json()["error"]["code"] == 404
+        assert response.json()["error"]["code"] == "not_found"
     assert clean(petr, first).status_code == 404
 
 
@@ -378,7 +378,7 @@ def test_file_over_the_limit_is_413(api, app):
     app.state.max_file_bytes = 1024
     program = api()
     response = program.post(f"/api/v1/chats/{chat(program)}/files", files={"file": ("big.txt", b"x" * 2048)})
-    assert response.status_code == 413 and response.json()["error"]["code"] == 413
+    assert response.status_code == 413 and response.json()["error"]["code"] == "request_too_large"
 
 
 def test_program_text_is_labelled_in_the_feed(ivan, api):
@@ -410,7 +410,7 @@ def test_restore_limits_are_json_errors(api):
         program.post(f"/api/v1/chats/{chat_id}/restore", json={"text": " "}),
         program.post(f"/api/v1/chats/{chat_id}/restore", json={"text": "я" * 500_001}),
     ]
-    assert [(r.status_code, r.json()["error"]["code"]) for r in responses] == [(422, 422), (413, 413)]
+    assert [(r.status_code, r.json()["error"]["code"]) for r in responses] == [(422, "invalid_input"), (413, "request_too_large")]
 
 
 def test_entities_list_replacements_originals_and_counts(api):
@@ -450,7 +450,7 @@ def test_bad_rules_are_422(api):
         {"action": "hide", "value": "Заря-Восток"},
     ):
         response = program.post(rules, json=body)
-        assert (response.status_code, response.json()["error"]["code"]) == (422, 422), body
+        assert (response.status_code, response.json()["error"]["code"]) == (422, "invalid_input"), body
         assert "Лето-Сириус" not in response.text
     refused = program.post(rules, json={"action": "mask", "value": "Заря-Восток", "type": "TERM", "item_id": foreign})
     assert refused.status_code == 422 and refused.json()["error"]["message"] == "выделите фрагмент текста"

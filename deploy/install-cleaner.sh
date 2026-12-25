@@ -25,6 +25,7 @@ SRC=${1:?укажите каталог доставки}
 ADMIN=${2:-}
 APP=/opt/cleaner
 DATA=/var/lib/cleaner
+BACKUP_DIR=/var/backups/cleaner-rollback
 ETC=/etc/cleaner
 ENVF=$ETC/cleaner.env
 CONF=$ETC/cleaner.toml
@@ -210,13 +211,11 @@ fi
 install -d -o cleaner -g cleaner -m 0750 "$APP/models"     # модели слоя 4 и Docling: пишет только models download
 
 # --- настройки: ставятся один раз, адрес службы — из профиля хоста -----------------
+CONF_CREATED=0
 if [[ ! -f "$CONF" ]]; then
     sed "s|^host = .*|host = \"${HOST_IP}\"   # профиль ${HOST_NAME}: только интерфейс сети клиентов (SEC-8)|" \
-        "$SRC/deploy/cleaner.toml" > "$CONF"
-    chown root:cleaner "$CONF"
-    chmod 0640 "$CONF"
-    grep -q "^host = \"${HOST_IP}\"" "$CONF" || fail "в $CONF не подставился адрес $HOST_IP"
-    log "настройки установлены: $CONF"
+        "$SRC/deploy/cleaner.toml" > "$AUX_PREV/new.toml"
+    grep -q "^host = \"${HOST_IP}\"" "$AUX_PREV/new.toml" || fail "в $CONF не подставился адрес $HOST_IP"
 else
     log "настройки уже есть — не трогаю: $CONF"
 fi
@@ -230,6 +229,7 @@ fi
 # и до 29.10.2026: с CA:TRUE (так openssl выпускает самоподписанный по умолчанию) их не принимает Codex (rustls) — план 5В.
 TLS_SWAP=0
 HOST_ENV_CHANGED=0
+if [[ -e "$HOST_ENV" ]]; then cp -a "$HOST_ENV" "$AUX_PREV/host.env"; fi
 if [[ "${CLEANER_REISSUE_CERT:-0}" == "1" || ! -s "$TLS/cert.pem" || ! -s "$TLS/key.pem" ]]; then
     # Каталог mktemp доступен только root. Рабочая пара остаётся на месте до остановки службы.
     NEXT="$AUX_PREV/new"
@@ -258,10 +258,8 @@ if [[ "${CLEANER_REISSUE_CERT:-0}" == "1" || ! -s "$TLS/cert.pem" || ! -s "$TLS/
     for f in cert.pem key.pem; do
         if [[ -e "$TLS/$f" ]]; then
             cp -a "$TLS/$f" "$AUX_PREV/$f"
-            cp -a "$TLS/$f" "$TLS/$f.prev-$STAMP"
         fi
     done
-    if [[ -e "$HOST_ENV" ]]; then cp -a "$HOST_ENV" "$AUX_PREV/host.env"; fi
     if [[ $CHANGE_HOST -eq 1 ]]; then
         cp -a "$CONF" "$AUX_PREV/cleaner.toml"
         sed "s|^host = .*|host = \"${HOST_IP}\"|" "$CONF" > "$NEXT/cleaner.toml"
@@ -274,6 +272,8 @@ fi
 PREV_CODE=""
 PREV_VENV=""
 PREV_UNIT=""
+# Каталог доставки закрыт для cleaner. Передаём ему код помощника, без пути к копии и без ключей.
+DB_TOOL=$(<"$SRC/deploy/rollback_db.py")
 DB_BACKUP=""
 SCHEMA_BEFORE=""
 STOPPED=0
@@ -348,7 +348,7 @@ restore_aux() {
     return "$changed"
 }
 rollback() {
-    trap '' INT TERM
+    trap '' HUP INT TERM
     trap - ERR
     set +e
     AUX_KEEP=1
@@ -400,14 +400,17 @@ rollback() {
             cp -a "$AUX_PREV/cleaner.toml" "$CONF" || failed=1
             HOST_IP=$conf_host
         fi
+        log "завершён откат сертификата и профиля"
+    fi
+    if [[ ${TLS_SWAP:-0} -eq 1 || $FIRST_INSTALL -eq 1 ]]; then
         HOST_ENV_CHANGED=1
         if [[ -f "$AUX_PREV/host.env" ]]; then
             cp -a "$AUX_PREV/host.env" "$HOST_ENV" || failed=1
         else
             rm -f -- "$HOST_ENV" || failed=1
         fi
-        log "завершён откат сертификата и профиля"
     fi
+    if [[ ${CONF_CREATED:-0} -eq 1 ]]; then rm -f -- "$CONF" || failed=1; fi
     if restore_aux; then
         aux=1
         log "сценарии и юниты границ выхода наружу возвращены"
@@ -417,11 +420,8 @@ rollback() {
     fi
     # Новая версия могла успеть поднять схему базы при старте: прежний код такую базу не откроет.
     if [[ ${START_ATTEMPTED:-0} -eq 1 && -n "$DB_BACKUP" && "$(schema_version 2>/dev/null || echo '?')" != "$SCHEMA_BEFORE" ]]; then
-        local restored
-        if ! restored=$(mktemp "${DB%/*}/.cleaner-restore.XXXXXX") ||
-           ! install -o cleaner -g cleaner -m 0600 "$DB_BACKUP" "$restored" ||
-           ! mv -T -- "$restored" "$DB" || ! rm -f "$DB-wal" "$DB-shm" "$DB-journal"; then
-            [[ -z "$restored" ]] || rm -f -- "$restored"
+        # root открывает только собственную копию. С рабочим каталогом работает служебная учётная запись.
+        if ! runuser -u cleaner -- python3.12 -I -c "$DB_TOOL" restore "$DB" < "$DB_BACKUP"; then
             failed=1
             log "не удалось вернуть базу из $DB_BACKUP"
         else
@@ -473,6 +473,7 @@ rollback() {
     exit "${2:-1}"
 }
 trap 'rollback "сбой в строке $LINENO"' ERR
+trap 'rollback "получен SIGHUP" 129' HUP
 trap 'rollback "получен SIGINT" 130' INT
 trap 'rollback "получен SIGTERM" 143' TERM
 
@@ -522,6 +523,11 @@ fi
 mv "$APP/cleaner.new" "$APP/cleaner"
 
 # --- юнит и проверка ---------------------------------------------------------------
+if [[ -f "$AUX_PREV/new.toml" ]]; then
+    CONF_CREATED=1
+    install -o root -g cleaner -m 0640 "$AUX_PREV/new.toml" "$CONF"
+    log "настройки установлены: $CONF"
+fi
 # Профиль — для cleaner-egress.sh и check-cleaner.sh, которые живут вне каталога доставки. Секретов в нём нет.
 if [[ -d "$AUX_PREV/new" ]]; then
     if [[ $FIRST_INSTALL -eq 0 ]]; then stop_service; fi
@@ -576,19 +582,9 @@ fi
 # --- копия базы: новая версия мигрирует схему при старте, а прежний код базу новой версии не откроет ----
 if [[ $FIRST_INSTALL -eq 0 ]]; then
     SCHEMA_BEFORE=$(schema_version)
-    DB_BACKUP="$DB.bak-$STAMP"
-    runuser -u cleaner -- python3.12 - "$DB" "$DB_BACKUP" <<'PY'
-import os
-import sqlite3
-import sys
-
-os.umask(0o077)
-source, target = sqlite3.connect(sys.argv[1]), sqlite3.connect(sys.argv[2])
-source.backup(target)
-target.close()
-source.close()
-PY
-    chmod 0600 "$DB_BACKUP"
+    install -d -o root -g root -m 0700 "$BACKUP_DIR"
+    DB_BACKUP=$(mktemp "$BACKUP_DIR/cleaner.db.bak-$STAMP.XXXXXX")
+    runuser -u cleaner -- python3.12 -I -c "$DB_TOOL" backup "$DB" > "$DB_BACKUP"
     log "копия базы до обновления: $DB_BACKUP (схема версии $SCHEMA_BEFORE); стирается, когда служба ответит"
 fi
 
@@ -604,8 +600,9 @@ if [[ $FIRST_INSTALL -eq 1 ]]; then
     systemctl enable cleaner.service >/dev/null 2>&1
 fi
 # Сначала закрыть возможность отката, затем открыть приём запросов новой версии.
-trap - ERR INT TERM
-rm -f -- "$STARTUP_GATE" || fail "не удалось открыть приём запросов: $STARTUP_GATE"
+trap '' HUP INT TERM
+rm -f -- "$STARTUP_GATE" || rollback "не удалось открыть приём запросов: $STARTUP_GATE"
+trap - ERR
 # Имя копии содержит время сохранения, mtime каталога принадлежит старому релизу.
 mapfile -t backups < <(compgen -G "$APP/cleaner.bak-*" | LC_ALL=C sort -r)
 for old in "${backups[@]:3}"; do
@@ -615,11 +612,22 @@ done
 # ключом (FR-1.4, AC-1.10): она стирается, как и оставленные неполными откатами копии. shred — по возможности:
 # журнал ФС и SSD его не гарантируют.
 shopt -s nullglob
-db_copies=("$DB".bak-*)
+db_copies=("$BACKUP_DIR"/cleaner.db.bak-*)
 if (( ${#db_copies[@]} )); then
     shred -u -- "${db_copies[@]}" || rm -f -- "${db_copies[@]}"
     log "копии базы стёрты: служба ответила, откат больше не нужен"
 fi
+# Копии старого установщика находятся в рабочем каталоге. root не открывает эти файлы.
+runuser -u cleaner -- find "$DB_DIR" -maxdepth 1 -type f -name 'cleaner.db.bak-*' -delete
+for f in cert.pem key.pem; do
+    # До успешного запуска прежняя пара нужна только откату и лежит в закрытом каталоге.
+    if [[ -f "$AUX_PREV/$f" ]]; then cp -a "$AUX_PREV/$f" "$TLS/$f.prev-$STAMP"; fi
+    mapfile -t previous < <(compgen -G "$TLS/$f.prev-*" | LC_ALL=C sort -r)
+    for old in "${previous[@]:3}"; do
+        if [[ "$f" == key.pem ]]; then shred -u -- "$old"; else rm -f -- "$old"; fi
+    done
+done
+trap - HUP INT TERM
 log "служба отвечает: https://${HOST_IP}:${PORT}/login"
 
 # --- вход: порт открыт только сети клиентов -------------------------------------------
@@ -637,22 +645,24 @@ if grep -qx 'Status: inactive' <<< "$RULES"; then
 elif [[ ${#missing[@]} -eq 0 ]]; then
     log "правила ufw для ${PORT} уже есть — страховку не взвожу"
 else
-    systemctl stop ufw-failsafe.timer ufw-failsafe.service >/dev/null 2>&1 || true
+    if systemctl is-active --quiet ufw-failsafe.timer ufw-failsafe.service; then
+        fail "уже действует ufw-failsafe — проверьте предыдущие изменения, правила не тронуты"
+    fi
     systemctl reset-failed ufw-failsafe.timer ufw-failsafe.service >/dev/null 2>&1 || true
-    systemd-run --on-active=10m --unit=ufw-failsafe /usr/sbin/ufw --force disable >/dev/null \
+    tag="cleaner-$STAMP-$$"
+    systemd-run --on-active=10m --unit=ufw-failsafe /usr/bin/python3.12 "$EGRESS_RULES" \
+        --rollback-ufw "$PORT" "$tag" "${missing[@]}" >/dev/null \
         || fail "страховка ufw-failsafe не поставлена — правила не тронуты"
-    # Без этой проверки set -e молча вышел бы с взведённой страховкой, и ufw выключился бы через 10 минут.
     for net in "${missing[@]}"; do
-        if ! ufw allow proto tcp from "$net" to any port "$PORT" comment 'cleaner' >/dev/null; then
-            systemctl stop ufw-failsafe.timer >/dev/null 2>&1 || true
-            fail "правило ufw для ${PORT} из ${net} не добавлено; страховка снята — служба недоступна части клиентов"
+        if ! ufw allow proto tcp from "$net" to any port "$PORT" comment "$tag" >/dev/null; then
+            fail "правило ufw для ${PORT} из ${net} не добавлено, страховка вернёт прежний доступ"
         fi
     done
     systemctl try-restart ai-egress-guard.service >/dev/null 2>&1 || true
     log "правила ufw добавлены: ${PORT}/tcp из ${missing[*]}; страховка ufw-failsafe — 10 минут"
     log "ТЕПЕРЬ откройте НОВОЕ SSH-подключение и убедитесь, что оно проходит."
     log "После этого снимите страховку:  sudo systemctl stop ufw-failsafe.timer"
-    log "Если что-то пошло не так — подождите 10 минут, ufw выключится сам."
+    log "Через 10 минут страховка удалит только добавленные сейчас правила Cleaner."
 fi
 # Правило для сети, которой больше нет в CLIENTS, установщик не снимает — его могли поставить и вручную, — а называет:
 # check-cleaner.sh считает лишнее правило провалом. Сеть — поле после ALLOW (после ALLOW IN); ALLOW OUT и ALLOW FWD —
@@ -662,7 +672,7 @@ while read -r net; do
         [[ "${net%/32}" == "${client%/32}" ]] && continue 2
     done
     log "ВНИМАНИЕ: порт ${PORT} открыт и для ${net}, а в CLIENTS профиля её нет. Если это больше не клиент — \
-найдите номер правила (sudo ufw status numbered) и удалите его: sudo ufw delete <номер>"
+под отдельной страховкой ufw-failsafe найдите номер правила (sudo ufw status numbered) и удалите его: sudo ufw delete <номер>"
 done < <(printf '%s\n' "$allowed" | grep . || true)
 
 log "отпечаток сертификата — сверить в браузере при первом входе:"

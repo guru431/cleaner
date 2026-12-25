@@ -9,6 +9,7 @@ import os
 import re
 import ssl
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from threading import BoundedSemaphore
@@ -64,6 +65,7 @@ class StudioOIDC:
     redirect_uri: str
     client_secret: str = field(repr=False)
     tls: ssl.SSLContext | bool = True
+    monotonic: Callable[[], float] = field(default=time.monotonic, repr=False)
 
     @classmethod
     def from_env(cls) -> StudioOIDC | None:
@@ -93,7 +95,7 @@ class StudioOIDC:
         if not slots.acquire(blocking=False):
             raise Unavailable()
         try:
-            started = time.monotonic()
+            started = self.monotonic()
             with httpx.Client(verify=self.tls, timeout=3.0, trust_env=False, follow_redirects=False) as client:
                 with client.stream(method, self.issuer + path, **options) as response:
                     if response.status_code in {400, 401, 403}:
@@ -103,7 +105,7 @@ class StudioOIDC:
                     body = bytearray()
                     for chunk in response.iter_bytes():
                         body.extend(chunk)
-                        if len(body) > 16_384 or time.monotonic() - started > 5:
+                        if len(body) > 16_384 or self.monotonic() - started > 5:
                             raise Unavailable()
             payload = json.loads(body)
         except (httpx.HTTPError, OSError, ValueError):

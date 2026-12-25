@@ -18,11 +18,17 @@ def chat_answer(content, finish="stop"):
 
 
 @pytest.mark.parametrize("url", [
-    "http://127.0.0.1:30000/v1", "http://localhost:30000/v1", "http://10.20.0.10:30000/v1",
+    "http://127.0.0.1:30000/v1", "http://localhost:30000/v1", "https://10.20.0.10:30000/v1",
     "https://192.168.41.41:30010/v1", "http://[::1]:30000/v1", "https://llm.corp.example/v1",
 ])
 def test_loopback_private_and_trusted_addresses_are_accepted(url):
     check_address(url, frozenset({"llm.corp.example"}))
+
+
+@pytest.mark.parametrize("host", ["10.20.0.10", "llm.corp.example", "[fd00::1]"])
+def test_non_loopback_gateway_requires_tls(host):
+    with pytest.raises(ValueError, match="TLS"):
+        check_address(f"http://{host}/v1", frozenset({"llm.corp.example"}))
 
 
 @pytest.mark.parametrize("url", [

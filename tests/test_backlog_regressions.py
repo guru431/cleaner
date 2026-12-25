@@ -40,6 +40,28 @@ def test_error_body_masks_a_secret_crossing_the_output_limit(chunks, limit, expe
             upstream.close()
 
 
+@pytest.mark.parametrize("secrets", [(), ("synthetic-secret",)])
+@pytest.mark.parametrize("symbol", ["Я", "€", "😀"])
+def test_error_body_limit_preserves_whole_utf8_characters(secrets, symbol):
+    with httpx.Client() as client:
+        body = ("ok" + symbol + "x").encode()
+        upstream = Upstream(client, httpx.Response(503, content=body), secrets, owns_client=False)
+        try:
+            assert upstream.read(len(body) - 2) == b"ok"
+        finally:
+            upstream.close()
+
+
+def test_error_body_checks_utf8_after_redaction_shortens_the_prefix():
+    with httpx.Client() as client:
+        body = "synthetic-secretЖ".encode()
+        upstream = Upstream(client, httpx.Response(503, content=body), ("synthetic-secret",), owns_client=False)
+        try:
+            assert upstream.read(len(body) - 1) == b"***"
+        finally:
+            upstream.close()
+
+
 def test_error_body_masks_overlapping_credentials():
     with httpx.Client() as client:
         upstream = Upstream(client, httpx.Response(503, content=b"abcde"), ("abc", "bcd"), owns_client=False)

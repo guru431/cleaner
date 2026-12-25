@@ -174,6 +174,9 @@
         {% include "_csrf.html" %}
         <input type="hidden" name="selection" value="{{ local_selection }}">
         <div class="sub" title="{{ local_hint }}">{{ local_hint }} · {{ local_model }} · {{ _("Сообщения") }} {{ local_numbers | join(", ") or "—" }}</div>
+        {% if remote_gateway and gateway and not local_pending %}
+        <label><input type="checkbox" name="confirm_originals" value="yes" required> {{ _("Подтверждаю отправку оригиналов на указанный узел") }}</label>
+        {% endif %}
     {% if not gateway %}<button disabled>{{ _("Спросить локальную модель") }}</button>
     {% elif local_pending %}
         <button disabled title="{{ _(local_pending) }}">{{ _("Спросить локальную модель") }}</button>

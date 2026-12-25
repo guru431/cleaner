@@ -4,12 +4,14 @@ from cleaner.core.detect import rules
 
 
 def test_selfcheck_passes():
+    """AC-1.9. Проверка исправного конвейера."""
     lines: list[str] = []
     assert selfcheck.run(lines.append) == 0
     assert lines == [f"OK: подложенные значения скрыты и восстановлены ({len(selfcheck.CANARIES)})"]
 
 
 def test_selfcheck_fails_when_a_layer_finds_nothing(monkeypatch):
+    """AC-1.9. Самопроверка выявляет отказ слоя."""
     monkeypatch.setattr(rules, "detect", lambda text, ctx: [])
     lines: list[str] = []
     assert selfcheck.run(lines.append) == 1

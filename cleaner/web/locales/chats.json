@@ -21,6 +21,8 @@
   "Без ответа модели {glued} соседние вопросы уйдут одним сообщением.": "Without model replies {glued}, adjacent questions will be sent as one message.",
   "Без очистки: оригиналы остаются на этом сервере (локальная модель по адресу {node})": "Sent without sanitization. Originals stay on this server (local model at {node}).",
   "Без очистки: оригиналы уходят локальной модели на узел {node}": "Sent without sanitization. Originals go to the local model on {node}.",
+  "Подтверждаю отправку оригиналов на указанный узел": "I agree to send the originals to the host shown above",
+  "Подтвердите отправку оригиналов на указанный узел": "Confirm sending the originals to the specified host",
   "Без этой отметки примеры с исходным текстом останутся в эталонном наборе под общим ключом; удалить их сможет только администратор на странице «Эталонный набор».": "Clear this checkbox to keep examples with original text in the Reference dataset under the shared key. An administrator can delete them from that page.",
   "Блок": "Block",
   "Блоков модели в истории: {model_blocks}, не найдено в журнале: {model_fresh}.": "Model blocks in history: {model_blocks}. Missing from the sent-block log: {model_fresh}.",

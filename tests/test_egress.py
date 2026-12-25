@@ -96,6 +96,13 @@ def test_nontext_stream_is_bounded_before_json_parse(ctx, monkeypatch, limit):
     assert next(chunks) == b'must not be read'
 
 
+def test_sse_discards_an_unterminated_tail_but_still_requires_a_complete_stop_event(ctx):
+    complete = anthropic_chunks("Ответ").rstrip(b"\n")
+    assert run(ctx, connection("anthropic"), Recorder(complete)) == "Ответ"
+    with pytest.raises(ProviderError, match="оборвался"):
+        run(ctx, connection("anthropic"), Recorder(sse({"type": "message_stop"}, done=False).rstrip(b"\n")))
+
+
 def test_anthropic_request_and_stream(ctx, state, settings):
     recorder = Recorder(anthropic_chunks("Готово, ", "<EMAIL_1>"))
     conn = connection("anthropic", "https://llm.example/anthropic")

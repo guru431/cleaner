@@ -236,10 +236,16 @@ def test_request_scope_pins_a_literal_address(guard, monkeypatch):
         guard.connect("8.8.8.8")
 
 
-def test_request_scope_without_a_watch_is_empty(monkeypatch):
+def test_request_scope_without_a_watch_is_empty(monkeypatch, guard):
     monkeypatch.setattr(watch, "_installed", None)
-    with request_scope(CLIENT_PROVIDER):
-        watch.pin(CLIENT_PROVIDER, "8.8.8.8")
+    with request_scope(CLIENT_PROVIDER) as scope:
+        assert scope is None
+        assert watch.pin(CLIENT_PROVIDER, "8.8.8.8") is None
+        with pytest.raises(EgressRefused):
+            guard.connect("8.8.8.8")
+    assert watch._installed is None
+    with pytest.raises(EgressRefused):
+        guard.connect("8.8.8.8")
 
 
 _PROCESS = """

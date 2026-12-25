@@ -12,11 +12,13 @@ import re
 import threading
 import time
 import uuid
+from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from itertools import accumulate
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -170,6 +172,22 @@ def _shape(unit: walk.Unit) -> str:
     )
     type_ = unit.node.get("type") if isinstance(unit.node, dict) else None
     return f"{path} type={type_}" if isinstance(type_, str) and _SHAPE_NAME.fullmatch(type_) else path
+
+
+def _mask_crossings(texts: list[str], found: pipeline.SanitizeResult) -> Iterator[tuple[int, str]]:
+    """Метка остаётся в первой части. Не затронутые границей значения обработает обычная очистка блока."""
+    ends = list(accumulate(map(len, texts)))
+    for span in reversed(found.spans):
+        first = bisect_right(ends, span.start)
+        last = bisect_left(ends, span.end)
+        if first == last:
+            continue
+        left = ends[first - 1] if first else 0
+        texts[first] = texts[first][:span.start - left] + span.surrogate
+        for i in range(first + 1, last):
+            texts[i] = ""
+        texts[last] = texts[last][span.end - ends[last - 1]:]
+        yield first, span.entity_id
 
 
 def _snapshot(state: ChatState) -> ChatState:
@@ -830,6 +848,12 @@ class AgentService:
             if node is not unit.node:
                 legacy[unit.path] = ledger.block_digest(secret, proto.name, unit.role, unit.kind, unit.node)
         groups: dict[str, list[walk.Unit]] = {"in": [], "out": []}
+        runs = list(walk.adjacent_user_text(units))
+        for run in runs:
+            # A fragment checked alone cannot attest to the same fragment with different neighbours.
+            context = ledger.block_digest(secret, proto.name, "user", "parts", [digests[u.path] for u in run])
+            for index, unit in enumerate(run):
+                digests[unit.path] = ledger.block_digest(secret, proto.name, "user", "part", [context, index])
         for unit in units:
             try:
                 coverage.validate_opaque(unit)
@@ -865,14 +889,34 @@ class AgentService:
                     fresh.append((direction, unit))
         if fresh:
             state = result.state = _snapshot(state)
+        adjacent = [run for run in runs if any(u.path not in repeated for u in run)]
         # Блоки очищаются по одному: значение, найденное в позднем блоке (учётная запись из пути профиля в описании
         # инструмента), в раннем осталось бы открытым, и проверка отказывала бы запросу при каждом повторе агента.
         # Второй проход очищает новые блоки с уже полным состоянием чата.
         for _ in range(2):
             replaced, checked, entries = dict(repeated), list(structural), []
             result.new, result.replaced, result.withheld = 0, Counter(), Counter()
+            parts, crossing_counts = {}, {}
+            for run in adjacent:
+                texts = [u.node["text"] for u in run]
+                try:
+                    found = pipeline.sanitize(state, "".join(texts), settings)
+                except Exception:
+                    raise self._refuse(call, 503, "overloaded_error", "Cleaner: не удалось проверить части сообщения",
+                                       "layer_down", _RETRY, chat_id=chat_id) from None
+                if not found.spans:
+                    continue
+                for i, identifier in _mask_crossings(texts, found):
+                    crossing_counts[run[i].path] = state.entities[identifier].type.value
+                for u, text in zip(run, texts):
+                    if text != u.node["text"]:
+                        parts[u.path] = dict(u.node, text=text)
             for direction, unit in fresh:
-                node, withheld, counts = self._new(proto, unit, direction, state, settings, layers)
+                candidate = replace(unit, node=parts[unit.path]) if unit.path in parts else unit
+                node, withheld, counts = self._new(proto, candidate, direction, state, settings, layers)
+                if not withheld and unit.path in crossing_counts:
+                    kind = crossing_counts[unit.path]
+                    counts[kind] = counts.get(kind, 0) + 1
                 replaced[unit.path] = node
                 # Opaque Responses items may contain a separately cleaned summary. Inspect their final
                 # rebuilt representation in coverage.checked, after all child replacements are applied.
@@ -889,6 +933,8 @@ class AgentService:
                 result.replaced.update(counts)
                 if withheld:
                     result.withheld[withheld] += 1
+            for run in adjacent:
+                checked.append("".join(replaced[u.path]["text"] for u in run))
             body = proto.rebuild(call.body, replaced)
             if call.key.hold_secrets or access.id == CLIENT:     # ключу client — всегда (спецификация Studio 6.2 п. 6)
                 result.trusted = _trusted_text(proto, body)
@@ -986,6 +1032,19 @@ class AgentService:
             return found.sanitized
 
         try:
+            if unit.kind == "tool_result":
+                field = "output" if proto.name == "responses" else "content"
+                parts = unit.node.get(field)
+                if isinstance(parts, list):
+                    parts = parts.copy()
+                    for start, texts in walk.text_runs(parts):
+                        found = pipeline.sanitize(state, "".join(texts), settings, layers)
+                        for _, identifier in _mask_crossings(texts, found):
+                            counts[state.entities[identifier].type.value] += 1
+                        for index, text in enumerate(texts, start):
+                            if text != parts[index]["text"]:
+                                parts[index] = dict(parts[index], text=text)
+                    unit = replace(unit, node={**unit.node, field: parts})
             node = proto.sanitize_unit(unit, clean)
         except _LayerDown:
             raise

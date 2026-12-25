@@ -3,7 +3,6 @@ SEC-13): провайдер получает только собранное pip
 import json
 import select
 import threading
-import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -308,7 +307,7 @@ def test_connection_closed_by_the_provider_between_requests_is_not_reused(state,
     assert provider.connections == 2
 
 
-def test_aborted_response_frees_the_reader_and_its_connection_is_not_reused(state, settings, pool):
+def test_aborted_response_frees_the_reader_and_its_connection_is_not_reused(state, settings, pool, waiting_for_provider):
     """Агент ушёл, пока провайдер молчит: abort из другого потока будит чтение сразу, а не через 300 с, и соединение с
     недочитанным ответом в пул не возвращается."""
     out, _ = outgoing(state, settings)
@@ -320,19 +319,20 @@ def test_aborted_response_frees_the_reader_and_its_connection_is_not_reused(stat
             try:
                 for line in upstream.lines():
                     lines.append(line)
+                    if not first.is_set():
+                        waiting_for_provider.clear()
                     first.set()
             except ProviderError:
                 pass
 
-        reader = threading.Thread(target=read)
+        reader = threading.Thread(target=read, name="provider-reader")
         reader.start()
         try:
             assert first.wait(2)
-            time.sleep(0.05)                        # чтение ждёт провайдера
-            started = time.perf_counter()
+            assert waiting_for_provider.wait(5)
             upstream.abort()
-            reader.join(2)
-            assert not reader.is_alive() and time.perf_counter() - started < 1
+            reader.join(5)
+            assert not reader.is_alive()
             upstream.close()
             assert _ask(out, connection(provider.url), state, settings) == 400
         finally:

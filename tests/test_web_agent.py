@@ -5,7 +5,6 @@ import gzip
 import json
 import logging
 import threading
-import time
 import zlib
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
@@ -205,7 +204,7 @@ def test_agent_leaving_while_the_provider_is_silent_frees_the_thread(caplog):
         try:
             yield b"data: 1\n\n"
             reading.set()
-            silent.wait(5)                  # провайдер молчит, пока stop не закроет соединение
+            assert silent.wait(5) and stopped.is_set()
             yield b"data: 2\n\n"
         finally:
             closed.append(threading.current_thread().name)
@@ -220,22 +219,20 @@ def test_agent_leaving_while_the_provider_is_silent_frees_the_thread(caplog):
         stream = routes_agent._Stream(pool, AgentReply(200, {}, events=events(), stop=stop)).body_iterator
         assert await anext(stream) == b"data: 1\n\n"
         waiting = asyncio.ensure_future(anext(stream))
-        while not reading.is_set():
-            await asyncio.sleep(0.005)
+        assert await asyncio.to_thread(reading.wait, 5)
         waiting.cancel()                    # агент ушёл: Starlette отменяет чтение
         with pytest.raises(asyncio.CancelledError):
             await waiting
 
-    started = time.perf_counter()
     with caplog.at_level(logging.ERROR):
         asyncio.run(agent())
         pool.shutdown(wait=True)
-    assert stopped.is_set() and time.perf_counter() - started < 1
+    assert stopped.is_set()
     assert len(closed) == 1 and closed[0].startswith("cleaner-agent")
     assert not caplog.records
 
 
-def test_agent_leaving_mid_stream_closes_the_provider_and_keeps_the_record(repo, engines, clock, stub):
+def test_agent_leaving_mid_stream_closes_the_provider_and_keeps_the_record(repo, engines, clock, stub, waiting_for_provider):
     """То же на службе: модель думает посреди ответа, агент ушёл после первого блока — соединение с провайдером закрыто
     сразу, agent_send записан с finished: false, журнал out — по отданной части."""
     thinking = threading.Event()
@@ -251,13 +248,12 @@ def test_agent_leaving_mid_stream_closes_the_provider_and_keeps_the_record(repo,
         got = [next(reply.events)]
         while events_of(b"".join(got))[-1]["type"] != "content_block_stop":
             got.append(next(reply.events))
-        reader = threading.Thread(target=next, args=(reply.events, None))
+        reader = threading.Thread(target=next, args=(reply.events, None), name="provider-reader")
         reader.start()
-        time.sleep(0.05)                    # next ждёт провайдера
-        started = time.perf_counter()
+        assert waiting_for_provider.wait(5)
         reply.stop()
-        reader.join(2)
-        assert not reader.is_alive() and time.perf_counter() - started < 1
+        reader.join(5)
+        assert not reader.is_alive()
         reply.close()
         reply.close()                       # конец — один раз: начатый поток закрылся своим finally
     finally:

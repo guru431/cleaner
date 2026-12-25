@@ -428,16 +428,59 @@ def test_original_in_a_tool_name_refuses_the_request(gw, repo):
     assert repo.audit_events("agent_refused")[0].details["reason"] == "leak_structural"
 
 
-def test_planted_original_is_caught_in_egress(gw, repo, monkeypatch):
+def test_numeric_tool_data_is_cleaned_before_the_first_send_and_replay(gw):
+    """AC-5.9. JSON numbers in both directions use the same replacements as text."""
+    args = {"inn": 7707083893, "phone": 79031112233.0, "kpp": 770701001, "safe": [True, 7, 0.1, 123456789]}
+    request = body("Check", assistant({"type": "tool_use", "name": "find", "id": "t1", "input": args}),
+                   tool_result("t1", [{"result": args}]))
+    gw.stub.script += [model_turn("OK"), model_turn("OK")]
+    for _ in range(2):
+        gw.send(request)
+        messages = gw.stub.requests[-1]["body"]["messages"]
+        sent = messages[2]["content"][0]["input"]
+        assert sent == messages[3]["content"][0]["content"][0]["result"]
+        assert sent == {"inn": "<INN_1>", "phone": "<PHONE_1>", "kpp": "<KPP_1>", "safe": args["safe"]}
+
+
+@pytest.mark.parametrize("as_result", [True, False])
+def test_tool_values_split_across_adjacent_parts_are_cleaned_before_replay(gw, as_result):
+    parts = [walk.text_block(text) for text in ("Пароль от роутера: Qw", "Er", "Ty1234", "\nOK")]
+    request = body("Check", tool_result("t1", parts) if as_result else {"role": "user", "content": parts})
+    gw.stub.script += [model_turn("OK"), model_turn("OK")]
+    for _ in range(2):
+        gw.send(request)
+        sent = gw.stub.requests[-1]["body"]["messages"][2]["content"]
+        if as_result:
+            sent = sent[0]["content"]
+        assert len(sent) == len(parts)
+        assert "".join(p["text"] for p in sent) == "Пароль от роутера: <SECRET_1>\nOK"
+
+
+def test_adjacent_text_uses_its_own_ledger_context(gw):
+    gw.stub.script += [model_turn("OK")] * 2
+    first = walk.text_block("Пароль от роутера: Qw")
+    gw.send(body("Check", {"role": "user", "content": [first]}))
+    gw.send(body("Check", {"role": "user", "content": [first, walk.text_block("ErTy1234")]}))
+    sent = gw.stub.requests[-1]["body"]["messages"][2]["content"]
+    assert "".join(p["text"] for p in sent) == "Пароль от роутера: <SECRET_1>"
+
+
+@pytest.mark.parametrize("channel", ["text", "numeric_argument", "numeric_result", "split_result"])
+def test_planted_original_is_caught_in_egress(gw, repo, monkeypatch, channel):
     """AC-5.9: оригинал, подложенный в новый блок в обход очистки и проверки ядра, ловит egress — запрос не уходит."""
     gw.stub.script += [model_turn("Готово"), model_turn("Не дойдёт")]
-    gw.send(body(TASK))
+    gw.send(body(TASK + ", ИНН 7707083893"))
+    planted = {
+        "text": body("Снова srv-dc01.corp.contoso.ru"),
+        "numeric_argument": body("Check", assistant({"type": "tool_use", "name": "find", "id": "t", "input": {"n": 7707083893}})),
+        "numeric_result": body("Check", tool_result("t", {"n": 7707083893.0})),
+        "split_result": body("Check", tool_result("t", [walk.text_block("7707"), walk.text_block("083893")])),
+    }[channel]
     build = agent_service.pipeline.build_agent_outgoing
-    anthropic = agent_service.PROTOCOLS["anthropic"]
-    monkeypatch.setitem(agent_service.PROTOCOLS, "anthropic", replace(anthropic, sanitize_unit=lambda unit, clean: unit.node))
+    monkeypatch.setattr(gw.service, "_new", lambda proto, unit, *args: (unit.node, "", {}))
     monkeypatch.setattr(agent_service.pipeline, "build_agent_outgoing", lambda *a, **k: (build(*a, **k)[0], []))
     with pytest.raises(AgentRefused) as refused:
-        gw.call(body("Снова srv-dc01.corp.contoso.ru"))
+        gw.call(planted)
     assert refused.value.status == 400 and len(gw.stub.requests) == 1
     assert repo.audit_events("agent_refused")[0].details["reason"] == "leak_egress"
 

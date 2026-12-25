@@ -141,14 +141,15 @@ def test_server_error_literals_are_translated():
             assert name in _ENGLISH and hint in _ENGLISH
     root = Path(__file__).resolve().parents[1] / "cleaner"
     missing = []
-    for path in [*root.joinpath("web").glob("routes_*.py"), root / "service.py"]:
-        if path.name in {"routes_agent.py", "routes_api.py", "routes_manual.py"}:
-            continue  # The JSON API keeps its own language contract.
+    for path in root.rglob("*.py"):
+        indices = dict(DetectorError=0, ExtractError=0, SendRefused=0, TextTooLong=0, LocalLLMError=1, EditRefused=0)
+        if path.name not in {"routes_agent.py", "routes_api.py", "routes_manual.py"}:
+            indices["HTTPException"] = 1
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for call in ast.walk(tree):
             if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
                 continue
-            index = {"HTTPException": 1, "EditRefused": 0}.get(call.func.id)
+            index = indices.get(call.func.id)
             if index is None or len(call.args) <= index:
                 continue
             node = call.args[index]

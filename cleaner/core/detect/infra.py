@@ -15,7 +15,10 @@ name = "infra"
 
 # Адрес в регулярном выражении, правиле nginx, шаблоне grep пишут через «\.» («^10\.1\.2\.35$»), внутри строки JSON,
 # Java, C# — через «\\.» (hostmap.dotted); все три разделителя одного вида.
-_IPV4 = re.compile(r"(?<![\w.])\d{1,3}(\\{0,2}\.)\d{1,3}\1\d{1,3}\1\d{1,3}(?:/\d{1,2})?(?!\w|\\{0,2}\.\d)")
+_IPV4 = re.compile(r"(?<![^\W_])(?<!\.)\d{1,3}(\\{0,2}\.)\d{1,3}\1\d{1,3}\1\d{1,3}(?:/\d{1,2})?(?![^\W_]|\\{0,2}\.\d)")
+_SPACED_IP = re.compile(r"(?<![\w.])\d{1,3}(?:[ \t]*+\.[ \t]*+\d{1,3}){3}(?!\w|\.\d)")
+_HEX_IP = re.compile(r"(?<![\w.])0x[\da-f]{1,2}(?:\.0x[\da-f]{1,2}){3}(?!\w|\.\w)", re.IGNORECASE)
+_DWORD_IP = re.compile(r"\b(?:ipv4|ip|адрес)(?:[ \t]*+[:=][ \t]*+|[ \t]++)(?P<ip>\d{8,10})(?!\w|\.\d)", re.IGNORECASE)
 # Адрес не начинается внутри другой записи через двоеточие, но может стоять сразу за подписью
 # («Source:f54a:…», «IPv6:2a00:…»): за словом, которое не может быть группой адреса, — с буквой
 # не из 0-9a-f или длиннее четырёх знаков. Подпись во фрагмент не входит. Последние 32 бита бывают записаны адресом IPv4
@@ -33,8 +36,9 @@ _MAC_KEEP = frozenset({"ffffffffffff", "000000000000"})
 
 # Длина схемы ограничена: без предела цепочка «a.b.a.b…» без «://» даёт квадратичный перебор.
 _URL_HOST = re.compile(
-    r"""\b[a-z][a-z0-9+.-]{0,31}://(?:[^\s/@?#"'<>]+@)?(?P<host>[^\s/:?#"'<>\[\]@]+)""", re.IGNORECASE
+    r"""\b[a-z][a-z0-9+.-]{0,31}://(?:[^\s/?#"'<>]+@)?(?P<host>[^\s/:?#"'<>\[\]@]+)""", re.IGNORECASE
 )
+_SHORT_HOST = re.compile(r"(?<![\w.-])(?P<host>printserver|(?:cp|srv|dc|db|fs|nas)-\d{2,3})(?![\w-]|\.\w)", re.IGNORECASE)
 # Двоеточие перед «\\» — это «C:\\Users» из журнала JSON, а не сетевой путь; путь из JSON — «\\\\host». Имя узла не
 # начинается с точки, и за ним — ресурс, а не точка выражения: «\\bportal\\.contoso» и «.*\\.corp\\.» — выражение в строке
 # JSON (_ESCAPED), а не узлы «bportal» и «.corp».
@@ -159,6 +163,19 @@ _DN = re.compile(
 
 
 def _ipv4(text: str) -> Iterator[Span]:
+    for pattern in (_SPACED_IP, _HEX_IP, _DWORD_IP):
+        if pattern is _SPACED_IP and not (" ." in text or ". " in text or "\t" in text):
+            continue
+        for m in pattern.finditer(text):
+            if pattern is _SPACED_IP and not (" " in m[0] or "\t" in m[0]):
+                continue
+            group = "ip" if pattern is _DWORD_IP else 0
+            try:
+                ip, _ = netmap.parse(m[group])
+            except ValueError:
+                continue
+            if netmap.is_maskable(ip) and not _VERSION_BEFORE.search(text[max(0, m.start() - 16):m.start()]):
+                yield Span(*m.span(group), EntityType.IP, name, validated=True)
     for m in _IPV4.finditer(text):
         address, _, prefix = m.group().partition("/")
         try:
@@ -398,7 +415,7 @@ def _named(m: re.Match) -> Iterator[tuple[int, str]]:
 
 
 def _hosts(text: str, ctx: DetectContext) -> Iterator[Span]:
-    for pattern in (_URL_HOST, _UNC_HOST, _PARAM_HOST, _REMOTE_SWITCH, _COMMAND_UNC, _RDP_HOST, _SYSLOG_HOST):
+    for pattern in (_URL_HOST, _UNC_HOST, _PARAM_HOST, _REMOTE_SWITCH, _COMMAND_UNC, _RDP_HOST, _SYSLOG_HOST, _SHORT_HOST):
         for m in pattern.finditer(text):
             for start, host in _named(m):
                 value = _HOST_PREFIX.match(host).group().rstrip(".")     # «…contoso.ru», «…ru,»

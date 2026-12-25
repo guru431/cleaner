@@ -32,5 +32,6 @@
 | `headers.json` | метод, путь и заголовки этих запросов (без `authorization`, `host`, `content-length`) |
 | `script.json`, `script_code.json` | сценарии заглушки (события Responses) — для повторной записи и приёмки на сервере |
 
-Замены в записях (кроме этого — ничего не менялось): путь временного `CODEX_HOME` (каталог системных навыков в
-инструкциях разработчика) — `C:\Users\dev\.codex`.
+Путь временного `CODEX_HOME` заменён на `C:\Users\dev\.codex`. UUID в телах и заголовках вымышленные,
+повторяющиеся значения заменены одинаково. В `x-codex-turn-metadata` оставлены только
+`request_kind`, `thread_source` и `turn_trigger`.
