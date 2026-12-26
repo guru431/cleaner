@@ -9,6 +9,7 @@ import pytest
 
 from cleaner.storage.repo import Provider
 from tests.agent_bodies import body, model_turn
+from tests.conftest import memory_repo as repo  # pytest fixture
 from tests.stub_provider import StubProvider
 
 KEY = re.compile(r"ck_[A-Za-z0-9_-]{43}")

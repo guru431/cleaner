@@ -14,6 +14,7 @@ from cleaner.engines import LocalSettings, local_settings
 from cleaner.eval import runner
 from cleaner.local_llm import LocalLLMError
 from cleaner.web.routes_settings import EVENTS, _AuditExportResponse
+from tests.conftest import memory_repo as repo  # pytest fixture
 
 
 def test_settings_are_for_admins_only(ivan):

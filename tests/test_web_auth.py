@@ -14,6 +14,7 @@ from starlette.exceptions import HTTPException
 
 from cleaner.web import auth
 from cleaner.web.app import BodyLimit, HSTS, MAX_BODY_BYTES, SECURITY_HEADERS, _UPLOAD_HEADROOM, create_app
+from tests.conftest import memory_repo as repo  # pytest fixture
 
 
 def test_pages_need_a_login(browser):
