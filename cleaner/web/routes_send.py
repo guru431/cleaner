@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response, StreamingResponse
 
 from cleaner.core.restore import StreamRestorer
-from cleaner.service import EditRefused, Preview, _example
+from cleaner.service import EditRefused, Preview, SendRefused, _example
 from cleaner.web import render
 from cleaner.web.deps import Viewer, get_form, get_viewer, own_chat, page, repo_of, service_of, writable_chat
 from cleaner.web.i18n import error_text, for_request, identity
@@ -285,6 +285,8 @@ def stop(request: Request, chat_id: str, item_id: str, form: dict[str, str] = De
     own_chat(request, chat_id, viewer)
     try:
         service_of(request).stop(chat_id, item_id)
+    except SendRefused as exc:
+        raise HTTPException(409, str(exc)) from None
     except KeyError:
         raise HTTPException(404, "Ответ уже получен или не найден") from None
     return RedirectResponse(f"/chats/{chat_id}/advanced#item-{item_id}", status_code=303)

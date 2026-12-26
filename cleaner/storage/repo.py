@@ -1333,6 +1333,18 @@ class Repository:
                          chat_id, self._ledger_cutoff())
         return [self._conversation(row) for row in rows]
 
+    def agent_conversation_activity(self, user_id: str) -> dict[str, list[tuple[str, str]]]:
+        """Чат владельца → пары (ключ, время последнего запроса) действующих разговоров, новые первыми."""
+        rows = self._all(
+            "SELECT a.chat_id, a.key_id, a.last_seen FROM chats c JOIN agent_conversations a ON a.chat_id = c.id "
+            "WHERE c.user_id = ? AND c.kind = 'agent' AND a.last_seen > ? ORDER BY a.last_seen DESC, a.id",
+            user_id, self._ledger_cutoff(),
+        )
+        conversations: dict[str, list[tuple[str, str]]] = {}
+        for row in rows:
+            conversations.setdefault(row["chat_id"], []).append((row["key_id"], row["last_seen"]))
+        return conversations
+
     def conversation(self, conv_id: str) -> Conversation | None:
         with self.lock:
             row = self._one("SELECT * FROM agent_conversations WHERE id = ?", conv_id)
@@ -1641,7 +1653,10 @@ class Repository:
     def delete_gold(self, gold_id: str) -> bool:
         with self.lock:
             self._gold_overview = None
-            return self._run("DELETE FROM gold WHERE id = ?", gold_id) == 1
+            deleted = self._run("DELETE FROM gold WHERE id = ?", gold_id) == 1
+        if deleted and self.truncate_wal() == "busy":
+            self.audit("error", kind=CheckpointBusy.__name__, stage="gold_delete")
+        return deleted
 
     @staticmethod
     def _belongs(meta: dict, chat_id: str) -> bool:

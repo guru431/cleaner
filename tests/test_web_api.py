@@ -53,6 +53,17 @@ def test_stopping_an_already_finished_answer_is_idempotent(api, repo):
     assert repo.item(chat_id, item.id).original == "Сохранено"
 
 
+def test_stop_explains_why_a_nonstreaming_local_answer_cannot_be_stopped(api, repo):
+    program = api()
+    chat_id = chat(program)
+    item = Item("local-answer", 0, "answer", "", None, source="local", status="running")
+    repo.add_item(chat_id, item)
+    response = program.post(f"/api/v1/chats/{chat_id}/answers/{item.id}/stop")
+    assert response.status_code == 409
+    assert "Локальный ответ без потока" in response.json()["error"]["message"]
+    assert repo.item(chat_id, item.id).status == "running"
+
+
 @pytest.mark.parametrize("source", ["text", "file"])
 def test_api_can_request_strict_env_cleanup(api, repo, source):
     program = api()

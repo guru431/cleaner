@@ -42,6 +42,13 @@ def test_input_is_shown_cleaned_and_downloadable(ivan):
     assert download.headers["content-disposition"].startswith("attachment")
 
 
+def test_text_form_rejects_an_unsupported_source(ivan, repo):
+    chat_id = ivan.chat()
+    response = ivan.post(f"/chats/{chat_id}/input", text="Пример текста", source="unknown")
+    assert response.status_code == 400
+    assert not repo.items(chat_id)
+
+
 @pytest.mark.parametrize("source", ["paste", "upload"])
 def test_strict_config_is_applied_to_download_refresh_and_outgoing_request(ivan, repo, source):
     chat_id = ivan.chat()
@@ -317,3 +324,21 @@ def test_chat_mode_filter_survives_return_and_searches_only_owned_key_names(ivan
     all_chats = ivan.get("/chats", kind="all").text
     assert f'href="/chats/{normal}"' in all_chats and f'href="/chats/{agent}"' in all_chats
     assert "Чужой чат" not in all_chats
+
+
+def test_chat_list_batches_agent_conversations(ivan, boss, repo):
+    for login, titles in (("ivan", ("Первый агент", "Второй агент")), ("boss", ("Чужой агент",))):
+        user = repo.user_by_login(login)
+        key = repo.add_api_key(user.id, f"Ключ {login}", login, "1234")
+        for title in titles:
+            chat_id = repo.create_chat(user.id, title, kind="agent")
+            repo.add_conversation(chat_id, chat_id, key, "synthetic-session")
+    statements = []
+    repo.conn.set_trace_callback(statements.append)
+    try:
+        page = ivan.get("/chats", kind="agent")
+    finally:
+        repo.conn.set_trace_callback(None)
+    assert "Первый агент" in page.text and "Второй агент" in page.text and "Ключ ivan" in page.text
+    assert "Чужой агент" not in page.text and "Ключ boss" not in page.text
+    assert sum("FROM agent_conversations" in sql or "JOIN agent_conversations" in sql for sql in statements) == 1

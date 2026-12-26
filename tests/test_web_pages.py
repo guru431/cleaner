@@ -109,7 +109,7 @@ def test_browser_storage_keeps_only_the_theme_and_the_tab():
     script = "\n".join(p.read_text(encoding="utf-8") for p in (WEB / "static").glob("*.js"))
     keys = re.findall(r"(?:local|session)Storage\.setItem\(([^,]+),", script)
     assert sorted(set(keys)) == ['"cleaner-sync-scroll"', '"cleaner-theme"', '"cleaner-view"', "key"]
-    assert 'const key = `tab:${window.location.pathname}`' in script
+    assert "sessionStorage.setItem(key, tab.dataset.tab)" in script
     assert 'localStorage.setItem("cleaner-view", marks.join(" "))' in script     # только имена отметок вида
 
 

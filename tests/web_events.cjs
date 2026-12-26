@@ -20,7 +20,8 @@ class Element {
   closest(selector) { return selector === "form" ? this.form : null; }
 }
 
-function load({ manualCopy, manualSource, selection, fetch, messages } = {}) {
+function load({ manualCopy, manualSource, selection, fetch, messages, panes = [], tabs = [], storage = new Map(),
+  history = { state: {}, replaceState(state) { this.state = state; } } } = {}) {
   const fields = [new Element(), new Element()];
   for (const field of fields) {
     field.form = new Element();
@@ -49,6 +50,7 @@ function load({ manualCopy, manualSource, selection, fetch, messages } = {}) {
   doc.querySelectorAll = (selector) => ({
     "[data-upload-batch]": fields, "[data-stream]": [stream],
     "#entities-find": [find], "#entities-table tbody tr": rows,
+    "pre.text[id]": panes, "[data-tabs]": tabs,
   })[selector] || [];
   class Source extends Element {
     static CLOSED = 2;
@@ -61,14 +63,16 @@ function load({ manualCopy, manualSource, selection, fetch, messages } = {}) {
   class File {
     constructor(parts, name, options) { this.name = name; this.type = options.type; }
   }
+  const window = new Element();
+  window.location = { pathname: "/review", reload() {} };
   const context = {
-    document: doc, window: new Element(), EventSource: Source, DataTransfer: Transfer, File,
-    history: { state: {} },
+    document: doc, window, EventSource: Source, DataTransfer: Transfer, File, history,
+    sessionStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
     URLSearchParams, fetch,
     Event: class { constructor(type) { this.type = type; } },
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../cleaner/web/static/app.js"), "utf8"), context);
-  return { fields, stream, source: Source.current, find, found, rows, doc };
+  return { fields, stream, source: Source.current, find, found, rows, doc, refresh: context.refresh };
 }
 
 const page = load();
@@ -119,5 +123,40 @@ const manualPage = load({ manualCopy, manualSource, selection: { toString: () =>
   fetch: async (url, options) => { calls.push([url, options.method, options.body.toString()]); return { ok: true }; } });
 manualPage.doc.dispatchEvent({ type: "copy" });
 assert.deepEqual(calls, [["/chats/chat/manual/copied", "POST", "csrf=csrf&receipt=sealed"]]);
+
+const history = { state: { unrelated: true }, replaceState(state) { this.state = state; } };
+load({ history, panes: [{ id: "original", scrollTop: 140 }, { id: "cleaned", scrollTop: 280 }] }).refresh();
+const reloadedPanes = [{ id: "original", scrollTop: 0 }, { id: "cleaned", scrollTop: 0 }];
+load({ history, panes: reloadedPanes });
+assert.deepEqual(reloadedPanes.map((pane) => pane.scrollTop), [140, 280]);
+assert.equal(history.state.panes, undefined);
+assert.equal(history.state.unrelated, true);
+
+function tabGroup(names) {
+  const buttons = names.map((name) => {
+    const button = new Element();
+    const attributes = new Map();
+    button.dataset.tab = name;
+    button.setAttribute = (key, value) => attributes.set(key, value);
+    button.getAttribute = (key) => attributes.get(key);
+    return button;
+  });
+  const container = new Element();
+  container.dataset.tabsRemember = "";
+  container.querySelectorAll = (selector) => selector === "[data-tab]" ? buttons : [];
+  return { buttons, container };
+}
+
+const storage = new Map();
+const groups = [tabGroup(["paste", "file"]), tabGroup(["details", "risk"])];
+load({ tabs: groups.map((group) => group.container), storage });
+groups.forEach((group) => group.buttons[1].dispatchEvent({ type: "click" }));
+assert.deepEqual([...storage], [["tabs:0:/review", "file"], ["tabs:1:/review", "risk"]]);
+const reloadedGroups = [tabGroup(["paste", "file"]), tabGroup(["details", "risk"])];
+load({ tabs: reloadedGroups.map((group) => group.container), storage });
+reloadedGroups.forEach((group) => assert.equal(group.buttons[1].getAttribute("aria-selected"), "true"));
+const single = tabGroup(["paste", "file"]);
+load({ tabs: [single.container], storage: new Map([["tab:/review", "file"]]) });
+assert.equal(single.buttons[1].getAttribute("aria-selected"), "true");
 
 console.log("Browser event regressions passed");

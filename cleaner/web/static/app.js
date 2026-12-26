@@ -893,8 +893,10 @@ syncView();
 // этой страницы в sessionStorage. Клавиатура — по образцу WAI-ARIA Tabs (аудит 21.10.2026): в ряду вкладок одна остановка
 // Tab — выбранная (roving tabindex), ←/→ — соседняя по кругу, Home/End — первая и последняя; вкладка и её панель
 // связаны aria-controls / aria-labelledby. Связи ставит скрипт: без него вкладок нет, и связывать нечего.
-document.querySelectorAll("[data-tabs]").forEach((container, number) => {
-  const key = `tab:${window.location.pathname}`;
+const tabContainers = document.querySelectorAll("[data-tabs]");
+tabContainers.forEach((container, number) => {
+  const path = window.location.pathname;
+  const key = tabContainers.length === 1 ? `tab:${path}` : `tabs:${number}:${path}`;
   const remember = "tabsRemember" in container.dataset;
   const tabs = [...container.querySelectorAll("[data-tab]")];
   const panels = [...container.querySelectorAll("[data-tab-panel]")];
@@ -960,6 +962,13 @@ document.querySelectorAll("main").forEach((main) => {
   history.replaceState(rest, "");
 });
 
+const { panes: savedPanes, ...rest } = history.state || {};
+if (savedPanes) {
+  document.querySelectorAll("pre.text[id]").forEach((pane) => {
+    if (Object.hasOwn(savedPanes, pane.id)) pane.scrollTop = savedPanes[pane.id];
+  });
+  history.replaceState(rest, "");
+}
 
 // run after an edit aligns insertions/deletions without a quadratic character diff.
 document.querySelectorAll("[data-change-examples]").forEach((box) => {

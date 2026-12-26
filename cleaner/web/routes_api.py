@@ -257,6 +257,8 @@ def stop_answer(request: Request, chat_id: str, item_id: str,
         raise HTTPException(404, "Ответ не найден")
     try:
         service_of(request).stop(chat_id, item_id)
+    except SendRefused as exc:
+        raise RequestConflict(exc) from None
     except KeyError:
         pass  # Generation may finish between the ownership check and stop.
     return Response(status_code=204)

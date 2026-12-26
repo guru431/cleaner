@@ -84,6 +84,7 @@
   "Логин": "Username",
   "Ложные срабатывания проверены": "False positives reviewed",
   "Локальная модель не подключена": "No local model is connected",
+  "Локальный ответ без потока нельзя остановить через этот запрос": "This request can only stop a streaming local reply",
   "Назначение": "Purpose",
   "Настройки": "Settings",
   "Не удалось определить состав ручного запроса: откройте перенос заново": "Couldn't identify the messages in the manual request. Reopen the transfer",

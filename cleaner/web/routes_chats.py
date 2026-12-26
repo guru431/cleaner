@@ -136,12 +136,14 @@ def chat_list(request: Request, viewer: Viewer, query: str = "") -> list[ListedC
     chats = []
     displayed = [display_chat(request, chat) for chat in repo.chats(viewer.user.id, skip_kind=CLIENT)]
     titles = Counter(chat.title for chat in displayed)
+    agent_activity = (repo.agent_conversation_activity(viewer.user.id)
+                      if selected in ("agent", "all") and any(chat.kind == "agent" for chat in displayed) else {})
     for chat in displayed:
         if selected != "all" and chat.kind != selected:
             continue
-        conversations = repo.chat_conversations(chat.id) if chat.kind == "agent" else []
-        names = ", ".join(dict.fromkeys(keys[c.key_id] for c in conversations if c.key_id in keys))
-        last = max((c.last_seen for c in conversations), default="")
+        conversations = agent_activity.get(chat.id, ())
+        names = ", ".join(dict.fromkeys(keys[key] for key, _ in conversations if key in keys))
+        last = max((last_seen for _, last_seen in conversations), default="")
         state = list_state(states.get(chat.id, [])) if chat.kind != "agent" else ""
         chats.append(ListedChat(**vars(chat), agent_key=names, last_request=last, state=state,
                                 messages=len(states.get(chat.id, ())), duplicate=titles[chat.title] > 1,

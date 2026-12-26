@@ -1558,11 +1558,16 @@ class ChatService:
             )
 
     def stop(self, chat_id: str, item_id: str) -> None:
-        """FR-8.6: генерацию можно остановить; полученная часть сохраняется неполной."""
-        item = self.repo.item(chat_id, item_id)
-        live = self.live.get(item_id) if item is not None and item.source in ("api", "local") else None
-        if live is None:
-            raise KeyError(item_id)
+        """FR-8.6: остановить потоковый ответ и сохранить полученную часть."""
+        with self.repo.lock:
+            item = self.repo.item(chat_id, item_id)
+            if item is None or item.kind != "answer" or item.source not in ("api", "local"):
+                raise KeyError(item_id)
+            live = self.live.get(item_id)
+            if live is None:
+                if local_pending((item,)):
+                    raise SendRefused("Локальный ответ без потока нельзя остановить через этот запрос")
+                raise KeyError(item_id)
         pool = getattr(self.send_submit, "__self__", None)
         if hasattr(pool, "cancel_item") and pool.cancel_item(chat_id, item_id):
             return

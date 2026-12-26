@@ -71,6 +71,9 @@ def test_oversized_and_empty_uploads_are_refused(ivan, repo, app):
     chat_id = ivan.chat()
     assert ivan.upload(f"/chats/{chat_id}/upload", "big.txt", b"x" * 2048).status_code == 413
     assert ivan.client.post(f"/chats/{chat_id}/upload", data={"csrf": ivan.csrf}).status_code == 400
+    empty_batch = ivan.client.post(f"/chats/{chat_id}/upload", files={"csrf": (None, ivan.csrf)},
+                                   headers={"x-cleaner-back": "advanced"})
+    assert empty_batch.status_code == 400 and "Выберите файл" in empty_batch.text
     assert repo.items(chat_id) == []
 
 

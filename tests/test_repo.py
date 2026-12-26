@@ -467,6 +467,7 @@ def test_gold_examples_are_encrypted_and_deleted(tmp_path, repo):
     repo.conn.execute("PRAGMA wal_checkpoint(FULL)")
     assert b"Ee61" not in raw_database(tmp_path)
     assert repo.delete_gold(gold_id) and repo.gold() == [] and not repo.delete_gold(gold_id)
+    assert (tmp_path / "cleaner.db-wal").stat().st_size == 0
 
 
 def provider(name="Облако", key="sk-test-0123456789abcd", **changes) -> Provider:

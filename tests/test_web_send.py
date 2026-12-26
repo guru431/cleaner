@@ -241,6 +241,9 @@ def test_ask_local_is_off_while_a_local_answer_is_pending(ivan, repo):
     assert response.status_code == 400 and "ещё идёт" in response.text
     assert [i.id for i in repo.items(chat_id) if i.source == "local"] == ["l" * 32]
 
+    stop = ivan.post(f"/chats/{chat_id}/items/{'l' * 32}/stop")
+    assert stop.status_code == 409 and "Локальный ответ без потока" in stop.text
+
 
 def three_items(ivan, provider) -> str:
     """Вопрос 1, ответ вручную 2, вопрос 3."""
