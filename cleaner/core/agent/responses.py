@@ -389,10 +389,20 @@ class ResponsesStream:
             out += self._delta(key, part, part.restorer.finish())
         return out
 
+    @staticmethod
+    def _content(item: dict) -> list[dict]:
+        parts = item.get("content")
+        if not isinstance(parts, list):
+            raise ValueError("output content")
+        for part in parts:
+            if not isinstance(part, dict) or (part.get("type") == "output_text" and not isinstance(part.get("text"), str)):
+                raise ValueError("output content part")
+        return parts
+
     def _complete_texts(self, item: dict, index) -> list[dict]:
         out = []
         if item.get("type") == "message":
-            for j, part in enumerate(item.get("content") or ()):
+            for j, part in enumerate(self._content(item)):
                 if part.get("type") == "output_text":
                     out.extend(self._whole({"item_id": item.get("id"), "output_index": index,
                                             "content_index": j}, part.get("text")))
@@ -432,8 +442,6 @@ class ResponsesStream:
         kind = item.get("type")
         if not isinstance(kind, str):
             raise ValueError("output item type")
-        if kind == "message" and not isinstance(item.get("content"), list):
-            raise ValueError("output content")
         for tool, field_name in (("function_call", "arguments"), ("custom_tool_call", "input")):
             if kind == tool and not isinstance(item.get(field_name), str):
                 raise ValueError("tool input")
@@ -442,11 +450,9 @@ class ResponsesStream:
         if key in self.items:
             return self.items[key]
         restored = item
-        if kind == "message" and isinstance(item.get("content"), list):
+        if kind == "message":
             content = []
-            for j, part in enumerate(item["content"]):
-                if not isinstance(part, dict) or (part.get("type") == "output_text" and not isinstance(part.get("text"), str)):
-                    raise ValueError("output content part")
+            for j, part in enumerate(self._content(item)):
                 if part.get("type") == "output_text":
                     streamed = self.texts.get((key, j))
                     text = "".join(streamed.shown) if streamed is not None else self._restore_text(part["text"])
@@ -509,19 +515,22 @@ class ResponsesStream:
                     self.inputs.setdefault(self._item_key(item.get("id"), event.get("output_index")), []).append(item[name])
                     return [dict(event, item=dict(item, **{name: ""}))]
             return [event]
-        if type_ == "response.output_item.done" and isinstance(event.get("item"), dict):
+        if type_ == "response.output_item.done":
+            if not isinstance(event.get("item"), dict):
+                raise ValueError("output item")
             index = event.get("output_index")
             out = self._complete_texts(event["item"], index)
             return out + self._close(event["item"].get("id"), index) + [dict(event, item=self._item(event["item"], index))]
         if type_ in ("response.completed", "response.incomplete") and isinstance(event.get("response"), dict):
             response = event["response"]
             out = []
-            if isinstance(response.get("output"), list):
+            if "output" in response:
+                if not isinstance(response["output"], list) or not all(isinstance(item, dict) for item in response["output"]):
+                    raise ValueError("response output")
                 for i, item in enumerate(response["output"]):
-                    if isinstance(item, dict):
-                        out.extend(self._complete_texts(item, i))
+                    out.extend(self._complete_texts(item, i))
                 out.extend(self._close())
-                output = [self._item(item, i) if isinstance(item, dict) else item for i, item in enumerate(response["output"])]
+                output = [self._item(item, i) for i, item in enumerate(response["output"])]
                 return out + [dict(event, response=dict(response, output=output))]
             return self._close() + [event]
         if type_ in ("error", "response.failed"):

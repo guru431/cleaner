@@ -269,6 +269,22 @@ def test_blocked_media_and_failed_blocks_are_withheld(repo, engines, clock, stub
     assert repo.audit_events("agent_withheld")[0].details["reasons"] == {"media": 1, "blocked": 1, "failed": 1}
 
 
+def test_failed_crossing_check_never_releases_fragments(repo, engines, clock, stub):
+    gw = Gateway(repo, engines, clock, stub, layers={"ner": True})
+
+    def detect(text, ctx=None):
+        if "Золотая роща" in text:
+            raise RuntimeError("synthetic detector failure")
+        return []
+
+    engines.ner_layer.detect = detect
+    stub.script.append(model_turn("OK"))
+    parts = [walk.text_block(text) for text in ("Золотая ", "роща")]
+    gw.send(body("Check", {"role": "user", "content": parts}))
+    sent = stub.requests[-1]["body"]["messages"][2]["content"]
+    assert [p["text"] for p in sent] == [ledger.placeholder(ledger.REASONS["failed"])] * 2
+
+
 def test_private_address_equal_to_an_issued_surrogate_is_withheld(gw, repo):
     """Подмена частного адреса берётся из того же диапазона (6.2): настоящий адрес B, совпавший с подменой адреса A, ушёл
     бы как «вставленная замена», а ответ о нём восстановился бы в A. Блок агента с таким адресом держится (7.4);
@@ -454,6 +470,24 @@ def test_tool_values_split_across_adjacent_parts_are_cleaned_before_replay(gw, a
             sent = sent[0]["content"]
         assert len(sent) == len(parts)
         assert "".join(p["text"] for p in sent) == "Пароль от роутера: <SECRET_1>\nOK"
+
+
+@pytest.mark.parametrize("layer", ["ner", "llm"])
+def test_adjacent_text_uses_the_layers_enabled_for_the_key(repo, engines, clock, stub, layer):
+    gw = Gateway(repo, engines, clock, stub, layers={layer: True})
+    detector = engines.ner_layer if layer == "ner" else engines.second
+    detector.marks["Золотая роща"] = T.ORG
+    parts = [walk.text_block(text) for text in ("Проект Золотая", " роща готов")]
+    request = body("Check", {"role": "user", "content": parts})
+    # До проверки склеенного текста по слоям ключа эти части могли попасть в журнал без замен.
+    stub.script += [model_turn("OK")] * 3
+    repo._run("UPDATE api_keys SET layers = '{}' WHERE id = ?", gw.key_id)
+    gw.send(request)
+    repo._run("UPDATE api_keys SET layers = ? WHERE id = ?", json.dumps({layer: True}), gw.key_id)
+    for _ in range(2):
+        gw.send(request)
+        sent = stub.requests[-1]["body"]["messages"][2]["content"]
+        assert "".join(p["text"] for p in sent) == "Проект <ORG_1> готов"
 
 
 def test_adjacent_text_uses_its_own_ledger_context(gw):

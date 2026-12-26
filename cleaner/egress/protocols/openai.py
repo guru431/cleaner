@@ -27,7 +27,12 @@ def text(event: dict) -> str | None:
     if event.get("error") is not None:
         raise provider_error(event["error"])
     choice = _choice(event)
-    content = (choice.get("delta") or {}).get("content")
+    delta = choice.get("delta")
+    if delta is None:
+        return None
+    if not isinstance(delta, dict):
+        raise ProviderError("провайдер вернул неверный фрагмент текста")
+    content = delta.get("content")
     return content if isinstance(content, str) and content else None
 
 

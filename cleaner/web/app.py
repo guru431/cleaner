@@ -401,7 +401,7 @@ def create_app(
         pool.now = clock.now
     service = ChatService(
         repo, max_text_chars, engines, submit=jobs.submit, send_submit=sends.submit, cloud_send=cloud_send or cloud.send,
-        file_submit=files.submit, budget=jobs.budget,
+        file_submit=files.submit, budget=jobs.budget, studio_issuer=studio_oidc.issuer if studio_oidc else None,
     )
     agent_pool = AgentExecutor(AGENT_WORKERS)
     update = UpdateDrain(jobs.budget, agent_pool, os.environ.get("CLEANER_DRAIN_SOCKET", ""))

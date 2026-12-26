@@ -20,6 +20,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Receive, Scope, Send
 
 from cleaner.agent_service import CLIENT, SUBSCRIPTIONS, AgentCall, AgentRefused, AgentReply, AgentService
+from cleaner.storage.repo import API_KEY_PREFIX
 from cleaner.web.deps import AGENT_BODY_BYTES, ApiCaller, get_api_caller, repo_of
 from cleaner.web.drain import AgentExecutor
 
@@ -262,7 +263,7 @@ def _check(request: Request, caller: ApiCaller, family: str) -> Response:
     login = authorization.partition(" ")[2].strip()
     result = _agent(request).check(
         caller.key, caller.user, family, model=request.query_params.get("model", "")[:200],
-        tls=request.url.scheme == "https", login=bool(login) and not login.startswith("ck_"),
+        tls=request.url.scheme == "https", login=bool(login) and not login.startswith(API_KEY_PREFIX),
         upstream=request.headers.get("x-cleaner-upstream", "").strip(), authorization=authorization,
     )
     return JSONResponse(result, headers={"cache-control": "no-store"})

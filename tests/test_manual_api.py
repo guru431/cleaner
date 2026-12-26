@@ -26,6 +26,19 @@ def create(client):
     return url, chat_id
 
 
+def test_history_and_chat_share_a_legacy_default_title(api, repo, app):
+    from cleaner.web.deps import _local
+
+    client = api()
+    chat_id = repo.create_chat(client.user_id, "temporary")
+    date = _local(repo.chat(chat_id).created_at, app.state.tz)
+    repo.rename_chat(chat_id, f"Консультация от {date}")
+    expected = client.get("/api/v1/manual/chats").json()["items"][0]["title"]
+    assert expected == f"Чат от {date}"
+    assert client.get("/api/v1/manual/history").json()["items"][0]["title"] == expected
+    assert client.get(f"/api/v1/manual/history/{chat_id}").json()["title"] == expected
+
+
 def test_manual_api_uses_saved_exclusions_and_unknown_count(api, repo):
     client = api()
     chat_id = client.post("/api/v1/chats", {"title": "Состав запроса"}).json()["id"]

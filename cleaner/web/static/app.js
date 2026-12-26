@@ -432,11 +432,22 @@ document.querySelectorAll("[data-upload-batch]").forEach((field) => {
           sample.hidden = !encoding && !csv;
           if (sample.hidden) { sample.textContent = ""; return; }
           try {
-            const bytes = new Uint8Array(await file.slice(0, csv ? 2048 : Number(field.dataset.maxBytes)).arrayBuffer());
+            // Длинный ASCII-заголовок не помогает выбрать кодировку. Ищем начало образца порциями.
+            let start = 0;
+            if (!csv) {
+              const limit = Math.min(file.size, Number(field.dataset.maxBytes));
+              const chunk = 64 * 1024;
+              for (let offset = 0; offset < limit; offset += chunk) {
+                const bytes = new Uint8Array(await file.slice(offset, Math.min(offset + chunk, limit)).arrayBuffer());
+                if (selection.value !== encoding) return;
+                const index = bytes.findIndex((byte) => byte > 127);
+                if (index >= 0) { start = Math.max(0, offset + index - 40); break; }
+              }
+            }
+            const bytes = await file.slice(start, start + 2048).arrayBuffer();
             if (selection.value !== encoding) return;
             const decoded = new TextDecoder(encoding === "cp866" ? "ibm866" : encoding === "cp1251" ? "windows-1251" : encoding || "utf-8");
-            const start = csv ? 0 : Math.max(0, bytes.findIndex((byte) => byte > 127) - 40);
-            const source = decoded.decode(bytes.subarray(start, start + 2048));
+            const source = decoded.decode(bytes);
             sample.textContent = source.split(/\r?\n/, 4).join("\n");
             if (csv && !rawCsv.get(file)) {
               const first = source.split(/\r?\n/, 1)[0].replace(/"(?:[^"]|"")*"/g, "");
@@ -578,8 +589,12 @@ function watchStream(element) {
   });
   source.onmessage = (event) => {
     if (element.isConnected === false) { source.close(); return; }
+    let data;
+    try { data = JSON.parse(event.data); }
+    catch { interrupted(); return; }
+    if (typeof data?.text !== "string") { interrupted(); return; }
     element.classList.remove("muted");
-    element.textContent = JSON.parse(event.data).text;
+    element.textContent = data.text;
   };
   source.addEventListener("done", () => { source.close(); if (element.isConnected) reload(finishedName(element)); });
   const interrupted = () => {

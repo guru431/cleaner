@@ -24,7 +24,19 @@ def test_cache_lifetime_is_shared_by_snapshots_and_is_not_stored(state):
     snapshot = replace(state)
     invalidate_chat(state.chat_id)
     assert state.cache_lease is snapshot.cache_lease is lease and not lease.active
-    assert codec.state_from_json(codec.state_to_json(state)).cache_lease is None
+    raw = codec.state_to_json(state)
+    assert "cache_lease" not in json.loads(raw)
+    restored = codec.state_from_json(raw)
+    assert restored.cache_lease is not lease and restored.cache_lease.active
+
+
+def test_deletion_before_first_cache_lookup_also_invalidates_live_snapshots(state):
+    from cleaner.core.cache import invalidate_chat, lease_of
+
+    snapshot = codec.state_from_json(codec.state_to_json(state))
+    invalidate_chat(state.chat_id)
+    assert not lease_of(state).active
+    assert not lease_of(snapshot).active
 
 
 def test_state_after_sanitizing_survives_the_round_trip(state):

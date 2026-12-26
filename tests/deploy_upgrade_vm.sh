@@ -83,7 +83,8 @@ check_chat() {
         python3.12 -c 'import json, sys; assert any(row["id"] == sys.argv[1] for row in json.load(sys.stdin))' "$chat"
 }
 
-bash "$WORK/new/deploy/install-cleaner.sh" "$WORK/new"
+chmod 0700 "$WORK/new"
+( cd "$WORK/new" && bash deploy/install-cleaner.sh "$WORK/new" )
 installed "$WORK/new"
 check_chat
 reload=$(systemctl show nftables.service --property=ExecReload --value)

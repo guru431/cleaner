@@ -289,6 +289,15 @@ def test_installer_refuses_a_profile_address_the_config_and_certificate_do_not_c
     assert "только предупреждение" in section
 
 
+def test_dev_requirements_do_not_reset_the_cpu_index():
+    # pip applies --index-url to the entire installation, clearing previous extra indexes.
+    for suffix in ("", "-linux"):
+        dev = (ROOT / f"requirements-dev{suffix}.txt").read_text(encoding="utf-8")
+        assert not any(line.startswith("--index-url ") for line in dev.splitlines())
+        main = (ROOT / f"requirements{suffix}.txt").read_text(encoding="utf-8")
+        assert "--extra-index-url https://download.pytorch.org/whl/cpu" in main.splitlines()
+
+
 def test_server_dependencies_take_torch_without_cuda():
     """Сборка torch с PyPI тянет на Linux пакеты NVIDIA; видеокарта сервера занята языковой моделью."""
     text = (ROOT / "requirements-linux.txt").read_text(encoding="utf-8")
@@ -498,13 +507,14 @@ def test_installer_copies_the_database_before_the_new_version_and_rollback_resto
     assert 'runuser -u cleaner -- python3.12 -c' in text[text.index("schema_version() {"):text.index("login_status() {")]
 
 
-def test_rollback_database_stream_includes_wal_and_checks_snapshot_before_switch(tmp_path):
+def test_rollback_database_stream_includes_wal_and_checks_snapshot_before_switch(tmp_path, monkeypatch):
     import io
     import sqlite3
     from contextlib import closing
     from deploy.rollback_db import backup, restore
 
-    db = tmp_path / "cleaner.db"
+    monkeypatch.chdir(tmp_path)
+    db = Path("cleaner.db")
     snapshot = io.BytesIO()
     with closing(sqlite3.connect(db)) as conn:
         conn.execute("PRAGMA journal_mode=WAL")
@@ -512,6 +522,8 @@ def test_rollback_database_stream_includes_wal_and_checks_snapshot_before_switch
         conn.execute("CREATE TABLE example (value TEXT)")
         conn.execute("INSERT INTO example VALUES ('sample')")
         conn.commit()
+        db.chmod(0o600)
+        original = db.stat()
         backup(db, snapshot)
         conn.execute("PRAGMA user_version=22")
     with pytest.raises((ValueError, sqlite3.DatabaseError)):
@@ -520,6 +532,10 @@ def test_rollback_database_stream_includes_wal_and_checks_snapshot_before_switch
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 22
     snapshot.seek(0)
     restore(db, snapshot)
+    restored = db.stat()
+    assert (restored.st_uid, restored.st_gid) == (original.st_uid, original.st_gid)
+    if os.name == "posix":
+        assert restored.st_mode & 0o777 == 0o600
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 21
         assert conn.execute("SELECT value FROM example").fetchone()[0] == "sample"
@@ -733,6 +749,37 @@ fail() { printf '%s\n' "$1" >&2; exit 1; }
 ''' + preflight, tmp_path)
     assert result.returncode == 1
     assert "6543" in result.stderr and "5464" in result.stderr
+
+
+@pytest.mark.integration
+def test_installer_resolves_relative_database_like_the_service(tmp_path):
+    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    preflight = text[text.index("port_config=$CONF"):text.index('if [[ "${CLEANER_REISSUE_CERT:-0}"')]
+    (tmp_path / "cleaner.toml").write_text('[paths]\ndata_dir = "data"\n', encoding="utf-8")
+    result = _run_bash(r'''
+set -euo pipefail
+CONF="$TEST_DIR/cleaner.toml" HOST_IP=127.0.0.1 PORT=5464 DATA="$TEST_DIR/private" APP="$TEST_DIR/app"
+python3.12() { "$PYTHON_EXEC" "$@"; }
+fail() { exit 1; }
+''' + preflight, tmp_path)
+    assert result.returncode == 1 and "data_dir" in result.stderr
+
+
+@pytest.mark.integration
+def test_old_backups_are_cleaned_from_a_service_accessible_directory(tmp_path):
+    text = (DEPLOY / "install-cleaner.sh").read_text(encoding="utf-8")
+    start = text.index("# Копии старого установщика")
+    cleanup = text[start:text.index("for f in cert.pem", start)]
+    (tmp_path / "app").mkdir()
+    result = _run_bash(r'''
+set -euo pipefail
+APP="$TEST_DIR/app" DB_DIR="$TEST_DIR/data"
+runuser() {
+    [[ . -ef "$APP" && "$1 $2 $3 $4" == "-u cleaner -- find" && "$5" == "$DB_DIR" ]] || exit 2
+    printf 'checked'
+}
+''' + cleanup, tmp_path)
+    assert result.returncode == 0 and result.stdout == "checked", result.stderr
 
 
 @pytest.mark.integration

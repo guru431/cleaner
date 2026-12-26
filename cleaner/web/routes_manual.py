@@ -69,7 +69,7 @@ def access(caller: ManualCaller = Depends(_personal)) -> dict:
 @router.get("/history")
 def history(request: Request, caller: ManualCaller = Depends(_personal)) -> dict:
     chats = repo_of(request).chats(caller.user_id, only_kind="chat")
-    return {"items": [{"id": chat.id, "title": chat.title} for chat in chats]}
+    return {"items": [{"id": chat.id, "title": display_chat(request, chat).title} for chat in chats]}
 
 
 @router.get("/history/{chat_id}")
@@ -91,7 +91,7 @@ def history_view(request: Request, chat_id: str, caller: ManualCaller = Depends(
         raise HTTPException(404, "Чат не найден") from None
     except EditRefused as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"title": chat.title, "items": entries}
+    return {"title": display_chat(request, chat).title, "items": entries}
 
 
 class NewChat(StudioBody):

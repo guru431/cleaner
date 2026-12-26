@@ -64,7 +64,7 @@ def settings_for(settings, config):
     rows = config["dictionary"]
     return replace(settings, policies={EntityType(t): Policy(p) for t, p in config["policies"].items()},
                    always=tuple(dictionary.entry(EntityType(r["type"]), r["value"], tuple(r["aliases"]), r.get("inflect", False))
-                                for r in rows if r["list"] == "always"),
+                                for r in rows if r["list"] == "always" and r["type"] is not None),
                    never=frozenset(v.strip().lower() for r in rows if r["list"] == "never" for v in (r["value"], *r["aliases"]) if v.strip()))
 
 

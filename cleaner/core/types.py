@@ -131,6 +131,12 @@ class ChatState:
     person_splits: dict[str, dict[str, str]] = field(default_factory=dict)
     cache_lease: CacheLease | None = field(default=None, repr=False, compare=False, metadata={"persistent": False})
 
+    def __post_init__(self) -> None:
+        # Удаление должно отозвать и снимок, который ещё ни разу не обращался к кэшу.
+        from cleaner.core.cache import lease_of
+
+        lease_of(self)
+
 
 @dataclass(frozen=True)
 class DictEntry:

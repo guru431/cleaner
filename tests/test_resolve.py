@@ -4,7 +4,7 @@ import pytest
 
 from cleaner.core.detect.base import load_builtin
 from cleaner.core.detect.merge import MergedSpan
-from cleaner.core.entities import ops
+from cleaner.core.entities import hostmap, ops
 from cleaner.core.entities.resolve import Resolver, canonical_key
 from cleaner.core.pipeline import sanitize
 from cleaner.core.restore import restore
@@ -22,6 +22,18 @@ def resolve(
         for value, type_ in spans
     ]
     return [r.surrogate for r in Resolver(state, settings, text, generic).run(text, merged)]
+
+
+def test_code_heuristic_requires_a_dotted_name():
+    assert not hostmap.code_like("server", frozenset())
+    assert hostmap.code_like("1.2.dev", frozenset())
+
+
+def test_host_fragment_without_a_substitutable_part_uses_a_label(state, settings):
+    span = MergedSpan(0, 3, T.HOST, ("infra",), precedes=True)
+    [hit] = Resolver(state, settings, "www", GENERIC).run("www", [span])
+    assert hit.surrogate == "<HOST_1>"
+    assert restore(state, hit.surrogate, settings).text == "www"
 
 
 def searched_forms(state: ChatState) -> set[str]:

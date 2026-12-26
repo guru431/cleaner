@@ -201,6 +201,20 @@ def test_chat_layout_and_delivery(boss, app, repo, tmp_path, monkeypatch):
             draft.fill("Compare figures")
             page.locator('[data-tab="file"]').click()
             batch = page.locator("[data-upload-batch]")
+            page.evaluate("""() => {
+                window.maxRead = 0;
+                const slice = File.prototype.slice;
+                File.prototype.slice = function(...args) {
+                    const part = slice.apply(this, args);
+                    window.maxRead = Math.max(window.maxRead, part.size);
+                    return part;
+                };
+            }""")
+            batch.set_input_files({"name": "sample.txt", "mimeType": "text/plain",
+                                   "buffer": b"x" * 100_000 + "заявка".encode("cp1251")})
+            page.locator('[name="encoding-0"]').select_option("cp1251")
+            playwright.expect(page.locator("[data-upload-preview] pre")).to_contain_text("заявка")
+            assert page.evaluate("maxRead") <= 64 * 1024
             batch.set_input_files([
                 {"name": "old.doc", "mimeType": "", "buffer": b"invalid"},
                 {"name": "empty.csv", "mimeType": "", "buffer": b""},

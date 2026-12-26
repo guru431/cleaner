@@ -396,6 +396,35 @@ def test_risk_transitions_belong_to_their_job(repo):
     assert (repo.item(chat, item.id).risk_status, repo.item_risk(chat, item.id)) == ("done", {"guesses": []})
 
 
+@pytest.mark.parametrize("operation", ["risk", "review"])
+def test_concurrent_replacement_prevents_stale_result(repo, monkeypatch, operation):
+    import hashlib
+    import sqlite3
+    from contextlib import closing
+
+    _, chat = new_chat(repo)
+    item = repo.add_item(chat, input_item("text", "text"))
+    job = repo.queue_risk(chat, item.id, ("",))
+    assert repo.set_item_risk_status(chat, item.id, job, "running", ("queued",))
+    decrypt = repo._dec
+    with closing(sqlite3.connect(repo.conn.execute("PRAGMA database_list").fetchone()["file"])) as other:
+        def replace_before_update(key, blob, aad):
+            current = decrypt(key, blob, aad)
+            if aad == f"items.sanitized:{item.id}":
+                other.execute("UPDATE items SET sanitized_enc = ? WHERE id = ?", (repo._enc(key, "new", aad), item.id))
+                other.commit()
+            return current
+
+        with monkeypatch.context() as patch:
+            patch.setattr(repo, "_dec", replace_before_update)
+            if operation == "risk":
+                assert not repo.set_item_risk(chat, item.id, job, "text", {"guesses": []})
+            else:
+                assert not repo.mark_reviewed(chat, item.id, hashlib.sha256(b"text").hexdigest())
+    row = repo.conn.execute("SELECT risk_status, reviewed_at FROM items WHERE id = ?", (item.id,)).fetchone()
+    assert tuple(row) == ("running", None)
+
+
 def test_extracted_text_and_risk_are_stored_encrypted(tmp_path, repo):
     user, chat = new_chat(repo)
     item = repo.add_item(chat, Item(uuid.uuid4().hex, 0, "input", "", None, source="file", status="running"))

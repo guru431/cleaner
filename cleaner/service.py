@@ -532,7 +532,7 @@ class ChatService:
     def __init__(
         self, repo: Repository, max_text_chars: int = 500_000, engines: Any = None, submit: Submit = run_now,
         send_submit: Submit = run_now, cloud_send: Callable[..., Iterable[str]] = cloud.send,
-        file_submit: Submit = run_now, budget: Budget | None = None,
+        file_submit: Submit = run_now, budget: Budget | None = None, studio_issuer: str | None = None,
     ):
         self.repo = repo
         self.max_text_chars = max_text_chars
@@ -541,6 +541,7 @@ class ChatService:
         self.send_submit = send_submit  # свой пул: облако не ждёт за очисткой и моделями в общем (раздел 14)
         self.file_submit = file_submit  # свой пул: вставленный текст не ждёт за распознаванием сканов (раздел 14)
         self.budget = budget
+        self.studio_issuer = studio_issuer
         self._admission = threading.local()
         self.cloud_send = cloud_send
         self.live = LiveAnswers()
@@ -704,14 +705,16 @@ class ChatService:
                         meta["received_raw_digest"] = self._received_raw_digest(chat_id, item.original)
                     original = text
                     result = restore(state, original, settings, raw_marks=True)
-                    restored, segments, raw_segments = result.text, result.segments, result.raw_segments
-                    if meta.get("manual_restoration", meta.get("restored_edited")) and restored != previous:
-                        if revision == "keep":
-                            restored, segments = previous, entry.result.segments
-                        elif revision != "replace":
-                            raise ConfirmRevision(previous, restored)
-                    meta["manual_restoration"] = revision == "keep"
-                    meta["revised_counts"] = result.counters
+                    # Смещения в исходнике относятся к новому тексту даже при сохранении ручной редакции.
+                    raw_segments = result.raw_segments
+                    manual = meta.get("manual_restoration", meta.get("restored_edited"))
+                    if manual and result.text != previous and revision not in ("keep", "replace"):
+                        raise ConfirmRevision(previous, result.text)
+                    keep = bool(manual and revision == "keep")
+                    chosen = entry.result if keep else result
+                    restored, segments = chosen.text, chosen.segments
+                    meta["manual_restoration"] = keep
+                    meta["revised_counts"] = chosen.counters
                 else:
                     meta["manual_restoration"] = True
                     segments = retained_segments(previous, restored, entry.result.segments)
@@ -1382,7 +1385,9 @@ class ChatService:
 
     def _require_active_sender(self, user_id: str) -> None:
         user = self.repo.user(user_id)
-        if not user or user.disabled or (user.auth_source == "studio" and not self.repo.studio_key_enabled(user_id)):
+        if not user or user.disabled or (
+            user.auth_source == "studio" and not self.repo.studio_key_enabled(user_id, self.studio_issuer)
+        ):
             raise SendRefused("Доступ к отправке отозван")
 
     def _queued_cloud_guard(self, user_id: str, provider: Provider, model: str, settings: Settings,

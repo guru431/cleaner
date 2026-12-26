@@ -44,6 +44,11 @@ def test_login_and_logout(browser, repo):
     assert [e.event for e in repo.audit_events()] == ["logout", "login"]
 
 
+def test_async_password_hash_uses_the_same_minimum_length():
+    with pytest.raises(ValueError, match="пароль короче"):
+        asyncio.run(auth.new_password_hash("short"))
+
+
 def test_wrong_password_and_unknown_login_look_the_same(browser, repo):
     b = browser()
     b.user("ivan")

@@ -53,6 +53,7 @@ SUFFIXES_KEY = "internal_suffixes.extra"        # внутренние суфф�
 DEFAULT_LAYERS = {"ner": True, "llm": False}
 LABEL_STYLES = ("angle", "square")
 # Слои 4 и 5 для ключа шлюза — выключены, пока не включены явно (решение владельца 4, спецификация 2026-10-28).
+API_KEY_PREFIX = "ck_"
 KEY_LAYERS = {"ner": False, "llm": False}
 _IN_CHUNK = 500         # отпечатков в одном запросе IN: предел переменных SQLite
 
@@ -482,9 +483,10 @@ class Repository:
             "LEFT JOIN users u ON u.id = a.user_id WHERE a.issuer = ? ORDER BY a.subject", issuer,
         )]
 
-    def studio_key_enabled(self, user_id: str, issuer: str | None = None) -> bool:
-        return self._one("SELECT 1 FROM studio_access WHERE user_id = ? AND enabled = 1 AND (? IS NULL OR issuer = ?)",
-                         user_id, issuer, issuer) is not None
+    def studio_key_enabled(self, user_id: str, issuer: str | None) -> bool:
+        return bool(issuer) and self._one(
+            "SELECT 1 FROM studio_access WHERE user_id = ? AND enabled = 1 AND issuer = ?", user_id, issuer,
+        ) is not None
 
     def set_studio_access(self, issuer: str, subject: str, enabled: bool) -> bool:
         with self.lock, transaction(self.conn):
@@ -700,8 +702,6 @@ class Repository:
         return ledger.chat_secret(self._dek(chat_id))
 
     def load_state(self, chat_id: str) -> tuple[ChatState, int]:
-        from cleaner.core.cache import lease_of
-
         with self.lock:
             row = self._one("SELECT state_enc, version FROM chats WHERE id = ?", chat_id)
             if row is None:
@@ -717,7 +717,6 @@ class Repository:
                         if key in legacy:
                             held.setdefault(key, set()).update(map(EntityType, span.get("held", ())))
                 state.surrogate_held.update((key, tuple(sorted(types, key=str))) for key, types in held.items())
-            lease_of(state)
             return state, row["version"]
 
     # --- отмена последней правки (раздел 14) -------------------------------------------
@@ -857,8 +856,9 @@ class Repository:
                       chat_id, transfer_id, self.manual_digest(chat_id, digest), encrypted, count)
 
     def manual_transfer_state(self, chat_id: str, transfer: sqlite3.Row) -> ChatState:
-        return state_from_json(crypto.unseal(self._dek(chat_id), transfer["state_enc"],
-                                           f"manual-transfer:{chat_id}:{transfer['id']}"))
+        with self.lock:
+            return state_from_json(crypto.unseal(self._dek(chat_id), transfer["state_enc"],
+                                                f"manual-transfer:{chat_id}:{transfer['id']}"))
 
     def consume_manual_transfer(self, chat_id: str, transfer_id: str) -> bool:
         return bool(self._run("DELETE FROM manual_transfers WHERE chat_id = ? AND id = ?", chat_id, transfer_id))
@@ -1089,8 +1089,11 @@ class Repository:
             current = None if row["sanitized_enc"] is None else self._dec(key, row["sanitized_enc"], f"items.sanitized:{item_id}")
             if current != sanitized:
                 return False
-            self.conn.execute("UPDATE items SET risk_enc = ?, risk_status = 'done' WHERE id = ?", (sealed, item_id))
-        return True
+            return self._run(
+                "UPDATE items SET risk_enc = ?, risk_status = 'done' WHERE id = ? AND chat_id = ? "
+                "AND risk_job = ? AND risk_status = 'running' AND sanitized_enc IS ?",
+                sealed, item_id, chat_id, job, row["sanitized_enc"],
+            ) == 1
 
     def mark_reviewed(self, chat_id: str, item_id: str, digest: str) -> bool:
         """Отметка «проверено пользователем» — только готовому входному тексту и только тому очищенному тексту,
@@ -1107,8 +1110,11 @@ class Repository:
             current = self._dec(key, row["sanitized_enc"], f"items.sanitized:{item_id}")
             if hashlib.sha256(current.encode("utf-8")).hexdigest() != digest:
                 return False
-            self.conn.execute("UPDATE items SET reviewed_at = ? WHERE id = ?", (self._now(), item_id))
-        return True
+            return self._run(
+                "UPDATE items SET reviewed_at = ? WHERE id = ? AND chat_id = ? "
+                "AND kind = 'input' AND status = 'done' AND sanitized_enc = ?",
+                self._now(), item_id, chat_id, row["sanitized_enc"],
+            ) == 1
 
     # --- элементы, исключённые из запросов облачной модели (раздел 10.1) --------------
 

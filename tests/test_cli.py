@@ -63,6 +63,12 @@ def test_init_rejects_an_empty_or_short_password_file(home, capsys, password):
     assert not (home / "cleaner.env").exists()
 
 
+def test_secret_ignores_utf8_signature_and_reads_only_the_first_line(tmp_path):
+    password = tmp_path / "secret.txt"
+    password.write_text(" пароль с пробелами \nследующая строка", encoding="utf-8-sig")
+    assert cli._secret(str(password), "") == " пароль с пробелами "
+
+
 def test_init_creates_the_database_the_key_and_the_admin(home, clock):
     key = init(home)
     repo = open_repo(home / "data" / "cleaner.db", key, clock)
@@ -149,9 +155,18 @@ def test_users_key_export_import_and_backup(home, monkeypatch, clock, capsys):
     assert main(["user", "disable", "ivan"]) == 0
     assert main(["user", "passwd", "boss", "--password-file", secret]) == 0
     assert main(["user", "disable", "nobody"]) == 1
-    assert main(["key", "export", str(home / "key.bin"), "--passphrase-file", secret]) == 0
     restored = home / "restored.env"
-    assert main(["key", "import", str(home / "key.bin"), "--passphrase-file", secret, "--env-file", str(restored)]) == 0
+    flush, synced = os.fsync, []
+    with monkeypatch.context() as patch:
+        def record(fd):
+            flush(fd)
+            synced.append(os.fstat(fd))
+
+        patch.setattr(os, "fsync", record)
+        assert main(["key", "export", str(home / "key.bin"), "--passphrase-file", secret]) == 0
+        assert main(["key", "import", str(home / "key.bin"), "--passphrase-file", secret, "--env-file", str(restored)]) == 0
+        for path in (home / "key.bin", restored):
+            assert any(os.path.samestat(stat, path.stat()) for stat in synced)
     assert restored.read_text(encoding="ascii") == (home / "cleaner.env").read_text(encoding="ascii")
     assert main(["backup", str(home / "copy.db")]) == 0
     verify = ["backup-verify", str(home / "copy.db"), "--key-file", str(home / "key.bin"), "--passphrase-file", secret]
@@ -423,7 +438,7 @@ def test_private_write_refuses_before_writing_if_acl_setup_fails(tmp_path, monke
     target = tmp_path / "synthetic.env"
 
     def denied(path):
-        assert path.read_bytes() == b""
+        assert not path.exists()
         raise PermissionError("synthetic ACL failure")
 
     monkeypatch.setattr(cli, "_windows_private", denied)

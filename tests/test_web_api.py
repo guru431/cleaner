@@ -331,6 +331,20 @@ def test_items_of_other_chats_and_users_are_404(api, app):
     assert clean(petr, first).status_code == 404
 
 
+def test_foreign_upload_is_refused_before_reading_the_file(api, monkeypatch):
+    from cleaner.web import deps
+
+    owner, other = api("ivan"), api("petr")
+    chat_id = chat(owner)
+
+    async def unexpected(*args):
+        pytest.fail("A foreign upload was read")
+
+    monkeypatch.setattr(deps, "_read_upload", unexpected)
+    response = other.post(f"/api/v1/chats/{chat_id}/files", files={"file": ("note.txt", b"sample")})
+    assert response.status_code == 404
+
+
 def test_file_is_queued_and_its_result_polled(api):
     program = api()
     chat_id = chat(program)

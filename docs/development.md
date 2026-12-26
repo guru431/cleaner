@@ -88,17 +88,19 @@ $env:TMP = $env:TEMP
 Затем [deploy/lock_linux.py](../deploy/lock_linux.py) выбирает из них версии и SHA-256 для Linux x86-64 с CPython 3.12. Генераторам нужен доступ к индексам пакетов.
 
 ```powershell
-$options = @('--generate-hashes', '--emit-index-url', '--python', '.venv/Scripts/python.exe',
+$options = @('--generate-hashes', '--python', '.venv/Scripts/python.exe',
              '--index', 'https://pypi.org/simple', '--index-strategy', 'unsafe-best-match',
              '--exclude-newer', '14 days', '--exclude-newer-package', 'torch=false', '--exclude-newer-package', 'torchvision=false',
              '--exclude-newer-package', 'certifi=false', '--cache-dir', '.cache/uv')
-.venv/Scripts/python.exe -m uv pip compile requirements.in @options -o requirements.txt
+.venv/Scripts/python.exe -m uv pip compile requirements.in --emit-index-url @options -o requirements.txt
 .venv/Scripts/python.exe -m uv pip compile requirements-dev.in @options -o requirements-dev.txt
 .venv/Scripts/python.exe deploy/lock_linux.py requirements.in requirements-linux.txt requirements.txt
 .venv/Scripts/python.exe deploy/lock_linux.py requirements-dev.in requirements-dev-linux.txt requirements-dev.txt requirements.txt
 ```
 
-Карантин версий составляет 14 дней. Индекс CPU-сборок torch не публикует даты, поэтому для Linux скрипт сверяет дату той же версии на PyPI.
+Указывайте `--emit-index-url` только для основного файла. Повторный `--index-url` в `requirements-dev.txt` сбрасывает у pip индекс CPU-сборок PyTorch при совместной установке.
+
+Карантин версий составляет 14 дней. Для Linux скрипт сверяет дату той же версии torch на PyPI.
 По решению владельца `certifi` исключён из карантина на обеих платформах, чтобы отзыв доверия к корневым сертификатам применялся сразу.
 Используйте torch и torchvision для CPU. Модели загружаются отдельно.
 

@@ -186,15 +186,20 @@ def test_card_copy_counts_only_that_card(ivan, repo):
 
 def test_revised_answer_can_be_kept_when_editing_model_text(chat):
     service, cid, user = chat
-    service.add_input(cid, user, "Запрос")
+    service.add_input(cid, user, "Запрос на demo@example.org")
     item = service.add_answer(cid, user, "Reply")
     service.replace_manual_text(cid, user, item.id, "Редакция", digest("Reply"))
-    args = (cid, user, item.id, "New reply", digest("Редакция"))
+    args = (cid, user, item.id, "New <EMAIL_1>", digest("Редакция"))
     with pytest.raises(EditRefused):
         service.replace_manual_text(*args, raw_digest=digest("Reply"))
     service.replace_manual_text(*args, raw_digest=digest("Reply"), revision="keep")
     result = service.repo.item(cid, item.id)
-    assert result.original == "New reply" and result.sanitized == "Редакция"
+    assert result.original == "New <EMAIL_1>" and result.sanitized == "Редакция"
+    with service.current_view(cid, item.id) as view:
+        kept = view.items[0].result
+        assert kept.counters["restored"] == 0 and not kept.segments
+        [raw] = kept.raw_segments
+        assert result.original[raw.start:raw.end] == "<EMAIL_1>"
 
 
 def test_api_chat_limit_and_browser_item_limit_are_distinct(chat):

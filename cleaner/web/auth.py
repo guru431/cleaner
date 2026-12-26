@@ -6,7 +6,7 @@ import hashlib
 import secrets
 import threading
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 
 from argon2 import PasswordHasher
@@ -14,6 +14,7 @@ from argon2.exceptions import InvalidHashError, VerificationError
 from starlette.responses import Response
 
 from cleaner.clock import Clock
+from cleaner.storage.repo import API_KEY_PREFIX
 
 MIN_PASSWORD = 12
 API_KEY_NAME = 100
@@ -60,12 +61,16 @@ class Busy(Exception):
     """Места для проверки пароля заняты дольше HASH_WAIT: пароль не проверялся."""
 
 
+def _password_job(password: str) -> Future[str]:
+    if len(password) < MIN_PASSWORD:
+        raise ValueError(f"пароль короче {MIN_PASSWORD} знаков")
+    return _hashing.submit(_hasher.hash, password)
+
+
 def hash_password(password: str) -> str:
     """Хэш нового пароля. Ждёт места без срока: впереди в очереди только входы, а каждый из них
     уходит из неё не позже чем через HASH_WAIT."""
-    if len(password) < MIN_PASSWORD:
-        raise ValueError(f"пароль короче {MIN_PASSWORD} знаков")
-    return _hashing.submit(_hasher.hash, password).result()
+    return _password_job(password).result()
 
 
 def verify_password(password_hash: str | None, password: str) -> bool:
@@ -81,7 +86,7 @@ def verify_password(password_hash: str | None, password: str) -> bool:
 
 
 async def new_password_hash(password: str) -> str:
-    return await asyncio.wrap_future(_hashing.submit(_hasher.hash, password))
+    return await asyncio.wrap_future(_password_job(password))
 
 
 async def check_password(password_hash: str | None, password: str) -> bool:
@@ -96,9 +101,6 @@ async def check_password(password_hash: str | None, password: str) -> bool:
 
 def new_token() -> str:
     return secrets.token_urlsafe(32)        # 256 бит
-
-
-API_KEY_PREFIX = "ck_"
 
 
 def new_api_key() -> str:

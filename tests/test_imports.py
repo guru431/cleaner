@@ -14,12 +14,17 @@ ALLOWED_DIR = PACKAGE / "egress"
 
 @pytest.fixture(scope="module")
 def sources():
-    # Один раз разбираем синтаксис Python 3.12 и собираем узлы для всех проверок.
+    # Один раз разбираем синтаксис Python 3.12. Не держим деревья аргументов всех вызовов до конца тестов.
     files = []
     for path in PACKAGE.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 12))
-        nodes = [node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom, ast.Call))]
-        files.append((path, [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))], nodes))
+        imports, calls = [], set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                imports.append(node)
+            elif isinstance(node, ast.Call):
+                calls.add(getattr(node.func, "id", None) or getattr(node.func, "attr", None))
+        files.append((path, [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))], imports, calls))
     return files
 
 
@@ -34,7 +39,7 @@ def _imports(nodes: list[ast.AST]) -> Iterator[str]:
 
 def test_network_libraries_are_imported_only_by_egress_modules(sources):
     offenders = []
-    for path, _, nodes in sources:
+    for path, _, nodes, _ in sources:
         if path in ALLOWED_FILES or ALLOWED_DIR in path.parents:
             continue
         for name in _imports(nodes):
@@ -46,14 +51,8 @@ def test_network_libraries_are_imported_only_by_egress_modules(sources):
 @pytest.mark.parametrize("constructor", ["OutgoingContext", "AgentOutgoing"])
 def test_egress_input_is_built_only_by_the_pipeline(sources, constructor):
     """SEC-1: модуль выхода принимает только результат сборки ядра."""
-    builders = []
-    for path, _, nodes in sources:
-        for node in nodes:
-            if isinstance(node, ast.Call):
-                name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
-                if name == constructor:
-                    builders.append(path.relative_to(PACKAGE).as_posix())
-    assert builders and set(builders) == {"core/pipeline.py"}
+    builders = {path.relative_to(PACKAGE).as_posix() for path, _, _, calls in sources if constructor in calls}
+    assert builders == {"core/pipeline.py"}
 
 
 def test_fast_suite_refuses_connections_beyond_loopback():
@@ -73,7 +72,7 @@ HEAVY = ("torch", "transformers", "gliner", "docling", "huggingface_hub", "pymor
 def test_heavy_libraries_are_imported_lazily(sources):
     """Модели и разбор документов грузятся по первому обращению: импорт пакета их не тянет (быстрый набор, запуск службы)."""
     offenders = []
-    for path, top_level, _ in sources:
+    for path, top_level, _, _ in sources:
         for node in top_level:
             names = []
             if isinstance(node, ast.Import):

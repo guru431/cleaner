@@ -145,7 +145,10 @@ def test_server_error_literals_are_translated():
         indices = dict(DetectorError=0, ExtractError=0, SendRefused=0, TextTooLong=0, LocalLLMError=1, EditRefused=0)
         if path.name not in {"routes_agent.py", "routes_api.py", "routes_manual.py"}:
             indices["HTTPException"] = 1
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        source = path.read_text(encoding="utf-8")
+        if not any(name in source for name in indices):
+            continue
+        tree = ast.parse(source)
         for call in ast.walk(tree):
             if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
                 continue

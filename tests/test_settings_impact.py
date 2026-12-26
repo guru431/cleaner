@@ -47,6 +47,16 @@ def test_refused_strict_item_does_not_shift_later_numbers_in_one_preview(repo):
     assert shown["own"][0]["after"] == "password=<SECRET_1>"
 
 
+def test_preview_matches_runtime_for_an_untyped_legacy_row(repo):
+    admin = repo.create_user("admin", "hash", "admin")
+    repo.add_dictionary("always", "Legacy entry")
+    before = repo.settings()
+    assert settings_impact.settings_for(before, settings_impact.snapshot(repo)) == before
+    shown = settings_impact.preview(repo, admin, {"kind": "policies", "policies": {"EMAIL": "block"}})
+    settings_impact.apply(repo, admin, shown["receipt"])
+    assert repo.policies()[T.EMAIL] is Policy.BLOCK
+
+
 def test_preview_skips_studio_contexts(repo):
     """Ревью M7: контексты Studio (чаты client) предпросмотр не читает — их тысячи, а текст интерфейс не показывает."""
     admin = repo.create_user("admin", "hash", "admin")

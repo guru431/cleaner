@@ -215,15 +215,23 @@ def test_copy_and_download_are_blocked_while_a_leak_is_found(ivan, repo):
     assert ivan.get(f"/chats/{chat_id}/items/{item_id}/download").status_code == 409
 
 
-def test_largest_allowed_text_is_accepted(ivan, repo, monkeypatch):
+@pytest.mark.parametrize("multipart", [True, pytest.param(False, marks=pytest.mark.integration)])
+def test_largest_allowed_text_is_accepted(ivan, repo, monkeypatch, multipart):
     """FR-2.1, финальный обзор 1В: 500 000 знаков, даже четырёхбайтных, принимаются целиком — без отказа
     библиотеки форм (Starlette по умолчанию ограничивает поле одним мегабайтом). Очистка подменена:
     здесь проверяется приём формы, скорость очистки длинного текста — тесты NFR-4."""
-    monkeypatch.setattr(service, "sanitize", lambda state, text, settings: SanitizeResult(text, []))
+    monkeypatch.setattr(service, "sanitize", lambda state, text, settings, layers, **kwargs: SanitizeResult(text, []))
     chat_id = ivan.chat()
-    response = ivan.post(f"/chats/{chat_id}/input", text="😀" * 500_000)
+    path = f"/chats/{chat_id}/input"
+    text = "😀" * 500_000
+    if multipart:
+        response = ivan.client.post(path, data={"csrf": ivan.csrf}, files={"text": (None, text)})
+    else:
+        response = ivan.post(path, text=text)
     assert response.status_code == 303, response.text[:200]
-    assert len(repo.items(chat_id)[0].original) == 500_000
+    [item] = repo.items(chat_id)
+    assert item.status == "done"
+    assert item.original == item.sanitized == text
 
 
 def test_status_of_a_text_is_served_as_json_without_its_content(ivan, repo):

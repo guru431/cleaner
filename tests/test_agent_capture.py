@@ -3,6 +3,7 @@
 import json
 import gzip
 import threading
+import zlib
 import urllib.request
 import urllib.error
 from http.server import ThreadingHTTPServer
@@ -35,21 +36,37 @@ def test_bad_compression_is_recorded_and_returns_400(capture, tmp_path, payload)
     assert record["body_bytes"] == len(payload)
 
 
+@pytest.mark.parametrize("encoding", ["gzip", "deflate"])
+def test_capture_bounds_inflated_body_before_recording(capture, monkeypatch, tmp_path, encoding):
+    monkeypatch.setattr(agent_capture, "_MAX_BODY_BYTES", 128)
+    raw = b"{}" + b" " * 127
+    payload = gzip.compress(raw[:100]) + gzip.compress(raw[100:]) if encoding == "gzip" else zlib.compress(raw)
+    request = urllib.request.Request(f"{capture([])}/v1/messages", payload, {"Content-Encoding": encoding})
+    with pytest.raises(urllib.error.HTTPError) as error:
+        urllib.request.urlopen(request, timeout=5)
+    assert error.value.code == 413 and not list(tmp_path.glob("*.json"))
+
+
+def test_capture_ignores_malformed_tool_results():
+    request = {"messages": [None, {"role": "tool", "content": [1, {"text": None}, {"text": 2}, {"text": "OK!"}]}]}
+    assert agent_capture.render([{"text": "{{line:OK}}"}], request) == [{"text": "OK!"}]
+
+
 def test_capture_decompresses_once(capture, monkeypatch, tmp_path):
     payload = gzip.compress(json.dumps({"messages": []}).encode())
-    decompress, calls = gzip.decompress, []
+    read, calls = gzip.GzipFile.read, []
 
-    def counted(raw):
-        calls.append(raw)
-        return decompress(raw)
+    def counted(stream, size=-1):
+        calls.append(size)
+        return read(stream, size)
 
-    monkeypatch.setattr(gzip, "decompress", counted)
+    monkeypatch.setattr(gzip.GzipFile, "read", counted)
     request = urllib.request.Request(f"{capture([])}/v1/messages", payload, {
         "Content-Encoding": "gzip", "Content-Length": f"{len(payload)} \t",
     })
     with urllib.request.urlopen(request, timeout=5) as response:
         assert response.status == 200
-    assert calls == [payload]
+    assert calls == [agent_capture._MAX_BODY_BYTES + 1]
     assert json.loads((tmp_path / "001.json").read_text(encoding="utf-8"))["body"] == {"messages": []}
 
 REQUEST = {"messages": [

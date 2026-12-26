@@ -117,7 +117,7 @@ class IntegrationService(ChatService):
         user = self.repo.user(user_id)
         if key is None or key.disabled or key.user_id != user_id or user is None or user.disabled:
             raise SendRefused("Ключ отключён: проверьте запрос ещё раз")
-        if user.auth_source == "studio" and not self.repo.studio_key_enabled(user.id):
+        if user.auth_source == "studio" and not self.repo.studio_key_enabled(user.id, self.studio_issuer):
             raise SendRefused("Ключ отключён: проверьте запрос ещё раз")
         return key
 

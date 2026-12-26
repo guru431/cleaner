@@ -63,6 +63,17 @@ def test_guard_probe_does_not_double_count_unrestricted_restoration(state, setti
     assert exact.counters()["restored"] == 1
 
 
+def test_guard_and_link_check_keep_the_entire_foreign_target(state, settings):
+    ops.mask(state, "synthetic-token", T.SECRET)
+    sanitize(state, "synthetic-token contact@example.org", settings)
+    guard = SecretGuard("")
+    exact = originals(state, settings, exact=True, guard=guard, links=True)
+    address = "https://outside.test/<EMAIL_1>/<SECRET_1>"
+    assert exact(address + " <EMAIL_1>") == address + " contact@example.org"
+    assert guard.held == 1
+    assert exact.counters()["restored"] == exact.counters()["foreign_links"] == 1
+
+
 def person_state(style: str = "angle") -> ChatState:
     state = ChatState(chat_id="people", net_key=bytes(range(32)), label_style=style)
     left, right = ("<", ">") if style == "angle" else ("[[", "]]")
@@ -1698,6 +1709,17 @@ def test_label_cut_at_every_position_restores_like_the_whole_answer(settings):
             assert "Иван Петров0" not in text and "Иван Петров" not in text.replace("Иван Петров,", ""), (cut, text)
             assert whole.startswith(text), (cut, text)
         assert restorer.finish().text == whole
+
+
+def test_stream_keeps_updating_after_many_links_without_exposing_a_foreign_target(settings):
+    restorer = StreamRestorer(person_state(), settings)
+    prefix = "[ref](https://other.example/x) " * 257
+    assert restorer.feed(prefix) == prefix
+    shown = restorer.feed('more <a href="https://other.example?q= <PERSON_1> ')
+    assert "more " in shown and "Иван" not in shown
+    assert restorer.feed('">link</a> done <PERSON_1> ').endswith("done <PERSON_1> ")
+    answer = restorer.finish().text
+    assert answer.endswith("done Иван Петров ") and answer.count("Иван") == 1
 
 
 def test_nothing_is_shown_before_the_first_space(settings):

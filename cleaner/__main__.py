@@ -34,39 +34,51 @@ def _config(args: argparse.Namespace) -> Config:
     return config.load(Path(path)) if path else Config()
 
 
-def _windows_private(path: Path) -> None:
-    """Protected DACL: only the file owner; apply before writing any key bytes."""
+def _windows_private(path: Path) -> int:
+    """Создать файл сразу с защищённой DACL владельца и вернуть файловый дескриптор."""
     import ctypes
+    import msvcrt
     from ctypes import wintypes
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
 
     security = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     convert = security.ConvertStringSecurityDescriptorToSecurityDescriptorW
     convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD)]
     convert.restype = wintypes.BOOL
-    set_security = security.SetFileSecurityW
-    set_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
-    set_security.restype = wintypes.BOOL
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(SecurityAttributes),
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.LocalFree.argtypes = [ctypes.c_void_p]
     kernel.LocalFree.restype = ctypes.c_void_p
     descriptor = ctypes.c_void_p()
     if not convert("D:P(A;;FA;;;OW)", 1, ctypes.byref(descriptor), None):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        if not set_security(str(path), 0x80000004, descriptor):  # protected DACL_SECURITY_INFORMATION
+        attrs = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
+        handle = create(str(path), 0x40000000, 0, ctypes.byref(attrs), 1, 0x80, None)  # GENERIC_WRITE, CREATE_NEW
+        if handle == wintypes.HANDLE(-1).value:
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
         kernel.LocalFree(descriptor)
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        path.unlink(missing_ok=True)
+        raise
 
 
 def _write_private(path: Path, data: bytes, *, durable: bool = False) -> None:
     """Новый файл: POSIX 0600, Windows — защищённая ACL владельца до записи данных.
     Существующий не перезаписывается (FileExistsError)."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    fd = _windows_private(path) if os.name == "nt" else os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "wb") as handle:
-            if os.name == "nt":
-                _windows_private(path)
             handle.write(data)
             if durable:
                 handle.flush()
@@ -86,7 +98,7 @@ def _write_private(path: Path, data: bytes, *, durable: bool = False) -> None:
 def _secret(path: str | None, prompt: str) -> str:
     """Пароль: первая строка файла или ввод с клавиатуры дважды."""
     if path:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
+        lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
         return lines[0] if lines else ""
     first = getpass.getpass(prompt)
     if getpass.getpass("Ещё раз: ") != first:
@@ -459,12 +471,12 @@ def cmd_key(args: argparse.Namespace) -> int:
     if args.action == "export":
         if len(passphrase) < auth.MIN_PASSWORD:
             raise ValueError(f"пароль файла ключа короче {auth.MIN_PASSWORD} знаков")
-        _write_private(Path(args.file), crypto.export_key(crypto.master_key_from_env(), passphrase))
+        _write_private(Path(args.file), crypto.export_key(crypto.master_key_from_env(), passphrase), durable=True)
         return 0
     if not args.env_file:
         raise ValueError("для import укажите --env-file")
     key = crypto.import_key(Path(args.file).read_bytes(), passphrase)
-    _write_private(Path(args.env_file), f"{crypto.key_line(key)}\n".encode("ascii"))
+    _write_private(Path(args.env_file), f"{crypto.key_line(key)}\n".encode("ascii"), durable=True)
     return 0
 
 

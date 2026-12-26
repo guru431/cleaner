@@ -100,6 +100,14 @@ const expired = load();
 expired.source.dispatchEvent({ type: "timeout" });
 assert.equal(expired.source.closed, true);
 assert.equal(expired.stream.messages.length, 1);
+for (const data of ["{", "null", '{"text":42}']) {
+  const damaged = load();
+  damaged.source.onmessage({ data: '{"text":"partial"}' });
+  damaged.source.onmessage({ data });
+  assert.equal(damaged.source.closed, true);
+  assert.equal(damaged.stream.textContent, "partial");
+  assert.equal(damaged.stream.messages.length, 1);
+}
 
 const manualCopy = new Element();
 manualCopy.dataset = { copy: "manual-text", manualCopied: "/chats/chat/manual/copied", manualCsrf: "csrf", manualReceipt: "sealed" };

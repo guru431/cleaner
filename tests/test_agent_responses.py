@@ -340,6 +340,14 @@ def test_items_without_ids_are_restored_once_per_output_index(chat, kind):
     assert len(stream.pairs) == 2
 
 
+@pytest.mark.parametrize("content", ["broken", [None]])
+def test_malformed_final_message_is_a_protocol_error(chat, content):
+    item = {"type": "message", "content": content}
+    for event in ({"type": "response.output_item.done", "item": item}, completed(item)):
+        with pytest.raises(ValueError, match="output content"):
+            ResponsesStream(*chat).feed(event)
+
+
 def test_text_streams_without_ids_stay_separate_by_output_index(chat):
     state, settings = chat
     host = fake(chat, "srv-dc01.corp.contoso.ru")

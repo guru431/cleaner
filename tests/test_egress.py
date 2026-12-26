@@ -75,6 +75,16 @@ def test_openai_request_and_stream(ctx, state, settings):
     assert body["messages"][1]["content"] == "Вопрос про <EMAIL_1>"
 
 
+@pytest.mark.parametrize("protocol,event", [
+    ("openai", {"choices": [{"delta": "broken"}]}),
+    ("responses", {"type": "response.output_item.done", "item": {"type": "message", "content": [None]}}),
+    ("responses", {"type": "response.completed", "response": {"output": [{"type": "message", "content": "bad"}]}}),
+])
+def test_invalid_stream_content_is_a_provider_error(ctx, protocol, event):
+    with pytest.raises(ProviderError):
+        run(ctx, connection(protocol), Recorder(sse(event)))
+
+
 def test_sse_combines_data_lines_and_does_not_skip_damaged_events(ctx):
     part = b': ping\n\ndata: {"choices":\ndata: [{"delta":{"content":"prefix"}}]}\n\n'
     assert run(ctx, connection(), Recorder(part + b"data: [DONE]\n\n")) == "prefix"

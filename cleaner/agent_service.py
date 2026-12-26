@@ -32,7 +32,7 @@ from cleaner.core.restore import RestoreLimit, SecretGuard
 from cleaner.core.types import ChatState, Policy, Settings
 from cleaner.egress import ProviderError, cloud, forward as egress, pinned, watch
 from cleaner.egress.streaming import DONE, ResponseLimit, events as sse_events
-from cleaner.storage.repo import LEDGER_DAYS, ApiKey, CheckpointBusy, LedgerEntry, Repository, StaleState, User
+from cleaner.storage.repo import API_KEY_PREFIX, LEDGER_DAYS, ApiKey, CheckpointBusy, LedgerEntry, Repository, StaleState, User
 
 AGENT_CHAT_DAYS = 30            # текущий чат ключа сменяется новым (6.3); постоянные, а не настройки: менять их некому
 AGENT_CHAT_ENTITIES = 20_000
@@ -41,7 +41,6 @@ PRUNE_EVERY = timedelta(hours=1)
 STATE_CACHE = 8                 # состояний чатов в памяти (раздел 13: загрузка 20 000 сущностей — 161 мс)
 _BODY_BYTES = 32 * 1024 * 1024  # ответ без потока и ошибка провайдера
 _RETRY = {"retry-after": "10"}
-_CLEANER_KEY = "ck_"            # начало ключа доступа (web.auth.API_KEY_PREFIX)
 # Доступ по подписке (9.4): протокол и адрес закреплены в коде — ключ Cleaner, попавший к постороннему, не направит
 # чужой токен на произвольный адрес. Настройки, переменной окружения и поля базы для них нет.
 SUBSCRIPTIONS = {
@@ -453,7 +452,12 @@ class AgentService:
     def _check_client(self, add: Callable[[str, bool | None, str], None], upstream: str, authorization: str) -> None:
         """Адрес провайдера ключа client (правила pinned.public_target) и его ответ на GET {адрес}/models. Ключ
         провайдера уходит, только если клиент его прислал: так видно, принят ли он."""
-        with self._client_scope(upstream):
+        try:
+            host, _ = pinned.upstream_address(upstream)
+        except ValueError:
+            add("upstream", False, _UPSTREAM_REFUSED.removeprefix("Cleaner: "))
+            return
+        with watch.request_scope(host):
             try:
                 target = self._target(upstream)
             except ValueError:
@@ -503,7 +507,7 @@ class AgentService:
             )
         cleaner_key = str(call.headers.get("x-cleaner-key", "")).strip()
         login = str(call.headers.get("authorization", "")).partition(" ")[2].strip()
-        if not cleaner_key.startswith(_CLEANER_KEY) or not login or login.startswith(_CLEANER_KEY):
+        if not cleaner_key.startswith(API_KEY_PREFIX) or not login or login.startswith(API_KEY_PREFIX):
             raise self._refuse(
                 call, 401, "authentication_error",
                 "Cleaner: ключ Cleaner — в X-Cleaner-Key, ключ провайдера — в Authorization: Bearer", "client_login",
@@ -562,7 +566,7 @@ class AgentService:
         if proto.name != SUBSCRIPTIONS[access][0]:
             raise self._refuse(call, 400, "invalid_request_error", "Cleaner: протокол агента и подписки не совпадает", "protocol")
         login = str(call.headers.get("authorization", "")).partition(" ")[2].strip()
-        if not login or login.startswith(_CLEANER_KEY):         # ключ Cleaner на месте входа ушёл бы провайдеру
+        if not login or login.startswith(API_KEY_PREFIX):         # ключ Cleaner на месте входа ушёл бы провайдеру
             raise self._refuse(call, 401, "authentication_error", "Cleaner: агент не прислал вход подписки", "subscription_login")
         if call.key.models and call.body.get("model") not in call.key.models:
             raise self._refuse(call, 400, "invalid_request_error", "Cleaner: эта модель ключу не разрешена", "model")
@@ -849,9 +853,11 @@ class AgentService:
                 legacy[unit.path] = ledger.block_digest(secret, proto.name, unit.role, unit.kind, unit.node)
         groups: dict[str, list[walk.Unit]] = {"in": [], "out": []}
         runs = list(walk.adjacent_user_text(units))
+        # Старые записи подтверждают проверку стыков только слоями 1–3.
+        checks = [name for name in ("ner", "llm") if call.key.layers.get(name)]
         for run in runs:
             # A fragment checked alone cannot attest to the same fragment with different neighbours.
-            context = ledger.block_digest(secret, proto.name, "user", "parts", [digests[u.path] for u in run])
+            context = ledger.block_digest(secret, proto.name, "user", "parts", checks + [digests[u.path] for u in run])
             for index, unit in enumerate(run):
                 digests[unit.path] = ledger.block_digest(secret, proto.name, "user", "part", [context, index])
         for unit in units:
@@ -897,13 +903,17 @@ class AgentService:
             replaced, checked, entries = dict(repeated), list(structural), []
             result.new, result.replaced, result.withheld = 0, Counter(), Counter()
             parts, crossing_counts = {}, {}
+            failed_parts = set()
             for run in adjacent:
                 texts = [u.node["text"] for u in run]
                 try:
-                    found = pipeline.sanitize(state, "".join(texts), settings)
+                    found = pipeline.sanitize(state, "".join(texts), settings, layers)
+                except _LayerDown:
+                    raise
                 except Exception:
-                    raise self._refuse(call, 503, "overloaded_error", "Cleaner: не удалось проверить части сообщения",
-                                       "layer_down", _RETRY, chat_id=chat_id) from None
+                    # Отдельная проверка не исключает утечку на стыке. Удерживаем всю группу.
+                    failed_parts.update(u.path for u in run)
+                    continue
                 if not found.spans:
                     continue
                 for i, identifier in _mask_crossings(texts, found):
@@ -914,6 +924,8 @@ class AgentService:
             for direction, unit in fresh:
                 candidate = replace(unit, node=parts[unit.path]) if unit.path in parts else unit
                 node, withheld, counts = self._new(proto, candidate, direction, state, settings, layers)
+                if unit.path in failed_parts and not withheld:
+                    node, withheld, counts = proto.placeholder(unit, ledger.REASONS["failed"]), "failed", {}
                 if not withheld and unit.path in crossing_counts:
                     kind = crossing_counts[unit.path]
                     counts[kind] = counts.get(kind, 0) + 1

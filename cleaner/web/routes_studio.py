@@ -120,13 +120,18 @@ def _unpack(request: Request, oidc: studio_oidc.StudioOIDC, now: datetime) -> tu
     try:
         encrypted = base64.b64decode(cookie, altchars=b"-_", validate=True)
         flow = crypto.unseal(repo_of(request).global_key, encrypted, _aad(oidc))
-        state, nonce, verifier, expiry, *legacy = json.loads(flow)
+        fields = json.loads(flow)
+        if not isinstance(fields, list) or not all(isinstance(value, str) for value in fields):
+            raise studio_oidc.Refused()
+        state, nonce, verifier, expiry, *legacy = fields
+        if datetime.fromisoformat(expiry) <= now:
+            raise studio_oidc.Refused()
     except (crypto.CryptoError, ValueError, TypeError):
         raise studio_oidc.Refused() from None
     # Прежняя cookie входа содержала пустое пятое поле. Продолжения старой привязки прекращаются.
     if (legacy not in ([], [""]) or not studio_oidc.TOKEN.fullmatch(codes[0])
-            or not hmac.compare_digest(states[0].encode(), state.encode())
-            or datetime.fromisoformat(expiry) <= now):
+            or not all(studio_oidc.TOKEN.fullmatch(value) for value in (state, nonce, verifier))
+            or not hmac.compare_digest(states[0].encode(), state.encode())):
         raise studio_oidc.Refused()
     return codes[0], state, nonce, verifier, expiry
 

@@ -477,3 +477,10 @@ def test_check_with_upstream_probes_the_provider(web):
     bad = web.get("/agent/openai/v1/cleaner/check", headers={**headers, "x-cleaner-upstream": "https://10.0.0.5/v1"}).json()
     assert {item["name"]: item["ok"] for item in bad["checks"]}["upstream"] is False and bad["ok"] is False
     assert PROVIDER_KEY not in json.dumps(bad)
+
+
+def test_check_refuses_an_invalid_upstream_before_the_network_scope(web):
+    headers = {"x-cleaner-key": KEY, "authorization": f"Bearer {PROVIDER_KEY}", "x-cleaner-upstream": "https://[bad"}
+    response = web.get("/agent/openai/v1/cleaner/check", headers=headers)
+    assert response.status_code == 200 and not response.json()["ok"] and not web.seen
+    assert {item["name"]: item["ok"] for item in response.json()["checks"]}["upstream"] is False

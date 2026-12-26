@@ -1222,7 +1222,7 @@ class _Restorer:
             guard.sets = (self.state, entities, hosts, nets)
         return guard.sets[1:]
 
-    def _guarded(self, m: re.Match[str], guard: SecretGuard) -> Replaced | None:
+    def _guarded(self, m: re.Match[str], guard: SecretGuard, *, links: bool) -> Replaced | None:
         """Адрес в аргументе инструмента: на чужой узел секрет и учётная запись остаются заменой (SecretGuard), прочие
         замены в нём восстанавливаются, как везде. Адрес без чужого узла или без таких замен — обычным путём."""
         address = m[0].replace("\t", "").replace('"', "").replace("'", "")
@@ -1243,6 +1243,11 @@ class _Restorer:
             self.counters = counters
             return None
         guard.held += self.held - held
+        if links:
+            # В браузере сохраняем всю чужую ссылку, включая несекретные метки рядом с удержанной.
+            self.counters = counters
+            self.counters["foreign_links"] += 1
+            return m.group(), "foreign_link"
         return self.join(pieces), "held"
 
     def _mac(self, m: re.Match[str]) -> Replaced | None:
@@ -1381,7 +1386,7 @@ def originals(
         pieces = [(value, None, value)]
         if guard is not None and exact:
             built = restorer
-            pieces = _split(pieces, _ADDRESS, lambda m: built._guarded(m, guard))
+            pieces = _split(pieces, _ADDRESS, lambda m: built._guarded(m, guard, links=links))
         if context is not None:
             context.base = context.base or _BASE.search(value) is not None
             restorer.base = context.base
@@ -1612,7 +1617,8 @@ class StreamRestorer:
         limit = 256
         spans = link_spans(self.text, cut, limit)
         if spans is None:
-            return self._shown
+            # Не восстанавливаем значения за пределом разбора ссылок до полной проверки в finish().
+            return self._shown + self.text[self._cut:safe_cut(self.text)]
         for _ in range(limit + 1):
             previous = cut
             opener = opener_tail(self.text, cut)

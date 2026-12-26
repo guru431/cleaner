@@ -22,6 +22,18 @@ def request(ctx: OutgoingContext, connection: Connection) -> tuple[str, dict[str
     return f"{connection.base_url.rstrip('/')}/responses", {}, body
 
 
+def _object(value: object) -> dict:
+    if not isinstance(value, dict):
+        raise ProviderError("неверный формат события потока ответа")
+    return value
+
+
+def _objects(value: object) -> list[dict]:
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ProviderError("неверный формат события потока ответа")
+    return value
+
+
 class TextStream:
     """Сверяет дельты с итогами частей, сообщений и ответа."""
 
@@ -48,7 +60,7 @@ class TextStream:
         if item.get("type") != "message":
             return ""
         return "".join(self._full((index, number), part.get("text"))
-                       for number, part in enumerate(item.get("content") or [])
+                       for number, part in enumerate(_objects(item.get("content", [])))
                        if part.get("type") == "output_text")
 
     def text(self, event: dict) -> str | None:
@@ -56,7 +68,7 @@ class TextStream:
         if kind == "error":
             raise provider_error({"code": event.get("code"), "message": event.get("message")})
         if kind == "response.failed":
-            raise provider_error((event.get("response") or {}).get("error"))
+            raise provider_error(_object(event.get("response", {})).get("error"))
         if kind in ("response.output_text.delta", "response.output_text.done", "response.content_part.done"):
             key = self._index(event, event.get("item_id")), event.get("content_index", 0)
             if kind == "response.output_text.delta":
@@ -67,14 +79,14 @@ class TextStream:
                 return delta
             if kind == "response.output_text.done":
                 return self._full(key, event.get("text"))
-            part = event.get("part") or {}
+            part = _object(event.get("part"))
             if part.get("type") == "output_text":
                 return self._full(key, part.get("text"))
         if kind in ("response.output_item.added", "response.output_item.done"):
-            item = event.get("item") or {}
+            item = _object(event.get("item"))
             return self._item(self._index(event, item.get("id")), item)
         if finished(event):
-            output = (event.get("response") or {}).get("output") or []
+            output = _objects(_object(event.get("response", {})).get("output", []))
             return "".join(self._item(self._index({"output_index": index}, item.get("id")), item)
                            for index, item in enumerate(output))
         return None
@@ -85,5 +97,7 @@ def finished(event: dict) -> bool:
 
 
 def stopped_by_length(event: dict) -> bool:
-    details = (event.get("response") or {}).get("incomplete_details") or {}
-    return event.get("type") == "response.incomplete" and details.get("reason") == "max_output_tokens"
+    if event.get("type") != "response.incomplete":
+        return False
+    details = _object(event.get("response", {})).get("incomplete_details")
+    return details is not None and _object(details).get("reason") == "max_output_tokens"

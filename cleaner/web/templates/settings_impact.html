@@ -8,7 +8,7 @@
 {% for title, group in [("Ваши чаты", mine),("Другие владельцы", others)] if group %}
 <p>{{ _(title) }} · {{ _("Изменится ответов") }} {{ group.answers }} · {{ _("Снимки и ручные правки без изменений") }} {{ group.snapshots }} · {{ _("Строгая очистка недоступна") }} {{ group.unavailable[0] }} → {{ group.unavailable[1] }}</p>
 {% for reason in (group.reasons[0].keys()|list + group.reasons[1].keys()|list)|unique %}
-<p>{{ _(reason) }} · {{ group.reasons[0][reason] }} → {{ group.reasons[1][reason] }}</p>{% endfor %}
+<p>{{ _(reason) }} · {{ group.reasons[0].get(reason, 0) }} → {{ group.reasons[1].get(reason, 0) }}</p>{% endfor %}
 {% endfor %}
 {% if strict_skipped %}<p>{{ _("Строгая очистка недоступна") }} · {{ strict_skipped }} {{ _("Эталон") }}</p>{% endif %}
 {% if conflicts %}<h2>{{ _("Пересечения словаря · первые 100") }}</h2>

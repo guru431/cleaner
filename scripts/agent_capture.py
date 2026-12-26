@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import io
 import itertools
 import os
 import json
@@ -132,14 +133,19 @@ _LINE_NUMBER = re.compile(r"^\s*\d+\t")
 def _joined(content: object) -> str:
     if isinstance(content, str):
         return content
-    return "\n".join(part.get("text", "") for part in content or () if isinstance(part, dict))
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str))
 
 
 def _results(request: dict) -> list[str]:
     """Тексты результатов инструментов в запросе, последний — первым: блоки tool_result (Anthropic), сообщения tool
     (Chat Completions), элементы input вида …_output (Responses)."""
     texts = []
-    for message in request.get("messages") or ():
+    messages = request.get("messages")
+    for message in messages if isinstance(messages, list) else ():
+        if not isinstance(message, dict):
+            continue
         if message.get("role") == "tool":
             texts.append(_joined(message.get("content")))
             continue
@@ -263,10 +269,20 @@ def make_handler(out: Path, steps: list[list[dict]], *, headers_only: bool = Fal
                 return
             body = self.rfile.read(size)
             protocol = _protocol(self.path.split("?")[0])
-            encoding = self.headers.get("content-encoding", "").lower()
+            encoding = self.headers.get("content-encoding", "").strip().lower()
             raw = body
             try:
-                raw = gzip.decompress(body) if encoding == "gzip" else zlib.decompress(body) if encoding == "deflate" else body
+                if encoding == "gzip":
+                    with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
+                        raw = stream.read(_MAX_BODY_BYTES + 1)
+                elif encoding == "deflate":
+                    decoder = zlib.decompressobj()
+                    raw = decoder.decompress(body, _MAX_BODY_BYTES + 1)
+                    if len(raw) <= _MAX_BODY_BYTES and (not decoder.eof or decoder.unused_data):
+                        raise ValueError("invalid deflate")
+                if len(raw) > _MAX_BODY_BYTES:
+                    self._send(413, "application/json", b'{"error":{"message":"capture: body is too large"}}')
+                    return
                 request = json.loads(raw)
                 if not isinstance(request, dict):
                     raise ValueError("request is not an object")

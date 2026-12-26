@@ -618,7 +618,7 @@ if (( ${#db_copies[@]} )); then
     log "копии базы стёрты: служба ответила, откат больше не нужен"
 fi
 # Копии старого установщика находятся в рабочем каталоге. root не открывает эти файлы.
-runuser -u cleaner -- find "$DB_DIR" -maxdepth 1 -type f -name 'cleaner.db.bak-*' -delete
+( cd "$APP" && runuser -u cleaner -- find "$DB_DIR" -maxdepth 1 -type f -name 'cleaner.db.bak-*' -delete )
 for f in cert.pem key.pem; do
     # До успешного запуска прежняя пара нужна только откату и лежит в закрытом каталоге.
     if [[ -f "$AUX_PREV/$f" ]]; then cp -a "$AUX_PREV/$f" "$TLS/$f.prev-$STAMP"; fi

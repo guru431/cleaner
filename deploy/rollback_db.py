@@ -10,8 +10,10 @@ from typing import BinaryIO
 
 
 def backup(db: Path, output: BinaryIO) -> None:
+    db = db.absolute()
     with tempfile.TemporaryDirectory(dir=db.parent) as tmp:
         snapshot = Path(tmp) / "snapshot"
+        snapshot.touch(mode=0o600, exist_ok=False)
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as source, closing(sqlite3.connect(snapshot)) as target:
             source.backup(target)
         with snapshot.open("rb") as copy:
@@ -19,15 +21,22 @@ def backup(db: Path, output: BinaryIO) -> None:
 
 
 def restore(db: Path, source: BinaryIO) -> None:
+    db = db.absolute()
     with tempfile.TemporaryDirectory(dir=db.parent) as tmp:
         snapshot = Path(tmp) / "snapshot"
-        with snapshot.open("xb") as copy:
+        snapshot.touch(mode=0o600, exist_ok=False)
+        with snapshot.open("wb") as copy:
             shutil.copyfileobj(source, copy)
             copy.flush()
             os.fsync(copy.fileno())
         with closing(sqlite3.connect(snapshot.as_uri() + "?immutable=1", uri=True)) as check:
             if not check.execute("PRAGMA user_version").fetchone()[0] or check.execute("PRAGMA quick_check").fetchone() != ("ok",):
                 raise ValueError("Invalid Cleaner backup")
+        if os.name == "posix" and db.exists():
+            previous = db.lstat()
+            if os.geteuid() == 0:
+                os.chown(snapshot, previous.st_uid, previous.st_gid)
+            snapshot.chmod(previous.st_mode & 0o600)
         snapshot.replace(db)
         for suffix in ("-wal", "-shm", "-journal"):
             Path(str(db) + suffix).unlink(missing_ok=True)

@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import json
 import os
 import uuid
 from dataclasses import dataclass, field
@@ -324,6 +325,40 @@ def test_workspace_download_uses_the_partitioned_session(tls_browser, studio, re
     assert downloaded.status_code == 200 and downloaded.text == "Почта <EMAIL_1>"
     assert downloaded.headers["content-disposition"] == 'attachment; filename="cleaned-1.txt"'
     assert b.client.get(path + "/download", headers=headers).status_code == 404
+
+
+@pytest.mark.parametrize("index,value", [(0, 1), (1, None), (2, []), (3, "bad"), (3, "2027-01-01")])
+def test_invalid_sealed_flow_is_refused_before_exchange(tls_browser, studio, repo, clock, index, value):
+    from cleaner.storage import crypto
+    from cleaner.web.routes_studio import _FLOW_TIME, _aad
+
+    b = tls_browser()
+    state, nonce = begin(b)
+    fields = [state, nonce, auth.new_token(), (clock.now() + _FLOW_TIME).isoformat()]
+    fields[index] = value
+    sealed = crypto.seal(repo.global_key, json.dumps(fields).encode(), _aad(OIDC))
+    b.client.cookies.set(FLOW_COOKIE, base64.urlsafe_b64encode(sealed).decode(), domain="cleaner.example", path="/")
+    assert b.get(CALLBACK, state=state, code=studio.code(nonce)).status_code == 403
+    assert not studio.requests
+
+
+def test_prepared_studio_sends_require_the_current_issuer(repo):
+    from cleaner.integration import IntegrationService
+    from cleaner.service import SendRefused
+
+    uid = repo.studio_user(OIDC.issuer, SUBJECT, "studio-user")
+    key = repo.add_api_key(uid, "test", "hash", "tail")
+    service = IntegrationService(repo)
+    for issuer in (None, "https://other.example", OIDC.issuer):
+        service.studio_issuer = issuer
+        if issuer == OIDC.issuer:
+            assert service._require_active_key(key, uid).id == key
+            service._require_active_sender(uid)
+        else:
+            with pytest.raises(SendRefused):
+                service._require_active_key(key, uid)
+            with pytest.raises(SendRefused):
+                service._require_active_sender(uid)
 
 
 def test_state_binding_expiry_and_replay(tls_browser, studio, repo, clock):
