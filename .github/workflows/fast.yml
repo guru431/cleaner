@@ -39,6 +39,9 @@ jobs:
       - name: Install locked dependencies
         run: python -m pip install --require-hashes -r requirements${{ matrix.suffix }}.txt -r requirements-dev${{ matrix.suffix }}.txt
       - name: Run fast suite within 60 seconds
+        env:
+          # Let idle Windows workers pick up tests from a longer queue near the end of the run.
+          PYTEST_ADDOPTS: ${{ runner.os == 'Windows' && '--dist=worksteal' || '' }}
         run: |
           node --version
           python -c "import subprocess, sys; sys.exit(subprocess.run([sys.executable, '-m', 'pytest', '--durations=10'], timeout=60).returncode)"
