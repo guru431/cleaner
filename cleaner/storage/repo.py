@@ -1543,13 +1543,19 @@ class Repository:
 
     # --- эталонный набор (FR-6.10, QA-1) -----------------------------------------------
 
+    @staticmethod
+    def _gold_source(meta: dict) -> str | None:
+        return meta.get("source") or (f"chat:{meta['chat']}" if meta.get("chat") else None)
+
+    def _gold_text(self, gold_id: str) -> str:
+        row = self._one("SELECT text_enc FROM gold WHERE id = ?", gold_id)
+        return self._dec(self.global_key, row["text_enc"], f"gold.text:{gold_id}")
+
     def add_gold(self, user_id: str | None, text: str, spans: list[dict], metadata: dict | None = None,
                  *, source_item: tuple[str, str, int] | None = None, shown: str | None = None) -> str:
         key = self.global_key
         metadata = metadata or {}
         with self.lock, transaction(self.conn):
-            existing = legacy = None
-            matched_purpose = legacy_purpose = ""
             if source_item is not None:
                 chat_id, item_id, version = source_item
                 item = self.conn.execute(
@@ -1566,34 +1572,44 @@ class Repository:
                     raise ValueError("Разметка выходит за границы текста")
                 metadata = metadata | {"chat": chat_id, "item": item_id}
             requested = metadata.get("purpose") or ""
+            by_item = legacy = None
+            partitions = []
             if source_item is not None or requested:
-                for row in self.conn.execute("SELECT id, text_enc, spans_enc, metadata_enc FROM gold WHERE metadata_enc IS NOT NULL"):
+                for row in self.conn.execute("SELECT id, metadata_enc FROM gold WHERE metadata_enc IS NOT NULL"):
                     previous = json.loads(self._dec(key, row["metadata_enc"], f"gold.metadata:{row['id']}"))
                     purpose = previous.get("purpose") or ""
-                    same_item = source_item is not None and previous.get("chat") == chat_id and previous.get("item") == item_id
-                    if same_item and purpose and requested and purpose != requested:
-                        raise ValueError("Этот текст уже сохранён для другого назначения эталона")
-                    if purpose == requested or not (purpose and requested):
-                        if same_item:
-                            if existing is None or (purpose == requested if requested else bool(purpose)):
-                                existing, matched_purpose = row, purpose
-                        elif source_item is not None and not previous.get("item") and (
-                            self._belongs(previous, chat_id)
-                        ) and text == self._dec(key, row["text_enc"], f"gold.text:{row['id']}"):
-                            if legacy is None or (purpose == requested if requested else bool(purpose)):
-                                legacy, legacy_purpose = row, purpose
+                    if purpose and purpose != requested:
+                        partitions.append((row["id"], purpose, self._gold_source(previous)))
+                    if source_item is None:
                         continue
-                    same_source = metadata.get("source") == previous.get("source")
-                    if same_source or text == self._dec(key, row["text_enc"], f"gold.text:{row['id']}"):
+                    if previous.get("chat") == chat_id and previous.get("item") == item_id:
+                        if purpose and requested and purpose != requested:
+                            raise ValueError("Этот текст уже сохранён для другого назначения эталона")
+                        if by_item is None or purpose:
+                            by_item = row["id"], previous
+                    elif (not previous.get("item") and self._belongs(previous, chat_id)
+                          and text == self._gold_text(row["id"])):
+                        if legacy is None or purpose:
+                            legacy = row["id"], previous
+
+            # При повторном сохранении сначала восстанавливаем назначение и источник, затем проверяем пересечения.
+            match = by_item or legacy
+            gold_id, matched = match or (uuid.uuid4().hex, {})
+            purpose = requested or matched.get("purpose")
+            if purpose:
+                if source_item is not None:
+                    metadata["purpose"] = purpose
+                    metadata["source"] = metadata.get("source") or matched.get("source") or f"chat:{chat_id}"
+                source = self._gold_source(metadata)
+                for other_id, other_purpose, other_source in partitions:
+                    if purpose == other_purpose:
+                        continue
+                    if (source is not None and source == other_source) or text == self._gold_text(other_id):
                         raise ValueError("Примеры одного источника нельзя разделять между настройкой и контролем")
-            if existing is None:
-                existing, matched_purpose = legacy, legacy_purpose
-            if not requested and matched_purpose:
-                metadata = metadata | {"purpose": matched_purpose}
-            gold_id = existing["id"] if existing is not None else uuid.uuid4().hex
             spans_json, metadata_json = json.dumps(spans), json.dumps(metadata)
             self._gold_overview = None
-            if existing is not None:
+            if match:
+                existing = self._one("SELECT text_enc, spans_enc, metadata_enc FROM gold WHERE id = ?", gold_id)
                 if (text, spans_json, metadata_json) != (
                     self._dec(key, existing["text_enc"], f"gold.text:{gold_id}"),
                     self._dec(key, existing["spans_enc"], f"gold.spans:{gold_id}"),

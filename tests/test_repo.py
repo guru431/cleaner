@@ -470,6 +470,43 @@ def test_gold_examples_are_encrypted_and_deleted(tmp_path, repo):
     assert (tmp_path / "cleaner.db-wal").stat().st_size == 0
 
 
+def test_gold_without_a_source_rejects_only_identical_text_across_partitions(repo):
+    repo.add_gold(None, "one", [], {"purpose": "tuning"})
+    repo.add_gold(None, "two", [], {"purpose": "control"})
+    with pytest.raises(ValueError, match="источника"):
+        repo.add_gold(None, "one", [], {"purpose": "control"})
+    assert {(row.text, row.metadata["purpose"]) for row in repo.gold()} == {("one", "tuning"), ("two", "control")}
+
+
+def test_gold_defaults_to_the_chat_source_when_saving_an_item(repo):
+    user, first = new_chat(repo)
+    second = repo.create_chat(user, "Другой чат")
+
+    def save(chat, text, purpose):
+        item = repo.add_item(chat, input_item(text, text))
+        repo.add_gold(user, text, [], {"purpose": purpose}, source_item=(chat, item.id, repo.chat_version(chat)))
+
+    save(first, "one", "tuning")
+    save(second, "two", "control")
+    with pytest.raises(ValueError, match="источника"):
+        save(first, "three", "control")
+    assert {row.metadata["source"] for row in repo.gold()} == {f"chat:{first}", f"chat:{second}"}
+
+
+def test_gold_resave_without_metadata_keeps_the_original_document_source(repo):
+    user, chat = new_chat(repo)
+    item = repo.add_item(chat, input_item("one", "one"))
+    ref = chat, item.id, repo.chat_version(chat)
+    metadata = {"purpose": "tuning", "source": "document-a"}
+    gold_id = repo.add_gold(user, "one", [], metadata, source_item=ref)
+    repo.add_gold(None, "two", [], {"purpose": "control", "source": f"chat:{chat}"})
+
+    assert repo.add_gold(user, "one", [], source_item=ref) == gold_id
+    with pytest.raises(ValueError, match="источника"):
+        repo.add_gold(user, "one", [], {"source": f"chat:{chat}"}, source_item=ref)
+    assert repo.gold_links(chat)[gold_id]["source"] == "document-a"
+
+
 def provider(name="Облако", key="sk-test-0123456789abcd", **changes) -> Provider:
     base = Provider("", name, "anthropic", "https://llm.example/anthropic", "x-api-key", key, ("m-1", "m-2"), 2048,
                     {"temperature": 0.2})
