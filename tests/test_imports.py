@@ -12,20 +12,32 @@ ALLOWED_FILES = {PACKAGE / "local_llm.py"}
 ALLOWED_DIR = PACKAGE / "egress"
 
 
+def _source(path: Path):
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 12))
+    import_types = (ast.Import, ast.ImportFrom)
+    top_level = [node for node in tree.body if isinstance(node, import_types)]
+    imports, calls = [], set()
+    # Обходим поля напрямую без генератора для каждого узла. В списках встречаются и значения вне AST.
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, import_types):
+            imports.append(node)
+        elif isinstance(node, ast.Call):
+            calls.add(getattr(node.func, "id", None) or getattr(node.func, "attr", None))
+        for field in getattr(node, "_fields", ()):
+            child = getattr(node, field)
+            if isinstance(child, list):
+                pending.extend(child)
+            elif isinstance(child, ast.AST):
+                pending.append(child)
+    return path, top_level, imports, calls
+
+
 @pytest.fixture(scope="module")
 def sources():
-    # Один раз разбираем синтаксис Python 3.12. Не держим деревья аргументов всех вызовов до конца тестов.
-    files = []
-    for path in PACKAGE.rglob("*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 12))
-        imports, calls = [], set()
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                imports.append(node)
-            elif isinstance(node, ast.Call):
-                calls.add(getattr(node.func, "id", None) or getattr(node.func, "attr", None))
-        files.append((path, [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))], imports, calls))
-    return files
+    # Дерево предыдущего файла освобождается до разбора следующего.
+    return [_source(path) for path in PACKAGE.rglob("*.py")]
 
 
 def _imports(nodes: list[ast.AST]) -> Iterator[str]:
