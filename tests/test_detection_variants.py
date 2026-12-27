@@ -4,6 +4,9 @@ from cleaner.eval import runner
 from cleaner.eval.metrics import Example, GoldSpan
 
 
+# The synthetic password includes an unescaped @ to test the userinfo boundary.
+MONGODB_PASSWORD = "P@ssw0rd"
+
 CASES = (
     (T.IP, "logs_10.1.2.5.tar.gz", "10.1.2.5"),
     (T.IP, "ping 10 . 1. 2 . 5", "10 . 1. 2 . 5"),
@@ -24,7 +27,7 @@ CASES = (
     (T.SECRET, "jdbc:oracle:thin:demo/TmpP@ss7@//localhost:1521/db", "TmpP@ss7"),
     (T.SECRET, 'CONNECT TO sample USER demo USING "Test string!9"', "Test string!9"),
     (T.SECRET, "requirepass Alpha123!", "Alpha123!"),
-    (T.SECRET, "mongodb://app:P@ssw0rd@localhost:27017", "P@ssw0rd"),
+    (T.SECRET, f"mongodb://app:{MONGODB_PASSWORD}@localhost:27017", MONGODB_PASSWORD),
     *((T.SECRET, f"{key} Qwerty123!", "Qwerty123!") for key in
       ("api_key", "API_KEY", "token", "ключ", "токен", "секрет", "psk", "WPA", "WPA2", "wep", "wifi")),
 )
