@@ -61,6 +61,8 @@ def domain_labels(state: ChatState) -> set[str]:
     ссылки (7)."""
     domains = set()
     suffixes = hostmap.active_suffixes()
+    if rust is not None:
+        return rust.domain_labels(state, suffixes, _domain_name, SHAPE)
     for fake, surrogate in state.surrogates.items():
         if surrogate.kind == "label":
             if _domain_name(state.entities[surrogate.entity_id].restore_value, suffixes):

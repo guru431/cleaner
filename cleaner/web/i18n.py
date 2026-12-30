@@ -12,6 +12,8 @@ from jinja2.runtime import Context
 from starlette.requests import Request
 from starlette.responses import Response
 
+from cleaner.native import rust
+
 LANGUAGES = ("ru", "en")
 LANGUAGE_COOKIE = "cleaner_language"
 WORKSPACE_LANGUAGE_COOKIE = "__Host-cleaner_workspace_language"
@@ -84,6 +86,8 @@ _ERROR_PREFIXES = {
     "Проверка остаточного риска: ": "Residual risk check",
     "Слой 5: ": "Layer 5",
 }
+_NATIVE_ERRORS = (rust.ErrorMessages([(pattern.pattern, text) for pattern, text in _ERROR_DETAILS], _ERROR_PREFIXES)
+                  if rust is not None else None)
 
 
 def identity(message: str, /, **values: object) -> str:
@@ -97,6 +101,8 @@ def english(message: str, /, **values: object) -> str:
 def error_text(translate: Translation, message: str) -> str:
     if translate is not english:
         return message
+    if rust is not None:
+        return _NATIVE_ERRORS.translate(message, _ENGLISH)
     translated = english(message)
     if translated != message:
         return translated
@@ -160,6 +166,9 @@ def template_error_text(context: Context, message: str) -> str:
 @pass_context
 def plural(context: Context, count: int, one: str, few: str, many: str) -> str:
     tr = context["translate"]
+    if rust is not None:
+        form = (one, few, many)[rust.plural_form(count, tr is english)]
+        return tr(form) if tr is english else form
     if tr is english:
         return tr(one if count == 1 else many)
     if 11 <= count % 100 <= 14:
@@ -169,6 +178,9 @@ def plural(context: Context, count: int, one: str, few: str, many: str) -> str:
 
 
 def switch_url(request: Request, template: str, language: str, back: object) -> str:
+    if rust is not None:
+        return rust.language_link(request.method, request.url.path, template, language, request.query_params.multi_items(),
+                                  str(back[0]) if isinstance(back, tuple) and back else None)
     target = "en" if language == "ru" else "ru"
     if template == "login.html":
         # A failed Studio login can render this page at the callback URL with one-time parameters.

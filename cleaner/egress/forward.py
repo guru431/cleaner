@@ -25,7 +25,7 @@ from cleaner.core.types import ChatState, Settings
 from cleaner.egress import ProviderError
 from cleaner.egress.cloud import Connection, LeakDetected, _headers, check_url
 from cleaner.egress.pinned import Target
-from cleaner.egress.streaming import EVENT_BYTES, RESPONSE_BYTES, ResponseLimit, bounded_lines
+from cleaner.egress.streaming import EVENT_BYTES, RESPONSE_BYTES, ResponseLimit, bounded_lines, native_body
 from cleaner.native import rust
 
 _TIMEOUT = httpx.Timeout(30.0, read=300.0)          # агент с рассуждениями молчит минутами до первого слова
@@ -146,6 +146,8 @@ def _wire_secrets(secrets: tuple[str, ...]) -> list[bytes]:
 
 
 def _passed_headers(response: httpx.Response, passed: tuple[str, ...], secrets: list[bytes]) -> dict[str, str]:
+    if rust is not None:
+        return rust.agent_passed_headers(response.headers, passed, secrets)
     headers = {}
     for name in passed:
         if name in response.headers:
@@ -206,13 +208,9 @@ class Upstream:
         self.headers = _passed_headers(response, passed, self._secrets)
 
     def lines(self) -> Iterator[str]:
-        secrets = tuple(secret.decode("utf-8") for secret in self._secrets)
         try:
-            for line in bounded_lines(self._response.iter_bytes(), response_bytes=RESPONSE_BYTES,
-                                      event_bytes=EVENT_BYTES, max_lines=EVENT_LINES):
-                for secret in secrets:
-                    line = line.replace(secret, "***")
-                yield line
+            yield from bounded_lines(self._response.iter_bytes(), response_bytes=RESPONSE_BYTES,
+                                     event_bytes=EVENT_BYTES, max_lines=EVENT_LINES, secrets=self._secrets)
         except ResponseLimit:
             raise ProviderLimit() from None
         except httpx.TimeoutException:
@@ -226,6 +224,11 @@ class Upstream:
         raw = bytearray()
         read_limit = limit + (1 if strict else max(map(len, self._secrets), default=0))
         try:
+            if rust is not None:
+                try:
+                    return native_body(self._response.iter_bytes(), limit, strict, self._secrets)
+                except OverflowError:
+                    raise ProviderLimit() from None
             for chunk in self._response.iter_bytes():
                 raw.extend(chunk[:read_limit - len(raw)])
                 if len(raw) >= read_limit:
@@ -236,8 +239,6 @@ class Upstream:
             raise ProviderError("соединение с провайдером оборвалось") from None
         if strict and len(raw) > limit:
             raise ProviderLimit()
-        if rust is not None:
-            return rust.agent_redact(bytes(raw), self._secrets, limit, strict)
         if not self._secrets:
             return bytes(raw) if strict else _utf8_prefix(bytes(raw), limit)
         # Запас нужен только для распознавания секрета, пересекающего исходную границу.
@@ -324,20 +325,30 @@ def get(
     повторил, — прочь. Переадресации не выполняются."""
     pinned, host, extensions = _pin(url, target)
     client, release = _pinned_client(url, target, transport)
-    logins = [value for name, value in headers.items() if name.lower() == "authorization"]
-    secrets = _wire_secrets((*logins, *(login.partition(" ")[2].strip() for login in logins)))
     try:
-        sent = {name: value for name, value in headers.items() if name.lower() != "host"}
-        request = client.build_request("GET", pinned, headers={**sent, **host}, extensions=extensions, timeout=_REACH_TIMEOUT)
+        if rust is not None:
+            secrets = _wire_secrets(tuple(rust.agent_login_values(headers)))
+            sent = rust.agent_pinned_headers(headers, host)
+        else:
+            logins = [value for name, value in headers.items() if name.lower() == "authorization"]
+            secrets = _wire_secrets((*logins, *(login.partition(" ")[2].strip() for login in logins)))
+            sent = {name: value for name, value in headers.items() if name.lower() != "host"} | host
+        request = client.build_request("GET", pinned, headers=sent, extensions=extensions, timeout=_REACH_TIMEOUT)
         response = client.send(request, stream=True)
         try:
             if 300 <= response.status_code < 400:
                 raise ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code)
-            raw = bytearray()
-            for chunk in response.iter_bytes():
-                raw.extend(chunk)
-                if len(raw) > limit:
-                    raise ProviderLimit()
+            if rust is not None:
+                try:
+                    raw = native_body(response.iter_bytes(), limit)
+                except OverflowError:
+                    raise ProviderLimit() from None
+            else:
+                raw = bytearray()
+                for chunk in response.iter_bytes():
+                    raw.extend(chunk)
+                    if len(raw) > limit:
+                        raise ProviderLimit()
         finally:
             response.close()
         for secret in secrets:
@@ -359,10 +370,14 @@ def forward(
     присланного клиентом (pinned.public_target): соединение — с его IP, SNI и Host — имя из адреса подключения."""
     if not isinstance(out, AgentOutgoing):
         raise TypeError("egress.forward принимает только AgentOutgoing, собранный pipeline")
-    query, transport_checked = agent_transport(out.query, out.headers, out.path)
-    protocol = out.protocol or ("anthropic" if "/messages" in out.path else "responses" if "/responses" in out.path else "chat")
-    body_checked = coverage.checked(json.loads(out.body), protocol, out.frozen)
-    leaks = checked_leaks((*out.checked, *transport_checked, *body_checked), state, settings)
+    if rust is not None:
+        query, checked = rust.agent_recheck(out)
+    else:
+        query, transport_checked = agent_transport(out.query, out.headers, out.path)
+        protocol = out.protocol or ("anthropic" if "/messages" in out.path else "responses" if "/responses" in out.path else "chat")
+        body_checked = coverage.checked(json.loads(out.body), protocol, out.frozen)
+        checked = (*out.checked, *transport_checked, *body_checked)
+    leaks = checked_leaks(checked, state, settings)
     if leaks:
         raise LeakDetected(len(leaks))
     check_url(connection.base_url)
@@ -374,8 +389,11 @@ def forward(
         pinned, host, extensions = _pin(url, target)
         if query:
             pinned = pinned.copy_with(query=query.encode("ascii"))
+        if rust is not None:
+            headers = rust.agent_pinned_headers(headers, host)
+        else:
+            headers = {name: value for name, value in headers.items() if name.lower() != "host"} | host
         client, release = _pinned_client(url, target, transport)
-        headers = {name: value for name, value in headers.items() if name.lower() != "host"} | host
     else:
         pinned = url + (f"?{query}" if query else "")
         if transport is not None:

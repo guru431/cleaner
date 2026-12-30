@@ -19,6 +19,8 @@ def table(rows):
 
 
 def csv_table(text):
+    if rust is not None:
+        return rust.csv_table(text, csv.field_size_limit()) or text
     for delimiter in (";", ",", "\t"):
         try:
             rows = [row for row in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True) if row]
@@ -57,6 +59,19 @@ def _workbook(data, omissions, max_chars):
             with sheet._get_source() as source:
                 parser = Reader(source, sheet._shared_strings, data_only=True, epoch=book.epoch,
                                 date_formats=book._date_formats, timedelta_formats=book._timedelta_formats)
+                if rust is not None:
+                    result = rust.visible_sheet(parser, sheet.title, max_chars)
+                    if result is None:
+                        raise ExtractError("Таблица слишком большая. Разделите её на части")
+                    section, skipped_rows, skipped_columns = result
+                    for key, count in (("rows", skipped_rows), ("columns", skipped_columns)):
+                        if count:
+                            omissions[key] = omissions.get(key, 0) + count
+                    if section:
+                        max_chars -= len(section) + (2 if sections else 0)
+                        check(0)
+                        sections.append(section)
+                    continue
                 hidden = None
                 for r, cells in parser.parse():
                     if hidden is None:
@@ -133,6 +148,13 @@ def _word(data, omissions):
             root = parse_xml(part.blob)
         if root is None:
             continue
+        if rust is not None:
+            removed = rust.visible_runs(root, styles, Run, qn("w:r"), qn("w:p"), default_id, default_hidden)
+            if removed:
+                omissions["runs"] = omissions.get("runs", 0) + removed
+                if note:
+                    part._blob = serialize_part_xml(root)
+            continue
         changed = False
         for node in list(root.iter(qn("w:r"))):
             run = Run(node, None)
@@ -157,6 +179,14 @@ def _slides(data, omissions):
     from pptx.oxml.ns import qn
 
     deck = Presentation(io.BytesIO(data))
+    if rust is not None:
+        tags = {qn(f"p:{tag}") for tag in ("sp", "grpSp", "graphicFrame", "cxnSp", "pic")}
+        slides, shapes = rust.visible_slides(deck, tags, qn("p:grpSp"), "*/" + qn("p:cNvPr"), qn("r:id"))
+        if slides:
+            omissions["slides"] = slides
+        if shapes:
+            omissions["shapes"] = shapes
+        return deck
     ids = deck.slides._sldIdLst
     for number, (entry, slide) in enumerate(zip(list(ids), list(deck.slides)), 1):
         if slide._element.get("show", "1").lower() in ("0", "false", "off"):

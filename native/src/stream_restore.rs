@@ -1,0 +1,276 @@
+//! Boundaries of partially received links. The application supplies the
+//! exact same regex objects used to parse a complete Markdown/HTML answer.
+use crate::{
+    gateway::stream::safe_cut,
+    text::{space, word},
+};
+use pyo3::prelude::*;
+use std::collections::HashMap;
+
+const LINE: &str = "\r\n";
+type Obj<'py> = Bound<'py, PyAny>;
+type Span = (usize, Option<usize>, String);
+
+struct Ahead {
+    chars: Vec<char>,
+    cache: HashMap<char, (usize, Option<usize>)>,
+}
+
+impl Ahead {
+    fn new(text: &str) -> Self {
+        Self {
+            chars: text.chars().collect(),
+            cache: HashMap::new(),
+        }
+    }
+
+    fn find(&mut self, what: char, from: usize) -> Option<usize> {
+        if let Some(&(pos, result)) = self.cache.get(&what)
+            && pos <= from
+            && result.is_none_or(|i| i >= from)
+        {
+            return result;
+        }
+        let index = (from..self.chars.len()).find(|&i| {
+            self.chars[i] == what
+                || (what == '\n' && self.chars[i] == '\r' && i + 1 < self.chars.len())
+        });
+        self.cache.insert(what, (from, index));
+        index
+    }
+
+    // Markdown definitions may put the target on the following line,
+    // including continuation markers for a block quote.
+    fn reference(&mut self, from: usize) -> Option<usize> {
+        let spaces = |mut i: usize| {
+            while matches!(self.chars.get(i), Some(' ' | '\t')) {
+                i += 1;
+            }
+            i
+        };
+        let mut i = spaces(from);
+        if self.chars.get(i) == Some(&'\r') {
+            i += 1;
+        }
+        if self.chars.get(i) != Some(&'\n') {
+            return self.find('\n', from);
+        }
+        i += 1;
+        loop {
+            let at = spaces(i);
+            if self.chars.get(at) != Some(&'>') {
+                break;
+            }
+            i = at + 1;
+        }
+        self.find('\n', i)
+    }
+}
+
+fn end_if_match(
+    pattern: &Obj<'_>,
+    text: &Obj<'_>,
+    start: usize,
+    search: bool,
+) -> PyResult<Option<usize>> {
+    let found = pattern.call_method1(if search { "search" } else { "match" }, (text, start))?;
+    if found.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(found.call_method0("end")?.extract()?))
+    }
+}
+
+#[pyfunction]
+fn link_spans(
+    text: &Obj<'_>,
+    openers: &Obj<'_>,
+    limit: usize,
+    reference: &Obj<'_>,
+    stylesheet: &Obj<'_>,
+    markdown: &Obj<'_>,
+    link: &Obj<'_>,
+) -> PyResult<Option<Vec<Span>>> {
+    let mut spans = vec![];
+    let mut covered = 0;
+    let mut ahead = None;
+    for (count, hit) in openers.try_iter()?.enumerate() {
+        let hit = hit?;
+        if count >= limit {
+            return Ok(None);
+        }
+        let start = hit.call_method0("start")?.extract::<usize>()?;
+        if start < covered {
+            continue;
+        }
+        let end = hit.call_method0("end")?.extract::<usize>()?;
+        let source = text.extract::<&str>()?;
+        let ahead = ahead.get_or_insert_with(|| Ahead::new(source));
+        let (stop, by, real) = if hit.getattr("re")?.is(reference) {
+            (ahead.reference(end), LINE.to_owned(), false)
+        } else if hit.get_item("stylesheet")?.is_truthy()? {
+            (
+                end_if_match(stylesheet, text, end, true)?,
+                String::new(),
+                true,
+            )
+        } else if let Some(quote) = hit.get_item("quote")?.extract::<Option<char>>()? {
+            let stop = ahead.find(quote, end).map(|pos| pos + 1);
+            (stop, quote.to_string(), stop.is_some())
+        } else {
+            let token = hit.call_method0("group")?;
+            let token = token.extract::<&str>()?;
+            let import = hit.get_item("imp")?.is_truthy()?;
+            if token.ends_with("](") {
+                match end_if_match(markdown, text, start, false)? {
+                    Some(i) => (Some(i), LINE.to_owned(), true),
+                    None => (ahead.find('\n', end), LINE.to_owned(), false),
+                }
+            } else if token.ends_with('<') {
+                (ahead.find('\n', end), LINE.to_owned(), false)
+            } else if !import
+                && start > 0
+                && ahead
+                    .chars
+                    .get(start - 1)
+                    .is_some_and(|&c| word(c) || c == '-')
+            {
+                (Some(end), String::new(), false)
+            } else {
+                let found = end_if_match(link, text, start, false)?;
+                let stop = found.filter(|&pos| {
+                    pos < ahead.chars.len()
+                        && !(import
+                            && pos + 1 == ahead.chars.len()
+                            && source.ends_with(['/', '\\']))
+                });
+                (stop, String::new(), found.is_some())
+            }
+        };
+        spans.push((start, stop, by));
+        let Some(stop) = stop else {
+            break;
+        };
+        if real {
+            covered = stop;
+        }
+    }
+    Ok(Some(spans))
+}
+
+#[pyfunction]
+fn open_ends(
+    text: &str,
+    openers: &Obj<'_>,
+    reference: &Obj<'_>,
+    spans: Option<Vec<Span>>,
+) -> PyResult<Vec<String>> {
+    let pending = match spans {
+        None => 0,
+        Some(spans) => match spans.into_iter().find(|s| s.1.is_none()) {
+            Some(s) => s.0,
+            None => return Ok(vec![]),
+        },
+    };
+    let whitespace = text.trim_end_matches([' ', '\t', '\r']).chars().count();
+    let mut ends = vec![];
+    for hit in openers.try_iter()? {
+        let hit = hit?;
+        if hit.call_method0("start")?.extract::<usize>()? < pending {
+            continue;
+        }
+        let by = if hit.getattr("re")?.is(reference) {
+            if hit.call_method0("end")?.extract::<usize>()? >= whitespace {
+                "reference"
+            } else {
+                LINE
+            }
+        } else if hit.get_item("quote")?.is_truthy()? {
+            let quote = hit.get_item("quote")?.extract::<String>()?;
+            if !ends.contains(&quote) {
+                ends.push(quote);
+            }
+            continue;
+        } else {
+            let group = hit.call_method0("group")?;
+            let value = group.extract::<&str>()?;
+            if !value.ends_with("](") && !value.ends_with('<') {
+                return Ok(vec![String::new()]);
+            }
+            LINE
+        };
+        if !ends.iter().any(|s| s == by) {
+            ends.push(by.to_owned());
+        }
+    }
+    Ok(ends)
+}
+
+#[pyfunction]
+fn pending_opener(text: &Obj<'_>, pattern: &Obj<'_>) -> PyResult<Option<(usize, &'static str)>> {
+    let tail = pattern.call_method1("search", (text,))?;
+    if tail.is_none() {
+        return Ok(None);
+    }
+    let kind = if tail.get_item("equal")?.is_truthy()? {
+        "value"
+    } else if tail.get_item("attr")?.is_truthy()?
+        && text
+            .extract::<&str>()?
+            .chars()
+            .next_back()
+            .is_some_and(space)
+    {
+        "attribute"
+    } else {
+        ""
+    };
+    Ok(Some((tail.call_method0("start")?.extract()?, kind)))
+}
+
+// Return the protected cut and the extent of the unmodified suffix that
+// may be shown. A parse overflow must never expose an unverified expansion.
+#[pyfunction]
+fn stream_prefix(
+    text: &Obj<'_>,
+    previous: usize,
+    limit: usize,
+    links: &Obj<'_>,
+    tail: &Obj<'_>,
+) -> PyResult<(usize, usize)> {
+    let s = text.extract::<&str>()?;
+    let prefix = s
+        .rfind([' ', '\t', '\r', '\n'])
+        .map_or(0, |i| s[..=i].chars().count());
+    let Some(spans) = links
+        .call1((text, prefix, limit))?
+        .extract::<Option<Vec<Span>>>()?
+    else {
+        return Ok((previous, safe_cut(s)));
+    };
+    let mut cut = prefix;
+    for _ in 0..=limit {
+        let before = cut;
+        let found = tail.call_method1("search", (text, 0, cut))?;
+        if !found.is_none() {
+            cut = found.call_method0("start")?.extract()?;
+        }
+        for &(start, end, _) in &spans {
+            if start < cut && end.is_none_or(|stop| stop > cut) {
+                cut = start;
+            }
+        }
+        if cut == before {
+            return Ok((cut, if cut == prefix { safe_cut(s) } else { cut }));
+        }
+    }
+    Ok((previous, previous))
+}
+
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(link_spans, m)?)?;
+    m.add_function(wrap_pyfunction!(open_ends, m)?)?;
+    m.add_function(wrap_pyfunction!(pending_opener, m)?)?;
+    m.add_function(wrap_pyfunction!(stream_prefix, m)?)?;
+    Ok(())
+}

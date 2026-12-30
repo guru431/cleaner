@@ -61,7 +61,7 @@ fn hold<'py>(
 }
 
 #[pyfunction]
-fn agent_hold_media<'py>(
+pub(super) fn agent_hold_media<'py>(
     node: Obj<'py>,
     kind: &str,
     mark: &Obj<'py>,
@@ -190,7 +190,7 @@ fn extra<'py>(node: &Obj<'py>, keys: &[&str], clean: &Obj<'py>) -> PyResult<Dict
 }
 
 #[pyfunction]
-fn agent_extra_paths<'py>(
+pub(super) fn agent_extra_paths<'py>(
     protocol: &str,
     kind: &str,
     node: &Obj<'py>,

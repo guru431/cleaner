@@ -270,15 +270,21 @@ class _KnownForms:
 def _context(state: ChatState, settings: Settings) -> DetectContext:
     from cleaner.core.cache import lease_of
 
+    domains = labels.domain_labels(state)
+    if rust is not None:
+        issued_domains, issued_names = rust.issued_names(state.issued, domains)
+    else:
+        issued_domains = frozenset(fake.lower() for slot, fake in state.issued.items() if slot.endswith("|dns"))
+        issued_domains |= {label.lower() for label in domains}
+        issued_names = frozenset(fake.lower() for slot, fake in state.issued.items() if slot.endswith("|name"))
     return DetectContext(
         settings=settings,
         cache_lease=lease_of(state),
         known=_KnownForms(state),
         manual=tuple((r.value, r.type, r.bounds) for r in state.rules if r.action == "mask" and r.type is not None),
         unmask=ops.unmasked(state),
-        issued_domains=frozenset(fake.lower() for slot, fake in state.issued.items() if slot.endswith("|dns"))
-        | {label.lower() for label in labels.domain_labels(state)},
-        issued_names=frozenset(fake.lower() for slot, fake in state.issued.items() if slot.endswith("|name")),
+        issued_domains=issued_domains,
+        issued_names=issued_names,
     )
 
 
@@ -307,6 +313,16 @@ def _passes(
     resolved: list[ResolvedSpan] = []
     found: list[Span] = []
     originals = restore.originals(state, settings)
+    if rust is not None:
+        def resolve(hits, ctx):
+            merged = _native_outside(text, merge(text, hits, ctx), protected, ctx, originals)
+            if not merged:
+                return []
+            resolver = Resolver(state, settings, text, ctx.builtin.generic_labels, reserve_text_labels=False)
+            return resolver.run(text, merged, people)
+
+        return rust.detect_passes(state, text, detectors, (secrets, orgs, credentials), rules, extra,
+                                  lambda: _context(state, settings), resolve, _MAX_PASSES)
     stable = {}
     before = _forms(state)
     for _ in range(_MAX_PASSES):
@@ -324,10 +340,7 @@ def _passes(
                 found.extend(detector.detect(text, ctx))
         found.extend(extra)
         merged = merge(text, found, ctx)
-        if rust is not None:
-            merged = _native_outside(text, merged, protected, ctx, originals)
-        else:
-            merged = [part for m in merged for part in _outside(text, m, protected, starts, ctx, originals)]
+        merged = [part for m in merged for part in _outside(text, m, protected, starts, ctx, originals)]
         if not merged:
             return [], found
         resolved = Resolver(state, settings, text, ctx.builtin.generic_labels, reserve_text_labels=False).run(text, merged, people)
@@ -349,17 +362,6 @@ def _held(
     (FR-3.6, FR-6.2) не держит ничего, как и вне фрагмента; правило пользователя — не находка. Находки одного типа
     сливаются, и каждый фрагмент проходится один раз на интервал слияния: время линейно."""
     opened = ops.open_values(state, settings)
-    if rust is not None:
-        if not resolved:
-            return resolved
-        groups = rust.held(text, [(s.start, s.end) for s in resolved],
-                           [(s.type, s.start, s.end, s.source == "manual") for s in found], set(opened))
-        out = []
-        for span, group in zip(resolved, groups, strict=True):
-            own = state.entities[span.entity_id].type
-            nested = tuple(EntityType(name) for name in group if name != own)
-            out.append(replace(span, held=nested) if nested else span)
-        return out
     longest = max(map(len, opened), default=0)
     addresses: set[str] | None = None
     intervals: dict[EntityType, list[tuple[int, int]]] = {}
@@ -465,10 +467,6 @@ def pasted_notices(state: ChatState, settings: Settings, hits: list[surrogates.H
 def _check_config_coverage(values: list[Span], resolved: list[ResolvedSpan]) -> None:
     if not values:
         return
-    if rust is not None:
-        if not rust.config_covered([(v.start, v.end) for v in values], [(s.start, s.end) for s in resolved]):
-            raise StrictConfigError("Исключение из очистки оставляет значение .env открытым")
-        return
     replacements = iter(resolved)
     replacement = next(replacements, None)
     for value in values:
@@ -489,12 +487,14 @@ def sanitize(
         raise StrictConfigError("Для строгой очистки .env включите скрытие секретов")
     config_spans = secrets.detect_config(text) if strict_config else []
     people = state.person_splits.get(item_id)
-    split_spans = [
+    split_spans = rust.split_detections(state, people or {}, len(text), Span) if rust is not None else [
         Span(int(start), int(end), state.entities[identifier].type, "manual", 1.0)
         for key, identifier in (people or {}).items() for start, end in (key.split(":"),)
         if identifier in state.entities and 0 <= int(start) < int(end) <= len(text)
     ]
-    if strict_config:
+    if strict_config and rust is not None:
+        hits, config_spans = rust.split_config(state, text, config_spans, surrogates.Hit)
+    elif strict_config:
         hits = []
         pending = []
         for span in config_spans:
@@ -510,21 +510,48 @@ def sanitize(
     protected = [hit.span() for hit in hits]
     notices = pasted_notices(state, settings, hits)
     Resolver.reserve_names(state, text)
-    for match in labels.TOLERANT.finditer(text) if "_" in text else ():
-        bare = labels.bare_label(match)
-        candidates = f"<{bare}>", f"[[{bare}]]"
-        if not any(candidate in state.surrogates for candidate in candidates):
-            state.reserved_names.update(candidates)
-    for m in () if strict_config or "_" not in text else labels.WRAPPED.finditer(text):
-        if m.group() not in state.surrogates:
-            if answer:
-                state.reserved_names.add(m.group().upper())
-            else:
-                state.foreign_labels.update((m.group(), m.group().upper()))
-            notices.append(Notice("foreign_label", m.start(), m.end()))
-            protected.append(m.span())
+    if rust is not None:
+        for start, end in rust.protect_labels(state, text, strict_config, answer):
+            notices.append(Notice("foreign_label", start, end))
+            protected.append((start, end))
+    else:
+        for match in labels.TOLERANT.finditer(text) if "_" in text else ():
+            bare = labels.bare_label(match)
+            candidates = f"<{bare}>", f"[[{bare}]]"
+            if not any(candidate in state.surrogates for candidate in candidates):
+                state.reserved_names.update(candidates)
+        for m in () if strict_config or "_" not in text else labels.WRAPPED.finditer(text):
+            if m.group() not in state.surrogates:
+                if answer:
+                    state.reserved_names.add(m.group().upper())
+                else:
+                    state.foreign_labels.update((m.group(), m.group().upper()))
+                notices.append(Notice("foreign_label", m.start(), m.end()))
+                protected.append(m.span())
     protected.sort()
     starts = [start for start, _ in protected]
+    if rust is not None:
+        resolved, found, extra = rust.model_passes(
+            text, state, layers, config_spans, split_spans, lambda: _context(state, settings), ner.visible,
+            lambda hits: _passes(state, text, settings, protected, starts, hits, detectors, people), _apply,
+            lambda: StrictConfigError("Исключение из очистки оставляет значение .env открытым"),
+        )
+        finder = None
+
+        def held_keys(written):
+            nonlocal finder
+            if finder is None:
+                state.surrogate_held = surrogates.held_types(state)
+                finder = surrogates.Finder(state, loose=True)
+            return surrogates.held_keys(state, written, finder)
+
+        denied = {kind for kind, policy in settings.policies.items() if policy is Policy.BLOCK}
+        sanitized, resolved, blocked, pasted = rust.finalize_spans(
+            state, text, resolved, found, notices, set(ops.open_values(state, settings)), denied, EntityType, held_keys,
+        )
+        return SanitizeResult(sanitized, resolved, notices, leakcheck.check(sanitized, state, settings),
+                              blocked, extra, pasted)
+
     if layers.cached is not None:
         extra = list(layers.cached)
     else:
@@ -665,53 +692,52 @@ def build_outgoing(
     в ответах модели заменяются известные значения (FR-8.11). Соседние ходы одной роли склеиваются:
     Anthropic требует чередования. Ответы до первого вопроса пропускаются — первым идёт вопрос.
     """
+    def clean(turn, answer, supplied):
+        if supplied:
+            return sanitize(state, turn.text, settings, answer=True)
+        if answer:
+            return sanitize(state, turn.text, settings, detectors=(dictionary,))
+        return sanitize(state, turn.text, settings, Layers(cached=turn.cached), strict_config=turn.strict_config,
+                        item_id=turn.item_id)
+
+    prompt = system_prompt(state.label_style)
+    refusal = "Последним в чате должен быть вопрос: вставьте текст и дождитесь очистки"
     if rust is not None:
-        skipped = rust.skip_answers([turn.role for turn in turns])
+        result = rust.outgoing_turns(turns, prompt, clean)
+        if result is None:
+            raise NotSendable(refusal)
+        rows, blocked, skipped, elements, counts = result
+        instruction, *messages = rows
+        system = [instruction[1]]
     else:
         dialogue = [turn.role for turn in turns if turn.role != "system"]
-        skipped = [] if dialogue and dialogue[-1] == "user" else None
-    if skipped is None:
-        raise NotSendable("Последним в чате должен быть вопрос: вставьте текст и дождитесь очистки")
-    system = [system_prompt(state.label_style)]
-    messages: list[list[str]] = []
-    blocked = 0
-    omit = set(skipped)
-    elements = {}
-    counts = {}
-    for number, turn in enumerate(turns):
-        if turn.role == "assistant":
-            if number in omit:
-                continue
-            if rust is None and not messages:
+        if not dialogue or dialogue[-1] != "user":
+            raise NotSendable(refusal)
+        skipped = []
+        system = [prompt]
+        messages = []
+        blocked = 0
+        elements = {}
+        counts = {}
+        for number, turn in enumerate(turns):
+            answer = turn.role == "assistant"
+            if answer and not messages:
                 skipped.append(number)
                 continue
-            if turn.user_supplied:
-                result = sanitize(state, turn.text, settings, answer=True)
+            result = clean(turn, answer, answer and turn.user_supplied)
+            # Эхо ранее отправленной замены в ответе модели не держит отправку (FR-8.11).
+            if not answer or turn.user_supplied:
                 blocked += len(result.blocked_surrogates)
+            if not answer:
+                counts[number] = len(result.spans)
+            blocked += len(result.blocked)
+            elements[number] = result.sanitized
+            if turn.role == "system":
+                system.append(result.sanitized)
+            elif messages and messages[-1][0] == turn.role:
+                messages[-1][1] += "\n\n" + result.sanitized
             else:
-                result = sanitize(state, turn.text, settings, detectors=(dictionary,))
-        else:
-            result = sanitize(state, turn.text, settings, Layers(cached=turn.cached), strict_config=turn.strict_config,
-                              item_id=turn.item_id)
-            # Замена заблокированной сущности, вставленная пользователем, держит отправку, как оригинал (FR-4.2). В ответе
-            # модели — нет, последовательно с тем, что в нём ищется (FR-8.11): только оригиналы, в том числе скрытые внутри
-            # другой метки (_held). Замена в ответе — эхо того, что облаку уже отправили; сущность замены пришла из
-            # входного текста этого чата, и он, пока значение в нём не открыто, блокирует отправку сам.
-            blocked += len(result.blocked_surrogates)
-            counts[number] = len(result.spans)
-        blocked += len(result.blocked)
-        elements[number] = result.sanitized
-        if rust is not None:
-            continue
-        if turn.role == "system":
-            system.append(result.sanitized)
-        elif messages and messages[-1][0] == turn.role:
-            messages[-1][1] += "\n\n" + result.sanitized
-        else:
-            messages.append([turn.role, result.sanitized])
-    if rust is not None:
-        instruction, *messages = rust.dialogue([("system", system[0]), *((turns[i].role, s) for i, s in elements.items())])
-        system = [instruction[1]]
+                messages.append([turn.role, result.sanitized])
     context = OutgoingContext(
         state.chat_id, provider_id, model, "\n\n".join(system),
         tuple(OutMessage(role, text) for role, text in messages),

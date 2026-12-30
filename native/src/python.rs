@@ -126,18 +126,6 @@ fn merge_spans(
 }
 
 #[pyfunction]
-fn held(
-    py: Python<'_>,
-    text: &str,
-    resolved: Vec<(usize, usize)>,
-    found: Vec<policy::Detection>,
-    open: HashSet<String>,
-) -> PyResult<Vec<Vec<String>>> {
-    py.detach(|| policy::held(text, &resolved, found, &open))
-        .ok_or_else(invalid)
-}
-
-#[pyfunction]
 fn pasted_types(
     py: Python<'_>,
     rows: Vec<policy::Pasted>,
@@ -146,11 +134,6 @@ fn pasted_types(
     blocked: Vec<String>,
 ) -> Vec<Vec<String>> {
     py.detach(|| policy::pasted(rows, owners, &open, &blocked))
-}
-
-#[pyfunction]
-fn config_covered(values: Vec<(usize, usize)>, resolved: Vec<(usize, usize)>) -> bool {
-    policy::covered(&values, &resolved)
 }
 
 #[pyfunction]
@@ -202,36 +185,30 @@ fn bounds(mode: &str) -> PyResult<Bounds> {
 }
 
 #[pyclass(frozen, module = "_cleaner_core")]
-struct Surrogates(surrogates::Table);
+pub(crate) struct Surrogates(pub(crate) surrogates::Table);
 
 type Restored = (Vec<restore::Piece>, HashMap<&'static str, usize>);
 
 #[pymethods]
 impl Surrogates {
+    #[allow(clippy::too_many_arguments)]
     fn restore(
         &self,
         pieces: Vec<restore::Piece>,
         tolerant: bool,
         square: bool,
         foreign: std::collections::HashSet<String>,
-        lookup: &Bound<'_, PyAny>,
+        restorer: &Bound<'_, PyAny>,
+        fixed_rank: i64,
         max_bytes: Option<usize>,
     ) -> PyResult<Option<Restored>> {
+        let lookup = crate::restore_lookup::Lookup::new(restorer, fixed_rank)?;
         let out = self.0.restore(
             pieces,
             tolerant,
             square,
             &foreign,
-            |key, exact| {
-                let (kind, ip, original, kept, held) = lookup.call1((key, exact))?.extract()?;
-                Ok::<_, PyErr>(restore::Value {
-                    kind,
-                    ip,
-                    original,
-                    kept,
-                    held,
-                })
-            },
+            |key, exact| lookup.resolve(key, exact, true),
             max_bytes,
         )?;
         Ok(out.map(|out| (out.pieces, out.counters)))
@@ -431,17 +408,28 @@ fn import_key<'py>(
 fn _cleaner_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::chat::register(m)?;
     crate::admission::register(m)?;
+    crate::annotations::register(m)?;
     crate::api::register(m)?;
     crate::codec::register(m)?;
     crate::detectors::register(m)?;
     crate::documents::register(m)?;
+    crate::document_io::register(m)?;
     m.add_class::<crate::office::OfficeScan>()?;
     crate::entities::register(m)?;
     crate::exchange::register(m)?;
     crate::gateway::register(m)?;
     crate::review::register(m)?;
     crate::impact::register(m)?;
+    crate::impact_preview::register(m)?;
+    crate::model_passes::register(m)?;
+    crate::pipeline::register(m)?;
+    crate::quality::register(m)?;
+    crate::restore_lookup::register(m)?;
+    crate::service::register(m)?;
     crate::storage::register(m)?;
+    crate::stream_restore::register(m)?;
+    crate::visible::register(m)?;
+    crate::web::register(m)?;
     m.add("SOURCE_ID", option_env!("CLEANER_SOURCE_ID").unwrap_or(""))?;
     m.add_class::<Forms>()?;
     m.add_function(wrap_pyfunction!(classify_contacts, m)?)?;
@@ -450,9 +438,7 @@ fn _cleaner_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(conversation_id, m)?)?;
     m.add_function(wrap_pyfunction!(decode_text, m)?)?;
     m.add_function(wrap_pyfunction!(merge_spans, m)?)?;
-    m.add_function(wrap_pyfunction!(held, m)?)?;
     m.add_function(wrap_pyfunction!(pasted_types, m)?)?;
-    m.add_function(wrap_pyfunction!(config_covered, m)?)?;
     m.add_function(wrap_pyfunction!(hash_model_file, m)?)?;
     m.add_function(wrap_pyfunction!(load_config, m)?)?;
     m.add_function(wrap_pyfunction!(check_transport, m)?)?;

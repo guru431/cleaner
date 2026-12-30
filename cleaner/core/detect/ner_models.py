@@ -11,6 +11,7 @@ from pathlib import Path
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.ner import THRESHOLD, Found, NerLayer, windows
 from cleaner.models import GLINER_DIR, RUBERT_DIR
+from cleaner.native import rust
 
 log = logging.getLogger("cleaner.ner")
 
@@ -58,6 +59,8 @@ class RubertTagger:
                 progress("RuBERT", len(outputs), len(chunks))
         with _RUN:
             entities = self._pipe.postprocess(outputs, **self._pipe._postprocess_params)
+        if rust is not None:
+            return rust.model_entities(Found, entities, None)
         return [Found(int(e["start"]), int(e["end"]), str(e["entity_group"]), float(e["score"])) for e in entities]
 
 
@@ -89,15 +92,21 @@ class GlinerTagger:
         splitter = self._model.data_processor.words_splitter
         # Repeated log/table windows share inference only inside this document.
         offsets = windows(text, size, min(40, size - 1), splitter=splitter)
-        unique = list(dict.fromkeys(text[start:end] for start, end in offsets))
-        seen = {}
+        if rust is not None:
+            unique, order = rust.unique_windows(text, offsets)
+        else:
+            unique = list(dict.fromkeys(text[start:end] for start, end in offsets))
+        predictions = []
         for index in range(0, len(unique), 4):
             batch = unique[index:index + 4]
             with _RUN:
                 results = self._model.inference(batch, list(GLINER_LABELS), threshold=THRESHOLD, batch_size=len(batch))
-            seen.update(zip(batch, results, strict=True))
+            predictions.extend(result for _, result in zip(batch, results, strict=True))
             if progress and len(unique) > 4:
-                progress("GLiNER", len(seen), len(unique))
+                progress("GLiNER", len(predictions), len(unique))
+        if rust is not None:
+            return rust.model_entities(Found, predictions, order)
+        seen = dict(zip(unique, predictions, strict=True))
         for start, end in offsets:
             entities = seen[text[start:end]]
             found += [Found(start + int(e["start"]), start + int(e["end"]), str(e["label"]), float(e["score"])) for e in entities]

@@ -101,6 +101,13 @@ def _joined(text: str, pieces: list[MergedSpan]) -> MergedSpan:
 
 
 def _join_names(text: str, spans: list[MergedSpan]) -> list[MergedSpan]:
+    if rust is not None:
+        if not any(s.type is EntityType.PERSON for s in spans):
+            return spans
+        parts, groups = rust.join_names(text, [(s.start, s.end, s.type is EntityType.PERSON) for s in spans], NAME_WORDS)
+        adjusted = [s if (a, b) == (s.start, s.end) else replace(s, start=a, end=b)
+                    for s, (a, b, _) in zip(spans, parts, strict=True)]
+        return [adjusted[i] if j == i + 1 else _joined(text, adjusted[i:j]) for i, j, _, _ in groups]
     out: list[MergedSpan] = []
     run: list[MergedSpan] = []      # части ряда соседних имён, которым кончается out
     words, listed = 0, False        # слов в ряду; ряд длиннее имени — его части в out по отдельности

@@ -264,8 +264,16 @@ mod anthropic;
 mod clean;
 #[path = "gateway_coverage.rs"]
 mod coverage;
+#[path = "gateway_delta.rs"]
+mod delta;
 #[path = "gateway_egress.rs"]
 mod egress;
+#[path = "gateway_frames.rs"]
+mod frames;
+#[path = "gateway_history.rs"]
+mod history;
+#[path = "gateway_local.rs"]
+mod local;
 #[path = "gateway_openai.rs"]
 mod openai;
 #[path = "gateway_tools.rs"]
@@ -274,14 +282,21 @@ mod tools;
 mod transport;
 #[path = "gateway_walk.rs"]
 mod walk;
+#[path = "gateway_wire.rs"]
+mod wire;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(m, agent_canonical, agent_json, agent_sse, agent_usage);
     walk::register(m)?;
+    wire::register(m)?;
     coverage::register(m)?;
+    delta::register(m)?;
     clean::register(m)?;
     transport::register(m)?;
     egress::register(m)?;
+    frames::register(m)?;
+    history::register(m)?;
+    local::register(m)?;
     tools::register(m)?;
     anthropic::register(m)?;
     openai::register(m)?;

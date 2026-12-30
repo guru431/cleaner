@@ -258,6 +258,8 @@ def _model_names(request: Request, caller: ApiCaller) -> list[str]:
 @router.get("/v1/models")
 def models(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     names = _model_names(request, caller)
+    if rust is not None:
+        return JSONResponse(rust.model_list(names, True))
     data = [{"type": "model", "id": name, "display_name": name, "created_at": "1970-01-01T00:00:00Z"} for name in names]
     return JSONResponse({
         "data": data, "has_more": False, "first_id": names[0] if names else None, "last_id": names[-1] if names else None,
@@ -379,10 +381,13 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
         return json.loads(entry.wire)
 
     messages = _receipt_messages(outline["messages"], wire)
-    counts: dict[str, int] = {}
-    for digest in wanted["in"]:
-        for type_, count in entries["in"][digest].counts.items() if digest in entries["in"] else ():
-            counts[type_] = counts.get(type_, 0) + count
+    if rust is not None:
+        counts = rust.receipt_counts(wanted["in"], entries["in"])
+    else:
+        counts = {}
+        for digest in wanted["in"]:
+            for type_, count in entries["in"][digest].counts.items() if digest in entries["in"] else ():
+                counts[type_] = counts.get(type_, 0) + count
     return JSONResponse({"messages": messages, "tools": outline.get("tools", 0), "counts": counts, "delivery": delivery},
                         headers={"cache-control": "no-store"})
 
@@ -413,5 +418,8 @@ def openai_models(request: Request, caller: ApiCaller = Depends(get_api_caller))
         call = AgentCall(caller.key, caller.user, "chat", "/models", "", dict(request.headers.items()), {})
         reply = _agent(request).client_models(call)
         return Response(reply.body or b"", status_code=reply.status, headers=reply.headers)
-    data = [{"id": name, "object": "model", "created": 0, "owned_by": "cleaner"} for name in _model_names(request, caller)]
+    names = _model_names(request, caller)
+    if rust is not None:
+        return JSONResponse(rust.model_list(names, False))
+    data = [{"id": name, "object": "model", "created": 0, "owned_by": "cleaner"} for name in names]
     return JSONResponse({"object": "list", "data": data})

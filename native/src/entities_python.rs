@@ -158,9 +158,14 @@ impl RestoreExtras {
         pieces: Vec<Piece>,
         key: &[u8],
         policy: &str,
-        lookup: &Bound<'_, PyAny>,
+        restorer: &Bound<'_, PyAny>,
+        fixed_rank: i64,
     ) -> PyResult<post::Output> {
-        self.restore(pieces, key, policy, |fake| lookup.call1((fake,))?.extract())
+        let lookup = crate::restore_lookup::Lookup::new(restorer, fixed_rank)?;
+        self.restore(pieces, key, policy, |fake| {
+            let value = lookup.resolve(fake, true, false)?;
+            Ok::<_, PyErr>((value.original, value.kept))
+        })
     }
 }
 
@@ -208,7 +213,7 @@ fn foreign_links(
 }
 
 #[pyfunction]
-fn host_parts(
+pub(crate) fn host_parts(
     table: &Bound<'_, PyDict>,
     key: &str,
     original: Option<&str>,
@@ -253,7 +258,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         edits::merge_entities,
         edits::revert_entities,
         retained_marks,
-        marks::restore_marks,
         foreign_links,
         host_parts,
         post::trusted_host,

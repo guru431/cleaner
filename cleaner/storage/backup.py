@@ -5,6 +5,7 @@ import base64
 import sqlite3
 from collections import Counter
 
+from cleaner.native import rust
 from cleaner.storage import crypto
 
 # Имя таблицы, ключ строки, ключ шифрования и версии появления зашифрованных полей.
@@ -23,6 +24,8 @@ _TABLES = (
 def verify_content(
     conn: sqlite3.Connection, version: int, global_key: bytes, chat_keys: dict[str, bytes],
 ) -> Counter[str]:
+    if rust is not None:
+        return Counter(rust.storage.verify_content(conn, version, global_key, chat_keys, _TABLES))
     checked: Counter[str] = Counter()
 
     def verify(kind: str, key: bytes | None, blob: bytes, aad: str) -> None:

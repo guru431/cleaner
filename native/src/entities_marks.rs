@@ -129,7 +129,6 @@ pub fn retained(before: &str, after: &str, marks: &[(usize, usize)]) -> Vec<Bloc
 
 pub type Mark = (usize, usize, usize, usize, String);
 
-#[cfg_attr(feature = "python", pyo3::pyfunction)]
 pub fn restore_marks(pieces: Vec<Piece>, raw_marks: bool) -> (String, Vec<Mark>) {
     let mut result = String::new();
     let mut marks = Vec::new();

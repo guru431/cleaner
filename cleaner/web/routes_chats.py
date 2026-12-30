@@ -18,6 +18,7 @@ from cleaner.core.agent import walk
 from cleaner.core.types import ChatState, EntityType, Settings
 from cleaner.engines import local_settings
 from cleaner.local_llm import is_loopback
+from cleaner.native import rust
 from cleaner.service import LOCAL_PENDING, AnswerView, ChatView, ConfirmRevision, EditRefused, InputView, TextTooLong, last_included, local_pending
 from cleaner.storage.repo import Chat, Item, StaleState
 from cleaner.web import auth, render
@@ -77,6 +78,8 @@ def partial_extraction(meta: dict[str, object], *, tr=identity) -> str:
 
 
 def extraction_ocr_pages(meta: dict) -> list[int]:
+    if rust is not None:
+        return rust.ocr_pages(meta)
     return sorted(set(meta.get("ocr_pages", ())) - set(meta.get("unread_pages", ())) - set(meta.get("failed_pages", ())))
 
 
@@ -105,6 +108,8 @@ def list_state(items: list[tuple[str, str, bool]]) -> str:
     проверки утечек: в том же порядке, что маршрут чата (route). Неотмеченный текст — «требуется проверка», и
     заблокированный тоже: блокировку и «проверено» решают проверка утечек и нынешние политики, их знает только страница
     чата, поэтому в списке ни «проверено», ни «блокировка» не утверждаются."""
+    if rust is not None:
+        return rust.chat_list_state(items)
     if next((status for kind, status, _ in reversed(items) if kind == "answer"), "") == "failed":
         return "failed"
     inputs = [(status, reviewed) for kind, status, reviewed in items if kind == "input"]
@@ -135,9 +140,15 @@ def chat_list(request: Request, viewer: Viewer, query: str = "") -> list[ListedC
     states = repo.item_states(viewer.user.id)
     chats = []
     displayed = [display_chat(request, chat) for chat in repo.chats(viewer.user.id, skip_kind=CLIENT)]
-    titles = Counter(chat.title for chat in displayed)
     agent_activity = (repo.agent_conversation_activity(viewer.user.id)
                       if selected in ("agent", "all") and any(chat.kind == "agent" for chat in displayed) else {})
+    if rust is not None:
+        rows = rust.chat_index([(c.id, c.title, c.kind) for c in displayed], keys, states, agent_activity, selected,
+                               request.query_params.get("need") == "1", query)
+        return [ListedChat(**vars(displayed[i]), agent_key=names, last_request=last, state=state,
+                           messages=count, duplicate=duplicate, group=_day_group(request, displayed[i].updated_at))
+                for i, names, last, state, count, duplicate in rows]
+    titles = Counter(chat.title for chat in displayed)
     for chat in displayed:
         if selected != "all" and chat.kind != selected:
             continue
@@ -216,6 +227,8 @@ def route(view: ChatView, chat_id: str, chosen: bool, off: str = "") -> dict[str
     текст, изменённый правкой после прошлого ответа, уйдёт в новом виде. Подсказка, а не запрет: копирование и
     отправку решают проверка утечек и политики, как прежде. chosen — выбранная модель доступна для отправки;
     off — почему выбранная недоступна (подключение выключено): тогда ручной перенос с этой подсказкой."""
+    if rust is not None:
+        return rust.chat_route(view.items, chat_id, chosen, off, last_included([e.item for e in view.items]))
     entries = [e for e in view.items if not e.item.excluded and e.item.source != "local"]
     if not entries:
         return {"stage": 0, "state": "", "action": None, "hint": "Вставьте текст или загрузите файл ниже"}
@@ -701,6 +714,8 @@ def _my_jobs(request: Request, viewer: Viewer) -> list[dict]:
             rows.append(job | {"chat_title": display_chat(request, chat).title,
                                "name": tr(JOB_NAMES.get(job["kind"], "Обработка")),
                                "progress": progress_text(tr, item.meta) if item else ""})
+    if rust is not None:
+        return rust.job_positions(rows)
     rows.sort(key=lambda row: row["created_at"])
     positions = Counter()
     for row in rows:
@@ -712,11 +727,16 @@ def _my_jobs(request: Request, viewer: Viewer) -> list[dict]:
 
 
 def _jobs_snapshot(request: Request, viewer: Viewer) -> dict:
-    batches = {}
-    for row in repo_of(request).recent_batches(viewer.user.id):
-        batches.setdefault(row["batch"], []).append(dict(row) | {"cancelled": (row["error"] or "").startswith("Отменено")})
+    recent = repo_of(request).recent_batches(viewer.user.id)
+    if rust is not None:
+        batches, active = rust.job_batches(recent)
+    else:
+        batches = {}
+        for row in recent:
+            batches.setdefault(row["batch"], []).append(dict(row) | {"cancelled": (row["error"] or "").startswith("Отменено")})
+        active = any(row["status"] in ("queued", "running") for row in recent)
     jobs = _my_jobs(request, viewer)
-    active = bool(jobs) or any(row["status"] in ("queued", "running") for rows in batches.values() for row in rows)
+    active = bool(jobs) or active
     version = hashlib.sha256(json.dumps([jobs, batches], sort_keys=True).encode()).hexdigest()
     return dict(jobs=jobs, batches=batches, active=active, version=version)
 

@@ -220,6 +220,8 @@ def error_event(message: str) -> dict:
 
 
 def usage(event: dict) -> dict[str, int]:
+    if rust is not None:
+        return rust.agent_event_usage("chat", event)
     return usage_numbers(event.get("usage"), _USAGE)
 
 
@@ -304,8 +306,6 @@ class ChatStream:
 
     def _heads(self, slot: _Choice, parts: object) -> list[dict]:
         """Части вызовов: первая часть каждого уходит сразу с пустыми аргументами, аргументы копятся."""
-        if slot.native is not None:
-            return slot.native.heads(parts, self.tool_names, self.hold)
         heads = []
         for part in parts if isinstance(parts, list) else ():
             if not isinstance(part, dict):
@@ -351,8 +351,6 @@ class ChatStream:
         return out
 
     def _close_calls(self, slot: _Choice, complete: bool) -> list[dict]:
-        if slot.native is not None:
-            return slot.native.close(self._restore_arguments, self.hold, self.tool_names, complete, self.pairs)
         out = []
         for index in sorted(slot.calls):
             call = slot.calls[index]
@@ -443,6 +441,8 @@ class ChatStream:
         return before + ([dict(event, choices=[])] if event.get("usage") else [])
 
     def finish(self) -> list[dict]:
+        if rust is not None:
+            return rust.agent_chat_finish(self, True)
         out = []
         for index, slot in self.choices.items():
             rest = slot.restorer.finish()
@@ -457,12 +457,14 @@ class ChatStream:
 
     def cut(self) -> list[dict]:
         """Поток оборвался: несколько знаков текста и незаконченные аргументы — как пришли; пар у них нет."""
+        if rust is not None:
+            return rust.agent_chat_finish(self, False)
         out = []
         for index, slot in self.choices.items():
             rest = slot.restorer.finish()
             if rest:
                 out.append(self._part(index, {"content": rest}))
-            calls = slot.native.cut() if slot.native is not None else [
+            calls = [
                 {"index": k, "function": {"arguments": "".join(call.parts)}} for k, call in sorted(slot.calls.items())
                 if "".join(call.parts)
             ]

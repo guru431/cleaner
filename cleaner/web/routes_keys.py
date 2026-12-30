@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 
 from cleaner.agent_service import CLIENT, GATEWAY_PROTOCOLS, gateway_access
+from cleaner.native import rust
 from cleaner.storage import crypto
 from cleaner.storage.db import transaction
 from cleaner.storage.repo import ApiKey
@@ -37,27 +38,40 @@ class IssuedKeys:
 
     def __init__(self, clock, secret: bytes):
         self.clock, self.secret = clock, secret
-        self.pending = OrderedDict()
+        self.pending = rust.IssuedKeys() if rust is not None else OrderedDict()
         self.lock = threading.Lock()
 
     def put(self, session: str, key_id: str, key: str, *, user_id: str) -> str:
         ticket = auth.new_token()
         with self.lock:
-            self._prune()
-            if len(self.pending) >= 256 or sum(row[4] == user_id for row in self.pending.values()) >= 16:
+            if rust is not None:
+                sealed = crypto.seal(self.secret, key.encode("ascii"), session + ticket)
+                accepted = self.pending.put(self.clock.now().timestamp(), ticket, user_id, session, key_id, sealed)
+            else:
+                self._prune()
+                accepted = len(self.pending) < 256 and sum(row[4] == user_id for row in self.pending.values()) < 16
+                if accepted:
+                    self.pending[ticket] = (session, self.clock.now() + timedelta(minutes=5), key_id,
+                                            crypto.seal(self.secret, key.encode("ascii"), session + ticket), user_id)
+            if not accepted:
                 raise HTTPException(429, "Слишком много ключей ожидают показа. Покажите выпущенные ключи или повторите позже.")
-            self.pending[ticket] = (session, self.clock.now() + timedelta(minutes=5), key_id,
-                                    crypto.seal(self.secret, key.encode("ascii"), session + ticket), user_id)
         return ticket
 
     def take(self, session: str, ticket: str) -> tuple[str, str] | None:
         with self.lock:
-            self._prune()
-            entry = self.pending.get(ticket)
-            if entry is None or entry[0] != session:
-                return None
-            self.pending.pop(ticket)
-        return entry[2], crypto.unseal(self.secret, entry[3], session + ticket).decode("ascii")
+            if rust is not None:
+                entry = self.pending.take(self.clock.now().timestamp(), session, ticket)
+                if entry is None:
+                    return None
+                key_id, sealed = entry
+            else:
+                self._prune()
+                entry = self.pending.get(ticket)
+                if entry is None or entry[0] != session:
+                    return None
+                self.pending.pop(ticket)
+                key_id, sealed = entry[2], entry[3]
+        return key_id, crypto.unseal(self.secret, sealed, session + ticket).decode("ascii")
 
     def _prune(self) -> None:
         expired = [ticket for ticket, entry in self.pending.items() if entry[1] <= self.clock.now()]
@@ -228,11 +242,18 @@ def create_key(request: Request, form: dict[str, str] = Depends(get_form), viewe
     provider_id = form.get("provider", "")
     # Новый UI указывает режим явно; старые клиенты и форма без JS сохраняют прежний контракт provider.
     mode = form.get("key_mode", "")
-    if mode and (mode not in ("api", "isolated", "connection", "subscription", CLIENT) or
-                 (mode in ("api", "isolated") and provider_id) or
-                 (mode == "connection" and (not provider_id or provider_id in SUBSCRIPTION_NAMES or provider_id == CLIENT)) or
-                 (mode == "subscription" and provider_id not in SUBSCRIPTION_NAMES) or
-                 (mode == CLIENT and provider_id != CLIENT)):
+    if rust is not None:
+        selected = rust.key_options(form, set(SUBSCRIPTION_NAMES), CLIENT)
+        invalid = selected is None
+    else:
+        invalid = mode and (
+            mode not in ("api", "isolated", "connection", "subscription", CLIENT)
+            or (mode in ("api", "isolated") and provider_id)
+            or (mode == "connection" and (not provider_id or provider_id in SUBSCRIPTION_NAMES or provider_id == CLIENT))
+            or (mode == "subscription" and provider_id not in SUBSCRIPTION_NAMES)
+            or (mode == CLIENT and provider_id != CLIENT)
+        )
+    if invalid:
         raise HTTPException(400, "Режим ключа не соответствует выбранному доступу к модели")
     upstream, models, layers = ("isolated" if mode == "isolated" else None), (), None
     # Отметка снимает защиту (17, риск 1): без неё — и у формы без поля — секреты в адресах чужих узлов не восстанавливаются.
@@ -240,10 +261,13 @@ def create_key(request: Request, form: dict[str, str] = Depends(get_form), viewe
     if provider_id:
         # Отметки моделей — поля «m:<подключение>:<модель>»: у формы несколько подключений, у каждого свои модели. У
         # подписки списка нет — модели через запятую (пусто — все).
-        prefix = f"m:{provider_id}:"
-        wanted = tuple(field[len(prefix):] for field, value in form.items() if field.startswith(prefix) and value)
-        if provider_id in SUBSCRIPTION_NAMES:
+        if rust is not None:
+            wanted = tuple(selected)
+        elif provider_id in SUBSCRIPTION_NAMES:
             wanted = tuple(model.strip() for model in form.get("sub_models", "").split(","))
+        else:
+            prefix = f"m:{provider_id}:"
+            wanted = tuple(field[len(prefix):] for field, value in form.items() if field.startswith(prefix) and value)
         try:
             upstream, models = gateway_access(repo, provider_id, wanted, admin=viewer.is_admin)
         except ValueError as exc:

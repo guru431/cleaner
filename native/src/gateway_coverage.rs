@@ -5,7 +5,12 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
-fn identity(node: &Obj<'_>, role: &str, kind: &str, key: Option<&str>) -> PyResult<String> {
+pub(super) fn identity(
+    node: &Obj<'_>,
+    role: &str,
+    kind: &str,
+    key: Option<&str>,
+) -> PyResult<String> {
     let py = node.py();
     let mut field_name = None;
     let mut payload = None;
@@ -249,7 +254,7 @@ fn agent_validate(body: &Obj<'_>) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn agent_validate_opaque(node: &Obj<'_>, role: &str, first: bool) -> PyResult<()> {
+pub(super) fn agent_validate_opaque(node: &Obj<'_>, role: &str, first: bool) -> PyResult<()> {
     if role == "system" {
         if !first
             || !node.is_instance_of::<PyDict>()
@@ -298,7 +303,7 @@ fn agent_strings<'py>(node: &Obj<'py>, keys: bool) -> PyResult<Strings<'py>> {
     Ok(out)
 }
 
-fn text_runs<'py>(parts: &Obj<'py>) -> PyResult<Vec<(usize, Strings<'py>)>> {
+pub(super) fn text_runs<'py>(parts: &Obj<'py>) -> PyResult<Vec<(usize, Strings<'py>)>> {
     let mut result = vec![];
     let mut run = PyList::empty(parts.py());
     let mut n = 0;
@@ -328,7 +333,7 @@ fn agent_text_runs<'py>(parts: &Obj<'py>) -> PyResult<Vec<(usize, Strings<'py>)>
     text_runs(parts)
 }
 
-fn checked_strings(
+pub(super) fn checked_strings(
     out: &Strings<'_>,
     kind: &str,
     node: &Obj<'_>,
@@ -612,7 +617,7 @@ fn raw_fields(out: &Strings<'_>, body: &Dict<'_>, u: &Unit<'_>) -> PyResult<()> 
 }
 
 #[pyfunction]
-fn agent_checked<'py>(
+pub(super) fn agent_checked<'py>(
     body: &Dict<'py>,
     protocol: &str,
     frozen: Vec<String>,

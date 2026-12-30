@@ -22,6 +22,7 @@ from cleaner.core.types import ChatState, EntityType, Settings
 from cleaner.eval import controls
 from cleaner.eval.datasets import snapshot_metadata
 from cleaner.eval.metrics import CLASSES, Example, GoldSpan, Predict, Report, evaluate, interval, recall_by_class
+from cleaner.native import rust
 from cleaner.storage.db import transaction
 
 LAYER_SETS = ("1-3", "1-4", "1-5")
@@ -268,6 +269,8 @@ def composition(rows, key: bytes, purpose: str) -> dict:
 
 
 def composition_changes(previous, current) -> list:
+    if rust is not None:
+        return rust.composition_changes(previous, current)
     counts = {}
     for identity in previous.keys() | current.keys():
         was, now = previous.get(identity), current.get(identity)
@@ -311,7 +314,6 @@ def code_fingerprint() -> str:
         for directory in _CODE for path in (root / directory).rglob("*")
         if path.is_file() and "__pycache__" not in path.parts
     )
-    from cleaner.native import rust
     digest = hashlib.sha256()
     if rust is not None:
         digest.update(b"rust\0" + rust.SOURCE_ID.encode("ascii") + b"\0")
@@ -459,7 +461,11 @@ def compare(results: dict[str, Report], baseline: dict[str, dict], fp: str, exam
             result.unchecked.append(f"слои {name}: нет размеченных сущностей для проверки полноты")
         for title, actual in report.outcomes.items():
             previous = before.get("outcomes", {}).get(title, {})
-            if previous.keys() == actual.keys() and all(len(previous[k]) == len(actual[k]) for k in actual):
+            if rust is not None:
+                counts = rust.outcome_changes(previous, actual)
+                if counts is not None:
+                    result.changes.setdefault(name, {})[title] = {"gained": counts[0], "lost": counts[1]}
+            elif previous.keys() == actual.keys() and all(len(previous[k]) == len(actual[k]) for k in actual):
                 gained = lost = 0
                 for key, bits in actual.items():
                     for was, now in zip(previous[key], bits):

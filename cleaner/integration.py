@@ -163,15 +163,13 @@ class IntegrationService(ChatService):
             def clean(text, hits):
                 return sanitize(state, text, settings, layers if hits is None else Layers(cached=hits))
 
-            restored = None if cached is None else [
-                tuple(Span(**(s | {"type": EntityType(s["type"])})) for s in row) for row in cached
-            ]
-            turns, models, replacements, blocked = rust.studio_turns(messages, state, clean, Turn, restored)
+            turns, models, replacements, blocked = rust.studio_turns(messages, state, clean, Turn, Span, EntityType, cached)
         else:
             turns, models, replacements, blocked = self._request_turns(state, settings, messages, layers, cached)
+            models = [[asdict(span) for span in found] for found in models]
         outgoing = build_outgoing(state, turns, settings, provider.id, model)
         outgoing.blocked = max(outgoing.blocked, blocked)
-        return outgoing, [[asdict(span) for span in found] for found in models], replacements
+        return outgoing, models, replacements
 
     @staticmethod
     def _request_turns(state, settings, messages, layers, cached):
@@ -261,6 +259,8 @@ class IntegrationService(ChatService):
         self._apply(chat_id, work, validate=validate)
         outgoing = prepared["outgoing"]
         self.repo.audit("request_prepared", user_id, chat_id, messages=len(messages), layers=ran)
+        if rust is not None:
+            return rust.studio_preview(outgoing, prepared["replacements"], receipt, _expires_at(payload))
         return {
             "receipt": receipt, "expires_at": _expires_at(payload), "deliverable": outgoing.sendable, "digest": outgoing.context.digest(),
             "messages": ([{"role": "system", "content": outgoing.context.system}] + [

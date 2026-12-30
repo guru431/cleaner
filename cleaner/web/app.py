@@ -21,6 +21,7 @@ from cleaner.agent_service import PRUNE_EVERY, AgentRefused, AgentService
 from cleaner.clock import Clock
 from cleaner.egress import cloud, forward
 from cleaner.egress.studio_oidc import StudioOIDC
+from cleaner.native import rust
 from cleaner.queueing import QueueFull
 from cleaner.service import ChatService, ManualTransferPending
 from cleaner.storage.repo import Repository
@@ -141,7 +142,18 @@ class BodyLimit:
             await self.app(scope, receive, send)
             return
         received = 0
-        limit = self._limit(scope)
+        if rust is not None:
+            files = getattr(scope["app"].state, "max_file_bytes", 0) + _UPLOAD_HEADROOM
+            limit, reserve, agent = rust.body_admission(
+                scope.get("method", ""), scope["path"], scope.get("headers", ()),
+                (self.limit, AGENT_BODY_BYTES, LOGIN_BODY_BYTES, files),
+            )
+        else:
+            limit = self._limit(scope)
+            writing = scope.get("method") in ("POST", "PUT", "PATCH")
+            network_get = scope.get("method") == "GET" and scope["path"].endswith(("/models", "/cleaner/check"))
+            agent = (writing or network_get) and scope["path"].startswith("/agent/")
+            reserve = writing and not _UPLOAD_PATH.fullmatch(scope["path"]) and scope["path"] != "/login"
         reservation = None
         complete = False
 
@@ -163,19 +175,18 @@ class BodyLimit:
                     reservation.release()       # тело принято целиком: поток ответа резерв не держит
             return message
 
-        writing = scope.get("method") in ("POST", "PUT", "PATCH")
-        network_get = scope.get("method") == "GET" and scope["path"].endswith(("/models", "/cleaner/check"))
-        slots = scope["app"].state.agent_slots if (writing or network_get) and scope["path"].startswith("/agent/") else None
+        slots = scope["app"].state.agent_slots if agent else None
         if slots is not None and not slots.acquire():
             await _agent_busy(scope, slots.limit)(scope, receive, send)
             return
         try:
-            if writing and not _UPLOAD_PATH.fullmatch(scope["path"]) and scope["path"] != "/login":
+            if reserve:
                 # FastAPI читает JSON до проверки dependency ключа. Общий входной бюджет нужен уже здесь:
                 # число и объём синхронных API-запросов ограничены и до их разбора, не только у service.add_*.
                 # Тело сверх заявленного (заголовок вместе с chunked) — тоже отказ 413: резерв меньше принятого не бывает.
-                declared = _declared_length(scope)
-                limit = limit if declared is None else min(declared, limit)
+                if rust is None:
+                    declared = _declared_length(scope)
+                    limit = limit if declared is None else min(declared, limit)
                 client = scope.get("client")
                 address = f"адрес {client[0] if client else ''}"
                 try:
@@ -271,6 +282,16 @@ def _back(request: Request, viewer: Viewer | None) -> tuple[str, str] | None:
     if viewer is None:
         return None
     path = request.url.path
+    if rust is not None:
+        navigation = rust.error_navigation(request.method, path, viewer.is_admin, routes_settings.PAGES)
+        if navigation is None:
+            return None
+        target, label, chat_id = navigation
+        if chat_id is not None:
+            chat = request.app.state.repo.chat(chat_id)
+            if chat is None or chat.user_id != viewer.user.id:
+                return None
+        return target, label
     parts = path.strip("/").split("/")
     if parts[0] == "chats" and len(parts) > 1:
         chat = request.app.state.repo.chat(parts[1])
@@ -455,7 +476,7 @@ def create_app(
     app.state.service = service
     app.state.agent = agent
     app.state.agent_pool = agent_pool
-    app.state.agent_slots = AgentSlots(AGENT_WORKERS)
+    app.state.agent_slots = (rust.AgentSlots if rust is not None else AgentSlots)(AGENT_WORKERS)
     app.state.throttle = auth.Throttle(clock)
     app.state.workspace_throttle = auth.Throttle(clock)
     app.state.key_throttle = auth.Throttle(clock)            # неверные ключи доступа — по адресу клиента

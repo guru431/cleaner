@@ -134,6 +134,21 @@ class LlmLayer:
         # Поиск замен — один на проход: собранный для каждой строки модели, он проходил бы всю таблицу чата (4 с
         # на 120 000 знаков при 12 000 заменах).
         finder = surrogates.Finder(state, loose=True)
+        if rust is not None:
+            def ask(chunk, retry):
+                try:
+                    return self._complete(chunk)
+                except CompletionError as exc:
+                    if retry and exc.code in ("length", "empty"):
+                        return None
+                    raise DetectorError(f"Слой 5: {exc}") from None
+                except ValueError:
+                    return None
+
+            hits = rust.second_model(text, sanitized, finder.native, set(TYPES), (CHUNK, OVERLAP, _MAX_VALUE), ask)
+            if hits is None:
+                raise DetectorError("Слой 5: ответ локальной модели не разбирается")
+            return [Span(start, end, EntityType(kind), name) for start, end, kind in hits]
         accepted: set[tuple[str, EntityType]] = set()
         for start, end in chunks(sanitized):
             for value, type_ in self._ask(sanitized[start:end], finder, retry=True):
@@ -141,11 +156,13 @@ class LlmLayer:
         forms = [(value, "letters", type_) for value, type_ in sorted(accepted)]
         return [Span(start, end, type_, name) for start, end, type_ in find_forms(text, forms)]
 
-    def _ask(self, chunk: str, finder: surrogates.Finder, retry: bool) -> list[tuple[str, EntityType]]:
+    def _complete(self, chunk: str) -> str:
         messages = [{"role": "system", "content": PROMPT}, {"role": "user", "content": chunk}]
+        return self.completer.complete(messages, max_tokens=MAX_TOKENS, json_schema=SCHEMA if self.send_schema else None)
+
+    def _ask(self, chunk: str, finder: surrogates.Finder, retry: bool) -> list[tuple[str, EntityType]]:
         try:
-            raw = self.completer.complete(messages, max_tokens=MAX_TOKENS, json_schema=SCHEMA if self.send_schema else None)
-            pairs = parse_items(raw)
+            pairs = parse_items(self._complete(chunk))
         except CompletionError as exc:
             # Пустой ответ — тот же сбой модели на этой части, что и обрыв: повтор половинами, а не отказ сразу.
             if exc.code not in ("length", "empty") or not retry:
@@ -155,9 +172,6 @@ class LlmLayer:
             if not retry:
                 raise DetectorError("Слой 5: ответ локальной модели не разбирается") from None
             return self._halves(chunk, finder)
-        if rust is not None:
-            selected = rust.select_items(chunk, pairs, frozenset(TYPES), _MAX_VALUE)
-            return [(value, EntityType(kind)) for value, kind in selected if not finder.finditer(value)]
         found = [(value.strip(), kind) for value, kind in pairs]
         return [(value, _type(kind)) for value, kind in found if _acceptable(value, chunk, finder)]
 

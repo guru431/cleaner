@@ -224,17 +224,7 @@ def _outline(proto: GatewayProtocol, body: dict, units: list[walk.Unit], instruc
         {"role": str(message.get("role", "")), "blocks": []} if isinstance(message, dict) else None
         for message in (raw if isinstance(raw, list) else ())
     ]
-    if rust is not None:
-        outline = rust.receipt_outline(len(messages), [(u.path, u.kind, u.role) for u in units])
-        for message, (blocks, calls, reasoning) in zip(messages, outline, strict=True):
-            if message is not None:
-                message["blocks"] = blocks
-                if calls:
-                    message["calls"] = calls
-                if reasoning is not None:
-                    message["reasoning"] = reasoning
-    else:
-        _fill_outline(messages, units)
+    _fill_outline(messages, units)
     placed = proto.add_instruction({"messages": messages}, instruction)["messages"]
     tools = body.get("tools")
     return {"messages": [message for message in placed if message is not None],
@@ -537,8 +527,13 @@ class AgentService:
                 "Cleaner: ключ Cleaner — в X-Cleaner-Key, ключ провайдера — в Authorization: Bearer", "client_login",
             )
         raw = str(call.headers.get("x-cleaner-hold-tools", "")).strip()
-        names = [name.strip() for name in raw.split(",")] if raw else []
-        if len(names) > HOLD_TOOLS or not all(_TOOL_NAME.fullmatch(name) for name in names):
+        if rust is not None:
+            names = rust.agent_hold_names(raw, HOLD_TOOLS)
+        else:
+            names = [name.strip() for name in raw.split(",")] if raw else []
+            if len(names) > HOLD_TOOLS or not all(_TOOL_NAME.fullmatch(name) for name in names):
+                names = None
+        if names is None:
             raise self._refuse(
                 call, 400, "invalid_request_error",
                 f"Cleaner: X-Cleaner-Hold-Tools — до {HOLD_TOOLS} имён инструментов через запятую", "hold_tools",
@@ -688,14 +683,18 @@ class AgentService:
                 raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный список блоков", "body")
             return value or []
 
-        check_list(call.body, "tools")
-        for message in check_list(call.body, "messages"):
-            if isinstance(message, dict):
-                check_list(message, "tool_calls")
-        if isinstance(call.body.get("input"), list):
-            for item in call.body["input"]:
-                if isinstance(item, dict):
-                    check_list(item, "tools")
+        if rust is not None:
+            if not rust.agent_valid_lists(call.body):
+                raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный список блоков", "body")
+        else:
+            check_list(call.body, "tools")
+            for message in check_list(call.body, "messages"):
+                if isinstance(message, dict):
+                    check_list(message, "tool_calls")
+            if isinstance(call.body.get("input"), list):
+                for item in call.body["input"]:
+                    if isinstance(item, dict):
+                        check_list(item, "tools")
         self._prune()
         proto = PROTOCOLS[call.protocol]
         if call.key.upstream != CLIENT:
@@ -715,13 +714,22 @@ class AgentService:
                 ledger.conversation_secret(self.repo.global_key), call.key.id, chat_id, session=chat_id,
             )
         else:
-            identity = call.headers.get("x-cleaner-conversation-id", "") or (
-                call.headers.get("thread-id", "") if proto.name == "responses" else ""
-            ) or call.headers.get(proto.session_header, "")
-            if not isinstance(identity, str) or len(identity) > 1024:
-                raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный идентификатор разговора", "session")
-            if identity and proto.name == "anthropic":
-                identity = _json([identity, call.headers.get("x-claude-code-agent-id", ""), call.headers.get("x-claude-code-parent-agent-id", "")])
+            if rust is not None:
+                selected = rust.agent_session(proto.name, call.headers, proto.session_header)
+                if selected is None:
+                    raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный идентификатор разговора", "session")
+                identity, legacy_safe = selected
+            else:
+                identity = call.headers.get("x-cleaner-conversation-id", "") or (
+                    call.headers.get("thread-id", "") if proto.name == "responses" else ""
+                ) or call.headers.get(proto.session_header, "")
+                if not isinstance(identity, str) or len(identity) > 1024:
+                    raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный идентификатор разговора", "session")
+                if identity and proto.name == "anthropic":
+                    identity = _json([identity, call.headers.get("x-claude-code-agent-id", ""), call.headers.get("x-claude-code-parent-agent-id", "")])
+                legacy_safe = not call.headers.get("x-cleaner-conversation-id") and not (
+                    proto.name == "anthropic" and call.headers.get("x-claude-code-agent-id")
+                )
             conv_id = ledger.conversation_id(
                 ledger.conversation_secret(self.repo.global_key), call.key.id, proto.first_user(call.body),
                 session=identity, epoch=self.repo.api_key(call.key.id).agent_epoch,
@@ -729,8 +737,7 @@ class AgentService:
             # Upgrade compatibility: versions through 31.10 ignored session ids in the digest but retained the first
             # supplied id in the conversation row. Adopt that history only when its actual client id matches; a new
             # session with an identical first message must never inherit it. Explicit Cleaner ids always start a namespace.
-            legacy_safe = not (proto.name == "anthropic" and call.headers.get("x-claude-code-agent-id"))
-            if identity and legacy_safe and not call.headers.get("x-cleaner-conversation-id") and self.repo.conversation(conv_id) is None:
+            if identity and legacy_safe and self.repo.conversation(conv_id) is None:
                 legacy_id = ledger.conversation_id(ledger.conversation_secret(self.repo.global_key), call.key.id, proto.first_user(call.body))
                 legacy = self.repo.conversation(legacy_id)
                 client_ids = {call.headers.get(proto.session_header, ""), call.headers.get("thread-id", "")}
@@ -796,6 +803,18 @@ class AgentService:
                          usage=prepared.usage)
         if access.id == CLIENT and prepared and delivery != "not_sent":
             extra["sent"] = prepared.sent
+        if rust is not None:
+            summary = None if prepared is None else (
+                prepared.new, prepared.repeated, prepared.withheld, prepared.blocks,
+                prepared.guard.held if prepared.guard else 0, prepared.unfamiliar, prepared.model_blocks, prepared.model_fresh,
+            )
+            extra.update(rust.agent_receipt(
+                (proto.name, access.id, str(call.body.get("model", ""))), (status, reason, _ms(started)), call.key.layers,
+                [name for name, _ in out.headers] if out else [], bool(out and out.query),
+                call.key.upstream in SUBSCRIPTIONS, summary,
+            ))
+            self.repo.add_agent_receipt(chat_id, conv_id, extra, request_id)
+            return
         self.repo.add_agent_receipt(chat_id, conv_id, extra | {
             "protocol": proto.name, "access": access.id, "model": str(call.body.get("model", ""))[:100],
             "status": status, "reason": reason, "ms_total": _ms(started),
@@ -862,131 +881,153 @@ class AgentService:
             coverage.validate(call.body)
         except ValueError:
             raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный cache_control", "cache_control", chat_id=chat_id) from None
-        units = proto.units(call.body)
-        digests: dict[walk.Path, str] = {}
-        # Записи до сведения узлов (ledger_node) — под прежним отпечатком: разговор, начатый до него, повторяется дословно.
-        legacy: dict[walk.Path, str] = {}
-        for unit in units:
-            node = proto.ledger_node(unit.role, unit.kind, unit.node)
-            if unit.keyed:
-                # A legacy digest cannot attest to the name. Recheck once, then freeze the complete pair.
-                digests[unit.path] = ledger.block_digest(secret, proto.name, unit.role, "field", [unit.path[-1], node])
-                continue
-            digests[unit.path] = ledger.block_digest(secret, proto.name, unit.role, unit.kind, node)
-            if node is not unit.node:
-                legacy[unit.path] = ledger.block_digest(secret, proto.name, unit.role, unit.kind, unit.node)
-        groups: dict[str, list[walk.Unit]] = {"in": [], "out": []}
-        runs = list(walk.adjacent_user_text(units))
-        # Старые записи подтверждают проверку стыков только слоями 1–3.
-        checks = [name for name in ("ner", "llm") if call.key.layers.get(name)]
-        for run in runs:
-            # A fragment checked alone cannot attest to the same fragment with different neighbours.
-            context = ledger.block_digest(secret, proto.name, "user", "parts", checks + [digests[u.path] for u in run])
-            for index, unit in enumerate(run):
-                digests[unit.path] = ledger.block_digest(secret, proto.name, "user", "part", [context, index])
-        for unit in units:
-            try:
-                coverage.validate_opaque(unit)
-            except ValueError:
-                raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный непрозрачный блок", "opaque", chat_id=chat_id) from None
-            groups["out" if proto.is_model_block(unit) or unit.kind == "opaque" and unit.role == "assistant" else "in"].append(unit)
-        known = {
-            direction: self.repo.ledger_wire(
-                chat_id, conv_id, direction, [digests[u.path] for u in group] + [legacy[u.path] for u in group if u.path in legacy],
-            )
-            for direction, group in groups.items()
-        }
-        repeated: dict[walk.Path, object] = {}
-        matched: dict[walk.Path, str] = {}
-        fresh: list[tuple[str, walk.Unit]] = []
         # X-Cleaner-Hold-Tools ключа client — служебная строка запроса: входит в проверку утечек (спецификация Studio 6.2 п. 6).
         structural = [*proto.structural(call.body), *sorted(access.hold)]
         # Заголовок сессии провайдера (OpenCode Go) — из отпечатка разговора; присланный агентом заменяется.
         session = cloud.session_headers(access.connection.base_url, conv_id)
         result = _Prepared(secret=secret, settings=settings, state=state, repeated={"in": [], "out": []})
-        for direction, group in groups.items():
-            for unit in group:
-                digest = digests[unit.path]
-                wire = known[direction].get(digest)
-                if wire is None and unit.path in legacy:
-                    digest = legacy[unit.path]
+        # Старые записи подтверждают проверку стыков только слоями 1–3.
+        checks = [name for name in ("ner", "llm") if call.key.layers.get(name)]
+        if rust is not None:
+            try:
+                history = rust.AgentHistory(
+                    proto.name, call.body, result, checks,
+                    lambda direction, keys: self.repo.ledger_wire(chat_id, conv_id, direction, keys), walk.Unit,
+                )
+            except ValueError as exc:
+                if str(exc) not in ("invalid_attribution", "invalid_opaque_role"):
+                    raise
+                raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный непрозрачный блок", "opaque", chat_id=chat_id) from None
+            fresh = history.fresh
+        else:
+            units = proto.units(call.body)
+            digests: dict[walk.Path, str] = {}
+            # Записи до сведения узлов (ledger_node) — под прежним отпечатком: разговор, начатый до него, повторяется дословно.
+            legacy: dict[walk.Path, str] = {}
+            for unit in units:
+                node = proto.ledger_node(unit.role, unit.kind, unit.node)
+                if unit.keyed:
+                    # A legacy digest cannot attest to the name. Recheck once, then freeze the complete pair.
+                    digests[unit.path] = ledger.block_digest(secret, proto.name, unit.role, "field", [unit.path[-1], node])
+                    continue
+                digests[unit.path] = ledger.block_digest(secret, proto.name, unit.role, unit.kind, node)
+                if node is not unit.node:
+                    legacy[unit.path] = ledger.block_digest(secret, proto.name, unit.role, unit.kind, unit.node)
+            groups: dict[str, list[walk.Unit]] = {"in": [], "out": []}
+            runs = list(walk.adjacent_user_text(units))
+            for run in runs:
+                # A fragment checked alone cannot attest to the same fragment with different neighbours.
+                context = ledger.block_digest(secret, proto.name, "user", "parts", checks + [digests[u.path] for u in run])
+                for index, unit in enumerate(run):
+                    digests[unit.path] = ledger.block_digest(secret, proto.name, "user", "part", [context, index])
+            for unit in units:
+                try:
+                    coverage.validate_opaque(unit)
+                except ValueError:
+                    raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный непрозрачный блок", "opaque", chat_id=chat_id) from None
+                groups["out" if proto.is_model_block(unit) or unit.kind == "opaque" and unit.role == "assistant" else "in"].append(unit)
+            known = {
+                direction: self.repo.ledger_wire(
+                    chat_id, conv_id, direction, [digests[u.path] for u in group] + [legacy[u.path] for u in group if u.path in legacy],
+                )
+                for direction, group in groups.items()
+            }
+            repeated: dict[walk.Path, object] = {}
+            matched: dict[walk.Path, str] = {}
+            fresh: list[tuple[str, walk.Unit]] = []
+            for direction, group in groups.items():
+                for unit in group:
+                    digest = digests[unit.path]
                     wire = known[direction].get(digest)
-                if wire is not None:
-                    repeated[unit.path] = json.loads(wire)
-                    matched[unit.path] = digest
-                    result.repeated[direction].append(digest)
-                else:
-                    fresh.append((direction, unit))
+                    if wire is None and unit.path in legacy:
+                        digest = legacy[unit.path]
+                        wire = known[direction].get(digest)
+                    if wire is not None:
+                        repeated[unit.path] = json.loads(wire)
+                        matched[unit.path] = digest
+                        result.repeated[direction].append(digest)
+                    else:
+                        fresh.append((direction, unit))
+            adjacent = [run for run in runs if any(u.path not in repeated for u in run)]
         if fresh:
             state = result.state = _snapshot(state)
-        adjacent = [run for run in runs if any(u.path not in repeated for u in run)]
+        instruction = pipeline.system_prompt(state.label_style)
+        trust = call.key.hold_secrets or access.id == CLIENT
         # Блоки очищаются по одному: значение, найденное в позднем блоке (учётная запись из пути профиля в описании
         # инструмента), в раннем осталось бы открытым, и проверка отказывала бы запросу при каждом повторе агента.
         # Второй проход очищает новые блоки с уже полным состоянием чата.
         for _ in range(2):
-            replaced, checked, entries = dict(repeated), list(structural), []
-            result.new, result.replaced, result.withheld = 0, Counter(), Counter()
-            parts, crossing_counts = {}, {}
-            failed_parts = set()
-            for run in adjacent:
-                texts = [u.node["text"] for u in run]
-                try:
-                    found = pipeline.sanitize(state, "".join(texts), settings, layers)
-                except _LayerDown:
-                    raise
-                except Exception:
-                    # Отдельная проверка не исключает утечку на стыке. Удерживаем всю группу.
-                    failed_parts.update(u.path for u in run)
-                    continue
-                if not found.spans:
-                    continue
-                for i, identifier in _mask_crossings(texts, found):
-                    crossing_counts[run[i].path] = state.entities[identifier].type.value
-                for u, text in zip(run, texts):
-                    if text != u.node["text"]:
-                        parts[u.path] = dict(u.node, text=text)
-            for direction, unit in fresh:
-                candidate = replace(unit, node=parts[unit.path]) if unit.path in parts else unit
-                node, withheld, counts = self._new(proto, candidate, direction, state, settings, layers)
-                if unit.path in failed_parts and not withheld:
-                    node, withheld, counts = proto.placeholder(unit, ledger.REASONS["failed"]), "failed", {}
-                if not withheld and unit.path in crossing_counts:
-                    kind = crossing_counts[unit.path]
-                    counts[kind] = counts.get(kind, 0) + 1
-                replaced[unit.path] = node
-                # Opaque Responses items may contain a separately cleaned summary. Inspect their final
-                # rebuilt representation in coverage.checked, after all child replacements are applied.
-                if unit.kind != "opaque":
-                    checked += walk.checked_strings(unit.kind, node)
-                # The unfamiliar envelope name is outside unit.node. Check it for new units, while a frozen
-                # unit (including its original field name) retains the conversation's existing exception.
-                if unit.keyed:
-                    checked.append(unit.path[-1])
-                entries.append(LedgerEntry(
-                    conv_id, direction, digests[unit.path], _json(unit.node), _json(node), withheld, counts,
-                ))
-                result.new += 1
-                result.replaced.update(counts)
-                if withheld:
-                    result.withheld[withheld] += 1
-            for run in adjacent:
-                checked.append("".join(replaced[u.path]["text"] for u in run))
-            body = proto.rebuild(call.body, replaced)
-            if call.key.hold_secrets or access.id == CLIENT:     # ключу client — всегда (спецификация Studio 6.2 п. 6)
-                result.trusted = _trusted_text(proto, body)
-            frozen = [coverage.identity(unit) for unit in proto.units(body) if unit.path in repeated]
-            instruction = pipeline.system_prompt(state.label_style)
-            string_input_repeated = proto.name == "responses" and ("input",) in repeated and isinstance(body.get("input"), str)
-            body = proto.add_instruction(body, instruction)
-            for unit in proto.units(body):
-                if (unit.kind == "text" and unit.role in ("system", "developer")
-                        and isinstance(unit.node, dict) and set(unit.node) == {"type", "text"}
-                        and unit.node["type"] in ("text", "input_text") and unit.node["text"] is instruction):
-                    frozen.append(coverage.identity(unit))
-                elif proto.name == "anthropic" and unit.path == ("system",) and unit.path in repeated:
-                    frozen.append(coverage.identity(unit))
-                elif string_input_repeated and unit.path == responses.WRAPPED_INPUT:
-                    frozen.append(coverage.identity(unit))
+            if rust is not None:
+                replaced, checked, entries = history.rewrite(
+                    result, conv_id, structural,
+                    lambda unit, direction: self._new(proto, unit, direction, state, settings, layers),
+                    lambda text: pipeline.sanitize(state, text, settings, layers),
+                    lambda unit: proto.placeholder(unit, ledger.REASONS["failed"]), _LayerDown, LedgerEntry,
+                )
+                body, frozen, result.trusted = history.envelope(proto.rebuild(call.body, replaced), instruction, trust)
+            else:
+                replaced, checked, entries = dict(repeated), list(structural), []
+                result.new, result.replaced, result.withheld = 0, Counter(), Counter()
+                parts, crossing_counts = {}, {}
+                failed_parts = set()
+                for run in adjacent:
+                    texts = [u.node["text"] for u in run]
+                    try:
+                        found = pipeline.sanitize(state, "".join(texts), settings, layers)
+                    except _LayerDown:
+                        raise
+                    except Exception:
+                        # Отдельная проверка не исключает утечку на стыке. Удерживаем всю группу.
+                        failed_parts.update(u.path for u in run)
+                        continue
+                    if not found.spans:
+                        continue
+                    for i, identifier in _mask_crossings(texts, found):
+                        crossing_counts[run[i].path] = state.entities[identifier].type.value
+                    for u, text in zip(run, texts):
+                        if text != u.node["text"]:
+                            parts[u.path] = dict(u.node, text=text)
+                for direction, unit in fresh:
+                    candidate = replace(unit, node=parts[unit.path]) if unit.path in parts else unit
+                    node, withheld, counts = self._new(proto, candidate, direction, state, settings, layers)
+                    if unit.path in failed_parts and not withheld:
+                        node, withheld, counts = proto.placeholder(unit, ledger.REASONS["failed"]), "failed", {}
+                    if not withheld and unit.path in crossing_counts:
+                        kind = crossing_counts[unit.path]
+                        counts[kind] = counts.get(kind, 0) + 1
+                    replaced[unit.path] = node
+                    # Opaque Responses items may contain a separately cleaned summary. Inspect their final
+                    # rebuilt representation in coverage.checked, after all child replacements are applied.
+                    if unit.kind != "opaque":
+                        checked += walk.checked_strings(unit.kind, node)
+                    # The unfamiliar envelope name is outside unit.node. Check it for new units, while a frozen
+                    # unit (including its original field name) retains the conversation's existing exception.
+                    if unit.keyed:
+                        checked.append(unit.path[-1])
+                    entries.append(LedgerEntry(
+                        conv_id, direction, digests[unit.path], _json(unit.node), _json(node), withheld, counts,
+                    ))
+                    result.new += 1
+                    result.replaced.update(counts)
+                    if withheld:
+                        result.withheld[withheld] += 1
+                for run in adjacent:
+                    checked.append("".join(replaced[u.path]["text"] for u in run))
+                body = proto.rebuild(call.body, replaced)
+                if trust:
+                    result.trusted = _trusted_text(proto, body)
+                frozen = [coverage.identity(unit) for unit in proto.units(body) if unit.path in repeated]
+                string_input_repeated = proto.name == "responses" and ("input",) in repeated and isinstance(body.get("input"), str)
+                body = proto.add_instruction(body, instruction)
+                for unit in proto.units(body):
+                    if (unit.kind == "text" and unit.role in ("system", "developer")
+                            and isinstance(unit.node, dict) and set(unit.node) == {"type", "text"}
+                            and unit.node["type"] in ("text", "input_text") and unit.node["text"] is instruction):
+                        frozen.append(coverage.identity(unit))
+                    elif proto.name == "anthropic" and unit.path == ("system",) and unit.path in repeated:
+                        frozen.append(coverage.identity(unit))
+                    elif string_input_repeated and unit.path == responses.WRAPPED_INPUT:
+                        frozen.append(coverage.identity(unit))
             try:
                 out, leaks = pipeline.build_agent_outgoing(
                     state, settings, chat_id=chat_id, provider_id=access.id, path=call.path, query=call.query,
@@ -1008,6 +1049,10 @@ class AgentService:
                 reason=reason,
             )
         result.out = out
+        if rust is not None:
+            if access.id == CLIENT:
+                result.sent = history.outline(call.body, instruction)
+            return result, entries
         result.unfamiliar = sorted({_shape(unit) for unit in units if unit.kind == "other"} | {
             _shape(replace(unit, path=(*unit.path, *extra))) for unit in units for extra in walk.extra_paths(unit, proto.name)
         })
@@ -1035,6 +1080,18 @@ class AgentService:
         это текст модели, а не пользователя, и ждать локальную модель на каждом сжатии истории агента незачем.
         Неподписанные рассуждения агент получает как пришли, без восстановления (7.2.3): выведенных оригиналов в них
         нет — по-прежнему известные значения и словарь."""
+        detectors = (dictionary,) if unit.kind == "reasoning" else pipeline.DETECTORS
+        if rust is not None:
+            def sanitize(text):
+                return pipeline.sanitize(state, text, settings, layers)
+
+            def model(text):
+                return pipeline.sanitize(state, text, settings, detectors=detectors)
+
+            return rust.agent_new(
+                proto, unit, state, settings.policies if direction == "in" else None, Policy.BLOCK,
+                model if direction == "out" else sanitize, sanitize, ledger.REASONS, _LayerDown,
+            )
         if unit.kind == "media":
             return proto.placeholder(unit, ledger.REASONS["media"]), "media", {}
         nested = False
@@ -1046,7 +1103,6 @@ class AgentService:
         blocked: list[str] = []
         collided = False
         counts: Counter = Counter()
-        detectors = (dictionary,) if unit.kind == "reasoning" else pipeline.DETECTORS
 
         def clean(text: str) -> str:
             nonlocal collided
@@ -1101,15 +1157,21 @@ class AgentService:
             return
         try:
             ignored = self.repo.add_ledger(chat_id, prepared.pending) or ()
-            versions = {}
-            for entry in ignored:
-                digest = ledger.block_digest(prepared.secret, "receipt", entry.direction, "wire", [entry.digest, entry.wire])
-                versions[entry.direction, entry.digest] = replace(entry, digest=digest)
+            if rust is not None:
+                versions = rust.agent_versions(prepared.secret, ignored, replace)
+            else:
+                versions = {}
+                for entry in ignored:
+                    digest = ledger.block_digest(prepared.secret, "receipt", entry.direction, "wire", [entry.digest, entry.wire])
+                    versions[entry.direction, entry.digest] = replace(entry, digest=digest)
             if versions:
                 self.repo.add_ledger(chat_id, versions.values())
-                for block in prepared.blocks:
-                    if block["status"] != "повторён" and (entry := versions.get((block["direction"], block["digest"]))):
-                        block["digest"] = entry.digest
+                if rust is not None:
+                    rust.agent_bind_versions(versions, prepared.blocks)
+                else:
+                    for block in prepared.blocks:
+                        if block["status"] != "повторён" and (entry := versions.get((block["direction"], block["digest"]))):
+                            block["digest"] = entry.digest
             prepared.pending.clear()
         except Exception as exc:
             prepared.journal_error = True
@@ -1121,11 +1183,17 @@ class AgentService:
         started: float, request_id: str,
     ) -> AgentReply:
         connection = access.connection
-        audit = {
-            "key": call.key.id, "access": access.id, "model": str(call.body.get("model", ""))[:100], "blocks_new": prepared.new,
-            "blocks_repeated": sum(len(d) for d in prepared.repeated.values()), "withheld": sum(prepared.withheld.values()),
-            "replaced": dict(prepared.replaced), "ms_prepare": _ms(started),
-        }
+        if rust is not None:
+            audit = rust.agent_send_audit(
+                (call.key.id, access.id, str(call.body.get("model", ""))), prepared.new, prepared.repeated,
+                prepared.withheld, prepared.replaced, _ms(started),
+            )
+        else:
+            audit = {
+                "key": call.key.id, "access": access.id, "model": str(call.body.get("model", ""))[:100], "blocks_new": prepared.new,
+                "blocks_repeated": sum(len(d) for d in prepared.repeated.values()), "withheld": sum(prepared.withheld.values()),
+                "replaced": dict(prepared.replaced), "ms_prepare": _ms(started),
+            }
         sent = time.perf_counter()
         try:
             pinned_to = {"target": access.target} if access.target is not None else {}     # ключ client
@@ -1173,7 +1241,10 @@ class AgentService:
             return AgentReply(upstream.status, dict(upstream.headers), body=raw)
         try:
             stream = proto.stream(prepared.state, prepared.settings)
-            if isinstance(stream, chat.ChatStream):
+            if rust is not None and isinstance(stream, chat.ChatStream):
+                stream.expected_choices, names = rust.agent_chat_options(call.body)
+                stream.tool_names = frozenset(names)
+            elif isinstance(stream, chat.ChatStream):
                 n = call.body.get("n")
                 if type(n) is int and n > 0:
                     stream.expected_choices = n
@@ -1204,7 +1275,6 @@ class AgentService:
                 raise AgentRefused(502, "api_error", "Cleaner: провайдер прислал не JSON",
                                    reason="provider_response") from None
             prepared.usage = proto.usage(reply)
-            headers = dict(upstream.headers, **{"content-type": "application/json"})
             try:
                 self._record(proto, chat_id, conv_id, prepared, stream)
             except Exception as exc:
@@ -1216,13 +1286,20 @@ class AgentService:
             except Exception as exc:
                 prepared.journal_error = True
                 logging.getLogger(__name__).error("Agent response audit failed: kind=%s", type(exc).__name__)
+            if rust is not None:
+                headers = rust.agent_reply_headers(upstream.headers, False, prepared.journal_error)
+                return AgentReply(upstream.status, headers, body=rust.agent_json(message))
+            headers = dict(upstream.headers, **{"content-type": "application/json"})
             if prepared.journal_error:
                 headers["x-cleaner-journal"] = "unavailable"
             return AgentReply(upstream.status, headers, body=_json(message).encode("utf-8"))
-        headers = {"content-type": "text/event-stream", "cache-control": "no-cache"}
-        headers.update((name, value) for name, value in upstream.headers.items() if name not in ("content-type", "retry-after"))
-        if prepared.journal_error:
-            headers["x-cleaner-journal"] = "unavailable"
+        if rust is not None:
+            headers = rust.agent_reply_headers(upstream.headers, True, prepared.journal_error)
+        else:
+            headers = {"content-type": "text/event-stream", "cache-control": "no-cache"}
+            headers.update((name, value) for name, value in upstream.headers.items() if name not in ("content-type", "retry-after"))
+            if prepared.journal_error:
+                headers["x-cleaner-journal"] = "unavailable"
         active = (chat_id, request_id, call.key.id)
         with self._guard:
             self._active_receipts.add(active)
@@ -1298,14 +1375,17 @@ class AgentService:
         self, proto: GatewayProtocol, chat_id: str, conv_id: str, prepared: _Prepared, stream: ProtocolStream,
     ) -> None:
         """Пары «отдано агенту — пришло от модели» — журнал out (7.2.2), своей транзакцией."""
-        entries = [
-            LedgerEntry(
-                conv_id, "out",
-                _digest(prepared.secret, proto, "assistant", proto.model_kind(local), local),
-                _json(local), _json(wire),
-            )
-            for local, wire in stream.pairs
-        ]
+        if rust is not None:
+            entries = rust.agent_record(proto, stream.pairs, prepared.secret, conv_id, LedgerEntry)
+        else:
+            entries = [
+                LedgerEntry(
+                    conv_id, "out",
+                    _digest(prepared.secret, proto, "assistant", proto.model_kind(local), local),
+                    _json(local), _json(wire),
+                )
+                for local, wire in stream.pairs
+            ]
         if entries:
             self.repo.add_ledger(chat_id, entries)
 
@@ -1315,6 +1395,26 @@ class AgentService:
     ) -> Iterator[bytes]:
         """События агенту по мере прихода; обрыв — уже восстановленная часть и событие error (раздел 12). usage —
         последние числа провайдера по каждому имени: у Anthropic message_delta несёт нарастающий итог."""
+        if rust is not None:
+            frames = rust.AgentFrames(proto.name, stream)
+            try:
+                try:
+                    for event in sse_events(upstream.lines()):
+                        frames.feed(None if event is DONE else event)
+                        yield from frames
+                        if frames.stop:
+                            break
+                except (RestoreLimit, ResponseLimit, egress.ProviderLimit):
+                    raise
+                except (ProviderError, ValueError, AttributeError, KeyError, TypeError, IndexError):
+                    frames.interrupt()
+                frames.finish()
+            except (RestoreLimit, ResponseLimit, egress.ProviderLimit):
+                frames.limit()
+            finally:
+                end(frames.success, frames.usage)
+            yield from frames.tail()
+            return
         finished = done = failed = error_sent = False
         limited = False
         tail: list[dict] = []

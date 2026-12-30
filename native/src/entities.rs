@@ -31,6 +31,8 @@ pub mod readers;
 #[path = "entities_resolver.rs"]
 mod resolver;
 #[cfg(feature = "python")]
+pub(crate) use python::host_parts;
+#[cfg(feature = "python")]
 pub use python::register;
 
 #[cfg(feature = "python")]

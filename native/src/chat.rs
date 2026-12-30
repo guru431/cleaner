@@ -315,52 +315,8 @@ pub fn changes(
 pub use python::register;
 #[cfg(feature = "python")]
 mod python {
-    use super::{Item, Message, Replacement, Selection, changes, cloud, digest, example, local};
+    use super::{Message, digest, example};
     use pyo3::prelude::*;
-    type Row = (usize, String, String, String, bool, bool, bool, bool, usize);
-
-    fn items(rows: Vec<Row>) -> Vec<Item> {
-        rows.into_iter()
-            .map(
-                |(seq, kind, source, status, original, edited, aborted, excluded, replacements)| {
-                    Item {
-                        seq,
-                        kind,
-                        source,
-                        status,
-                        original,
-                        edited,
-                        aborted,
-                        excluded,
-                        replacements,
-                    }
-                },
-            )
-            .collect()
-    }
-    #[pyfunction]
-    fn request_counts(rows: Vec<Row>) -> Vec<usize> {
-        super::request_counts(&items(rows))
-    }
-    #[pyfunction]
-    fn cloud_turns(rows: Vec<Row>) -> PyResult<Selection> {
-        cloud(&items(rows)).map_err(pyo3::exceptions::PyValueError::new_err)
-    }
-    #[pyfunction]
-    fn local_turns(
-        rows: Vec<Row>,
-        require_question: bool,
-    ) -> Option<Vec<(usize, &'static str, &'static str)>> {
-        local(&items(rows), require_question)
-    }
-    #[pyfunction]
-    fn skip_answers(roles: Vec<String>) -> Option<Vec<usize>> {
-        super::skip_answers(&roles)
-    }
-    #[pyfunction]
-    fn dialogue(py: Python<'_>, rows: Vec<Message>) -> Vec<Message> {
-        py.detach(|| super::dialogue(rows))
-    }
     #[pyfunction]
     fn outgoing_digest(
         py: Python<'_>,
@@ -391,33 +347,10 @@ mod python {
     ) -> Message {
         py.detach(|| example(before, after, context, width))
     }
-    #[pyfunction]
-    fn edit_changes(
-        py: Python<'_>,
-        old: Vec<Replacement>,
-        new: Vec<Replacement>,
-        was: Vec<String>,
-        now: Vec<String>,
-    ) -> (usize, usize, usize, usize) {
-        py.detach(|| {
-            changes(
-                old,
-                new,
-                was.into_iter().collect(),
-                now.into_iter().collect(),
-            )
-        })
-    }
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(request_counts, m)?)?;
-        m.add_function(wrap_pyfunction!(cloud_turns, m)?)?;
-        m.add_function(wrap_pyfunction!(local_turns, m)?)?;
-        m.add_function(wrap_pyfunction!(skip_answers, m)?)?;
-        m.add_function(wrap_pyfunction!(dialogue, m)?)?;
         m.add_function(wrap_pyfunction!(outgoing_digest, m)?)?;
         m.add_function(wrap_pyfunction!(move_splits, m)?)?;
         m.add_function(wrap_pyfunction!(edit_example, m)?)?;
-        m.add_function(wrap_pyfunction!(edit_changes, m)?)?;
         Ok(())
     }
 }

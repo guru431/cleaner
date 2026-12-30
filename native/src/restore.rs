@@ -21,16 +21,28 @@ pub struct Value {
 pub const TYPES: &str = "PERSON|ORG|ADDRESS|EMAIL|PHONE|BIRTHDATE|PASSPORT|INN|SNILS|OGRN|KPP|OMS|CARD|BANK_ACCOUNT|SECRET|ACCOUNT|IP|MAC|HOST|DOMAIN|SID|DN|TERM";
 const OPEN: &str = r"(?i:&lt;|&#0*60;|&#x0*3c;)";
 const CLOSE: &str = r"(?i:&gt;|&#0*62;|&#x0*3e;)";
-static TOLERANT: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static TOLERANT: LazyLock<Regex> = LazyLock::new(|| {
     let names = TYPES.replace('_', r"\\?_");
-    Regex::new(&format!(r"(?:(\\?<|{OPEN}|\\?\[\\?\[)\s*)?((?i-u:{names}))\s*\\?_\s*(\d+)(?:\s*(\\?>|{CLOSE}|\\?\]\\?\]))?")).unwrap()
+    // Python's Unicode \s also includes the four information separators.
+    let gap = r"[\s\x1c-\x1f]*";
+    Regex::new(&format!(r"(?:(\\?<|{OPEN}|\\?\[\\?\[){gap})?((?i-u:{names})){gap}\\?_{gap}(\d+)(?:{gap}(\\?>|{CLOSE}|\\?\]\\?\]))?")).unwrap()
 });
-static WRAPPED: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static WRAPPED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
         r"(?:<|{OPEN}|\[\[)[a-zA-Z]+(?:_[a-zA-Z]+)*_\d+(?:>|{CLOSE}|\]\])"
     ))
     .unwrap()
 });
+
+pub(crate) fn label_bounds(text: &str, caps: &regex::Captures<'_>) -> bool {
+    let m = caps.get(0).unwrap();
+    (caps.get(1).is_some()
+        || !text[..m.start()]
+            .chars()
+            .next_back()
+            .is_some_and(|c| word(c) || c == '<' || c == '['))
+        && (caps.get(4).is_some() || !text[m.end()..].chars().next().is_some_and(word))
+}
 
 fn derived(left: &str, right: &str) -> bool {
     let Some(prefix) = left.strip_suffix('.') else {
@@ -212,13 +224,7 @@ impl Table {
                     } else {
                         let open = caps.get(1).is_some();
                         let close = caps.get(4).is_some();
-                        if !open
-                            && text[..a]
-                                .chars()
-                                .next_back()
-                                .is_some_and(|c| word(c) || c == '<' || c == '[')
-                            || !close && text[b..].chars().next().is_some_and(word)
-                        {
+                        if !label_bounds(&text, &caps) {
                             continue;
                         }
                         let canonical = label(&caps[2], &caps[3], square);

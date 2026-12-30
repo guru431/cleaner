@@ -14,8 +14,7 @@ if TYPE_CHECKING:
 
 def request(ctx: OutgoingContext, connection: Connection) -> tuple[str, dict[str, str], dict]:
     if rust is not None:
-        body = rust.agent_request("chat", ctx, connection.max_tokens, dict(connection.extra_body))
-        return f"{connection.base_url.rstrip('/')}/chat/completions", {}, body
+        return rust.agent_endpoint("chat", ctx, connection.base_url, connection.max_tokens, dict(connection.extra_body), "")
     messages = [{"role": "system", "content": ctx.system}] if ctx.system else []
     messages += [{"role": message.role, "content": message.text} for message in ctx.messages]
     body = {**connection.extra_body, "model": ctx.model, "messages": messages, "stream": True}

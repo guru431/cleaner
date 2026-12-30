@@ -1,8 +1,13 @@
 //! Parse responses from the configured local model. No transport here and
 //! no response text in exceptions. Process one chunk at a time.
 use super::{Words, space};
+use crate::{
+    matching::{Bounds, Forms},
+    review::Detection,
+    surrogates::Table,
+};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 fn body(raw: &str) -> Option<Value> {
     let mut s = raw.trim_matches(space);
@@ -53,6 +58,69 @@ pub fn select(chunk: &str, mut items: Vec<Item>, kinds: &Words, limit: usize) ->
         true
     });
     items
+}
+
+// Retries always use the current sanitized chunk as their coordinate
+// system. Only after filtering do we search the original text for matches.
+pub fn second_pass<E>(
+    original: &str,
+    sanitized: &str,
+    table: &Table,
+    kinds: &Words,
+    limits: (usize, usize, usize),
+    mut ask: impl FnMut(&str, bool) -> Result<Option<String>, E>,
+) -> Result<Option<Vec<Detection>>, E> {
+    let (size, overlap, maximum) = limits;
+    let offsets: Vec<_> = sanitized
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([sanitized.len()])
+        .collect();
+    let Some(windows) = super::ner::chunks(offsets.len() - 1, size, overlap) else {
+        return Ok(None);
+    };
+    let mut accepted = BTreeSet::new();
+    for (a, b) in windows {
+        let mut todo = vec![(a, b, true)];
+        while let Some((start, end, retry)) = todo.pop() {
+            let chunk = &sanitized[offsets[start]..offsets[end]];
+            if let Some(rows) = ask(chunk, retry)?.as_deref().and_then(items) {
+                for (value, kind) in select(chunk, rows, kinds, maximum) {
+                    if table.find(&value, true).is_empty() {
+                        accepted.insert((value, kind));
+                    }
+                }
+            } else if retry {
+                let half = (end - start).div_ceil(2) + overlap / 2;
+                let Some(parts) = super::ner::chunks(end - start, half, overlap / 2) else {
+                    return Ok(None);
+                };
+                todo.extend(
+                    parts
+                        .into_iter()
+                        .rev()
+                        .map(|(x, y)| (start + x, start + y, false)),
+                );
+            } else {
+                return Ok(None);
+            }
+        }
+    }
+    let values: Vec<_> = accepted.into_iter().collect();
+    let Ok(index) = Forms::new(
+        values
+            .iter()
+            .map(|(value, _)| (value.as_str(), Bounds::Letters)),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        index
+            .find(original)
+            .into_iter()
+            .map(|(a, b, i)| (a, b, values[i].1.clone()))
+            .collect(),
+    ))
 }
 
 type Guess = (String, String, String);
@@ -136,18 +204,21 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py.detach(|| items(raw)).ok_or_else(super::invalid)
     }
     #[pyfunction]
-    fn select_items(
-        py: Python<'_>,
-        chunk: &str,
-        pairs: Vec<Item>,
+    fn second_model(
+        text: &str,
+        sanitized: &str,
+        table: &crate::python::Surrogates,
         kinds: Words,
-        limit: usize,
-    ) -> Vec<Item> {
-        py.detach(|| select(chunk, pairs, &kinds, limit))
+        limits: (usize, usize, usize),
+        ask: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<Vec<Detection>>> {
+        second_pass(text, sanitized, &table.0, &kinds, limits, |chunk, retry| {
+            ask.call1((chunk, retry))?.extract()
+        })
     }
 
     m.add_function(wrap_pyfunction!(model_items, m)?)?;
-    m.add_function(wrap_pyfunction!(select_items, m)?)?;
+    m.add_function(wrap_pyfunction!(second_model, m)?)?;
     m.add_class::<RiskGuesses>()?;
     Ok(())
 }

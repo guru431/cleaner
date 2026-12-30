@@ -423,8 +423,11 @@ def _contacts(text: str, ctx: DetectContext, add: Add) -> None:
 
 
 def _native_rules(text: str) -> list[Span]:
-    if _TYPOGRAPHIC.search(text):
-        text = rust.numeric_typography(text)
+    adjusted, numeric, names, dates = rust.rule_inputs(text)
+    text = adjusted or text
+    people = [m.span(m.lastindex) for m in _TRANSLITERATED.finditer(text)] if names else []
+    if not numeric:
+        return [Span(start, end, EntityType.PERSON, name) for start, end in people]
     matches = {
         kind: [m.span() for m in pattern.finditer(text)]
         for kind, pattern in (
@@ -434,10 +437,8 @@ def _native_rules(text: str) -> list[Span]:
         )
     }
     matches["runs"] = [m.span() for m in _DIGIT_RUN.finditer(text) if m.end() - m.start() >= 9]
-    matches["person"] = [m.span(m.lastindex) for m in _TRANSLITERATED.finditer(text)]
+    matches["person"] = people
     matches["series"] = [(m.start(1), m.end(2)) for m in _PASSPORT_WORDS.finditer(text)]
-    lower = text.lower()
-    dates = any(word in lower for word in ("дата рождения", "д.р.", "г.р.", "родил", "born", "dob", "date of birth", "birthday"))
     matches["date"] = [m.span() for m in _DATE.finditer(text)] if dates else []
     matches["written"] = [m.span() for m in _DATE_WORDS.finditer(text)] if dates else []
     return [Span(start, end, EntityType(kind), name, validated=validated)

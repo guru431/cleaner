@@ -110,6 +110,8 @@ def _entity_mark(start: int, end: int, span: dict, state: ChatState, blocked: Bl
 
 def original_marks(item: Item, state: ChatState, blocked: Blocked = frozenset(), *, tr=identity) -> list[Mark]:
     """Заменённые фрагменты оригинала: цвет по типу, id сущности для парной подсветки (FR-6.1)."""
+    if rust is not None:
+        return rust.review_marks(item, state.entities, set(blocked), None, TYPE_NAMES, tr)
     marks = [_entity_mark(span["start"], span["end"], span, state, blocked, tr=tr) for span in item.spans]
     marks.extend(
         (notice["start"], notice["end"], {"class": "blocked", "title": tr("Замена сущности с политикой «блокировать»")})
@@ -125,16 +127,7 @@ def sanitized_marks(
     оригиналы, найденные проверкой утечек."""
     marks: list[Mark] = []
     if rust is not None:
-        spans, held = rust.project_marks(
-            [(s["start"], s["end"], len(s["surrogate"])) for s in item.spans],
-            [(n["start"], n["end"]) for n in item.notices if (n["start"], n["end"]) in blocked],
-        )
-        marks = [_entity_mark(a, b, item.spans[i], state, blocked, tr=tr) for i, a, b in spans]
-        marks.extend((a, b, {"class": "blocked", "title": tr("Замена сущности с политикой «блокировать»")})
-                     for a, b in held)
-        marks.extend((leak.start, leak.end, {"class": "leak", "title": tr("Оригинал в очищенном тексте")})
-                     for leak in leaks)
-        return marks
+        return rust.review_marks(item, state.entities, set(blocked), [(s.start, s.end) for s in leaks], TYPE_NAMES, tr)
     shift = 0
     ends, shifts = [], []           # конец каждого фрагмента в оригинале и сдвиг после него
     for span in sorted(item.spans, key=lambda s: s["start"]):
@@ -205,11 +198,15 @@ def dialogue(system: str, messages: list[tuple[str, str]], leaks: list[tuple[int
 
 
 def restored_marks(segments: list[Segment], *, tr=identity) -> list[Mark]:
+    if rust is not None:
+        return rust.restored_marks(segments, SEGMENT_NAMES, tr)
     return [(s.start, s.end, {"class": f"r-{s.kind}", "title": tr(SEGMENT_NAMES.get(s.kind, s.kind)),
                               **({"data-result-type": s.type} if s.type else {})}) for s in segments]
 
 
 def surrogates_by_entity(state: ChatState) -> dict[str, list[str]]:
+    if rust is not None:
+        return rust.surrogate_names(state.surrogates)
     result: dict[str, list[str]] = {}
     for text, surrogate in state.surrogates.items():
         result.setdefault(surrogate.entity_id, []).append(text)
@@ -218,6 +215,8 @@ def surrogates_by_entity(state: ChatState) -> dict[str, list[str]]:
 
 def summary(item: Item, state: ChatState) -> list[tuple[str, int]]:
     """Число замен по типам (FR-6.7), самые частые первыми."""
+    if rust is not None:
+        return rust.review_summary(item.spans, state.entities, TYPE_NAMES)
     counts = Counter(state.entities[s["entity_id"]].type for s in item.spans if s["entity_id"] in state.entities)
     ordered = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0].value))
     return [(TYPE_NAMES[type_], count) for type_, count in ordered]

@@ -4,7 +4,7 @@ use super::*;
 use std::collections::HashMap;
 
 #[pyfunction]
-fn agent_request<'py>(
+pub(super) fn agent_request<'py>(
     protocol: &str,
     context: &Obj<'py>,
     limit: &Obj<'py>,
@@ -235,8 +235,119 @@ impl AgentProviderStream {
     }
 }
 
+/// Content-only answers from confirmed sends and local consultations.
+/// A Chat finish reason may precede a usage event. Responses instead requires
+/// an explicit terminal response item even if the transport saw [DONE].
+#[pyclass(module = "_cleaner_core")]
+struct ModelAnswer {
+    protocol: Protocol,
+    #[pyo3(get)]
+    ended: bool,
+    #[pyo3(get)]
+    pending: String,
+}
+
+#[pymethods]
+impl ModelAnswer {
+    #[new]
+    fn new(protocol: &str) -> PyResult<Self> {
+        let protocol = match protocol {
+            "openai" | "local" => Protocol::Chat,
+            other => Protocol::parse(other)?,
+        };
+        Ok(Self {
+            protocol,
+            ended: false,
+            pending: String::new(),
+        })
+    }
+
+    fn advance(
+        &mut self,
+        event: &Obj<'_>,
+        outcome: &Obj<'_>,
+        read: &Obj<'_>,
+        key: &str,
+    ) -> PyResult<(String, bool)> {
+        if event.is_none() {
+            self.ended |= self.protocol != Protocol::Responses;
+            return Ok((String::new(), true));
+        }
+        let kind = tag(event)?;
+        let kind = label(&kind)?;
+        let mut length = false;
+        let mut filtered = false;
+        let mut incomplete = false;
+        let mut stop = false;
+        match self.protocol {
+            Protocol::Chat => {
+                let choice = agent_choice(event.cast::<PyDict>()?)?;
+                let reason = field(&choice, "finish_reason")?;
+                self.ended |= reason.is_truthy()?;
+                length = reason.eq("length")?;
+                filtered = reason.eq("content_filter")?;
+            }
+            Protocol::Anthropic if kind == "message_stop" => {
+                self.ended = true;
+                return Ok((String::new(), true));
+            }
+            Protocol::Anthropic if kind == "message_delta" => {
+                let reason = field(&field(event, "delta")?, "stop_reason")?;
+                self.ended |= reason.is_truthy()?;
+                length = reason.eq("max_tokens")?;
+            }
+            Protocol::Responses if matches!(kind, "response.completed" | "response.incomplete") => {
+                self.ended = true;
+                stop = true;
+                if kind == "response.incomplete" {
+                    let details = field(&field(event, "response")?, "incomplete_details")?;
+                    if !outcome.is_none()
+                        && !details.is_none()
+                        && !details.is_instance_of::<PyDict>()
+                    {
+                        return Err(invalid("event"));
+                    }
+                    let reason = field(&details, "reason")?;
+                    length = reason.eq("max_output_tokens")?;
+                    filtered = reason.eq("content_filter")?;
+                    incomplete = !length;
+                }
+            }
+            _ => {}
+        }
+        if !outcome.is_none() {
+            if filtered {
+                outcome.set_item("incomplete", "Ответ ограничен фильтром провайдера")?;
+            } else if incomplete {
+                outcome.set_item("incomplete", "Провайдер вернул неполный ответ")?;
+            }
+            if self.protocol == Protocol::Responses
+                && matches!(kind, "response.refusal.delta" | "response.refusal.done")
+            {
+                outcome.set_item("incomplete", "Модель отказалась отвечать")?;
+            }
+            if length {
+                outcome.set_item("truncated", true)?;
+            }
+        }
+        let piece = read.call1((event,))?;
+        if !piece.is_truthy()? {
+            return Ok((String::new(), stop));
+        }
+        let value = piece.extract::<&str>()?;
+        if key.is_empty() {
+            return Ok((value.to_owned(), stop));
+        }
+        self.pending.push_str(value);
+        let (shown, pending) = super::super::stream::redact_piece(&self.pending, key);
+        self.pending = pending;
+        Ok((shown, stop))
+    }
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AgentProviderStream>()?;
+    m.add_class::<ModelAnswer>()?;
     export!(m, agent_choice, agent_provider_text, agent_request);
     Ok(())
 }

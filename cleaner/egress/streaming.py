@@ -16,16 +16,27 @@ class ResponseLimit(ProviderError):
         super().__init__("превышен предел размера ответа или события провайдера")
 
 
-def _decode(line: bytes) -> str:
+def _decode(line: bytes, secrets: tuple[str, ...]) -> str:
     try:
-        return line.decode("utf-8")
+        value = line.decode("utf-8")
     except UnicodeDecodeError:
         raise ProviderError("неверная кодировка события потока ответа") from None
+    for secret in secrets:
+        value = value.replace(secret, "***")
+    return value
 
 
-def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BYTES, max_lines=None):
+def native_body(chunks, limit, strict=True, secrets=()):
+    body = rust.AgentBody(limit, strict, secrets)
+    for chunk in chunks:
+        if not body.push(chunk):
+            break
+    return body.finish()
+
+
+def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BYTES, max_lines=None, secrets=()):
     if rust is not None:
-        decoder = rust.AgentLines(response_bytes, event_bytes, max_lines)
+        decoder = rust.AgentLines(response_bytes, event_bytes, max_lines, secrets)
         try:
             for chunk in chunks:
                 decoder.push(bytes(chunk))
@@ -38,6 +49,7 @@ def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BY
         except UnicodeError:
             raise ProviderError("неверная кодировка события потока ответа") from None
         return
+    masks = tuple(secret.decode("utf-8") for secret in secrets)
     pending, total, count = bytearray(), 0, 0
     for chunk in chunks:
         total += len(chunk)
@@ -52,7 +64,7 @@ def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BY
             count += 1
             if boundary.start() - start > event_bytes or max_lines is not None and count > max_lines:
                 raise ResponseLimit()
-            yield _decode(pending[start:boundary.start()])
+            yield _decode(pending[start:boundary.start()], masks)
             start = boundary.end()
         del pending[:start]
         if len(pending) - pending.endswith(b"\r") > event_bytes:
@@ -60,7 +72,7 @@ def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BY
     if pending:
         if max_lines is not None and count >= max_lines:
             raise ResponseLimit()
-        yield _decode(pending.rstrip(b"\r"))
+        yield _decode(pending.rstrip(b"\r"), masks)
 
 
 def _payloads(lines, event_bytes):

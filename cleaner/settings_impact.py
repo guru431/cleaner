@@ -198,6 +198,8 @@ def _changes(before, config, imported=False):
     """События журнала по каждому изменению — с теми же полями, что пишут прямые правки (FR-11.1), без значений.
     imported — правка из импорта CSV (признак import операции): добавленные — как импорт, при любом их числе;
     иначе — как добавление. Несколько добавленных, удалённых или изменённых (возврат) — одним событием с числом."""
+    if rust is not None:
+        return rust.settings_events(listed(before, config), bool(imported))
     events = [("policy_changed", {"type": type_, "policy": policy}) for type_, policy in sorted(config["policies"].items())
               if before["policies"].get(type_) != policy]
     kept, known = {r["id"] for r in config["dictionary"]}, {r["id"] for r in before["dictionary"]}
@@ -265,6 +267,8 @@ def _intersection(config):
 
 def conflict_changes(before, after):
     previous, current = _intersection(before), _intersection(after)
+    if rust is not None:
+        return rust.conflict_changes(previous, current, 100)
     groups = (("Новые пересечения", [current[key] for key in current if key not in previous]),
               ("Устранённые пересечения", [previous[key] for key in previous if key not in current]),
               ("Сохранившиеся пересечения", [current[key] for key in current if key in previous]))
@@ -316,6 +320,20 @@ def preview(repo, user_id, operation):
                 new = copy.deepcopy(old)
                 touched = False
                 on = snap.layer_defaults() | snap.chat_layers(chat.id)
+                if rust is not None:
+                    def trial(item, state, settings):
+                        layers, _ = _cached_layers(item, on)
+                        return _trial(state, item.original, settings, layers,
+                                      strict_config=item.strict_config, item_id=item.id)
+
+                    touched, waiting = rust.preview_chat(
+                        snap.items(chat.id), old, new, before, after, trial, restore, counts,
+                        own if user.id == user_id else None,
+                    )
+                    pending += waiting
+                    if touched and user.id != user_id:
+                        owners.add(user.id)
+                    continue
                 for item in snap.items(chat.id):
                     if item.kind != "input":
                         if item.source == STUDIO_MANUAL or item.meta.get("restored_edited"):

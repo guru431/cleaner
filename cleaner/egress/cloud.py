@@ -24,7 +24,7 @@ from cleaner.core.pipeline import OutgoingContext
 from cleaner.core.types import ChatState, Settings
 from cleaner.egress import ProviderError, StreamEnd
 from cleaner.egress.protocols import anthropic, openai, provider_error, responses
-from cleaner.egress.streaming import DONE, EVENT_BYTES, RESPONSE_BYTES, bounded_lines, events
+from cleaner.egress.streaming import DONE, EVENT_BYTES, RESPONSE_BYTES, bounded_lines, events, native_body
 from cleaner.native import rust
 
 PROTOCOLS = {"openai": openai, "anthropic": anthropic, "responses": responses}
@@ -120,6 +120,8 @@ def session_headers(base_url: str, seed: str) -> dict[str, str]:
 
 
 def _headers(connection: Connection) -> dict[str, str]:
+    if rust is not None:
+        return rust.agent_auth(connection.auth_style, connection.api_key)
     if connection.auth_style == "passthrough":
         return {}
     if connection.auth_style == "x-api-key":
@@ -140,11 +142,17 @@ def _scrub(error: ProviderError, key: str) -> ProviderError:
 def _error(response: httpx.Response, key: str) -> ProviderError:
     if 300 <= response.status_code < 400:
         return ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code)
-    raw = b""
-    for chunk in response.iter_bytes():
-        if len(raw) + len(chunk) > _ERROR_BYTES:
+    if rust is not None:
+        try:
+            raw = native_body(response.iter_bytes(), _ERROR_BYTES)
+        except OverflowError:
             return ProviderError(status=response.status_code)
-        raw += chunk
+    else:
+        raw = b""
+        for chunk in response.iter_bytes():
+            if len(raw) + len(chunk) > _ERROR_BYTES:
+                return ProviderError(status=response.status_code)
+            raw += chunk
     try:
         body = json.loads(raw)
     except ValueError:
@@ -177,6 +185,31 @@ def _lines(chunks: Iterator[bytes]) -> Iterator[str]:
 
 def _events(lines: Iterator[str]) -> Iterator[dict]:
     return events(lines, event_bytes=EVENT_BYTES)
+
+
+def _native_answer(source, protocol, read_text, cancel, outcome, key):
+    """HTTP and cancellation stay on the calling thread. Rust owns the stop and redaction state."""
+    answer = rust.ModelAnswer(protocol)
+    for event in source:
+        if cancel is not None and cancel.is_set():
+            return True
+        try:
+            piece, stop = answer.advance(None if event is DONE else event, outcome, read_text, key)
+        except ValueError as exc:
+            reason = {
+                "choices": "провайдер вернул неверное число вариантов ответа",
+                "index": "провайдер вернул неожиданный индекс варианта ответа",
+            }.get(str(exc), "неверный формат события потока ответа")
+            raise ProviderError(reason) from None
+        except ProviderError as exc:
+            raise _scrub(exc, key) from None
+        if piece:
+            yield piece
+        if stop:
+            break
+    if answer.ended and answer.pending:
+        yield answer.pending
+    return answer.ended
 
 
 def send(
@@ -222,6 +255,12 @@ def send(
                 ended = False
                 pending = ""
                 read_text = responses.TextStream().text if protocol is responses else protocol.text
+                if rust is not None:
+                    ended = yield from _native_answer(_events(_lines(response.iter_bytes())), connection.protocol,
+                                                      read_text, cancel, outcome, key)
+                    if not ended:
+                        raise ProviderError("поток ответа оборвался до конца")
+                    return
                 for event in _events(_lines(response.iter_bytes())):
                     if cancel is not None and cancel.is_set():
                         return

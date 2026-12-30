@@ -634,8 +634,8 @@ class _Restorer:
             pieces = _split(pieces, _WORD, self._prose)
         if rust is not None:
             result = self.exact.native.restore(
-                pieces, tolerant, self.state.label_style == "square", self.state.foreign_labels, self._lookup,
-                self.max_bytes,
+                pieces, tolerant, self.state.label_style == "square", self.state.foreign_labels, self,
+                FIXED_RANK, self.max_bytes,
             )
             if result is None:
                 raise RestoreLimit("response_expansion_limit")
@@ -645,7 +645,7 @@ class _Restorer:
                 self.counters[name] += count
             if self._native_extras is not None:
                 pieces, counts = self._native_extras.apply(
-                    pieces, self.state.net_key, self.settings.policies.get(EntityType.IP, Policy.MASK), self._lookup_mac,
+                    pieces, self.state.net_key, self.settings.policies.get(EntityType.IP, Policy.MASK), self, FIXED_RANK,
                 )
                 for name, count in counts.items():
                     self.counters[name] += count
@@ -661,6 +661,11 @@ class _Restorer:
 
     def join(self, pieces: list[Piece]) -> str:
         # Apply the same limit to look-ahead inside links as to the final result.
+        if rust is not None:
+            result = rust.join_restored(pieces, self.max_bytes)
+            if result is None:
+                raise RestoreLimit("response_expansion_limit")
+            return result
         if self.max_bytes is not None:
             size = 0
             for piece, _, _ in pieces:
@@ -1186,18 +1191,6 @@ class _Restorer:
         hidden = self._held_types.get(key, ())
         return self._type_of(key) in self.hold or hidden is None or not self.hold.isdisjoint(hidden)
 
-    def _lookup(self, key: str, exact: bool) -> tuple[str, bool, str, bool, bool]:
-        """Only release the matching original after checking its parts and the current guard."""
-        surrogate = self.state.surrogates[key]
-        entity = self.state.entities[surrogate.entity_id]
-        keys = [key]
-        if exact:
-            keys.extend(part for part, _ in self._parts(key, surrogate) if part)
-        kept = any(map(self._kept, keys))
-        held = exact and bool(self.hold) and any(map(self._held_by_guard, keys))
-        value = "" if kept or held else self._original(key, surrogate) if exact else entity.restore_value
-        return surrogate.kind, entity.type is EntityType.IP, value, kept, held
-
     def _exact(self, m: surrogates.Hit) -> Replaced:
         text = m.group()
         surrogate = self.state.surrogates[m.key]
@@ -1360,11 +1353,6 @@ class _Restorer:
             return m.group(), "foreign_link"
         return self.join(pieces), "held"
 
-    def _lookup_mac(self, key: str) -> tuple[str, bool]:
-        if self._kept(key):
-            return "", True
-        return self._original(key, self.state.surrogates[key]), False
-
     def _mac(self, m: re.Match[str]) -> Replaced | None:
         key = self.macs.get(macsid.mac_key(m.group()))
         if key is None:
@@ -1411,15 +1399,7 @@ def _restore(restorer: _Restorer, answer: str, *, streaming: bool = False, raw_m
     raw_segments: list[Segment] = []
     pieces = restorer.run([(answer, None, answer)], links=True)
     if rust is not None:
-        result, marks = rust.restore_marks(pieces, raw_marks)
-        for start, end, raw_start, raw_end, kind in marks:
-            type_ = None
-            if raw_marks:
-                surrogate = restorer.state.surrogates.get(answer[raw_start:raw_end])
-                entity = restorer.state.entities.get(surrogate.entity_id) if surrogate else None
-                type_ = entity.type.value if entity else None
-                raw_segments.append(Segment(raw_start, raw_end, kind, type_))
-            segments.append(Segment(start, end, kind, type_))
+        result, segments, raw_segments = rust.restored_text(pieces, answer, restorer.state, Segment, raw_marks)
         return RestoreResult(result, segments, restorer.counters, raw_segments)
     position = raw_position = 0
     for piece, kind, raw in pieces:
@@ -1573,6 +1553,7 @@ def safe_cut(text: str) -> int:
 # ссылки — любой формы (цель в скобках, без скобок, на следующей строке).
 _REF_DEF = re.compile(_REF_START)
 _REF_BLANK = re.compile(_REF_BREAK)
+_STYLE_END = re.compile(r"</style\s*>", re.I)
 _MD_TARGET = re.compile(rf"\]\({_MD_DESTINATION}\)")
 _LINE_END = re.compile(r"\n|\r(?!\Z)")
 _WORD_BEFORE = re.compile(r"[\w-]")
@@ -1634,7 +1615,7 @@ def _link_end(text: str, m: re.Match[str], ahead: _Ahead) -> tuple[int | None, s
         blank = _REF_BLANK.match(text, m.end())
         return ahead.find(LINE, blank.end() if blank else m.end()), LINE, False
     if m.group("stylesheet"):
-        closing = re.compile(r"</style\s*>", re.I).search(text, m.end())
+        closing = _STYLE_END.search(text, m.end())
         return closing.end() if closing else None, "", True
     if m.group("quote"):
         found = ahead.find(m.group("quote"), m.end())
@@ -1673,6 +1654,8 @@ def link_spans(text: str, end: int, limit: int) -> list[tuple[int, int | None, s
     проходом, как разбор целого текста: начала внутри ссылки, совпавшей у _LINK, пропускаются, на первой ссылке с
     неизвестным концом разбор кончается (граница всё равно встанет перед ней). Начал больше limit — None, до поиска их
     концов."""
+    if rust is not None:
+        return rust.link_spans(text, _openers(text, end), limit, _REF_DEF, _STYLE_END, _MD_TARGET, _LINK)
     ahead, spans, covered = _Ahead(text), [], 0
     for count, m in enumerate(_openers(text, end), 1):
         if count > limit:
@@ -1692,6 +1675,8 @@ def open_ends(text: str, spans: list[tuple[int, int | None, str]] | None) -> lis
     """Что должно прийти, чтобы кончились все ссылки, открытые в text и, может быть, ещё не кончившиеся (для «сырого»
     показа сверх предела): каждый вид — один раз, по порядку; "" — только конец ответа. Начал сверх лимита — концы не
     ищутся, в счёт идут все начала."""
+    if rust is not None:
+        return rust.open_ends(text, _openers(text, len(text)), _REF_DEF, spans)
     pending = 0 if spans is None else next((start for start, stop, _ in spans if stop is None), None)
     if pending is None:
         return []
@@ -1705,6 +1690,8 @@ def open_ends(text: str, spans: list[tuple[int, int | None, str]] | None) -> lis
 
 def pending_opener(text: str) -> tuple[int, str] | None:
     """Где начинается недописанная ссылка и можно ли следить за ней без хранения всего начала."""
+    if rust is not None:
+        return rust.pending_opener(text, _OPENER_TAIL)
     tail = _OPENER_TAIL.search(text)
     if tail is None:
         return None
@@ -1744,32 +1731,34 @@ class StreamRestorer:
 
     def feed(self, chunk: str) -> str:
         self.text += chunk
-        cut = prefix = _whitespace_cut(self.text)
         limit = 256
-        spans = link_spans(self.text, cut, limit)
-        if spans is None:
-            # Не восстанавливаем значения за пределом разбора ссылок до полной проверки в finish().
-            return self._shown + self.text[self._cut:safe_cut(self.text)]
-        for _ in range(limit + 1):
-            previous = cut
-            opener = opener_tail(self.text, cut)
-            if opener is not None:
-                cut = opener
-            for start, end, _ in spans:
-                if start < cut and (end is None or end > cut):
-                    cut = start
-            if previous == cut:
-                break
+        if rust is not None:
+            cut, raw_end = rust.stream_prefix(self.text, self._cut, limit, link_spans, _OPENER_TAIL)
         else:
-            return self._shown
+            cut = prefix = _whitespace_cut(self.text)
+            spans = link_spans(self.text, cut, limit)
+            if spans is None:
+                # Не восстанавливаем значения за пределом разбора ссылок до полной проверки в finish().
+                return self._shown + self.text[self._cut:safe_cut(self.text)]
+            for _ in range(limit + 1):
+                previous = cut
+                opener = opener_tail(self.text, cut)
+                if opener is not None:
+                    cut = opener
+                for start, end, _ in spans:
+                    if start < cut and (end is None or end > cut):
+                        cut = start
+                if previous == cut:
+                    break
+            else:
+                return self._shown
+            raw_end = safe_cut(self.text) if cut == prefix else cut
         if cut != self._cut:
             self._cut = cut
             if self._restorer is None:
                 self._restorer = _Restorer(self.state, self.settings)
             self._shown = _restore(self._restorer, self.text[:cut], streaming=True).text
-        if cut == prefix:
-            return self._shown + self.text[cut:safe_cut(self.text)]
-        return self._shown
+        return self._shown + self.text[cut:raw_end]
 
     def finish(self) -> RestoreResult:
         if self._restorer is None:

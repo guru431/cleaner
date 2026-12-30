@@ -1,0 +1,390 @@
+//! Streaming adapters over zipfile, Expat, openpyxl and the OCR client.
+//! The client and file handles never leave the application.
+use crate::{
+    documents::{assemble, plan},
+    tables,
+    text::space,
+};
+use pyo3::{
+    prelude::*,
+    types::{PyDict, PyFloat, PyInt, PyList, PyTuple},
+};
+use regex::Regex;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+type Obj<'py> = Bound<'py, PyAny>;
+type Dict<'py> = Bound<'py, PyDict>;
+
+#[pyfunction]
+fn csv_table(py: Python<'_>, text: &str, limit: usize) -> Option<String> {
+    py.detach(|| tables::csv(text, limit))
+}
+
+fn hidden(dim: &Obj<'_>, key: &str) -> PyResult<bool> {
+    let v = dim.call_method1("get", ("hidden",))?;
+    Ok(v.eq("true")?
+        || v.eq("1")?
+        || dim
+            .py()
+            .get_type::<PyFloat>()
+            .call1((dim.call_method1("get", (key, 1))?,))?
+            .eq(0)?)
+}
+
+#[pyfunction]
+fn visible_sheet(
+    parser: &Obj<'_>,
+    title: &str,
+    limit: usize,
+) -> PyResult<Option<(String, usize, usize)>> {
+    let mut sheet = tables::Sheet::default();
+    let int = parser.py().get_type::<PyInt>();
+    for (i, row) in parser.call_method0("parse")?.try_iter()?.enumerate() {
+        let (r, cells) = row?.extract::<(u64, Bound<'_, PyList>)>()?;
+        if i == 0 {
+            for dim in parser
+                .getattr("column_dimensions")?
+                .call_method0("values")?
+                .try_iter()?
+            {
+                let dim = dim?;
+                if hidden(&dim, "width")? {
+                    let start = int.call1((dim.get_item("min")?,))?.extract::<i64>()?;
+                    let end = int
+                        .call1((dim.call_method1("get", ("max", start))?,))?
+                        .extract::<i64>()?;
+                    sheet.hide(start, end);
+                }
+            }
+        }
+        let dim = parser
+            .getattr("row_dimensions")?
+            .call_method1("get", (r.to_string(), PyDict::new(parser.py())))?;
+        let zero = parser.hasattr("sheet_format")? && {
+            let format = parser.getattr("sheet_format")?;
+            format.hasattr("zeroHeight")? && format.getattr("zeroHeight")?.is_truthy()?
+        };
+        let custom = dim.call_method1("get", ("customHeight",))?;
+        let skip = hidden(&dim, "ht")?
+            || zero && !dim.contains("ht")? && !custom.eq("1")? && !custom.eq("true")?;
+        for cell in cells {
+            let value = cell.get_item("value")?;
+            if !value.is_none() {
+                let c = cell.get_item("column")?.extract()?;
+                if sheet.visible(r, c, skip) && !sheet.add(r, c, value.str()?.extract()?, limit) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(parser.py().detach(|| sheet.finish(title))))
+}
+
+// zipfile still verifies the CRC. The reader permits one extra byte beyond
+// the declared size to expose truncated length declarations before parsing.
+#[pyfunction]
+fn check_package(
+    parts: &Bound<'_, PyList>,
+    chunks: &Obj<'_>,
+    path: &Obj<'_>,
+    pictures: HashSet<String>,
+    unpacked_limit: u64,
+    markup_limit: u64,
+) -> PyResult<(usize, HashSet<String>, &'static str)> {
+    let mut markup = HashSet::new();
+    let mut size = 0u64;
+    let mut images = 0;
+    for part in parts {
+        size = size.saturating_add(part.getattr("file_size")?.extract::<u64>()?);
+        if size > unpacked_limit {
+            return Ok((0, markup, "size"));
+        }
+        let name = part.getattr("filename")?;
+        let name = name.extract::<&str>()?;
+        if (name.starts_with("media/") || name.contains("/media/"))
+            && pictures.contains(
+                &path
+                    .call1((name,))?
+                    .getattr("suffix")?
+                    .extract::<&str>()?
+                    .trim_start_matches('.')
+                    .to_lowercase(),
+            )
+        {
+            images += 1;
+        }
+    }
+    let mut markup_size = 0u64;
+    for part in parts {
+        if !matches!(part.getattr("compress_type")?.extract::<u16>()?, 0 | 8) {
+            return Ok((0, markup, "mismatch"));
+        }
+        let declared = part.getattr("file_size")?.extract::<u64>()?;
+        let mut size = 0u64;
+        let mut seen = false;
+        for chunk in chunks.call1((&part,))?.try_iter()? {
+            let chunk = chunk?;
+            let data = chunk.extract::<&[u8]>()?;
+            if !seen
+                && let Some(byte) = data.iter().find(|&&c| {
+                    !matches!(
+                        c,
+                        0 | 0xef | 0xbb | 0xbf | 0xff | 0xfe | b' ' | b'\t' | b'\r' | b'\n'
+                    )
+                })
+            {
+                seen = true;
+                if *byte == b'<' {
+                    markup.insert(part.getattr("filename")?.extract::<String>()?);
+                    markup_size = markup_size.saturating_add(declared);
+                    if markup_size > markup_limit {
+                        return Ok((0, markup, "markup"));
+                    }
+                }
+            }
+            size = size.saturating_add(data.len() as u64);
+            if size > declared {
+                return Ok((0, markup, "mismatch"));
+            }
+        }
+        if size != declared {
+            return Ok((0, markup, "mismatch"));
+        }
+    }
+    Ok((images, markup, ""))
+}
+
+#[pyfunction]
+fn hidden_worksheets(
+    rows: Vec<Dict<'_>>,
+    rels: HashMap<String, String>,
+) -> PyResult<HashSet<String>> {
+    let mut visible = HashSet::new();
+    let mut hidden = HashSet::new();
+    for row in rows {
+        for (attr, value) in row.iter() {
+            if attr.extract::<&str>()?.ends_with(" id") {
+                if let Some(target) = rels.get(value.extract::<&str>()?) {
+                    if row
+                        .call_method1("get", ("state", "visible"))?
+                        .eq("visible")?
+                    {
+                        visible.insert(target);
+                    } else {
+                        hidden.insert(target);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Ok(hidden.difference(&visible).map(|s| (*s).clone()).collect())
+}
+
+#[pyclass(module = "_cleaner_core")]
+struct NumberStyles {
+    formats: HashMap<String, String>,
+    cells: Vec<String>,
+    reading: bool,
+}
+
+#[pymethods]
+impl NumberStyles {
+    #[new]
+    fn new(formats: HashMap<String, String>) -> Self {
+        Self {
+            formats,
+            cells: vec![],
+            reading: false,
+        }
+    }
+    fn start(&mut self, name: &str, attrs: HashMap<String, String>) {
+        match name.rsplit(':').next() {
+            Some("numFmt") if attrs.contains_key("numFmtId") => {
+                self.formats.insert(
+                    attrs["numFmtId"].clone(),
+                    attrs.get("formatCode").cloned().unwrap_or_default(),
+                );
+            }
+            Some("cellXfs") => self.reading = true,
+            Some("xf") if self.reading => self
+                .cells
+                .push(attrs.get("numFmtId").cloned().unwrap_or_else(|| "0".into())),
+            _ => {}
+        }
+    }
+    fn end(&mut self, name: &str) {
+        if name.rsplit(':').next() == Some("cellXfs") {
+            self.reading = false;
+        }
+    }
+    fn changed(&self) -> HashSet<String> {
+        static LITERALS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""[^"]*"|\\."#).unwrap());
+        static ZEROS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|;|\])00").unwrap());
+        let keys: HashSet<_> = self
+            .formats
+            .iter()
+            .filter_map(|(id, code)| {
+                let bare = LITERALS.replace_all(code, "");
+                (bare.contains('%') || ZEROS.is_match(&bare)).then_some(id)
+            })
+            .collect();
+        self.cells
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| keys.contains(key))
+            .map(|(i, _)| i.to_string())
+            .collect()
+    }
+}
+
+fn page_len(raw: &str) -> usize {
+    let trimmed = raw.trim_matches(space);
+    trimmed.chars().count() - trimmed.matches("\r\n").count()
+}
+
+#[derive(Default)]
+struct Pdf {
+    pages: Vec<String>,
+    length: usize,
+    nonempty: usize,
+    ocr: Vec<usize>,
+    unread: Vec<usize>,
+    doubtful: Vec<usize>,
+    failed: Vec<usize>,
+    conflicts: Vec<usize>,
+}
+
+impl Pdf {
+    // Replace a page's contribution in constant time relative to the other
+    // pages. No more rescanning every previous page after each OCR result.
+    fn set(&mut self, number: usize, value: String, limit: usize) -> bool {
+        let Some(slot) = number.checked_sub(1).and_then(|n| self.pages.get_mut(n)) else {
+            return false;
+        };
+        let old = page_len(slot);
+        let new = page_len(&value);
+        self.length = self.length - old + new;
+        self.nonempty = self.nonempty - usize::from(old > 0) + usize::from(new > 0);
+        *slot = value;
+        self.length + self.nonempty.saturating_sub(1) * 2 <= limit
+    }
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn extract_pdf<'py>(
+    found: Vec<(String, bool, usize)>,
+    all: bool,
+    max_chars: usize,
+    digital: &Obj<'py>,
+    scan: &Obj<'py>,
+    over_layer: &Obj<'py>,
+    merge: &Obj<'py>,
+    progress: &Obj<'py>,
+    extracted: &Obj<'py>,
+    error: &Obj<'py>,
+    too_long: &str,
+) -> PyResult<Obj<'py>> {
+    let py = digital.py();
+    let (text_pages, ocr_pages, chars) = plan(&found, all);
+    let oversize = || -> PyResult<Obj<'py>> { Err(PyErr::from_value(error.call1((too_long,))?)) };
+    if chars > max_chars {
+        return oversize();
+    }
+    let mut pdf = Pdf {
+        pages: vec![String::new(); found.len()],
+        ..Default::default()
+    };
+    if !text_pages.is_empty() {
+        let values = digital
+            .call1((text_pages, &ocr_pages))?
+            .cast_into::<PyDict>()?;
+        for (n, value) in values.iter() {
+            if !pdf.set(n.extract()?, value.extract()?, max_chars) {
+                return oversize();
+            }
+        }
+    }
+    let mut refused = None;
+    let mut down = false;
+    for (done, &number) in ocr_pages.iter().enumerate() {
+        progress.call1((done, ocr_pages.len()))?;
+        let (kind, image, _) = &found[number - 1];
+        let layer = &pdf.pages[number - 1];
+        let value = if kind == "scan" && layer.trim_matches(space).is_empty() {
+            let (recognized, reason): (String, Option<String>) =
+                scan.call1((number,))?.extract()?;
+            if let Some(reason) = reason {
+                pdf.failed.push(number);
+                refused.get_or_insert(reason);
+                continue;
+            }
+            if recognized.is_empty() {
+                pdf.unread.push(number);
+                continue;
+            }
+            recognized
+        } else {
+            let recognized: Option<String> = if down {
+                None
+            } else {
+                let (s, offline) = over_layer
+                    .call1((number,))?
+                    .extract::<(Option<String>, bool)>()?;
+                down = offline;
+                s
+            };
+            let Some(s) = recognized
+                .as_deref()
+                .filter(|s| !s.trim_matches(space).is_empty())
+            else {
+                if recognized.is_none() || *image {
+                    pdf.doubtful.push(number);
+                }
+                continue;
+            };
+            let (text, conflict) = merge.call1((s, layer))?.extract::<(String, bool)>()?;
+            if conflict {
+                pdf.conflicts.push(number);
+            }
+            text
+        };
+        if !pdf.set(number, value, max_chars) {
+            return oversize();
+        }
+        pdf.ocr.push(number);
+    }
+    if !ocr_pages.is_empty() {
+        progress.call1((ocr_pages.len(), ocr_pages.len()))?;
+    }
+    let (text, bounds) = py.detach(|| assemble(&pdf.pages));
+    if text.is_empty()
+        && let Some(reason) = refused
+    {
+        return Err(PyErr::from_value(error.call1((reason,))?));
+    }
+    let kwargs = PyDict::new(py);
+    for (key, values) in [
+        ("ocr_pages", pdf.ocr),
+        ("unread_pages", pdf.unread),
+        ("doubtful_pages", pdf.doubtful),
+        ("failed_pages", pdf.failed),
+        ("numeric_conflicts", pdf.conflicts),
+    ] {
+        kwargs.set_item(key, PyTuple::new(py, values)?)?;
+    }
+    kwargs.set_item("page_bounds", PyTuple::new(py, bounds)?)?;
+    extracted.call((text, "pdf", found.len()), Some(&kwargs))
+}
+
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(csv_table, m)?)?;
+    m.add_function(wrap_pyfunction!(visible_sheet, m)?)?;
+    m.add_function(wrap_pyfunction!(check_package, m)?)?;
+    m.add_function(wrap_pyfunction!(hidden_worksheets, m)?)?;
+    m.add_class::<NumberStyles>()?;
+    m.add_function(wrap_pyfunction!(extract_pdf, m)?)?;
+    Ok(())
+}

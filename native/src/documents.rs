@@ -304,10 +304,6 @@ mod python {
         plan(&pages, all)
     }
     #[pyfunction]
-    fn pdf_assemble(py: Python<'_>, pages: Vec<String>) -> Pages {
-        py.detach(|| assemble(&pages))
-    }
-    #[pyfunction]
     fn pdf_conflicts(py: Python<'_>, windows: Vec<String>, digital: Vec<String>) -> bool {
         py.detach(|| conflicts(&windows, &digital))
     }
@@ -320,7 +316,6 @@ mod python {
         m.add_function(wrap_pyfunction!(markdown_table, m)?)?;
         m.add_function(wrap_pyfunction!(pdf_classify, m)?)?;
         m.add_function(wrap_pyfunction!(pdf_plan, m)?)?;
-        m.add_function(wrap_pyfunction!(pdf_assemble, m)?)?;
         m.add_function(wrap_pyfunction!(pdf_conflicts, m)?)?;
         m.add_function(wrap_pyfunction!(pdf_merge, m)?)?;
         Ok(())

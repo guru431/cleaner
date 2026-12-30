@@ -471,6 +471,8 @@ def _hidden_worksheets(package: zipfile.ZipFile) -> set[str]:
         for row in read(posixpath.join(parent, "_rels", name + ".rels"), "Relationship")
         if "Id" in row and (target := row.get("Target")) and row.get("TargetMode") != "External"
     }
+    if rust is not None:
+        return rust.hidden_worksheets(read(book, "sheet"), rels)
     visible, hidden = set(), set()
     for row in read(book, "sheet"):
         relation = next((value for attr, value in row.items() if attr.endswith(" id")), None)
@@ -487,6 +489,12 @@ def _number_styles(package: zipfile.ZipFile) -> set[str]:
     if styles is None:
         return set()
     formats = {str(key): value for key, value in BUILTIN_FORMATS.items()}
+    if rust is not None:
+        scan = rust.NumberStyles(formats)
+        parser = expat.ParserCreate()
+        parser.StartElementHandler, parser.EndElementHandler = scan.start, scan.end
+        _parse(package, styles, parser, lambda: False)
+        return scan.changed()
     cells = []
     reading_cells = False
 
@@ -531,13 +539,33 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, in
         parts = package.infolist()
         if len(parts) > 10_000:
             raise ExtractError("Документ содержит слишком много частей")
-        images = sum(
-            1 for part in parts
-            if "/media/" in f"/{part.filename}" and PurePath(part.filename).suffix.lower().lstrip(".") in _PICTURES
-        )
-        if sum(part.file_size for part in parts) > _UNPACKED:
-            raise ExtractError(f"Документ слишком большой для разбора: без сжатия больше {_UNPACKED // 2**20} МБ")
-        markup = _check_parts(package, parts)
+        if rust is not None:
+            def chunks(part):
+                bounded = copy(part)
+                bounded.file_size += 1
+                with package.open(bounded) as stream:
+                    while chunk := stream.read(1 << 20):
+                        yield chunk
+
+            try:
+                images, markup, error = rust.check_package(parts, chunks, PurePath, set(_PICTURES), _UNPACKED, _MARKUP)
+            except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError, zlib.error, ValueError):
+                raise ExtractError(_MISMATCH) from None
+            if error == "size":
+                raise ExtractError(f"Документ слишком большой для разбора: без сжатия больше {_UNPACKED // 2**20} МБ")
+            if error == "markup":
+                raise ExtractError(f"Документ слишком большой для разбора: его разметка без сжатия больше "
+                                   f"{_MARKUP // 2**20} МБ. Разделите его на части")
+            if error:
+                raise ExtractError(_MISMATCH)
+        else:
+            images = sum(
+                1 for part in parts
+                if "/media/" in f"/{part.filename}" and PurePath(part.filename).suffix.lower().lstrip(".") in _PICTURES
+            )
+            if sum(part.file_size for part in parts) > _UNPACKED:
+                raise ExtractError(f"Документ слишком большой для разбора: без сжатия больше {_UNPACKED // 2**20} МБ")
+            markup = _check_parts(package, parts)
         if kind == "xlsx":             # таблица — точнее, по ячейкам: причина отказа понятнее пользователю
             hidden = _hidden_worksheets(package)
             stats.formatted_styles = _number_styles(package)
@@ -853,41 +881,47 @@ def _empty_email_body(message: Message) -> None:
 def _eml_without_attachments(data: bytes, html_to_text=None) -> tuple[bytes, int]:
     """Считаем и убираем вложения до Docling: mailparser иначе читает и тело вложенного письма."""
     message = message_from_bytes(data)
-    if _is_email_attachment(message):
-        _empty_email_body(message)
-        return message.as_bytes(), 1
-    count = 0
-    pending = [(message, 0)]
-    while pending:
-        part, depth = pending.pop()
-        if depth > 80:
+    if rust is not None:
+        selected = rust.visible_mail(message, _empty_email_body, html_to_text is not None)
+        if selected is None:
             raise ExtractError(_MISMATCH)
-        if not part.is_multipart():
-            continue
-        children = part.get_payload()
-        kept = [child for child in children if not _is_email_attachment(child)]
-        pending.extend((child, depth + 1) for child in kept)
-        if len(kept) == len(children):
-            continue
-        count += len(children) - len(kept)
-        if kept:
-            part.set_payload(kept)
-        else:
-            _empty_email_body(part)
-    if html_to_text is None:
-        return (message.as_bytes() if count else data), count
+        count, body, html = selected
+    else:
+        if _is_email_attachment(message):
+            _empty_email_body(message)
+            return message.as_bytes(), 1
+        count = 0
+        pending = [(message, 0)]
+        while pending:
+            part, depth = pending.pop()
+            if depth > 80:
+                raise ExtractError(_MISMATCH)
+            if not part.is_multipart():
+                continue
+            children = part.get_payload()
+            kept = [child for child in children if not _is_email_attachment(child)]
+            pending.extend((child, depth + 1) for child in kept)
+            if len(kept) == len(children):
+                continue
+            count += len(children) - len(kept)
+            if kept:
+                part.set_payload(kept)
+            else:
+                _empty_email_body(part)
+        if html_to_text is None:
+            return (message.as_bytes() if count else data), count
 
-    def leaves(part):
-        if not part.is_multipart():
-            return [part]
-        groups = [leaves(child) for child in part.get_payload()]
-        if part.get_content_subtype() == "alternative":
-            return next((group for group in groups if any(child.get_content_type() == "text/plain" for child in group)),
-                        groups[-1] if groups else [])
-        return [child for group in groups for child in group]
+        def leaves(part):
+            if not part.is_multipart():
+                return [part]
+            groups = [leaves(child) for child in part.get_payload()]
+            if part.get_content_subtype() == "alternative":
+                return next((group for group in groups if any(child.get_content_type() == "text/plain" for child in group)),
+                            groups[-1] if groups else [])
+            return [child for group in groups for child in group]
 
-    body = leaves(message)
-    html = [part for part in body if part.get_content_type() == "text/html"]
+        body = leaves(message)
+        html = [part for part in body if part.get_content_type() == "text/html"]
     # Docling выбирает text/plain даже у mixed. Переводим независимые HTML-части в Markdown в порядке вложения.
     if html and (len(body) > 1):
         for part in html:
@@ -1026,14 +1060,25 @@ class Extractor:
 
     def _pdf_open(self, pdf, data: bytes, progress: Progress, ocr_all: bool) -> Extracted:
         found = _page_kinds(data, pdf)
-        kinds = [kind for kind, _, _ in found]
         if rust is not None:
-            text_pages, ocr_pages, chars = rust.pdf_plan(found, ocr_all)
-            PdfEstimate(len(found), len(ocr_pages), chars).check(self.max_chars)
-        else:
-            _estimate(found, ocr_all).check(self.max_chars)
-            text_pages = [number for number, kind in enumerate(kinds, 1) if kind != "scan"]
-            ocr_pages = [number for number, kind in enumerate(kinds, 1) if ocr_all or kind != "text"]
+            def scan(number):
+                try:
+                    text, _ = self._page(_render(pdf, number), "image/png", number)
+                    return text, None
+                except _PageRefused as exc:
+                    return "", str(exc)
+
+            return rust.extract_pdf(
+                found, ocr_all, self.max_chars,
+                lambda pages, ocr: self.documents.pdf_pages(data, pages, ocr_pages=ocr),
+                scan, lambda number: self._over_layer(pdf, number),
+                lambda text, layer: (_merge(text, layer), _numeric_conflicts(text, layer)),
+                progress, Extracted, ExtractError, _PDF_TOO_LONG.format(self.max_chars),
+            )
+        kinds = [kind for kind, _, _ in found]
+        _estimate(found, ocr_all).check(self.max_chars)
+        text_pages = [number for number, kind in enumerate(kinds, 1) if kind != "scan"]
+        ocr_pages = [number for number, kind in enumerate(kinds, 1) if ocr_all or kind != "text"]
         texts = self.documents.pdf_pages(data, text_pages, ocr_pages=ocr_pages) if text_pages else {}
         self._too_long(texts)
         unread: list[int] = []
@@ -1075,17 +1120,14 @@ class Extractor:
                 self._too_long(texts)
         if ocr_pages:
             progress(len(ocr_pages), len(ocr_pages))
-        if rust is not None:
-            text, bounds = rust.pdf_assemble([texts.get(number, "") for number in range(1, len(kinds) + 1)])
-        else:
-            pages = [self._page_text(texts.get(number, "")) for number in range(1, len(kinds) + 1)]
-            text = "\n\n".join(page for page in pages if page)
-            bounds = []
-            offset = 0
-            for number, page in enumerate(pages, 1):
-                if page:
-                    bounds.append((number, offset, offset + len(page)))
-                    offset += len(page) + 2
+        pages = [self._page_text(texts.get(number, "")) for number in range(1, len(kinds) + 1)]
+        text = "\n\n".join(page for page in pages if page)
+        bounds = []
+        offset = 0
+        for number, page in enumerate(pages, 1):
+            if page:
+                bounds.append((number, offset, offset + len(page)))
+                offset += len(page) + 2
         if refused is not None and not text:
             raise ExtractError(str(refused))        # причина отказа полезнее, чем «в файле не найден текст»
         return Extracted(

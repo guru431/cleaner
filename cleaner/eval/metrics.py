@@ -10,6 +10,7 @@ import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from cleaner.core.detect.base import DetectContext
 from cleaner.core.detect.infra import well_known
@@ -57,6 +58,20 @@ CLASSES: tuple[tuple[str, Callable[[EntityType, str, str], bool], float | None],
 )
 _HOST_CLASS = "Хосты и учётные записи"
 _EXCLUDE_DICTIONARY = frozenset({_HOST_CLASS, "TERM"})
+
+
+@lru_cache(maxsize=1)
+def class_table():
+    """Compile the QA-3 predicates once for both metrics and coverage."""
+    classes = {}
+    for kind in EntityType:
+        for origin in ("", "dictionary"):
+            for context in ("", "free", "format_key"):
+                classes[kind.value, bool(origin), context] = [
+                    i for i, (_, belongs, _) in enumerate(CLASSES) if belongs(kind, origin, context)
+                ]
+    titles = [title for title, _, _ in CLASSES]
+    return titles, classes, {i for i, title in enumerate(titles) if title in _EXCLUDE_DICTIONARY}
 
 
 def entity_classes(mentions: Iterable[tuple[EntityType, str, str]]) -> tuple[str, ...]:
@@ -147,18 +162,26 @@ def evaluate(
     *, strict_predict: Predict | None = None, identifiers=(),
 ) -> Report:
     report = Report()
+    if rust is not None:
+        def rows():
+            for index, example in enumerate(examples):
+                fn = strict_predict if example.strict_config and strict_predict else predict
+                gold = [(s.start, s.end, s.type, str(s.entity),
+                         s.origin if s.origin == "dictionary" else "",
+                         s.secret_context if s.secret_context in ("free", "format_key") else "")
+                        for s in example.spans]
+                yield (len(example.text), fn(example.text), gold, _candidates(example.text), example.source or "",
+                       example.scenario, identifiers[index] if identifiers and gold else None)
+
+        rust.evaluate(rows(), class_table(), report, EntityType, observe)
+        return report
     for index, example in enumerate(examples):
         if example.source:
             report.sources.add(example.source)
         predicted = (strict_predict if example.strict_config and strict_predict else predict)(example.text)
-        if rust is not None:
-            closed_spans, matched, length, outside, marked_chars, candidates, overmasked = rust.score_spans(
-                predicted, [(s.start, s.end, s.type) for s in example.spans], _candidates(example.text),
-            )
-        else:
-            ranges = [(start, end) for start, end, _ in predicted]
-            gold = [(span.start, span.end) for span in example.spans]
-            closed_spans = [covered(s.start, s.end, ranges) for s in example.spans]
+        ranges = [(start, end) for start, end, _ in predicted]
+        gold = [(span.start, span.end) for span in example.spans]
+        closed_spans = [covered(s.start, s.end, ranges) for s in example.spans]
         by_entity: dict[int, list[GoldSpan]] = {}
         covered_mentions: dict[int, list[bool]] = {}
         for span, closed in zip(example.spans, closed_spans, strict=True):
@@ -186,17 +209,6 @@ def evaluate(
                 counts[1] += 1
             if observe is not None:
                 observe(classes, hidden)
-        if rust is not None:
-            for (_, _, type_), (correct, typed) in zip(predicted, matched, strict=True):
-                report.found[type_] += 1
-                report.correct[type_] += correct
-                report.typed[type_] += typed
-            report.chars_masked += length
-            report.chars_outside += outside
-            report.chars_free += len(example.text) - marked_chars
-            report.candidates += candidates
-            report.overmasked += overmasked
-            continue
         for start, end, type_ in predicted:
             report.found[type_] += 1
             report.correct[type_] += _overlaps(start, end, gold)

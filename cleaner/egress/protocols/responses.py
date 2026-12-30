@@ -15,8 +15,7 @@ if TYPE_CHECKING:
 
 def request(ctx: OutgoingContext, connection: Connection) -> tuple[str, dict[str, str], dict]:
     if rust is not None:
-        body = rust.agent_request("responses", ctx, connection.max_tokens, dict(connection.extra_body))
-        return f"{connection.base_url.rstrip('/')}/responses", {}, body
+        return rust.agent_endpoint("responses", ctx, connection.base_url, connection.max_tokens, dict(connection.extra_body), "")
     # Системная часть — сообщением developer; ответ у провайдера не хранится (store: false).
     items = [{"role": "developer", "content": ctx.system}] if ctx.system else []
     items += [{"role": message.role, "content": message.text} for message in ctx.messages]

@@ -3,6 +3,7 @@
 use super::super::stream::{self, Error, Events, Lines};
 use super::*;
 use pyo3::exceptions::{PyOverflowError, PyUnicodeError};
+use std::borrow::Cow;
 
 fn transport_error(e: Error) -> PyErr {
     match e {
@@ -11,13 +12,48 @@ fn transport_error(e: Error) -> PyErr {
     }
 }
 
+fn filtered<'a>(s: &'a str, py: Python<'_>, secrets: &[Py<PyBytes>]) -> PyResult<Cow<'a, str>> {
+    let mut value = Cow::Borrowed(s);
+    for secret in secrets {
+        let token = std::str::from_utf8(secret.bind(py).as_bytes())
+            .map_err(|_| invalid("invalid credential"))?;
+        if !token.is_empty() && value.contains(token) {
+            value = Cow::Owned(value.replace(token, "***"));
+        }
+    }
+    Ok(value)
+}
+
+#[pyfunction]
+fn agent_passed_headers<'py>(
+    headers: &Obj<'py>,
+    names: Vec<String>,
+    secrets: Vec<Py<PyBytes>>,
+) -> PyResult<Dict<'py>> {
+    let py = headers.py();
+    let kept = PyDict::new(py);
+    for name in names {
+        if headers.contains(&name)? {
+            let value = headers.get_item(&name)?;
+            kept.set_item(name, filtered(value.extract()?, py, &secrets)?.as_ref())?;
+        }
+    }
+    Ok(kept)
+}
+
 #[pyclass(module = "_cleaner_core")]
-struct AgentLines(Lines);
+struct AgentLines(Lines, Vec<Py<PyBytes>>);
 #[pymethods]
 impl AgentLines {
     #[new]
-    fn new(total: usize, event: usize, max_lines: Option<usize>) -> Self {
-        Self(Lines::new(total, event, max_lines))
+    #[pyo3(signature=(total,event,max_lines,secrets=Vec::new()))]
+    fn new(
+        total: usize,
+        event: usize,
+        max_lines: Option<usize>,
+        secrets: Vec<Py<PyBytes>>,
+    ) -> Self {
+        Self(Lines::new(total, event, max_lines), secrets)
     }
     fn push(&mut self, chunk: &[u8]) -> PyResult<()> {
         self.0.push(chunk).map_err(transport_error)
@@ -34,11 +70,69 @@ impl AgentLines {
 }
 impl AgentLines {
     fn read<'py>(&mut self, py: Python<'py>, eof: bool) -> PyResult<Option<Bound<'py, PyString>>> {
-        Ok(self
-            .0
+        self.0
             .line(eof)
             .map_err(transport_error)?
-            .map(|s| PyString::new(py, s)))
+            .map(|s| Ok(PyString::new(py, &filtered(s, py, &self.1)?)))
+            .transpose()
+    }
+}
+
+/// Buffer only the permitted bytes plus enough lookahead to recognize a
+/// reflected credential straddling a truncated provider error message.
+#[pyclass(module = "_cleaner_core")]
+struct AgentBody {
+    bytes: Vec<u8>,
+    limit: usize,
+    end: usize,
+    strict: bool,
+    secrets: Vec<Py<PyBytes>>,
+}
+
+#[pymethods]
+impl AgentBody {
+    #[new]
+    fn new(py: Python<'_>, limit: usize, strict: bool, secrets: Vec<Py<PyBytes>>) -> Self {
+        let lookahead = if strict {
+            1
+        } else {
+            secrets
+                .iter()
+                .map(|s| s.bind(py).as_bytes().len())
+                .max()
+                .unwrap_or_default()
+        };
+        Self {
+            bytes: vec![],
+            limit,
+            end: limit.saturating_add(lookahead),
+            strict,
+            secrets,
+        }
+    }
+    fn push(&mut self, chunk: &[u8]) -> PyResult<bool> {
+        self.bytes
+            .extend_from_slice(&chunk[..chunk.len().min(self.end - self.bytes.len())]);
+        if self.strict && self.bytes.len() > self.limit {
+            return Err(transport_error(Error::Limit));
+        }
+        Ok(self.bytes.len() < self.end)
+    }
+    fn finish<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        if self.strict && self.bytes.len() > self.limit {
+            return Err(transport_error(Error::Limit));
+        }
+        if self.strict && self.secrets.is_empty() {
+            return Ok(PyBytes::new(py, &self.bytes));
+        }
+        let values = self.secrets.iter().map(|s| s.bind(py).clone()).collect();
+        Ok(agent_redact(
+            py,
+            &self.bytes,
+            values,
+            self.limit,
+            self.strict,
+        ))
     }
 }
 
@@ -157,6 +251,7 @@ fn agent_redact<'py>(
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AgentLines>()?;
     m.add_class::<AgentEvents>()?;
+    m.add_class::<AgentBody>()?;
     export!(
         m,
         agent_safe_cut,
@@ -167,6 +262,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         agent_check_extra,
         agent_raw,
         agent_secrets,
+        agent_passed_headers,
         agent_redact
     );
     Ok(())

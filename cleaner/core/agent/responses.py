@@ -260,6 +260,8 @@ def model_kind(node: dict) -> str:
 def ledger_node(role: str, kind: str, node: object) -> object:
     """Текст ассистента для отпечатка журнала: строка content и часть output_text — один узел. Клиент присылает ответ
     модели то строкой, то частью; пустые annotations и logprobs части ничего не добавляют."""
+    if rust is not None:
+        return rust.agent_ledger_node(role, kind, node)
     if role != "assistant" or kind != "text" or not isinstance(node, dict) or node.get("type") not in ("text", "output_text"):
         return node
     return {"type": "output_text", **{
@@ -305,6 +307,8 @@ def error_event(message: str) -> dict:
 
 def usage(event: dict) -> dict[str, int]:
     """usage из response.completed (и incomplete) или ответа без потока."""
+    if rust is not None:
+        return rust.agent_event_usage("responses", event)
     response = event.get("response") if isinstance(event.get("response"), dict) else event
     return usage_numbers(response.get("usage"), _USAGE)
 
@@ -565,6 +569,8 @@ class ResponsesStream:
 
     def cut(self) -> list[dict]:
         """Поток оборвался: несколько знаков текста — как есть; незаконченные аргументы Codex и так не исполнит."""
+        if rust is not None:
+            return rust.agent_responses_cut(self)
         out = self._close()
         self.texts.clear()
         self.inputs.clear()

@@ -263,18 +263,22 @@ fn street(value: &str, category: &str) -> bool {
         r"|проезд\w*|тупик\w*|алле[яиюе]|мкр|микрорайон\w*|street|st|avenue|ave|road|rd|lane|ln|boulevard|blvd|drive|dr)\b")).is_match(value)
 }
 
-fn addresses(input: &Input<'_>, mut parts: Vec<Hit<'_>>, gap: usize, out: &mut Vec<Prediction>) {
-    parts.sort_by_key(|h| h.start);
+pub(crate) fn address_gap(text: &str) -> bool {
     let allowed = re!(concat!(
         r"(?i)^(?:[\s\x1c-\x1f,.:№-]|\b(?:г|гор|город|ул|улица|пр|просп|проспект|пер|переулок|ш|шоссе|наб|набережная|б-р|бульвар|",
         r"пл|площадь|д|дом|корп|к|стр|строение|кв|квартира|оф|офис|обл|область|р-н|район|пос|пгт|с|дер|мкр)\b)*$"
     ));
+    allowed.is_match(text)
+}
+
+fn addresses(input: &Input<'_>, mut parts: Vec<Hit<'_>>, gap: usize, out: &mut Vec<Prediction>) {
+    parts.sort_by_key(|h| h.start);
     let mut group: Option<(Prediction, bool)> = None;
     for hit in parts {
         let is_street = street(input.slice((hit.start, hit.end)).unwrap(), hit.category);
         if let Some(((start, end, _, score), has_street)) = group {
             if hit.start.saturating_sub(end) <= gap
-                && allowed.is_match(input.slice((end.min(hit.start), hit.start)).unwrap())
+                && address_gap(input.slice((end.min(hit.start), hit.start)).unwrap())
             {
                 group = Some((
                     (start, end.max(hit.end), "ADDRESS", score.max(hit.score)),

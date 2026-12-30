@@ -10,10 +10,12 @@ from pydantic import Field
 
 from cleaner.core.restore import Segment
 from cleaner.egress import studio_oidc
+from cleaner.native import rust
 from cleaner.service import STUDIO_MANUAL, EditRefused, InputView, SendRefused, TextTooLong, last_included
 from cleaner.storage.db import transaction
 from cleaner.web import render
 from cleaner.web.deps import bearer_token, display_chat, get_api_caller, repo_of, service_of
+from cleaner.web.i18n import identity
 from cleaner.web.routes_api import RuleIn, StudioBody, edit_rule, extraction_fields, replacements
 from cleaner.web.routes_chats import list_state, shown_digest
 
@@ -179,6 +181,8 @@ def _preview(request: Request, chat_id: str, items) -> dict:
         return result
     context = outgoing.context
     version = repo.chat_version(chat_id)
+    if rust is not None:
+        return result | rust.manual_preview(context, version, render.ROLE_NAMES) | {"receipt": preview.manual_receipt}
     result["digest"] = hashlib.sha256(f"{version}:{context.digest()}".encode()).hexdigest()
     result["body"] = "\n\n".join(
         render.dialogue_heading(role) + content
@@ -213,6 +217,8 @@ def view(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner))
 
 
 def _input_output(entry: InputView, state) -> dict:
+    if rust is not None:
+        return rust.manual_input(entry, state.entities, render.TYPE_NAMES, identity)
     item = entry.item
     result = {"id": item.id, "role": "system" if item.source == "instruction" else "user",
               "source": item.source, **extraction_fields(item), "text": item.original, "status": item.status,
@@ -231,6 +237,8 @@ def _input_output(entry: InputView, state) -> dict:
 
 
 def _answer_output(item, entry=None) -> dict:
+    if rust is not None:
+        return rust.manual_answer(item, render.SEGMENT_NAMES, entry.result if entry else None)
     result = {"id": item.id, "role": "assistant", "text": entry.result.text if entry else item.sanitized,
               "status": item.status,
               "unknown": item.meta.get("unknown", entry.result.counters.get("unknown", 0) if entry else 0),

@@ -34,6 +34,7 @@ from cleaner.egress import ProviderError, cloud
 from cleaner.engines import GATEWAY_KEY_ENV, LocalSettings, local_settings, save_local_settings
 from cleaner.eval import coverage, runner
 from cleaner.eval.metrics import CLASSES
+from cleaner.native import rust
 from cleaner.storage.db import transaction
 from cleaner.storage.repo import SUFFIXES_KEY, CheckpointBusy, Provider, User
 from cleaner.web import auth, render
@@ -176,16 +177,23 @@ def _cards(request: Request, gold: dict) -> dict[str, tuple[str, str, str]]:
     _ = for_request(request)
     repo, engines = repo_of(request), request.app.state.engines
     providers = repo.providers()
-    enabled = sum(provider.enabled for provider in providers)
     policies = repo.policies()
     defaults = default_policies()
-    off = sum(policy is Policy.OFF for policy in policies.values())
-    changed = sum(policy is not defaults[type_] for type_, policy in policies.items())
     rows = repo.dictionary()
-    always = sum(row.list == "always" for row in rows)
     patterns = repo.patterns()
     users = repo.users()
-    disabled = sum(user.disabled for user in users)
+    if rust is not None:
+        enabled, off, changed, always, active_patterns, disabled, admins = rust.settings_totals(
+            providers, policies, defaults, rows, patterns, users,
+        )
+    else:
+        enabled = sum(provider.enabled for provider in providers)
+        off = sum(policy is Policy.OFF for policy in policies.values())
+        changed = sum(policy is not defaults[type_] for type_, policy in policies.items())
+        always = sum(row.list == "always" for row in rows)
+        active_patterns = sum(p.enabled for p in patterns)
+        disabled = sum(user.disabled for user in users)
+        admins = sum(u.role == "admin" and not u.disabled for u in users)
     since = (request.app.state.clock.now() - timedelta(days=1)).isoformat(timespec="seconds")
     events = repo.audit_count(since=since)
     errors = repo.audit_count("error", since=since)
@@ -214,7 +222,7 @@ def _cards(request: Request, gold: dict) -> dict[str, tuple[str, str, str]]:
              if rows else _("словарь организации пуст"))
         ),
         "/settings/patterns": (
-            "good", _("включено — {count}", count=sum(p.enabled for p in patterns)), _("всего — {count}", count=len(patterns)),
+            "good", _("включено — {count}", count=active_patterns), _("всего — {count}", count=len(patterns)),
         ),
         "/settings/builtin": (
             "good", _("своих суффиксов — {count}", count=len(stored_suffixes(repo))),
@@ -224,8 +232,7 @@ def _cards(request: Request, gold: dict) -> dict[str, tuple[str, str, str]]:
         "/settings/labels": _labels_card(request),
         "/settings/users": (
             "good", _("пользователей — {count}", count=len(users) - disabled),
-            _("администраторов — {admins}, отключено — {disabled}",
-              admins=sum(u.role == "admin" and not u.disabled for u in users), disabled=disabled),
+            _("администраторов — {admins}, отключено — {disabled}", admins=admins, disabled=disabled),
         ),
         "/settings/networks": (
             ("good", _("разрешено сетей — {count}", count=len(access.allowed)), _("Веб-интерфейс, API и шлюз агентов"))
@@ -410,23 +417,32 @@ def _dictionary_page(request: Request, viewer: Viewer, list_: str, type_: str, r
         _list(list_)
     shown_type = _type(type_) if type_ else None
     rows = repo_of(request).dictionary()
-    rows.sort(key=lambda r: r.list != "always")             # «всегда скрывать» первым, внутри — в порядке добавления
-    by_list = Counter(r.list for r in rows)
-    by_type = Counter(r.type for r in rows if r.type is not None)
-    needle = _folded(wanted.strip())
-    chosen = [
-        r for r in rows
-        if (not list_ or r.list == list_) and (shown_type is None or r.type is shown_type)
-        and (not needle or any(needle in _folded(value) for value in (r.value, *r.aliases)))
-    ]
-    pages = max(1, -(-len(chosen) // DICTIONARY_PAGE))
-    number = min(pages, max(1, int(raw_page))) if raw_page.isascii() and raw_page.isdigit() and len(raw_page) < 7 else 1
-    focus_index = next((index for index, row in enumerate(chosen) if row.id == focus), None) if focus else None
-    if focus_index is not None:
-        number = focus_index // DICTIONARY_PAGE + 1
+    if rust is not None:
+        shown, by_list, by_type, selected, number, pages = rust.dictionary_page(
+            rows, list_, type_, wanted, focus, raw_page, DICTIONARY_PAGE,
+        )
+        by_list = Counter(by_list)
+        by_type = Counter(by_type)
+    else:
+        rows.sort(key=lambda r: r.list != "always")             # «всегда скрывать» первым, внутри — в порядке добавления
+        by_list = Counter(r.list for r in rows)
+        by_type = Counter(r.type for r in rows if r.type is not None)
+        needle = _folded(wanted.strip())
+        chosen = [
+            r for r in rows
+            if (not list_ or r.list == list_) and (shown_type is None or r.type is shown_type)
+            and (not needle or any(needle in _folded(value) for value in (r.value, *r.aliases)))
+        ]
+        pages = max(1, -(-len(chosen) // DICTIONARY_PAGE))
+        number = min(pages, max(1, int(raw_page))) if raw_page.isascii() and raw_page.isdigit() and len(raw_page) < 7 else 1
+        focus_index = next((index for index, row in enumerate(chosen) if row.id == focus), None) if focus else None
+        if focus_index is not None:
+            number = focus_index // DICTIONARY_PAGE + 1
+        selected = len(chosen)
+        shown = chosen[(number - 1) * DICTIONARY_PAGE:number * DICTIONARY_PAGE]
     return page(
         request, "dictionary.html", viewer, types=render.TYPE_NAMES, lists=LIST_NAMES,
-        rows=chosen[(number - 1) * DICTIONARY_PAGE:number * DICTIONARY_PAGE], total=len(rows), chosen=len(chosen),
+        rows=shown, total=len(rows), chosen=selected,
         by_list=by_list, present=[(t, render.TYPE_NAMES[t], by_type[t]) for t in EntityType if by_type[t]],
         shown_list=list_, shown_type=shown_type, q=wanted.strip(), first=(number - 1) * DICTIONARY_PAGE + 1,
         number=number, pages=pages, query=lambda target: _dictionary_query(list_, type_, target),
@@ -566,21 +582,27 @@ def import_csv(request: Request, form: dict[str, str] = Depends(get_form), viewe
     text = form.get("csv", "")
     destination = _dictionary_return(form)
     repo = repo_of(request)
-    known = {row.value.lower() for row in repo.dictionary() if row.list == list_}
-    try:
-        headers, column, new, values, skipped, count = _csv_column(
-            text, delimiter, form.get("column_index", ""), form.get("column", "").strip(), known,
-        )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-    aliases, conflicts = {}, []
+    records = repo.dictionary()
+    known = {row.value.lower() for row in records if row.list == list_}
     raw_alias = form.get("alias_index", "")
     alias_index = int(raw_alias) if raw_alias.isascii() and raw_alias.isdecimal() and len(raw_alias) < 7 else None
-    if alias_index is not None and column is not None and list_ == "always":
+    choice = form.get("column_index", ""), form.get("column", "").strip()
+    with_alias = alias_index is not None and list_ == "always"
+    existing = {v.casefold() for row in records for v in (row.value, *row.aliases)} if with_alias else set()
+    try:
+        if rust is not None:
+            data, aliases, conflicts = rust.dictionary_csv(
+                text, delimiter, choice, known, csv.field_size_limit(), (alias_index, existing) if with_alias else None,
+            )
+        else:
+            data, aliases, conflicts = _csv_column(text, delimiter, *choice, known), {}, []
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    headers, column, new, values, skipped, count = data
+    if rust is None and with_alias and column is not None:
         if alias_index >= len(headers) or alias_index == column:
             raise HTTPException(400, "Выберите другую колонку вариантов")
         owners = {}
-        existing = {v.casefold() for row in repo.dictionary() for v in (row.value, *row.aliases)}
         existing.update(value.casefold() for value in new)
         by_name = {value.casefold(): value for value in new}
         rows = csv.reader(io.StringIO(text.lstrip("\ufeff"), newline=""), delimiter=delimiter, strict=True)
@@ -718,8 +740,14 @@ def builtin(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
 
 @router.post("/builtin/suffixes")
 def add_suffix(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    value = form.get("value", "").strip().lower().lstrip("*.")
-    if not _SUFFIX.fullmatch(value):
+    raw = form.get("value", "")
+    if rust is not None:
+        value = rust.internal_suffix(raw)
+    else:
+        value = raw.strip().lower().lstrip("*.")
+        if not _SUFFIX.fullmatch(value):
+            value = None
+    if value is None:
         raise HTTPException(400, "Суффикс — части из латинских букв, цифр и дефиса через точку: «loc», «corp.example»")
     repo = repo_of(request)
     with repo.lock:
@@ -820,16 +848,25 @@ def _providers_page(request: Request, viewer: Viewer, result: str = "", failed: 
 
 def _provider_form(request: Request, form: dict[str, str], provider_id: str = "") -> tuple[Provider, str | None]:
     """Подключение из формы и новый ключ (None — прежний). HTTPException 400 с причиной."""
-    name, url = form.get("name", "").strip(), form.get("base_url", "").strip()
-    protocol, auth_style = form.get("protocol", ""), form.get("auth_style", "")
-    models = tuple(dict.fromkeys(line.strip() for line in form.get("models", "").splitlines() if line.strip()))
-    key = form.get("api_key", "").strip() or None
-    if not name or not url or not models:
-        raise HTTPException(400, "Укажите название, адрес и хотя бы одну модель")
-    if protocol not in PROTOCOL_NAMES or auth_style not in AUTH_NAMES:
-        raise HTTPException(400, "Неизвестный протокол или способ передачи ключа")
-    if key is None and not provider_id:
-        raise HTTPException(400, "Укажите ключ")
+    if rust is not None:
+        try:
+            name, url, protocol, auth_style, models, key = rust.provider_fields(
+                form, set(PROTOCOL_NAMES), set(AUTH_NAMES), bool(provider_id),
+            )
+            models = tuple(models)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+    else:
+        name, url = form.get("name", "").strip(), form.get("base_url", "").strip()
+        protocol, auth_style = form.get("protocol", ""), form.get("auth_style", "")
+        models = tuple(dict.fromkeys(line.strip() for line in form.get("models", "").splitlines() if line.strip()))
+        key = form.get("api_key", "").strip() or None
+        if not name or not url or not models:
+            raise HTTPException(400, "Укажите название, адрес и хотя бы одну модель")
+        if protocol not in PROTOCOL_NAMES or auth_style not in AUTH_NAMES:
+            raise HTTPException(400, "Неизвестный протокол или способ передачи ключа")
+        if key is None and not provider_id:
+            raise HTTPException(400, "Укажите ключ")
     try:
         cloud.check_url(url)
         max_tokens = int(form.get("max_tokens", "") or 4096)
@@ -1079,15 +1116,20 @@ def audit(
     total = repo.audit_count(*selection)
     filters = {key: value for key, value in (("event", event), ("user", user), ("since", since), ("until", until)) if value}
 
-    def link(start: int) -> str:
-        return "/settings/audit?" + urlencode(filters | ({"offset": start} if start else {}))
+    if rust is not None:
+        newer, older = rust.audit_links(filters, offset, AUDIT_PAGE, len(rows), total)
+    else:
+        def link(start: int) -> str:
+            return "/settings/audit?" + urlencode(filters | ({"offset": start} if start else {}))
+
+        newer = link(max(offset - AUDIT_PAGE, 0)) if offset else ""
+        older = link(offset + AUDIT_PAGE) if offset + len(rows) < total else ""
 
     accounts = repo.users()
     return page(
         request, "audit.html", viewer, rows=rows, logins={u.id: u.login for u in accounts}, users=accounts,
         events=EVENTS, event=event, user=user, since=since, until=until, total=total, offset=offset,
-        newer=link(max(offset - AUDIT_PAGE, 0)) if offset else "",
-        older=link(offset + AUDIT_PAGE) if offset + len(rows) < total else "",
+        newer=newer, older=older,
     )
 
 
@@ -1128,14 +1170,16 @@ def export_audit(
         writer.writerow(["time_utc", "login", "user_id", "chat_id", "event", "details"])
         yield "﻿" + out.getvalue()
         for rows in batches:
-            out.seek(0)
-            out.truncate()
-            for row in rows:
-                writer.writerow([_cell(value) for value in (
-                    row.ts, logins.get(row.user_id, ""), row.user_id, row.chat_id, row.event,
-                    json.dumps(row.details, ensure_ascii=False),
-                )])
-            yield out.getvalue()
+            values = [(row.ts, logins.get(row.user_id, ""), row.user_id, row.chat_id, row.event,
+                       json.dumps(row.details, ensure_ascii=False)) for row in rows]
+            if rust is not None:
+                yield rust.audit_csv(values)
+            else:
+                out.seek(0)
+                out.truncate()
+                for fields in values:
+                    writer.writerow([_cell(value) for value in fields])
+                yield out.getvalue()
 
     def prepare(resources):
         count, batches = resources.enter_context(repo.audit_export(
@@ -1171,8 +1215,12 @@ def _label_report(repo, since: str | None, before: str | None, source: str = "",
     откуда ответы строки, source — отбор одного источника ("chat" | "agent", "" — все)."""
     names = {provider.id: provider.name for provider in repo.providers()}
     names.update({provider: translate(label) for provider, label in SUBSCRIPTION_NAMES.items()})
+    rows = repo.audit_sums("restore", ("source", "provider", "model", "label_style"), _LABEL_COUNTERS, since, before)
+    if rust is not None:
+        return rust.label_report(rows, source, names, {k: translate(v) for k, v in LABEL_STYLES.items()},
+                                 {k: translate(v) for k, v in LABEL_SOURCES.items()}, LABEL_MIN_LABELS, LABEL_DISTORTION_SHARE)
     groups: dict[tuple, dict] = {}
-    for sums in repo.audit_sums("restore", ("source", "provider", "model", "label_style"), _LABEL_COUNTERS, since, before):
+    for sums in rows:
         origin = sums["source"] or "chat"
         if source and origin != source:
             continue
@@ -1285,6 +1333,51 @@ def _comparison_note(translate: Translation, text: str) -> str:
     return translate("слои {layers}: {note}", layers=layers, note=note)
 
 
+_QUALITY_LABELS = (
+    "Точность по пересечению (задели эталон / найдено)",
+    "Точность типа (тот же тип / задели эталон)",
+    "Скрыто знаков вне эталона — от скрытых",
+    "Скрыто знаков вне эталона — от текста вне эталона",
+    "Лишние замены среди версий, кодов ошибок и общеизвестных доменов",
+    "Ложные срабатывания вне эталона",
+)
+
+
+def _quality_tables(layers, translate):
+    if rust is not None:
+        columns, by_type = rust.quality_tables(
+            list(layers.values()), translate("{entities}; по упоминаниям {mentions}; точность {precision}"),
+        )
+        return list(zip(_QUALITY_LABELS, columns, strict=True)), by_type
+    names = list(layers)
+
+    def total(name: str, key: str) -> int:
+        return sum(counts[key] for counts in layers[name]["types"].values())
+
+    columns = [
+        [runner.share(total(n, "correct"), total(n, "found")) for n in names],
+        [runner.share(total(n, "typed"), total(n, "correct")) for n in names],
+        [runner.share(layers[n]["chars"][0], layers[n]["chars"][1]) for n in names],
+        [runner.share(layers[n]["chars"][0], layers[n]["chars"][2]) for n in names],
+        [runner.share(*layers[n]["overmasked"]) for n in names],
+        [str(total(n, "found") - total(n, "correct")) for n in names],
+    ]
+    types = sorted({type_ for name in names for type_ in layers[name]["types"]})
+    empty = {"entities": [0, 0], "mentions": [0, 0], "found": 0, "correct": 0, "typed": 0}
+    by_type = []
+    for type_ in types:
+        cells = []
+        for name in names:
+            counts = layers[name]["types"].get(type_, empty)
+            cells.append(
+                translate("{entities}; по упоминаниям {mentions}; точность {precision}",
+                          entities=runner.share(*counts["entities"]), mentions=runner.share(*counts["mentions"]),
+                          precision=runner.share(counts["correct"], counts["found"]))
+            )
+        by_type.append((type_, cells))
+    return list(zip(_QUALITY_LABELS, columns, strict=True)), by_type
+
+
 def _passport_view(request: Request, dataset: str, entry: dict, current: str | None) -> dict:
     """Паспорт замера для страницы: только счётчики, знаменатели и отпечатки (тексты в паспорт не входят)."""
     _ = for_request(request)
@@ -1300,31 +1393,7 @@ def _passport_view(request: Request, dataset: str, entry: dict, current: str | N
         }
         for title, _match, target in CLASSES if title in first["classes"]
     ]
-
-    def total(name: str, key: str) -> int:
-        return sum(counts[key] for counts in layers[name]["types"].values())
-
-    quality = [
-        ("Точность по пересечению (задели эталон / найдено)", [runner.share(total(n, "correct"), total(n, "found")) for n in names]),
-        ("Точность типа (тот же тип / задели эталон)", [runner.share(total(n, "typed"), total(n, "correct")) for n in names]),
-        ("Скрыто знаков вне эталона — от скрытых", [runner.share(layers[n]["chars"][0], layers[n]["chars"][1]) for n in names]),
-        ("Скрыто знаков вне эталона — от текста вне эталона", [runner.share(layers[n]["chars"][0], layers[n]["chars"][2]) for n in names]),
-        ("Лишние замены среди версий, кодов ошибок и общеизвестных доменов", [runner.share(*layers[n]["overmasked"]) for n in names]),
-        ("Ложные срабатывания вне эталона", [str(total(n, "found") - total(n, "correct")) for n in names]),
-    ]
-    types = sorted({type_ for name in names for type_ in layers[name]["types"]})
-    empty = {"entities": [0, 0], "mentions": [0, 0], "found": 0, "correct": 0, "typed": 0}
-    by_type = []
-    for type_ in types:
-        cells = []
-        for name in names:
-            counts = layers[name]["types"].get(type_, empty)
-            cells.append(
-                _("{entities}; по упоминаниям {mentions}; точность {precision}",
-                  entities=runner.share(*counts["entities"]), mentions=runner.share(*counts["mentions"]),
-                  precision=runner.share(counts["correct"], counts["found"]))
-            )
-        by_type.append((type_, cells))
+    quality, by_type = _quality_tables(layers, _)
     versions = entry["versions"]
     shown = [("Код ядра", versions["code"][:12]), ("Настройки распознавания", versions["settings"][:12])]
     shown += [(_("Модель {model}", model=directory), revision[:12])

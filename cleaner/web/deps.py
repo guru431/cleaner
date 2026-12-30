@@ -16,6 +16,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from cleaner import version
 from cleaner.agent_service import CLIENT, AgentRefused
 from cleaner.egress import studio_oidc
+from cleaner.native import rust
 from cleaner.queueing import Reservation
 from cleaner.service import STUDIO_MANUAL, ChatService
 from cleaner.storage.repo import ApiKey, Chat, Repository, Session, User
@@ -195,6 +196,8 @@ class ApiCaller:
 
 def bearer_token(request: Request) -> str:
     values = request.headers.getlist("authorization")
+    if rust is not None:
+        return rust.bearer_token(values)
     scheme, _, value = values[0].partition(" ") if len(values) == 1 else ("", "", "")
     return value if scheme.lower() == "bearer" else ""
 
@@ -202,6 +205,9 @@ def bearer_token(request: Request) -> str:
 def _presented_key(request: Request) -> str:
     """X-Cleaner-Key, иначе Authorization: Bearer, иначе x-api-key (так ключ передаёт Claude Code и SDK Anthropic, 6.1).
     Из нескольких — первый вида ck_…: у агента с подпиской в Authorization — его собственный токен."""
+    if rust is not None:
+        return rust.presented_key(auth.API_KEY_PREFIX, request.headers.get("authorization", ""),
+                                  request.headers.get("x-cleaner-key"), request.headers.get("x-api-key"))
     scheme, _, bearer = request.headers.get("authorization", "").strip().partition(" ")
     presented = [
         value.strip() for value in (
@@ -337,19 +343,32 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
     translate = i18n.for_request(request) if csrf is not None else i18n.identity
     too_large = translate("Файл больше {limit} МБ", limit=limit // (1024 * 1024))
     length = request.headers.get("content-length", "0")
-    if not length.isascii() or not length.isdigit():
-        raise HTTPException(400, "Неверный размер запроса")
-    if len(length) > 12 or int(length) > limit + _UPLOAD_OVERHEAD:
-        raise HTTPException(413, too_large)
     count = MAX_BATCH_FILES if multiple else 1
     # Предел на весь пакет. На разборе одновременно живут буфер multipart и извлечённые bytes, плюс текст очистки.
     text_memory = request.app.state.service.max_text_chars * 8
     budget = request.app.state.jobs.budget
-    initial = int(length) * 2 + text_memory
     capacity = min(budget.user_bytes, budget.max_bytes)
-    if initial > capacity:
-        raise HTTPException(413, translate("Размер загрузки превышает бюджет памяти обработки"))
-    reserve = budget.reserve(user_id, initial)
+    if rust is not None:
+        try:
+            plan = rust.UploadBudget(length, limit, _UPLOAD_OVERHEAD, text_memory, capacity)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+    elif not length.isascii() or not length.isdigit():
+        raise HTTPException(400, "Неверный размер запроса")
+
+    def cost(received, parts):
+        if rust is not None:
+            exceeded, size = plan.cost(received, parts)
+        else:
+            exceeded = len(length) > 12 or max(received, int(length)) > limit + _UPLOAD_OVERHEAD
+            size = None if exceeded else max(received, int(length)) * 2 + parts * text_memory
+        if exceeded:
+            raise HTTPException(413, too_large)
+        if size is None or size > capacity:
+            raise HTTPException(413, translate("Размер загрузки превышает бюджет памяти обработки"))
+        return size
+
+    reserve = budget.reserve(user_id, cost(0, 1))
     parser = None
     form = None
     uploads = []
@@ -357,17 +376,12 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
         received = 0
 
         def reserve_file(parts):
-            size = max(received, int(length)) * 2 + parts * text_memory
-            if size > capacity:
-                raise HTTPException(413, translate("Размер загрузки превышает бюджет памяти обработки"))
-            reserve.grow(size, parts)
+            reserve.grow(cost(received, parts), parts)
 
         async def bounded_stream():
             nonlocal received
             async for chunk in request.stream():
                 received += len(chunk)
-                if received > limit + _UPLOAD_OVERHEAD:
-                    raise HTTPException(413, too_large)
                 reserve_file(reserve.count)
                 yield chunk
 
@@ -384,17 +398,24 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
             raise HTTPException(400, "Выберите файл")
         if any(isinstance(value, UploadFile) and key != "file" for key, value in form.multi_items()):
             raise HTTPException(400, "Неверное поле файла")
+        if rust is not None:
+            options = rust.upload_options({k: v for k, v in form.items() if isinstance(v, str)}, len(files))
         total = 0
         for number, upload in enumerate(files):
             data = await upload.read(limit + 1)
             total += len(data)
             if total > limit:
                 raise HTTPException(413, too_large)
-            uploads.append(Upload(upload.filename, data, form.get(f"ocr-{number}", form.get("ocr")) == "all",
-                                  strict_config=form.get(f"strict-{number}", form.get("strict_config")) == "yes",
-                                  encoding=str(form.get(f"encoding-{number}", "")),
-                                  csv_raw=form.get(f"csv-raw-{number}") == "yes"))
-        reservations = reserve.split([len(upload.data) * 2 + text_memory for upload in uploads])
+            if rust is not None:
+                ocr, strict, encoding, raw = options[number]
+            else:
+                ocr = form.get(f"ocr-{number}", form.get("ocr")) == "all"
+                strict = form.get(f"strict-{number}", form.get("strict_config")) == "yes"
+                encoding = str(form.get(f"encoding-{number}", ""))
+                raw = form.get(f"csv-raw-{number}") == "yes"
+            uploads.append(Upload(upload.filename, data, ocr, strict_config=strict, encoding=encoding, csv_raw=raw))
+        sizes = [len(upload.data) for upload in uploads]
+        reservations = reserve.split(plan.allocations(sizes) if rust is not None else [size * 2 + text_memory for size in sizes])
         return [Upload(upload.filename, upload.data, upload.ocr_all, ticket, upload.strict_config, upload.encoding, upload.csv_raw)
                 for upload, ticket in zip(uploads, reservations)]
     except MultiPartException:

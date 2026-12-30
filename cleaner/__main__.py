@@ -21,6 +21,7 @@ from cleaner.agent_service import CLIENT, gateway_access
 from cleaner.clock import SystemClock
 from cleaner.config import Config
 from cleaner.core.detect.base import DetectorError
+from cleaner.native import rust
 from cleaner.storage import crypto, db
 from cleaner.storage.repo import Repository
 from cleaner.web import auth
@@ -389,6 +390,8 @@ def _database_keys(conn: sqlite3.Connection, master: bytes) -> tuple[bytes, Iter
 
 
 def _check_database_key(conn: sqlite3.Connection, master: bytes) -> int:
+    if rust is not None:
+        return rust.storage.check_database_key(conn, master)
     return sum(1 for _ in _database_keys(conn, master)[1])
 
 
@@ -531,27 +534,35 @@ def cmd_backup_verify(args: argparse.Namespace) -> int:
     args.checks["key_file"] = True
     checked = None
     with _open_backup(target) as conn:
-        if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or conn.execute("PRAGMA foreign_key_check").fetchone():
-            raise ValueError("проверка целостности копии не пройдена")
-        args.checks["integrity"] = True
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if not 1 <= version <= db.SCHEMA_VERSION:
-            raise ValueError(f"неподдерживаемая версия схемы копии: {version}")
-        args.checks["schema"] = True
-        if args.full:
-            db.verify_structure(conn, version)
-            args.checks["structure"] = True
-        global_key, chat_keys = _database_keys(conn, key)
-        if args.full:
-            from cleaner.storage.backup import verify_content
+        if rust is not None:
+            from collections import Counter
 
-            chats = dict(chat_keys)
-            args.checks["keys"] = True
-            checked = verify_content(conn, version, global_key, chats)
-            count = len(chats)
+            version, count, fields = rust.storage.verify_backup(conn, key, db.SCHEMA_VERSION, args.checks, args.full)
+            if fields is not None:
+                checked = Counter(fields)
         else:
-            count = sum(1 for _ in chat_keys)
-            args.checks["keys"] = True
+            if (conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
+                    or conn.execute("PRAGMA foreign_key_check").fetchone()):
+                raise ValueError("проверка целостности копии не пройдена")
+            args.checks["integrity"] = True
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if not 1 <= version <= db.SCHEMA_VERSION:
+                raise ValueError(f"неподдерживаемая версия схемы копии: {version}")
+            args.checks["schema"] = True
+            if args.full:
+                db.verify_structure(conn, version)
+                args.checks["structure"] = True
+            global_key, chat_keys = _database_keys(conn, key)
+            if args.full:
+                from cleaner.storage.backup import verify_content
+
+                chats = dict(chat_keys)
+                args.checks["keys"] = True
+                checked = verify_content(conn, version, global_key, chats)
+                count = len(chats)
+            else:
+                count = sum(1 for _ in chat_keys)
+                args.checks["keys"] = True
     if getattr(args, "json", False):
         print(json.dumps({"version": 1, "ok": True, "schema": version, "chats": count, "restore_rehearsal": False,
                           "checks": args.checks | {"content": True if args.full else None},

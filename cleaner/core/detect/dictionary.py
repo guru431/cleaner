@@ -46,6 +46,9 @@ def _mode(type_: EntityType) -> str:
     return "strict" if type_ in STRICT_TYPES else "letters"
 
 
+_COLUMNS = {kind: (_mode(kind), _PAYLOAD[kind, name], _PAYLOAD[kind, "manual"]) for kind in EntityType}
+
+
 def _digits(forms: tuple[str, ...], payloads: tuple[int, ...]) -> dict[str, tuple[int, ...]]:
     """Все типы цифрового ключа передаются на слияние. Выделения пользователя по цифрам не
     ищутся: их ищут как написаны."""
@@ -96,16 +99,19 @@ def _compiled(forms: _Key, lease=None) -> _Tables:
 def detect(text: str, ctx: DetectContext) -> list[Span]:
     # Написания, режимы и нагрузки — тремя кортежами (_Key), а не кортежем на написание: ключи таблиц в памяти не
     # удлиняют каждую полную сборку мусора.
-    always = [(form, entry.type) for entry in ctx.settings.always for form in (entry.value, *entry.aliases)]
-    # Пользователь выделил фрагмент сам — ищем его везде, без оглядки на границы слов; правило смены типа —
-    # с границами, с которыми искались написания до неё.
-    forms: _Key = (
-        tuple([form for form, _ in always] + [form for form, _ in ctx.known] + [form for form, _, _ in ctx.manual]),
-        tuple([_mode(type_) for _, type_ in always] + [_mode(type_) for _, type_ in ctx.known]
-              + [bounds for _, _, bounds in ctx.manual]),
-        tuple([_PAYLOAD[type_, name] for _, type_ in always] + [_PAYLOAD[type_, name] for _, type_ in ctx.known]
-              + [_PAYLOAD[type_, "manual"] for _, type_, _ in ctx.manual]),
-    )
+    if rust is not None:
+        forms = rust.dictionary_key(ctx, _COLUMNS)
+    else:
+        always = [(form, entry.type) for entry in ctx.settings.always for form in (entry.value, *entry.aliases)]
+        # Пользователь выделил фрагмент сам — ищем его везде, без оглядки на границы слов; правило смены типа —
+        # с границами, с которыми искались написания до неё.
+        forms: _Key = (
+            tuple([form for form, _ in always] + [form for form, _ in ctx.known] + [form for form, _, _ in ctx.manual]),
+            tuple([_mode(type_) for _, type_ in always] + [_mode(type_) for _, type_ in ctx.known]
+                  + [bounds for _, _, bounds in ctx.manual]),
+            tuple([_PAYLOAD[type_, name] for _, type_ in always] + [_PAYLOAD[type_, name] for _, type_ in ctx.known]
+                  + [_PAYLOAD[type_, "manual"] for _, type_, _ in ctx.manual]),
+        )
     table = _compiled(forms, ctx.cache_lease)
     if isinstance(table, tuple):
         written, numbers = table

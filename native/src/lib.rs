@@ -3,6 +3,7 @@
 
 pub mod address;
 pub mod admission;
+pub mod annotations;
 pub mod chat;
 pub mod codec;
 pub mod config;
@@ -23,16 +24,36 @@ pub mod merge;
 pub mod models;
 pub mod numbers;
 pub mod office;
+pub mod pipeline;
 pub mod policy;
+#[cfg(any(feature = "python", test))]
+mod quality;
 pub mod restore;
+#[cfg(feature = "python")]
+mod restore_lookup;
 pub mod review;
 pub mod settings;
 pub mod surrogates;
+pub mod tables;
 pub mod text;
 
 #[cfg(feature = "python")]
 mod api;
 #[cfg(feature = "python")]
+mod document_io;
+#[cfg(feature = "python")]
+mod impact_preview;
+#[cfg(feature = "python")]
+mod model_passes;
+#[cfg(feature = "python")]
 mod python;
 #[cfg(feature = "python")]
+mod service;
+#[cfg(feature = "python")]
 mod storage;
+#[cfg(feature = "python")]
+mod stream_restore;
+#[cfg(feature = "python")]
+mod visible;
+#[cfg(feature = "python")]
+mod web;

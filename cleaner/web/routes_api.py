@@ -473,6 +473,8 @@ def restore(request: Request, chat_id: str, body: AnswerIn, caller: ApiCaller = 
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     result = answer.result                          # элемент — ответ модели: вид — AnswerView
+    if rust is not None:
+        return JSONResponse(rust.api_restore(item.id, result))
     return JSONResponse({
         "item_id": item.id, "restored": result.text, "counters": result.counters,
         "unknown": [result.text[s.start:s.end] for s in result.segments if s.kind == "unknown"],
@@ -491,6 +493,8 @@ def entities(request: Request, chat_id: str, caller: ApiCaller = Depends(get_api
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     names = render.surrogates_by_entity(state)
+    if rust is not None:
+        return JSONResponse(rust.api_entities(state.entities, names, items))
     counts = Counter(span["entity_id"] for item in items if item.kind == "input" for span in item.spans)
     return JSONResponse([
         {

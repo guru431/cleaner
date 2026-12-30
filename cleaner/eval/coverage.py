@@ -5,7 +5,8 @@ from collections import Counter
 from collections.abc import Sequence
 
 from cleaner.core.types import EntityType
-from cleaner.eval.metrics import CLASSES, entity_classes
+from cleaner.eval.metrics import CLASSES, class_table, entity_classes
+from cleaner.native import rust
 
 SCENARIOS = (
     ("log", "Журнал"), ("config", "Конфигурация"), ("correspondence", "Переписка"),
@@ -34,6 +35,14 @@ def metadata(scenario: str = "", checks: Sequence[str] = (), purpose: str = "", 
 
 def matrix(examples: Sequence) -> dict:
     scenarios = (*SCENARIOS, ("", "Не указан"))
+    if rust is not None:
+        cells, checked, repeated = rust.coverage_matrix(examples, class_table(), list(dict(SCENARIOS)), list(dict(CHECKS)))
+        return {
+            "scenarios": scenarios,
+            "rows": [{"title": title, "cells": row} for (title, _, _), row in zip(CLASSES, cells, strict=True)],
+            "checks": [(label, n) for (_, label), n in zip(CHECKS, checked, strict=True)],
+            "repeated": repeated,
+        }
     counts: Counter = Counter()
     checked: Counter = Counter()
     repeated = 0

@@ -477,7 +477,7 @@ fn agent_first<'py>(body: &Dict<'py>, responses: bool) -> PyResult<Option<Obj<'p
 }
 
 #[pyfunction]
-fn agent_instruction<'py>(
+pub(super) fn agent_instruction<'py>(
     protocol: &str,
     body: &Dict<'py>,
     instruction: &Obj<'py>,

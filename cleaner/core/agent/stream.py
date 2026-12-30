@@ -62,6 +62,8 @@ class RestorationBudget:
             self._text = restore
 
         def checked(value: str) -> str:
+            if rust is not None:
+                return rust.agent_restore_step(self, restore, value, exact, RestoreLimit)
             result = restore(value)
             size = len(result.encode("utf-8"))
             if size > self.remaining or exact and size > self.arguments:
@@ -115,18 +117,24 @@ class DeltaRestorer:
             self._link_context.base = True  # До конца потока нельзя исключить появление <base>.
         self.original = original or originals(state, settings, links=links, link_context=self._link_context)
         self.links = links
-        self.text = ""
+        self._native = rust.AgentDelta(links, LINK_BYTES, LINK_OPENERS, PARSE_FACTOR) if rust is not None else None
+        self._text = ""
         self._parts: list[str] = []         # пришедшее после text без пробельного знака (ключ client)
         self._held = 0                      # байт text и _parts
         self._spent = 0                     # знаков, разобранных с последней отдачи
         self._raw: list[str] | None = None  # «сырой» показ: что ещё должно прийти (знаки-варианты; "" — никогда)
 
+    @property
+    def text(self) -> str:
+        return self._native.text if self._native is not None else self._text
+
     def feed(self, chunk: str) -> str:
+        if self._native is not None:
+            raw, piece = self._native.feed(chunk, link_spans, open_ends, pending_opener, opener_tail)
+            return raw + self.original(piece) if piece else raw
         if self.links:
             return self._feed_links(chunk)
-        self.text += chunk
-        if rust is not None:
-            return self._emit(rust.agent_cut(self.text, False))
+        self._text += chunk
         cut = safe_cut(self.text)
         # Начало искажённой метки удерживается и тогда, когда модель разделяет тип и номер пробелами и разрывами
         # дельт, — но не больше LABEL_SPACE_BYTES пробелов и LABEL_CHARS знаков (_holds_label): сверх того хвост
@@ -139,7 +147,7 @@ class DeltaRestorer:
     def _emit(self, cut: int) -> str:
         if not cut:
             return ""
-        piece, self.text = self.text[:cut], self.text[cut:]
+        piece, self._text = self.text[:cut], self.text[cut:]
         return self.original(piece)
 
     def _feed_links(self, chunk: str) -> str:
@@ -153,19 +161,16 @@ class DeltaRestorer:
         self._held += len(chunk.encode("utf-8"))
         if not _WS_CHAR.search(chunk):                  # граница стоит только после пробельного знака
             return shown + (self._overflow() if self._held > LINK_BYTES else "")
-        self.text += "".join(self._parts)
+        self._text += "".join(self._parts)
         self._parts = []
         self._spent += len(self.text)
         if self._held > LINK_BYTES or self._spent > PARSE_FACTOR * len(self.text) + 4096:
             return shown + self._overflow()
         text = self.text
-        if rust is not None:
-            cut = rust.agent_cut(text, True)
-        else:
-            cut = max(text.rfind(ch) for ch in _WS) + 1
-            tail = _LABEL_TAIL.search(text, max(0, cut - LABEL_CHARS - 1), cut)
-            if tail is not None and _holds_label(text, tail.start(), cut):
-                cut = _run_start(text, tail.start())
+        cut = max(text.rfind(ch) for ch in _WS) + 1
+        tail = _LABEL_TAIL.search(text, max(0, cut - LABEL_CHARS - 1), cut)
+        if tail is not None and _holds_label(text, tail.start(), cut):
+            cut = _run_start(text, tail.start())
         spans = link_spans(text, cut, LINK_OPENERS)     # один проход; начал больше предела — до поиска концов
         if spans is None:
             return shown + self._overflow()
@@ -189,7 +194,7 @@ class DeltaRestorer:
             return shown + self._overflow()
         if not cut:
             return shown
-        piece, self.text = text[:cut], text[cut:]
+        piece, self._text = text[:cut], text[cut:]
         self._held -= len(piece.encode("utf-8"))
         self._spent = 0
         return shown + self.original(piece)
@@ -197,7 +202,7 @@ class DeltaRestorer:
     def _overflow(self) -> str:
         """Отдать превышение без восстановления и определить, где можно возобновить разбор."""
         held = self.text + "".join(self._parts)
-        self.text, self._parts, self._held, self._spent = "", [], 0, 0
+        self._text, self._parts, self._held, self._spent = "", [], 0, 0
         self._link_context.base = True                  # в пропущенной разметке мог быть <base>
         spans = link_spans(held, len(held), LINK_OPENERS)
         self._raw = open_ends(held, spans)
@@ -214,7 +219,7 @@ class DeltaRestorer:
                 size = len(tail.encode("utf-8"))
                 if size <= LINK_BYTES:
                     self._raw = None
-                    self.text, self._held = tail, size
+                    self._text, self._held = tail, size
                     return held[:start]
         if pending:
             # В сколь угодно длинных пробелах перед значением достаточно помнить этап разбора.
@@ -224,9 +229,6 @@ class DeltaRestorer:
 
     def _raw_part(self, chunk: str) -> tuple[str, str]:
         """Часть дельты, которая ещё идёт «сырой», и остаток для обычного разбора."""
-        if rust is not None:
-            at, self._raw = rust.agent_raw(chunk, self._raw)
-            return chunk[:at], chunk[at:]
         at = 0
         while self._raw:
             if self._raw[0] in (ATTR_EQUAL, ATTR_VALUE):
@@ -264,7 +266,10 @@ class DeltaRestorer:
         return chunk[:space.end()], chunk[space.end():]
 
     def finish(self) -> str:
-        piece, self.text, self._parts, self._held, self._spent = self.text + "".join(self._parts), "", [], 0, 0
+        if self._native is not None:
+            piece = self._native.finish()
+            return self.original(piece) if piece else ""
+        piece, self._text, self._parts, self._held, self._spent = self.text + "".join(self._parts), "", [], 0, 0
         self._raw = None
         return self.original(piece) if piece else ""
 
@@ -292,6 +297,8 @@ _ANTHROPIC_USAGE = {
 
 def anthropic_usage(event: dict) -> dict[str, int]:
     """usage из message_start, message_delta (нарастающий итог) или ответа без потока."""
+    if rust is not None:
+        return rust.agent_event_usage("anthropic", event)
     message = event.get("message")
     found = event.get("usage") or (message.get("usage") if isinstance(message, dict) else None)
     return usage_numbers(found, _ANTHROPIC_USAGE)

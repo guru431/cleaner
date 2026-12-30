@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response, StreamingResponse
 
 from cleaner.core.restore import StreamRestorer
+from cleaner.native import rust
 from cleaner.service import EditRefused, Preview, SendRefused, _example
 from cleaner.web import render
 from cleaner.web.deps import Viewer, get_form, get_viewer, own_chat, page, repo_of, service_of, writable_chat
@@ -29,11 +30,14 @@ class ManualCopies:
     def __init__(self, clock):
         self.clock = clock
         self.lock = threading.Lock()
-        self.copies = OrderedDict()
+        self.copies = rust.ManualCopies() if rust is not None else OrderedDict()
 
     def remember(self, session: str, chat_id: str, receipt: str) -> None:
         key = session, chat_id
         with self.lock:
+            if rust is not None:
+                self.copies.remember(self.clock.now().timestamp(), session, chat_id, receipt)
+                return
             self.copies[key] = (self.clock.now() + timedelta(hours=24), receipt)
             self.copies.move_to_end(key)
             if len(self.copies) > 1024:
@@ -42,6 +46,8 @@ class ManualCopies:
     def receipt(self, session: str, chat_id: str) -> str:
         key = session, chat_id
         with self.lock:
+            if rust is not None:
+                return self.copies.receipt(self.clock.now().timestamp(), session, chat_id)
             entry = self.copies.get(key)
             if entry is None:
                 return ""
@@ -64,6 +70,8 @@ def choose(request: Request, chat_id: str, form: dict[str, str] = Depends(get_fo
 
 
 def _numbers(values: Iterable[str]) -> set[int]:
+    if rust is not None:
+        return rust.request_numbers(list(values))
     return {int(value) for value in values if value.isascii() and value.isdigit() and len(value) < 10}
 
 
@@ -90,19 +98,24 @@ def _glued(preview: Preview) -> list[int]:
 def _request(preview: Preview, items, *, tr=identity) -> dict[str, object]:
     """Общее экранам отправки и переноса вручную: выбор состава, исключённое, итоговый объём и сам запрос."""
     from cleaner.web.routes_chats import partial_extraction
-    by_seq = {i.seq: i for i in items}
-    ready = preview.outgoing and preview.outgoing.sendable and not preview.stale
-    picks = [
-        {"seq": seq, "role": tr(render.ROLE_NAMES[role]), "chars": chars, "clean": len(preview.elements[seq]) if seq in preview.elements else None,
-         "on": seq not in preview.excluded, "item": by_seq.get(seq),
-         "fragment": preview.elements.get(seq, "")[:240] if ready else "",
-         "partial": partial_extraction(by_seq[seq].meta, tr=tr) if seq in by_seq and seq not in preview.excluded else ""}
-        for seq, role, chars in sorted(preview.candidates, key=lambda row: row[1] != "system")
-    ]
-    common = {
+    if rust is not None:
+        choices = rust.request_choices(preview, items, render.ROLE_NAMES, partial_extraction, tr)
+    else:
+        by_seq = {i.seq: i for i in items}
+        ready = preview.outgoing and preview.outgoing.sendable and not preview.stale
+        picks = [
+            {"seq": seq, "role": tr(render.ROLE_NAMES[role]), "chars": chars, "clean": len(preview.elements[seq]) if seq in preview.elements else None,
+             "on": seq not in preview.excluded, "item": by_seq.get(seq),
+             "fragment": preview.elements.get(seq, "")[:240] if ready else "",
+             "partial": partial_extraction(by_seq[seq].meta, tr=tr) if seq in by_seq and seq not in preview.excluded else ""}
+            for seq, role, chars in sorted(preview.candidates, key=lambda row: row[1] != "system")
+        ]
+        choices = {
+            "picks": picks, "excluded": [p for p in picks if not p["on"]], "glued": _glued(preview),
+            "shown": ",".join(str(p["seq"]) for p in picks), "exclude": ",".join(map(str, preview.excluded)),
+        }
+    common = choices | {
         "change_example": _example,
-        "picks": picks, "excluded": [p for p in picks if not p["on"]], "glued": _glued(preview),
-        "shown": ",".join(str(p["seq"]) for p in picks), "exclude": ",".join(map(str, preview.excluded)),
         "skipped": [(seq, tr(reason)) for seq, reason in preview.skipped],
         "refused": error_text(tr, preview.refused).rstrip("."),
     }

@@ -320,12 +320,40 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
 
     #[pyfunction]
-    fn numeric_typography(py: Python<'_>, text: &str) -> String {
-        py.detach(|| typography(text))
+    fn rule_inputs(py: Python<'_>, text: &str) -> (Option<String>, bool, bool, bool) {
+        py.detach(|| {
+            let mut replace = false;
+            let mut numeric = false;
+            let mut names = false;
+            for c in text.chars() {
+                numeric |= decimal(c);
+                let substitute =
+                    (c != ' ' && spacing(c)) || matches!(c, '\u{2010}'..='\u{2015}' | '\u{2212}');
+                replace |= substitute;
+                names |= substitute || matches!(c, ' ' | '\t');
+            }
+            let adjusted = replace.then(|| typography(text));
+            let dates = numeric && {
+                let lower = adjusted.as_deref().unwrap_or(text).to_lowercase();
+                [
+                    "дата рождения",
+                    "д.р.",
+                    "г.р.",
+                    "родил",
+                    "born",
+                    "dob",
+                    "date of birth",
+                    "birthday",
+                ]
+                .iter()
+                .any(|w| lower.contains(w))
+            };
+            (adjusted, numeric, names, dates)
+        })
     }
 
     m.add_function(wrap_pyfunction!(detect_rules, m)?)?;
-    m.add_function(wrap_pyfunction!(numeric_typography, m)?)?;
+    m.add_function(wrap_pyfunction!(rule_inputs, m)?)?;
     Ok(())
 }
 

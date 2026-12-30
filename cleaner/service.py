@@ -179,6 +179,8 @@ def _held(held: tuple[EntityType, ...]) -> dict:
 
 
 def _spans(result: SanitizeResult) -> list[dict]:
+    if rust is not None:
+        return rust.record_spans(result.spans, False)
     # Признак подтверждённого формата — только там, где он есть: spans хранятся открыто и на каждый фрагмент.
     return [
         {"start": s.start, "end": s.end, "entity_id": s.entity_id, "surrogate": s.surrogate, "sources": list(s.sources)}
@@ -188,6 +190,8 @@ def _spans(result: SanitizeResult) -> list[dict]:
 
 
 def _notices(notices: Iterable[Notice]) -> list[dict]:
+    if rust is not None:
+        return rust.record_spans(notices, True)
     return [{"code": n.code, "start": n.start, "end": n.end} | _held(n.held) for n in notices]
 
 
@@ -227,6 +231,8 @@ def _labelled(state: ChatState, surrogate: str, type_: EntityType) -> bool:
 
 def _model_spans(result: SanitizeResult) -> list[dict]:
     """Находки слоёв 4–5 — позиции и тип, без значений: хранятся открыто, как spans."""
+    if rust is not None:
+        return rust.record_models(result.model_spans)
     return [
         {"start": s.start, "end": s.end, "type": s.type.value, "source": s.source, "score": round(s.score, 4)}
         for s in result.model_spans
@@ -279,18 +285,11 @@ def _settings_digest(settings, layers):
 
 
 def last_included(items):
+    if rust is not None:
+        return rust.last_included(items)
     return next((i for i in reversed(items) if not i.excluded and i.source not in ("instruction", "local")
                  and not i.meta.get("aborted") and i.status != "failed"
                  and (i.kind != "answer" or i.status in ("queued", "running") or i.original)), None)
-
-
-def _history(items, exclude=None, replacements=None):
-    return [
-        (i.seq, i.kind, i.source, i.status, bool(i.original), bool(i.meta.get("restored_edited")),
-         bool(i.meta.get("aborted")), i.excluded if exclude is None else i.seq in exclude,
-         len(i.spans) if replacements is None else replacements.get(i.seq, 0))
-        for i in items
-    ]
 
 
 def _in_request(items: list[Item], exclude: frozenset[int] = frozenset(), replacements=None) -> list[int]:
@@ -300,7 +299,7 @@ def _in_request(items: list[Item], exclude: frozenset[int] = frozenset(), replac
     номера элементов, исключённых пользователем из запроса (раздел 10.1): исключённый текст в счёт не идёт, исключённый
     ответ — не граница (его в запросе нет, и вопросы до и после него уходят одним ходом)."""
     if rust is not None:
-        return rust.request_counts(_history(items, exclude, replacements))
+        return rust.request_counts(items, exclude, replacements)
     counts, count = [], 0
     for item in items:
         counts.append(count)
@@ -315,6 +314,8 @@ def _in_request(items: list[Item], exclude: frozenset[int] = frozenset(), replac
 
 def manual_turn(items: Iterable[Item]) -> str:
     """Последний ответ отделяет переносы, сделанные до него, от следующего ручного запроса."""
+    if rust is not None:
+        return rust.manual_turn(list(items))
     return next((item.id for item in reversed(list(items))
                  if item.kind == "answer" and item.source != "local" and not item.meta.get("aborted")), "")
 
@@ -324,11 +325,16 @@ LOCAL_PENDING = "Предыдущий ответ локальной модели
 
 def local_pending(items: Iterable[Item]) -> bool:
     """Ответ локальной модели в очереди или в работе: новый вопрос ей не задаётся (кнопка в чате и ask_local)."""
+    if rust is not None:
+        return rust.local_pending(items)
     return any(i.kind == "answer" and i.source == "local" and i.status in ("queued", "running") for i in items)
 
 
 def _cached_layers(item: Item, on: dict[str, bool]) -> tuple[Layers, list[str]]:
     """Для повторной очистки после правки: находки слоёв, которые работали и всё ещё включены, — без моделей."""
+    if rust is not None:
+        cached, ran = rust.cached_layers(item, on, Span, EntityType)
+        return Layers(cached=cached), ran
     ran = [name for name in item.meta.get("layers", []) if on.get(name)]
     spans = tuple(
         Span(s["start"], s["end"], EntityType(s["type"]), s["source"], float(s.get("score", 1.0)))
@@ -428,6 +434,8 @@ def _example(before: str, after: str) -> tuple[str, str]:
 
 def _changes(pairs: list[tuple[Item, Item]], items: list[Item]) -> list[TextChange]:
     """Only delivery with a known composition is evidence of a cloud transfer."""
+    if rust is not None:
+        return rust.text_changes(pairs, items, TextChange, _EXAMPLES, _EXAMPLE_CONTEXT, _EXAMPLE_WIDTH)
     sent = {seq for item in items if item.source == "api" and item.original for seq in item.meta.get("included", ())}
     uncertain = max((item.seq for item in items if item.kind == "answer" and item.source != "local"
                      and not item.meta.get("included")), default=0)
@@ -451,17 +459,11 @@ def _changes(pairs: list[tuple[Item, Item]], items: list[Item]) -> list[TextChan
     for old, fresh in pairs:
         if fresh.sanitized == old.sanitized:
             continue                    # изменилась только отметка слоёв
-        if rust is not None:
-            hidden, opened, relabeled, newly_exposed = rust.edit_changes(
-                [(s["start"], s["end"], s["surrogate"]) for s in old.spans],
-                [(s["start"], s["end"], s["surrogate"]) for s in fresh.spans], old.exposed, fresh.exposed,
-            )
-        else:
-            was = {(s["start"], s["end"]): s["surrogate"] for s in old.spans}
-            now = {(s["start"], s["end"]): s["surrogate"] for s in fresh.spans}
-            hidden, opened = exposed(now, was), exposed(was, now)
-            relabeled = sum(1 for key in now.keys() & was.keys() if now[key] != was[key])
-            newly_exposed = len(set(fresh.exposed) - set(old.exposed))
+        was = {(s["start"], s["end"]): s["surrogate"] for s in old.spans}
+        now = {(s["start"], s["end"]): s["surrogate"] for s in fresh.spans}
+        hidden, opened = exposed(now, was), exposed(was, now)
+        relabeled = sum(1 for key in now.keys() & was.keys() if now[key] != was[key])
+        newly_exposed = len(set(fresh.exposed) - set(old.exposed))
         change = TextChange(
             old.id, old.seq, hidden, opened, relabeled, newly_exposed, sent=old.seq in sent, source=old.source,
             uncertain=old.seq not in sent and old.seq < uncertain,
@@ -625,6 +627,9 @@ class ChatService:
         (expected — версия, которую он показал): её последствия посчитаны для той версии, и она отклоняется.
         after получает версию, которую дала запись.
         """
+        if rust is not None:
+            return rust.apply_chat(self.repo, chat_id, work, _ATTEMPTS, StaleState, lambda: EditRefused(_CHANGED),
+                                   expected, after, validate)
         for _ in range(_ATTEMPTS):
             state, version = self.repo.load_state(chat_id)
             if expected is not None and version != expected:
@@ -842,45 +847,48 @@ class ChatService:
         )
         # До записи: текст, который всё равно не очистить, не хранится, и повторить нечего (файл не хранится).
         self._check_length(extracted.text)
-        meta: dict[str, object] = {"kind": extracted.kind}
-        if extracted.omissions:
-            meta["omissions"] = extracted.omissions
-        if "batch" in item.meta:
-            meta.update(batch=item.meta["batch"], position=item.meta["position"])
-        if item.strict_config:
-            meta["strict_config"] = True
-        if "estimate" in item.meta:
-            meta["estimate"] = item.meta["estimate"]        # оценка при загрузке (add_file): её видит и программа
-        if extracted.truncated_utf8:
-            meta["truncated_utf8"] = True
-        if extracted.ambiguous_encoding:
-            meta["ambiguous_encoding"] = True
-        if extracted.uncached_formulas:
-            meta["uncached_formulas"] = extracted.uncached_formulas
-        if extracted.formatted_columns:
-            meta["formatted_columns"] = list(extracted.formatted_columns)
-        if extracted.numeric_conflicts:
-            meta["numeric_conflicts"] = list(extracted.numeric_conflicts)
-        if extracted.pages:
-            meta["pages"] = extracted.pages
-        if extracted.page_bounds:
-            meta["page_bounds"] = extracted.page_bounds
-        if extracted.ocr_pages:
-            meta["ocr_pages"] = list(extracted.ocr_pages)
-        if extracted.unread_pages:
-            meta["unread_pages"] = list(extracted.unread_pages)
-        if extracted.failed_pages:
-            meta["failed_pages"] = list(extracted.failed_pages)
-        if extracted.hidden_sheets:
-            meta["hidden_sheets"] = extracted.hidden_sheets      # только число: имена листов — данные пользователя
-        if extracted.doubtful_pages:
-            meta["doubtful_pages"] = list(extracted.doubtful_pages)
-        if extracted.images:
-            meta["images"] = extracted.images
-        if extracted.omitted_attachments:
-            meta["omitted_attachments"] = extracted.omitted_attachments
-        if ocr_all:
-            meta["ocr_all"] = True
+        if rust is not None:
+            meta = rust.extraction_meta(item, extracted, ocr_all)
+        else:
+            meta: dict[str, object] = {"kind": extracted.kind}
+            if extracted.omissions:
+                meta["omissions"] = extracted.omissions
+            if "batch" in item.meta:
+                meta.update(batch=item.meta["batch"], position=item.meta["position"])
+            if item.strict_config:
+                meta["strict_config"] = True
+            if "estimate" in item.meta:
+                meta["estimate"] = item.meta["estimate"]        # оценка при загрузке (add_file): её видит и программа
+            if extracted.truncated_utf8:
+                meta["truncated_utf8"] = True
+            if extracted.ambiguous_encoding:
+                meta["ambiguous_encoding"] = True
+            if extracted.uncached_formulas:
+                meta["uncached_formulas"] = extracted.uncached_formulas
+            if extracted.formatted_columns:
+                meta["formatted_columns"] = list(extracted.formatted_columns)
+            if extracted.numeric_conflicts:
+                meta["numeric_conflicts"] = list(extracted.numeric_conflicts)
+            if extracted.pages:
+                meta["pages"] = extracted.pages
+            if extracted.page_bounds:
+                meta["page_bounds"] = extracted.page_bounds
+            if extracted.ocr_pages:
+                meta["ocr_pages"] = list(extracted.ocr_pages)
+            if extracted.unread_pages:
+                meta["unread_pages"] = list(extracted.unread_pages)
+            if extracted.failed_pages:
+                meta["failed_pages"] = list(extracted.failed_pages)
+            if extracted.hidden_sheets:
+                meta["hidden_sheets"] = extracted.hidden_sheets      # только число: имена листов — данные пользователя
+            if extracted.doubtful_pages:
+                meta["doubtful_pages"] = list(extracted.doubtful_pages)
+            if extracted.images:
+                meta["images"] = extracted.images
+            if extracted.omitted_attachments:
+                meta["omitted_attachments"] = extracted.omitted_attachments
+            if ocr_all:
+                meta["ocr_all"] = True
         self.repo.set_item_original(chat_id, item.id, extracted.text, meta)
         return replace(item, original=extracted.text, meta=meta)
 
@@ -897,14 +905,17 @@ class ChatService:
             )
             cache = tuple(result.model_spans)
             report.clear()
-            report.update(
-                replaced=dict(Counter(state.entities[s.entity_id].type.value for s in result.spans)),
-                notices=len(result.notices), leaks=len(result.leaks),
-                blocked=len(result.blocked) + len(result.blocked_surrogates),
-                source=item.source, layers=ran,
-            )
-            if item.meta.get("kind"):
-                report["kind"] = item.meta["kind"]
+            if rust is not None:
+                report.update(rust.sanitize_report(result, state.entities, item, ran))
+            else:
+                report.update(
+                    replaced=dict(Counter(state.entities[s.entity_id].type.value for s in result.spans)),
+                    notices=len(result.notices), leaks=len(result.leaks),
+                    blocked=len(result.blocked) + len(result.blocked_surrogates),
+                    source=item.source, layers=ran,
+                )
+                if item.meta.get("kind"):
+                    report["kind"] = item.meta["kind"]
             done = replace(
                 item, sanitized=result.sanitized, spans=_spans(result), notices=_notices(result.notices), status="done",
                 meta={k: v for k, v in item.meta.items() if k not in ("error", "progress")} | {"layers": ran} | _patterns(settings),
@@ -1242,17 +1253,25 @@ class ChatService:
                 # По сохранённым данным элемента и нынешним политикам: тип сущности фрагмента, типы находок, скрытых в нём
                 # под другой меткой, и сущности вставленных замен (FR-4.2).
                 policies = settings.policies
-                blocked = [
-                    span for span in item.spans
-                    if span["entity_id"] in state.entities
-                    and _blocks(policies, (state.entities[span["entity_id"]].type, *span.get("held", ())))
-                ]
-                if Policy.BLOCK in policies.values() and any(
-                    notice["code"] in ("surrogate_in_input", "surrogate_private_ip") for notice in item.notices
-                ):
-                    hits = surrogates.Finder(state, loose=True).finditer(item.original)
-                    blocked.extend(notice for notice in _notices(pasted_notices(state, settings, hits))
-                                   if _blocks(policies, notice.get("held", ())))
+                if rust is not None:
+                    def rescan():
+                        hits = surrogates.Finder(state, loose=True).finditer(item.original)
+                        return _notices(pasted_notices(state, settings, hits))
+
+                    denied = {kind for kind, policy in policies.items() if policy is Policy.BLOCK}
+                    blocked = rust.blocked_input(item, state.entities, denied, EntityType, rescan)
+                else:
+                    blocked = [
+                        span for span in item.spans
+                        if span["entity_id"] in state.entities
+                        and _blocks(policies, (state.entities[span["entity_id"]].type, *span.get("held", ())))
+                    ]
+                    if Policy.BLOCK in policies.values() and any(
+                        notice["code"] in ("surrogate_in_input", "surrogate_private_ip") for notice in item.notices
+                    ):
+                        hits = surrogates.Finder(state, loose=True).finditer(item.original)
+                        blocked.extend(notice for notice in _notices(pasted_notices(state, settings, hits))
+                                       if _blocks(policies, notice.get("held", ())))
                 stale = False
                 if item.meta.get("pattern_digest") != _patterns(settings).get("pattern_digest"):
                     stale = self._stale(item, state, settings, inputs)
@@ -1310,23 +1329,7 @@ class ChatService:
         on = self._enabled(chat_id)
         turns, seqs, skipped, candidates = [], [], [], []
         if rust is not None:
-            try:
-                chosen, skipped = rust.cloud_turns(_history(items, exclude))
-            except ValueError as exc:
-                raise SendRefused(f"Текст {exc} ещё обрабатывается: дождитесь очистки") from None
-            for index, role, edited, supplied in chosen:
-                item = items[index]
-                text = (item.sanitized or "") if edited else item.original
-                candidates.append((item.seq, role, len(text)))
-                if item.seq in exclude:
-                    continue
-                seqs.append(item.seq)
-                if role == "assistant":
-                    turns.append(Turn(role, text, user_supplied=supplied))
-                else:
-                    layers, _ = _cached_layers(item, on)
-                    turns.append(Turn(role, text, layers.cached or (), strict_config=item.strict_config, item_id=item.id))
-            return turns, seqs, skipped, candidates
+            return rust.cloud_turns(items, exclude, on, Turn, Span, EntityType, SendRefused)
         for item in items:
             if item.kind == "input":
                 if item.status in ("queued", "running") and item.seq not in exclude:
@@ -1415,6 +1418,8 @@ class ChatService:
         if previous is None:
             return None
         current = preview.elements
+        if rust is not None:
+            return rust.request_changes(previous, current)
         result = []
         for seq in sorted(previous.keys() | current.keys()):
             if seq not in previous:
@@ -1667,21 +1672,10 @@ class ChatService:
         system, messages = [], []
         restore_answer = restore_answers(state, settings)
         if rust is not None:
-            plan = rust.local_turns(_history(items), require_question)
-            if plan is None:
+            prepared = rust.local_messages(items, require_question, restore_answer, seqs)
+            if prepared is None:
                 raise SendRefused("Последним в чате должен быть вопрос: вставьте текст")
-            rows = []
-            for index, role, source in plan:
-                item = items[index]
-                text = item.original
-                if source == "edited":
-                    text = item.sanitized or ""
-                elif source == "restore":
-                    text = restore_answer(text).text
-                rows.append((role, text))
-                if seqs is not None:
-                    seqs.append(item.seq)
-            return [{"role": role, "content": text} for role, text in rust.dialogue(rows)]
+            return prepared
         for item in items:
             if item.excluded or item.meta.get("aborted"):
                 continue
@@ -1816,56 +1810,72 @@ class ChatService:
             held, applied = None, False
             ruled = resolve.name_rules((r.value, r.type) for r in state.rules if r.action == "mask")
             leaks.clear()                       # при повторе на свежем состоянии считаем заново
-            pairs = []
-            for item in items:
-                if item.kind == "answer" and item.source != "local" and item.status in ("done", "partial") and (
-                        item.source in ("pasted_answer", STUDIO_MANUAL) or item.meta.get("restored_edited")):
-                    text = item.sanitized if item.meta.get("restored_edited") else item.original
-                    sanitize(state, text or "", settings, answer=True)
-                if item.kind != "input" or item.status != "done":
-                    continue
+
+            def replay_input(item):
                 layers, ran = _cached_layers(item, on)
                 try:
                     result = sanitize(state, item.original, settings, layers, strict_config=item.strict_config,
                                       item_id=item.id)
                 except DetectorError as exc:
                     raise EditRefused(str(exc)) from None
-                leaks["count"] += len(result.leaks)
-                for span in result.spans if added else ():
-                    value = item.original[span.start:span.end]
-                    wanted = added.get(normalize(value))
-                    if wanted is None:
-                        # Правило на целой части имени с точками (исключение владельца 15.10.2026): легло, если часть
-                        # получила метку его типа; нет — её держит политика HOST или DOMAIN (resolve._manual).
-                        parts = _name_parts(value, added, ruled)
-                        for _, own, wanted in parts:
+                return result, ran
+
+            def replay_answer(text):
+                sanitize(state, text or "", settings, answer=True)
+
+            if rust is not None:
+                ranks = {kind: STRICTNESS.get(policy, 0) for kind, policy in settings.policies.items()}
+                pairs, leaks["count"], refused = rust.replay_edit(
+                    state, items, added, ranks, lambda value: _name_parts(value, added, ruled),
+                    labels.SHAPE, _patterns(settings), replay_answer, replay_input, replace,
+                )
+                held = EntityType(refused) if refused is not None else None
+            else:
+                pairs = []
+                for item in items:
+                    if item.kind == "answer" and item.source != "local" and item.status in ("done", "partial") and (
+                            item.source in ("pasted_answer", STUDIO_MANUAL) or item.meta.get("restored_edited")):
+                        text = item.sanitized if item.meta.get("restored_edited") else item.original
+                        replay_answer(text)
+                    if item.kind != "input" or item.status != "done":
+                        continue
+                    result, ran = replay_input(item)
+                    leaks["count"] += len(result.leaks)
+                    for span in result.spans if added else ():
+                        value = item.original[span.start:span.end]
+                        wanted = added.get(normalize(value))
+                        if wanted is None:
+                            # Правило на целой части имени с точками (исключение владельца 15.10.2026): легло, если часть
+                            # получила метку его типа; нет — её держит политика HOST или DOMAIN (resolve._manual).
+                            parts = _name_parts(value, added, ruled)
+                            for _, own, wanted in parts:
+                                if _labelled(state, span.surrogate, wanted):
+                                    applied = True
+                                elif _stricter(settings, own, wanted):
+                                    held = own
+                            # Правило внутри фрагмента не на целой части поглощено им (или поглотило его): тип фрагмента —
+                            # записи, если её политика строже (5.7, шаг 4), а задетая правилом часть — с меткой правила.
+                            wanted = None if parts else next((t for v, t in added.items() if v in normalize(value)), None)
+                            if wanted is None:
+                                continue
                             if _labelled(state, span.surrogate, wanted):
                                 applied = True
-                            elif _stricter(settings, own, wanted):
-                                held = own
-                        # Правило внутри фрагмента не на целой части поглощено им (или поглотило его): тип фрагмента —
-                        # записи, если её политика строже (5.7, шаг 4), а задетая правилом часть — с меткой правила.
-                        wanted = None if parts else next((t for v, t in added.items() if v in normalize(value)), None)
-                        if wanted is None:
-                            continue
-                        if _labelled(state, span.surrogate, wanted):
+                                continue
+                        found = state.entities[span.entity_id].type
+                        if found is not wanted and _stricter(settings, found, wanted):
+                            held = found
+                        else:
                             applied = True
-                            continue
-                    found = state.entities[span.entity_id].type
-                    if found is not wanted and _stricter(settings, found, wanted):
-                        held = found
-                    else:
-                        applied = True
-                # Текст, очищенный до слоёв 4 и 5 (этап 1), отметки о них не получает: выключенными они не были (m-12).
-                meta = {k: v for k, v in item.meta.items() if k != "pattern_digest"} | _patterns(settings)
-                if "layers" in meta:
-                    meta["layers"] = ran
-                spans, notices = _spans(result), _notices(result.notices)
-                # Тот же текст с другой разметкой — тоже запись: типы, которые держат блокировку (held), у текстов,
-                # очищенных раньше, появляются при обновлении чата.
-                if result.sanitized != item.sanitized or meta != item.meta or (spans, notices) != (item.spans, item.notices):
-                    fresh = replace(item, sanitized=result.sanitized, spans=spans, notices=notices, meta=meta)
-                    pairs.append((item, fresh))
+                    # Текст, очищенный до слоёв 4 и 5 (этап 1), отметки о них не получает: выключенными они не были (m-12).
+                    meta = {k: v for k, v in item.meta.items() if k != "pattern_digest"} | _patterns(settings)
+                    if "layers" in meta:
+                        meta["layers"] = ran
+                    spans, notices = _spans(result), _notices(result.notices)
+                    # Тот же текст с другой разметкой — тоже запись: типы, которые держат блокировку (held), у текстов,
+                    # очищенных раньше, появляются при обновлении чата.
+                    if result.sanitized != item.sanitized or meta != item.meta or (spans, notices) != (item.spans, item.notices):
+                        fresh = replace(item, sanitized=result.sanitized, spans=spans, notices=notices, meta=meta)
+                        pairs.append((item, fresh))
             if held is not None and not applied:
                 raise EditRefused(
                     f"Тип не изменён: значение найдено как {held.value}, и политика этого типа "
@@ -2104,21 +2114,24 @@ class ChatService:
             reviewed["strict_config"] = item.strict_config
         except ValueError as exc:
             raise EditRefused(str(exc)) from None
-        numbers: dict[str, int] = {}
         secret_contexts = contexts | (secret_contexts or {})
         if any(value not in ("", "format_key", "free") for value in secret_contexts.values()):
             raise EditRefused("Неизвестный вид эталонного секрета")
-        spans = []
-        for span in sorted(item.spans, key=lambda s: s["start"]):
-            entity = state.entities.get(span["entity_id"])
-            if entity is None:
-                continue
-            spans.append({
-                "start": span["start"], "end": span["end"], "type": entity.type.value,
-                "entity": numbers.setdefault(entity.id, len(numbers)), "origin": entity.origin,
-            })
-            if entity.type is EntityType.SECRET:
-                spans[-1]["secret_context"] = secret_contexts.get(entity.id, "")
+        if rust is not None:
+            spans = rust.gold_spans(item.spans, state.entities, secret_contexts)
+        else:
+            numbers: dict[str, int] = {}
+            spans = []
+            for span in sorted(item.spans, key=lambda s: s["start"]):
+                entity = state.entities.get(span["entity_id"])
+                if entity is None:
+                    continue
+                spans.append({
+                    "start": span["start"], "end": span["end"], "type": entity.type.value,
+                    "entity": numbers.setdefault(entity.id, len(numbers)), "origin": entity.origin,
+                })
+                if entity.type is EntityType.SECRET:
+                    spans[-1]["secret_context"] = secret_contexts.get(entity.id, "")
         try:
             gold_id = self.repo.add_gold(
                 user_id, item.original, spans, reviewed, source_item=(chat_id, item_id, version), shown=revision,

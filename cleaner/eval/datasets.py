@@ -15,6 +15,7 @@ from tempfile import NamedTemporaryFile
 
 from cleaner.core.detect.merge import NAME_WORDS, adjacent_name_parts
 from cleaner.core.detect.ner import ADDRESS_GAP, ADDRESS_GAP_MAX
+from cleaner.native import rust
 
 # Версия преобразования разметки: другой номер — другие сущности, и замер с прежним несопоставим.
 # 1 — каждое упоминание отдельной сущностью; 2 — одинаковое значение одного типа в примере — одна сущность (QA-2).
@@ -71,6 +72,8 @@ def bio_to_spans(
                 return None
             offsets.append(found.span())
             position = found.end()
+    if rust is not None:
+        return text, rust.bio_spans(offsets, tags)
     spans: list[list] = []
     inside = None                   # метка фрагмента, которым кончился предыдущий токен
     for (start, end), tag in zip(offsets, tags):
@@ -95,6 +98,8 @@ def convert(text: str, spans: Sequence[tuple[int, int, str]], unmapped: Counter)
     остаются разными сущностями — у открытых наборов нет разметки, что это один человек."""
     unmapped.update(label for _, _, label in spans if label not in LABELS)
     mapped = [(start, end, LABELS[label]) for start, end, label in spans if label in LABELS]
+    if rust is not None:
+        return {"text": text, "spans": rust.convert_dataset(text, mapped, NAME_WORDS, ADDRESS_GAP_MAX)}
     people: list[tuple[int, int, str]] = []
     for start, end, _ in sorted(item for item in mapped if item[2] == "person"):
         if people and start < people[-1][1]:

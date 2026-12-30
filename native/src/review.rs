@@ -233,20 +233,10 @@ mod python {
     fn opened_marks(py: Python<'_>, marks: Vec<Range>, hits: Vec<Range>) -> Vec<Range> {
         py.detach(|| uncovered(marks, hits))
     }
-    #[pyfunction]
-    fn score_spans(
-        py: Python<'_>,
-        predicted: Vec<Detection>,
-        gold: Vec<Detection>,
-        candidates: Vec<Range>,
-    ) -> Score {
-        py.detach(|| score(&predicted, &gold, &candidates))
-    }
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(highlight, m)?)?;
         m.add_function(wrap_pyfunction!(project_marks, m)?)?;
         m.add_function(wrap_pyfunction!(opened_marks, m)?)?;
-        m.add_function(wrap_pyfunction!(score_spans, m)?)?;
         Ok(())
     }
 }

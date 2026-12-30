@@ -16,8 +16,8 @@ VERSION = "2023-06-01"
 
 def request(ctx: OutgoingContext, connection: Connection) -> tuple[str, dict[str, str], dict]:
     if rust is not None:
-        body = rust.agent_request("anthropic", ctx, connection.max_tokens, dict(connection.extra_body))
-        return f"{connection.base_url.rstrip('/')}/v1/messages", {"anthropic-version": VERSION}, body
+        return rust.agent_endpoint("anthropic", ctx, connection.base_url, connection.max_tokens,
+                                   dict(connection.extra_body), VERSION)
     # max_tokens из дополнительных параметров подключения важнее предела подключения, как у OpenAI-совместимого.
     body = {
         "max_tokens": connection.max_tokens, **connection.extra_body, "model": ctx.model,

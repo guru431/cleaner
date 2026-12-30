@@ -1,14 +1,138 @@
-//! Write operations on the repository's existing sqlite3 connection.
+//! Operations on the repository's existing sqlite3 connection.
 //! The caller owns its lock, BEGIN IMMEDIATE and rollback on any exception.
 //! No second connection, commit, file path or independent clock here.
 use crate::crypto;
 use pyo3::{
-    exceptions::{PyRuntimeError, PyValueError},
+    exceptions::{PyKeyError, PyRuntimeError, PyValueError},
     prelude::*,
-    types::{PyBytes, PyDict, PyList},
+    types::{PyBytes, PyDict, PyList, PyString, PyTuple},
 };
+use zeroize::Zeroizing;
 
 type Obj<'py> = Bound<'py, PyAny>;
+type Dict<'py> = Bound<'py, PyDict>;
+
+macro_rules! export {
+    ($m:ident, $($func:ident),+ $(,)?) => {
+        $($m.add_function(wrap_pyfunction!($func, $m)?)?;)+
+    };
+}
+
+fn transaction(conn: &Obj<'_>) -> PyResult<()> {
+    if !conn.getattr("in_transaction")?.is_truthy()? {
+        return Err(PyRuntimeError::new_err(
+            "Cleaner write requires an active transaction",
+        ));
+    }
+    Ok(())
+}
+
+fn query<'py>(conn: &Obj<'py>, sql: &str, args: impl IntoPyObject<'py>) -> PyResult<Obj<'py>> {
+    conn.call_method1("execute", (sql, args))
+}
+
+fn run<'py>(conn: &Obj<'py>, sql: &str, args: impl IntoPyObject<'py>) -> PyResult<i64> {
+    query(conn, sql, args)?.getattr("rowcount")?.extract()
+}
+
+fn one<'py>(conn: &Obj<'py>, sql: &str, args: impl IntoPyObject<'py>) -> PyResult<Obj<'py>> {
+    query(conn, sql, args)?.call_method0("fetchone")
+}
+
+fn required<'py>(row: Obj<'py>, id: &str) -> PyResult<Obj<'py>> {
+    if row.is_none() {
+        return Err(PyKeyError::new_err(id.to_owned()));
+    }
+    Ok(row)
+}
+
+fn class<'py>(py: Python<'py>, name: &str) -> PyResult<Obj<'py>> {
+    py.import("cleaner.storage.repo")?.getattr(name)
+}
+
+// Keep the exact JSON representation, including floats, arbitrary precision
+// integers and older payloads. Some fields are compared byte for byte.
+fn loads<'py>(data: &Obj<'py>) -> PyResult<Obj<'py>> {
+    data.py().import("json")?.call_method1("loads", (data,))
+}
+
+fn dumps<'py>(data: &Obj<'py>, ascii: bool) -> PyResult<Obj<'py>> {
+    let py = data.py();
+    let json = py.import("json")?;
+    if ascii {
+        return json.call_method1("dumps", (data,));
+    }
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("ensure_ascii", false)?;
+    json.call_method("dumps", (data,), Some(&kwargs))
+}
+
+fn seal<'py>(py: Python<'py>, key: &[u8], data: &[u8], aad: &str) -> PyResult<Bound<'py, PyBytes>> {
+    let encrypted = py
+        .detach(|| crypto::seal(key, data, aad.as_bytes()))
+        .map_err(|_| PyValueError::new_err("invalid Cleaner data"))?;
+    Ok(PyBytes::new(py, &encrypted))
+}
+
+fn unseal(key: &[u8], data: &Obj<'_>, aad: &str) -> PyResult<Zeroizing<Vec<u8>>> {
+    let py = data.py();
+    let blob = data.cast::<PyBytes>()?.as_bytes();
+    match py.detach(|| crypto::unseal(key, blob, aad.as_bytes())) {
+        Ok(raw) => Ok(Zeroizing::new(raw)),
+        Err(_) => {
+            let error = py
+                .import("cleaner.storage.crypto")?
+                .getattr("CryptoError")?;
+            Err(PyErr::from_value(error.call1((
+                "данные не расшифровываются: другой ключ или повреждение",
+            ))?))
+        }
+    }
+}
+
+fn open_text<'py>(key: &[u8], data: &Obj<'py>, aad: &str) -> PyResult<Bound<'py, PyString>> {
+    let raw = unseal(key, data, aad)?;
+    Ok(PyString::new(data.py(), std::str::from_utf8(&raw)?))
+}
+
+fn seal_json<'py>(
+    key: &[u8],
+    data: &Obj<'py>,
+    aad: &str,
+    ascii: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let json = dumps(data, ascii)?;
+    seal(data.py(), key, json.extract::<&str>()?.as_bytes(), aad)
+}
+
+fn open_json<'py>(key: &[u8], data: &Obj<'py>, aad: &str) -> PyResult<Obj<'py>> {
+    loads(open_text(key, data, aad)?.as_any())
+}
+
+fn placeholders(n: usize) -> String {
+    vec!["?"; n].join(", ")
+}
+
+#[path = "storage_access.rs"]
+mod access;
+#[path = "storage_accounts.rs"]
+mod accounts;
+#[path = "storage_agents.rs"]
+mod agents;
+#[path = "storage_audit.rs"]
+mod audit;
+#[path = "storage_chats.rs"]
+mod chat_rows;
+#[path = "storage_database.rs"]
+mod database;
+#[path = "storage_gold.rs"]
+mod gold;
+#[path = "storage_items.rs"]
+mod item_rows;
+#[path = "storage_dictionary.rs"]
+mod shared;
+#[path = "storage_verify.rs"]
+mod verify;
 
 struct Write<'py> {
     conn: Obj<'py>,
@@ -20,11 +144,7 @@ struct Write<'py> {
 
 impl<'py> Write<'py> {
     fn new(conn: Obj<'py>, key: Bound<'py, PyBytes>, now: String) -> PyResult<Self> {
-        if !conn.getattr("in_transaction")?.is_truthy()? {
-            return Err(PyRuntimeError::new_err(
-                "Cleaner write requires an active transaction",
-            ));
-        }
+        transaction(&conn)?;
         let py = conn.py();
         let dumps = py.import("json")?.getattr("dumps")?;
         let utf8 = PyDict::new(py);
@@ -38,12 +158,7 @@ impl<'py> Write<'py> {
         })
     }
     fn seal(&self, data: &[u8], aad: &str) -> PyResult<Bound<'py, PyBytes>> {
-        let py = self.conn.py();
-        let key = self.key.as_bytes();
-        let encrypted = py
-            .detach(|| crypto::seal(key, data, aad.as_bytes()))
-            .map_err(|_| PyValueError::new_err("invalid Cleaner data"))?;
-        Ok(PyBytes::new(py, &encrypted))
+        seal(self.conn.py(), self.key.as_bytes(), data, aad)
     }
     fn field(
         &self,
@@ -121,17 +236,7 @@ impl<'py> Write<'py> {
             let changed = if sealed.is_none() {
                 !clean.is_none()
             } else {
-                let key = self.key.as_bytes();
-                let blob = sealed.cast::<PyBytes>()?.as_bytes();
-                let Ok(previous) = py.detach(|| crypto::unseal(key, blob, aad.as_bytes())) else {
-                    let error = py
-                        .import("cleaner.storage.crypto")?
-                        .getattr("CryptoError")?;
-                    return Err(PyErr::from_value(error.call1((
-                        "данные не расшифровываются: другой ключ или повреждение",
-                    ))?));
-                };
-                let previous = zeroize::Zeroizing::new(previous);
+                let previous = unseal(self.key.as_bytes(), &sealed, &aad)?;
                 clean.is_none() || previous.as_slice() != clean.extract::<&str>()?.as_bytes()
             };
             if changed {
@@ -247,5 +352,17 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(commit_chat, m)?)?;
     m.add_function(wrap_pyfunction!(enqueue_item, m)?)?;
     m.add_function(wrap_pyfunction!(store_ledger, m)?)?;
+    let storage = PyModule::new(m.py(), "storage")?;
+    item_rows::register(&storage)?;
+    audit::register(&storage)?;
+    database::register(&storage)?;
+    gold::register(&storage)?;
+    shared::register(&storage)?;
+    access::register(&storage)?;
+    accounts::register(&storage)?;
+    agents::register(&storage)?;
+    chat_rows::register(&storage)?;
+    verify::register(&storage)?;
+    m.add_submodule(&storage)?;
     Ok(())
 }

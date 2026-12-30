@@ -4,7 +4,7 @@
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
-    types::{PyDict, PyInt, PyList, PyString},
+    types::{PyDict, PyInt, PyList, PySlice, PyString, PyTuple},
 };
 use std::collections::BTreeSet;
 
@@ -45,7 +45,7 @@ fn valid_request_strings(body: &Obj<'_>, depth: usize) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn api_replacements<'py>(
+pub(crate) fn api_replacements<'py>(
     spans: &Bound<'py, PyList>,
     entities: &Dict<'py>,
 ) -> PyResult<Bound<'py, PyList>> {
@@ -65,7 +65,7 @@ fn api_replacements<'py>(
 }
 
 #[pyfunction]
-fn api_extraction<'py>(meta: &Dict<'py>) -> PyResult<Dict<'py>> {
+pub(crate) fn api_extraction<'py>(meta: &Dict<'py>) -> PyResult<Dict<'py>> {
     let result = PyDict::new(meta.py());
     for name in [
         "kind",
@@ -285,13 +285,15 @@ type TurnResult<'py> = (Vec<Obj<'py>>, Vec<Obj<'py>>, Vec<Dict<'py>>, usize);
 
 #[pyfunction]
 fn studio_turns<'py>(
-    py: Python<'py>,
     messages: Vec<Dict<'py>>,
     state: &Obj<'py>,
     sanitize: &Obj<'py>,
     turn: &Obj<'py>,
-    cached: Option<Vec<Obj<'py>>>,
+    span: &Obj<'py>,
+    entity_type: &Obj<'py>,
+    cached: Option<Vec<Vec<Dict<'py>>>>,
 ) -> PyResult<TurnResult<'py>> {
+    let py = state.py();
     if cached
         .as_ref()
         .is_some_and(|rows| rows.len() != messages.len())
@@ -299,13 +301,41 @@ fn studio_turns<'py>(
         return Err(PyValueError::new_err("invalid cached layers"));
     }
     let mut models = Vec::with_capacity(messages.len());
+    let mut snapshot = Vec::with_capacity(messages.len());
     for (number, message) in messages.iter().enumerate() {
-        let hits = cached.as_ref().map(|rows| &rows[number]);
+        let hits = if let Some(rows) = &cached {
+            let mut restored = vec![];
+            for entry in &rows[number] {
+                let fields = entry.copy()?;
+                fields.set_item("type", entity_type.call1((required(entry, "type")?,))?)?;
+                restored.push(span.call((), Some(&fields))?);
+            }
+            Some(PyTuple::new(py, restored)?)
+        } else {
+            None
+        };
         let result = sanitize.call1((required(message, "content")?, hits))?;
         let found = result
             .getattr("model_spans")?
             .cast_into::<PyList>()?
             .to_tuple();
+        let recorded = PyList::empty(py);
+        for hit in found.iter() {
+            let row = PyDict::new(py);
+            for name in [
+                "start",
+                "end",
+                "type",
+                "source",
+                "score",
+                "validated",
+                "searchable",
+            ] {
+                row.set_item(name, hit.getattr(name)?)?;
+            }
+            recorded.append(row)?;
+        }
+        snapshot.push(recorded.into_any());
         models.push(found.into_any());
     }
     let mut blocked = 0;
@@ -336,7 +366,118 @@ fn studio_turns<'py>(
         };
         turns.push(turn.call1((role, text, hits))?);
     }
-    Ok((turns, models, replacements, blocked))
+    Ok((turns, snapshot, replacements, blocked))
+}
+
+#[pyfunction]
+fn studio_preview<'py>(
+    outgoing: &Obj<'py>,
+    replacements: &Bound<'py, PyList>,
+    receipt: &str,
+    expires: &str,
+) -> PyResult<Dict<'py>> {
+    let py = outgoing.py();
+    let context = outgoing.getattr("context")?;
+    let sendable = outgoing.getattr("sendable")?.is_truthy()?;
+    let messages = PyList::empty(py);
+    if sendable {
+        let system = PyDict::new(py);
+        system.set_item("role", "system")?;
+        system.set_item("content", context.getattr("system")?)?;
+        messages.append(system)?;
+        for message in context.getattr("messages")?.try_iter()? {
+            let message = message?;
+            let row = PyDict::new(py);
+            row.set_item("role", message.getattr("role")?)?;
+            row.set_item("content", message.getattr("text")?)?;
+            messages.append(row)?;
+        }
+    }
+    let mut counts = indexmap::IndexMap::<String, usize>::new();
+    for row in replacements {
+        *counts.entry(row.get_item("type")?.extract()?).or_default() += 1;
+    }
+    let output = PyDict::new(py);
+    output.set_item("receipt", receipt)?;
+    output.set_item("expires_at", expires)?;
+    output.set_item("deliverable", sendable)?;
+    output.set_item("digest", context.call_method0("digest")?)?;
+    output.set_item("messages", messages)?;
+    output.set_item("replacements", replacements)?;
+    output.set_item("counts", counts)?;
+    output.set_item("leaks", outgoing.getattr("leaks")?.len()?)?;
+    output.set_item("blocked", outgoing.getattr("blocked")?)?;
+    Ok(output)
+}
+
+#[pyfunction]
+fn api_restore<'py>(id: &str, result: &Obj<'py>) -> PyResult<Dict<'py>> {
+    let py = result.py();
+    let output = PyDict::new(py);
+    let text = result.getattr("text")?;
+    let unknown = PyList::empty(py);
+    for segment in result.getattr("segments")?.try_iter()? {
+        let segment = segment?;
+        if segment.getattr("kind")?.eq("unknown")? {
+            unknown.append(text.get_item(PySlice::new(
+                py,
+                segment.getattr("start")?.extract()?,
+                segment.getattr("end")?.extract()?,
+                1,
+            ))?)?;
+        }
+    }
+    output.set_item("item_id", id)?;
+    output.set_item("restored", text)?;
+    output.set_item("counters", result.getattr("counters")?)?;
+    output.set_item("unknown", unknown)?;
+    Ok(output)
+}
+
+#[pyfunction]
+fn api_entities<'py>(
+    entities: &Dict<'py>,
+    names: &Dict<'py>,
+    items: &Bound<'py, PyList>,
+) -> PyResult<Bound<'py, PyList>> {
+    let py = items.py();
+    let mut counts = std::collections::HashMap::<String, usize>::new();
+    for item in items {
+        if item.getattr("kind")?.eq("input")? {
+            for span in item.getattr("spans")?.try_iter()? {
+                *counts
+                    .entry(span?.get_item("entity_id")?.extract()?)
+                    .or_default() += 1;
+            }
+        }
+    }
+    let mut ordered = Vec::with_capacity(entities.len());
+    for (_, entity) in entities.iter() {
+        ordered.push((
+            (
+                entity.getattr("type")?.extract::<String>()?,
+                entity.getattr("number")?.extract::<u64>()?,
+            ),
+            entity,
+        ));
+    }
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+    let result = PyList::empty(py);
+    for ((kind, _), entity) in ordered {
+        let id = entity.getattr("id")?.extract::<String>()?;
+        let row = PyDict::new(py);
+        row.set_item("id", &id)?;
+        row.set_item("type", kind)?;
+        row.set_item(
+            "replacements",
+            names.call_method1("get", (&id, PyList::empty(py)))?,
+        )?;
+        row.set_item("original", entity.getattr("restore_value")?)?;
+        row.set_item("forms", entity.getattr("forms")?)?;
+        row.set_item("count", counts.get(&id).copied().unwrap_or_default())?;
+        result.append(row)?;
+    }
+    Ok(result)
 }
 
 #[pyfunction]
@@ -370,6 +511,9 @@ fn studio_rule_check(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(studio_preview, m)?)?;
+    m.add_function(wrap_pyfunction!(api_restore, m)?)?;
+    m.add_function(wrap_pyfunction!(api_entities, m)?)?;
     m.add_function(wrap_pyfunction!(studio_turns, m)?)?;
     m.add_function(wrap_pyfunction!(studio_rule_check, m)?)?;
     m.add_function(wrap_pyfunction!(valid_request_strings, m)?)?;
