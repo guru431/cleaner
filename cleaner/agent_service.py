@@ -32,6 +32,7 @@ from cleaner.core.restore import RestoreLimit, SecretGuard
 from cleaner.core.types import ChatState, Policy, Settings
 from cleaner.egress import ProviderError, cloud, forward as egress, pinned, watch
 from cleaner.egress.streaming import DONE, ResponseLimit, events as sse_events
+from cleaner.native import rust
 from cleaner.storage.repo import API_KEY_PREFIX, LEDGER_DAYS, ApiKey, CheckpointBusy, LedgerEntry, Repository, StaleState, User
 
 AGENT_CHAT_DAYS = 30            # текущий чат ключа сменяется новым (6.3); постоянные, а не настройки: менять их некому
@@ -165,16 +166,23 @@ def _shape(unit: walk.Unit) -> str:
     """Форма незнакомого поля или блока (8.3) для квитанции: путь в теле с [] вместо номеров и значение type (у поля
     внутри блока известного вида — type блока). Имя, не похожее на имя поля протокола (ключ — значение пользователя),
     — «?»."""
+    type_ = unit.node.get("type") if isinstance(unit.node, dict) else None
+    if rust is not None:
+        return rust.receipt_shape(unit.path, type_ if isinstance(type_, str) else None)
     path = "".join(
         "[]" if isinstance(step, int) else ("." if i else "") + (step if _SHAPE_NAME.fullmatch(step) else "?")
         for i, step in enumerate(unit.path)
     )
-    type_ = unit.node.get("type") if isinstance(unit.node, dict) else None
     return f"{path} type={type_}" if isinstance(type_, str) and _SHAPE_NAME.fullmatch(type_) else path
 
 
 def _mask_crossings(texts: list[str], found: pipeline.SanitizeResult) -> Iterator[tuple[int, str]]:
     """Метка остаётся в первой части. Не затронутые границей значения обработает обычная очистка блока."""
+    if rust is not None:
+        parts, hits = rust.mask_crossings(texts, [(s.start, s.end, s.surrogate, s.entity_id) for s in found.spans])
+        texts[:] = parts
+        yield from hits
+        return
     ends = list(accumulate(map(len, texts)))
     for span in reversed(found.spans):
         first = bisect_right(ends, span.start)
@@ -216,6 +224,24 @@ def _outline(proto: GatewayProtocol, body: dict, units: list[walk.Unit], instruc
         {"role": str(message.get("role", "")), "blocks": []} if isinstance(message, dict) else None
         for message in (raw if isinstance(raw, list) else ())
     ]
+    if rust is not None:
+        outline = rust.receipt_outline(len(messages), [(u.path, u.kind, u.role) for u in units])
+        for message, (blocks, calls, reasoning) in zip(messages, outline, strict=True):
+            if message is not None:
+                message["blocks"] = blocks
+                if calls:
+                    message["calls"] = calls
+                if reasoning is not None:
+                    message["reasoning"] = reasoning
+    else:
+        _fill_outline(messages, units)
+    placed = proto.add_instruction({"messages": messages}, instruction)["messages"]
+    tools = body.get("tools")
+    return {"messages": [message for message in placed if message is not None],
+            "tools": len(tools) if isinstance(tools, list) else 0}
+
+
+def _fill_outline(messages, units):
     for number, unit in enumerate(units):
         path = unit.path
         if path[0] != "messages":
@@ -235,13 +261,11 @@ def _outline(proto: GatewayProtocol, body: dict, units: list[walk.Unit], instruc
             message["blocks"].sort(key=lambda number: units[number].path[3:])
             if "calls" in message:
                 message["calls"].sort(key=lambda number: units[number].path[3])
-    placed = proto.add_instruction({"messages": messages}, instruction)["messages"]
-    tools = body.get("tools")
-    return {"messages": [message for message in placed if message is not None],
-            "tools": len(tools) if isinstance(tools, list) else 0}
 
 
 def _json(node: object) -> str:
+    if rust is not None:
+        return rust.agent_json(node).decode("utf-8")
     return json.dumps(node, ensure_ascii=False, separators=(",", ":"))
 
 

@@ -6,7 +6,6 @@ Sending uses the ordinary pipeline and egress, never the agent gateway's termina
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import uuid
@@ -17,7 +16,8 @@ from dataclasses import asdict
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.entities import ops
 from cleaner.core.pipeline import Layers, Turn, build_outgoing, local_context, sanitize
-from cleaner.core.types import EntityType, Span
+from cleaner.core.types import STRICTNESS, EntityType, Span
+from cleaner.native import rust
 from cleaner.service import LAYERS, ChatService, EditRefused, SendRefused, TextTooLong, _stricter, admitted, link
 from cleaner.storage import crypto
 from cleaner.storage.repo import Item, StaleState
@@ -27,6 +27,12 @@ RECEIPT_SECONDS = 600
 
 def _expires_at(payload: dict) -> str:
     return datetime.fromtimestamp(payload["expires"], timezone.utc).isoformat()
+
+
+def _receipt(secret: bytes, chat_id: str, payload: dict) -> str:
+    raw = (rust.agent_json(payload) if rust is not None
+           else json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+    return crypto.seal_receipt(secret, raw, f"request:{chat_id}")
 
 
 def provider_for(repo, key, model: str | None = None):
@@ -74,11 +80,7 @@ class IntegrationService(ChatService):
         def validate() -> None:
             nonlocal receipt
             payload["version"] = self.repo.chat_version(chat_id) + 1
-            receipt = base64.urlsafe_b64encode(crypto.seal_token(
-                self.repo.chat_secret(chat_id),
-                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(),
-                f"request:{chat_id}",
-            )).decode("ascii")
+            receipt = _receipt(self.repo.chat_secret(chat_id), chat_id, payload)
             if len(receipt) > receipt_limit:
                 raise TextTooLong("Локальная квитанция превышает предел отправки: сократите историю запроса")
 
@@ -90,16 +92,14 @@ class IntegrationService(ChatService):
 
     def send_local_request(self, chat_id, user_id, key, receipt):
         try:
-            sealed = base64.b64decode(receipt, altchars=b"-_", validate=True)
-            payload = json.loads(crypto.unseal_token(self.repo.chat_secret(chat_id),
-                                               sealed, f"request:{chat_id}"))
+            raw, fingerprint = crypto.open_receipt(self.repo.chat_secret(chat_id), receipt, f"request:{chat_id}")
+            payload = json.loads(raw)
         except (ValueError, crypto.CryptoError):
             raise SendRefused("Предпросмотр недействителен", code="receipt_invalid") from None
         if payload.get("mode") != "local" or payload["key"] != key.id:
             raise SendRefused("Предпросмотр недействителен", code="receipt_invalid")
         if payload["expires"] <= self.repo.clock.now().timestamp():
             raise SendRefused("Предпросмотр истёк: проверьте запрос ещё раз", code="receipt_expired")
-        fingerprint = hashlib.sha256(sealed).hexdigest()
         accepted = self.repo.accepted_request(chat_id, fingerprint, source="local")
         if accepted is not None:
             return accepted
@@ -159,6 +159,22 @@ class IntegrationService(ChatService):
         return item
 
     def _build_request(self, state, settings, messages, provider, model, layers, cached=None):
+        if rust is not None:
+            def clean(text, hits):
+                return sanitize(state, text, settings, layers if hits is None else Layers(cached=hits))
+
+            restored = None if cached is None else [
+                tuple(Span(**(s | {"type": EntityType(s["type"])})) for s in row) for row in cached
+            ]
+            turns, models, replacements, blocked = rust.studio_turns(messages, state, clean, Turn, restored)
+        else:
+            turns, models, replacements, blocked = self._request_turns(state, settings, messages, layers, cached)
+        outgoing = build_outgoing(state, turns, settings, provider.id, model)
+        outgoing.blocked = max(outgoing.blocked, blocked)
+        return outgoing, [[asdict(span) for span in found] for found in models], replacements
+
+    @staticmethod
+    def _request_turns(state, settings, messages, layers, cached):
         models = []
         for number, message in enumerate(messages):
             found = None if cached is None else tuple(
@@ -179,9 +195,7 @@ class IntegrationService(ChatService):
             turns.append(Turn(message["role"],
                               result.sanitized if message["role"] == "assistant" else message["content"],
                               found))
-        outgoing = build_outgoing(state, turns, settings, provider.id, model)
-        outgoing.blocked = max(outgoing.blocked, blocked)
-        return outgoing, [[asdict(span) for span in found] for found in models], replacements
+        return turns, models, replacements, blocked
 
     @admitted("text")
     def prepare_request(self, chat_id: str, user_id: str, key, model: str, messages: list[dict], rules=(), *,
@@ -198,12 +212,26 @@ class IntegrationService(ChatService):
             if rules:
                 # Discover strict policies before accepting a manual enclosing replacement.
                 _, cache, _ = self._build_request(state, settings, messages, provider, model, layers)
+                if rust is not None:
+                    def level(kind):
+                        return STRICTNESS.get(settings.policies.get(kind), 0)
+
+                    reason = rust.studio_rule_check(
+                        [m["content"] for m in messages],
+                        [(r["value"], level(EntityType(r["type"] or "TERM")) if r["action"] == "mask" else None)
+                         for r in rules],
+                        [(level(e.type), e.forms) for e in state.entities.values()],
+                    )
+                    if reason == "missing":
+                        raise SendRefused("Фрагмента для правки нет в текущем запросе")
+                    if reason:
+                        raise SendRefused("Правка ослабляет политику найденного типа: выберите более строгий тип")
             for rule in rules:
-                if not any(rule["value"] in message["content"] for message in messages):
+                if rust is None and not any(rule["value"] in message["content"] for message in messages):
                     raise SendRefused("Фрагмента для правки нет в текущем запросе")
                 if rule["action"] == "mask":
                     wanted = EntityType(rule["type"] or "TERM")
-                    if any(_stricter(settings, entity.type, wanted) and any(
+                    if rust is None and any(_stricter(settings, entity.type, wanted) and any(
                         form.lower() in rule["value"].lower() or rule["value"].lower() in form.lower()
                         for form in entity.forms
                     ) for entity in state.entities.values()):
@@ -226,11 +254,7 @@ class IntegrationService(ChatService):
                            provider=_binding(provider), model=model, messages=messages,
                            cached=prepared["cached"], digest=outgoing.context.digest(), deliverable=outgoing.sendable,
                            layer_snapshot={name: name in ran for name in LAYERS})
-            receipt = base64.urlsafe_b64encode(crypto.seal_token(
-                self.repo.chat_secret(chat_id),
-                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(),
-                f"request:{chat_id}",
-            )).decode("ascii")
+            receipt = _receipt(self.repo.chat_secret(chat_id), chat_id, payload)
             if receipt_limit is not None and len(receipt) > receipt_limit:
                 raise TextTooLong("Облачная квитанция превышает предел отправки: сократите историю запроса")
 
@@ -249,10 +273,8 @@ class IntegrationService(ChatService):
 
     def send_request(self, chat_id: str, user_id: str, key, receipt: str) -> tuple[str, str]:
         try:
-            sealed = base64.b64decode(receipt, altchars=b"-_", validate=True)
-            payload = json.loads(crypto.unseal_token(
-                self.repo.chat_secret(chat_id), sealed, f"request:{chat_id}",
-            ))
+            raw, fingerprint = crypto.open_receipt(self.repo.chat_secret(chat_id), receipt, f"request:{chat_id}")
+            payload = json.loads(raw)
         except (ValueError, crypto.CryptoError):
             raise SendRefused("Предпросмотр недействителен: проверьте запрос ещё раз", code="receipt_invalid") from None
         if payload["key"] != key.id:
@@ -261,7 +283,6 @@ class IntegrationService(ChatService):
             raise SendRefused("Предпросмотр истёк: проверьте запрос ещё раз", code="receipt_expired")
         if payload.get("mode") == "local":
             raise SendRefused("Локальный предпросмотр нельзя отправить в облако", code="receipt_invalid")
-        fingerprint = hashlib.sha256(sealed).hexdigest()
         accepted = self.repo.accepted_request(chat_id, fingerprint)
         if accepted is not None:
             return accepted

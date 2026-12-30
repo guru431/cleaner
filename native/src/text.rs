@@ -40,7 +40,7 @@ pub fn word(c: char) -> bool {
     c == '_' || letter(c) || c.is_numeric()
 }
 
-fn space(c: char) -> bool {
+pub fn space(c: char) -> bool {
     c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}')
 }
 

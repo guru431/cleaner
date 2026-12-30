@@ -12,9 +12,11 @@ import re
 from cleaner.core.detect.base import DetectContext
 from cleaner.core.detect.rules import _URL_SERVICE_LOGINS
 from cleaner.core.detect.secrets import (
-    _CURL, _NET_USER, _PROSE_WORDS, _TRAILING, _looks_like_password, _net_user_password, _value as _secret_value,
+    _CURL, _NET_USER, _NOT_SECRET, _PROSE_WORDS, _TRAILING, _capture, _looks_like_password, _net_user_password,
+    _value as _secret_value,
 )
 from cleaner.core.types import EntityType, Span
+from cleaner.native import rust
 
 name = "secrets"
 
@@ -249,7 +251,33 @@ def _commands(text: str, ctx: DetectContext) -> list[Span]:
     return spans
 
 
+def _native_credentials(text: str, ctx: DetectContext) -> list[Span]:
+    events = []
+    for m in _EVENT_LABEL.finditer(text):
+        value = _EVENT_VALUE.match(text, m.end())
+        events.append((m.start(), (m["en"] or m["ru"]) in ("Name", "Имя"), value.span("value") if value else None))
+    commands = []
+    for pattern, groups in ((_CURL, ("dlogin", "slogin", "blogin")), (_NET_USER, ("qlogin", "login"))):
+        for m in pattern.finditer(text):
+            login = next(group for group in groups if m[group] is not None)
+            commands.append((m.span(login), _capture(m), pattern is _NET_USER))
+    captures = (
+        [(m.span("word"), bool(m["quote"]), m["sep"] == "=", m.end()) for m in _ACCOUNT_KEY.finditer(text)],
+        [m.end() for m in _LOGIN_WORD.finditer(text)], events,
+        [m.span("login" if m["login"] else "session") for m in _SSHD.finditer(text)],
+        [(m.span("login"), m.span("password")) for m in _PAIR.finditer(text)], commands,
+    )
+    if not any(captures):
+        return []
+    lists = (_NOT_LOGIN, _SERVICE_ACCOUNTS, ctx.builtin.builtin_accounts, _CODE_OBJECTS, _URL_SERVICE_LOGINS,
+             _NOT_SECRET, _PROSE_WORDS)
+    return [Span(start, end, EntityType(kind), name, searchable=searchable)
+            for start, end, kind, searchable in rust.detect_credentials(text, captures, lists)]
+
+
 def detect(text: str, ctx: DetectContext) -> list[Span]:
+    if rust is not None:
+        return _native_credentials(text, ctx)
     return (
         _keyed(text, ctx) + _after_login_word(text, ctx) + _windows_event(text, ctx) + _sshd(text, ctx)
         + _pairs(text, ctx) + _commands(text, ctx)

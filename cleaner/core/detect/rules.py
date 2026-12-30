@@ -422,6 +422,28 @@ def _contacts(text: str, ctx: DetectContext, add: Add) -> None:
             add(m.start("login"), m.start("login") + len(login), EntityType.ACCOUNT)
 
 
+def _native_rules(text: str) -> list[Span]:
+    if _TYPOGRAPHIC.search(text):
+        text = rust.numeric_typography(text)
+    matches = {
+        kind: [m.span() for m in pattern.finditer(text)]
+        for kind, pattern in (
+            ("ru", _PHONE_RU), ("intl", _PHONE_INTL), ("local", _PHONE_LOCAL), ("snils", _SNILS),
+            ("number", _NUMBER), ("iban", _IBAN), ("passport", _PASSPORT), ("foreign", _FOREIGN_PASSPORT),
+            ("document", _DOCUMENT),
+        )
+    }
+    matches["runs"] = [m.span() for m in _DIGIT_RUN.finditer(text) if m.end() - m.start() >= 9]
+    matches["person"] = [m.span(m.lastindex) for m in _TRANSLITERATED.finditer(text)]
+    matches["series"] = [(m.start(1), m.end(2)) for m in _PASSPORT_WORDS.finditer(text)]
+    lower = text.lower()
+    dates = any(word in lower for word in ("дата рождения", "д.р.", "г.р.", "родил", "born", "dob", "date of birth", "birthday"))
+    matches["date"] = [m.span() for m in _DATE.finditer(text)] if dates else []
+    matches["written"] = [m.span() for m in _DATE_WORDS.finditer(text)] if dates else []
+    return [Span(start, end, EntityType(kind), name, validated=validated)
+            for start, end, kind, validated in rust.detect_rules(text, matches)]
+
+
 def detect(text: str, ctx: DetectContext) -> list[Span]:
     spans: list[Span] = []
 
@@ -429,6 +451,9 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
         spans.append(Span(start, end, type_, name, validated=validated))
 
     _contacts(text, ctx, add)
+    if rust is not None:
+        spans.extend(_native_rules(text))
+        return spans
     if _TYPOGRAPHIC.search(text):
         # дальше — номера: та же длина, позиции те же (_PLAIN)
         text = _DASH_BETWEEN_DIGITS.sub(r"\1-", text).translate(_PLAIN)
@@ -448,30 +473,14 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
     for m in _PHONE_LOCAL.finditer(text):
         if _phone_near(text, m.start(), m.end()):
             add(m.start(), m.end(), EntityType.PHONE)
-    if rust is not None:
-        runs = [m for m in _DIGIT_RUN.finditer(text) if m.end() - m.start() >= 9]
-        cards = iter(rust.detect_numbers(text, [m.span() for m in runs], []))
-        card = next(cards, None)
-        for m in runs:
-            while card and card[0] < m.end():
-                start, end, kind, validated = card
-                add(start, end, EntityType(kind), validated)
-                card = next(cards, None)
-            if not m.group().isdecimal():
-                _grouped(text, m, add)
-    else:
-        for m in _DIGIT_RUN.finditer(text):
-            _cards(text, m, add)
-            _grouped(text, m, add)
+    for m in _DIGIT_RUN.finditer(text):
+        _cards(text, m, add)
+        _grouped(text, m, add)
     for m in _SNILS.finditer(text):
         if not _ipv4(m.group()) and validators.snils(_digits(m.group())):
             add(m.start(), m.end(), EntityType.SNILS, True)
-    if rust is not None:
-        for start, end, kind, validated in rust.detect_numbers(text, [], [m.span() for m in _NUMBER.finditer(text)]):
-            add(start, end, EntityType(kind), validated)
-    else:
-        for m in _NUMBER.finditer(text):
-            _number(text, m, add)
+    for m in _NUMBER.finditer(text):
+        _number(text, m, add)
     for m in _IBAN.finditer(text):
         if validators.iban(m.group()):
             add(m.start(), m.end(), EntityType.BANK_ACCOUNT, True)

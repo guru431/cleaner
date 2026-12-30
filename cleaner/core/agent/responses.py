@@ -14,6 +14,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from cleaner.native import rust
 from cleaner.core.agent import ledger, walk
 from cleaner.core.agent.stream import DeltaRestorer, RestorationBudget, event_name, map_strings, usage_numbers
 from cleaner.core.agent.walk import (
@@ -68,6 +69,8 @@ def _call_node(item: dict) -> dict:
 
 
 def responses_units(body: dict) -> list[Unit]:
+    if rust is not None:
+        return [Unit(*row) for row in rust.agent_units("responses", body)]
     units: list[Unit] = []
     instructions = body.get("instructions")
     if isinstance(instructions, str):
@@ -117,6 +120,8 @@ def first_user(body: dict) -> object:
     """Первое сообщение пользователя — для отпечатка разговора (6.3). У Codex это окружение (<environment_context>):
     у сессий в одном каталоге в один день оно одинаково, поэтому в отпечаток входит и id элемента — свой у сессии и тот
     же после возобновления (проверка 18.1b 5В)."""
+    if rust is not None:
+        return rust.agent_first(body, True)
     items = body.get("input")
     if isinstance(items, str):
         return [text_block(items)]
@@ -131,6 +136,8 @@ def first_user(body: dict) -> object:
 
 def structural(body: dict) -> list[str]:
     """Служебные строки: имена инструментов (в tools, в additional_tools, вложенные, в вызовах истории), параметры."""
+    if rust is not None:
+        return rust.agent_structural("responses", body)
     out: list[str] = []
 
     def names(tools: object) -> None:
@@ -177,6 +184,8 @@ def _tool_def(node: dict, clean: Callable[[str], str]) -> dict:
 
 def sanitize_unit(unit: Unit, clean: Callable[[str], str]) -> object:
     """Новый узел с очищенным текстом в виде запроса: аргументы вызова — снова строкой JSON."""
+    if rust is not None:
+        return rust.agent_sanitize("responses", unit.kind, unit.node, clean, ledger.placeholder(ledger.REASONS["media"]))
     node = unit.node
     if unit.kind == "text":
         return dict(extra_fields(unit.kind, node, clean, "responses"), text=clean(node["text"]))
@@ -203,6 +212,8 @@ def sanitize_unit(unit: Unit, clean: Callable[[str], str]) -> object:
 
 
 def contains_media(unit: Unit) -> bool:
+    if rust is not None:
+        return rust.agent_contains_media("responses", unit.kind, unit.node)
     if unit.kind == "media":
         return True
     output = unit.node.get("output") if unit.kind == "tool_result" and isinstance(unit.node, dict) else None
@@ -211,6 +222,9 @@ def contains_media(unit: Unit) -> bool:
 
 def placeholder(unit: Unit, reason: str) -> object:
     """Пометка удержанного блока того же вида (7.4): у результата инструмента — его выводом."""
+    if rust is not None:
+        return rust.agent_placeholder("responses", unit.kind, unit.node, ledger.placeholder(reason),
+                                      unit.role == "params", len(unit.path) == 2 and unit.path[0] == "input")
     text = ledger.placeholder(reason)
     node = unit.node if isinstance(unit.node, dict) else {}
     if unit.kind == "reasoning":
@@ -254,6 +268,8 @@ def ledger_node(role: str, kind: str, node: object) -> object:
 
 
 def rebuild(body: dict, replaced: dict) -> dict:
+    if rust is not None:
+        return rust.agent_rebuild(body, replaced, KEEP, True)
     replaced = dict(replaced)
     for path, node in replaced.items():
         if len(path) == 2 and path[0] == "input" and isinstance(node, dict) and node.get("type") in OPAQUE:
@@ -268,6 +284,8 @@ def rebuild(body: dict, replaced: dict) -> dict:
 
 def add_instruction(body: dict, text: str) -> dict:
     """Служебная инструкция — сообщением developer перед первым сообщением пользователя (8.8)."""
+    if rust is not None:
+        return rust.agent_instruction("responses", body, text)
     instruction = {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}
     items = body.get("input")
     if not isinstance(items, list):
@@ -338,6 +356,8 @@ class ResponsesStream:
     def _tool_input(self, key: tuple, name: str, raw: str) -> str:
         """Итоговые события повторяют аргументы одного вызова: восстановление и расход бюджета считаются один раз."""
         slot = (*key, name)
+        if rust is not None:
+            return rust.agent_tool_input(self.restored_inputs, slot, name, raw, self._restore_exact)
         cached = self.restored_inputs.get(slot)
         if cached is not None:
             if cached[0] != raw:
@@ -421,6 +441,8 @@ class ResponsesStream:
         self.pairs.append((_call_node(restored), _item_node(item)))
 
     def _item_key(self, item_id: object, output_index: object) -> tuple:
+        if rust is not None:
+            return rust.agent_item_key(self.item_keys, self.item_ids, item_id, output_index)
         ref, idx = (item_id, None), (None, output_index)
         by_id = self.item_keys.get(ref) if item_id is not None else None
         by_index = self.item_keys.get(idx) if output_index is not None else None
@@ -437,6 +459,8 @@ class ResponsesStream:
 
     def _item(self, item: dict, output_index: object = None) -> dict:
         """Элемент ответа с восстановленным текстом, аргументами, патчем, командой; пары — в pairs, один раз."""
+        if rust is not None:
+            return rust.agent_response_item(self, item, output_index)
         item_id = item.get("id")
         key = self._item_key(item_id, output_index)
         kind = item.get("type")
@@ -478,6 +502,8 @@ class ResponsesStream:
         return restored
 
     def feed(self, event: dict) -> list[dict]:
+        if rust is not None:
+            return rust.agent_responses_feed(self, event)
         type_ = event_name(event)
         item_id = event.get("item_id")
         key = self._item_key(item_id, event.get("output_index"))
@@ -547,6 +573,8 @@ class ResponsesStream:
 
     def complete(self, body: dict) -> dict:
         """Ответ без потока: те же тексты и аргументы, что дал бы поток."""
+        if rust is not None:
+            return rust.agent_responses_complete(self, body)
         output = body.get("output")
         if not isinstance(output, list) or not output or any(not isinstance(item, dict) for item in output):
             raise ValueError("output")

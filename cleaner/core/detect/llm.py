@@ -15,6 +15,7 @@ from cleaner.core.detect.base import DetectorError
 from cleaner.core.entities import labels
 from cleaner.core.match import find_forms
 from cleaner.core.types import ChatState, EntityType, Span
+from cleaner.native import rust
 
 name = "llm"
 CHUNK = 6000
@@ -68,6 +69,8 @@ class Completer(Protocol):
 
 def chunks(text: str, size: int = CHUNK, overlap: int = OVERLAP) -> list[tuple[int, int]]:
     """Части по size знаков с перекрытием overlap: строка на стыке целиком попадает хотя бы в одну."""
+    if rust is not None:
+        return rust.model_chunks(len(text), size, overlap)
     if not text:
         return []
     out, start = [], 0
@@ -92,6 +95,8 @@ def load_json(raw: str) -> object:
 
 
 def parse_items(raw: str) -> list[tuple[str, str]]:
+    if rust is not None:
+        return rust.model_items(raw)
     data = load_json(raw)
     items = data.get("items") if isinstance(data, dict) else None
     if not isinstance(items, list):
@@ -150,6 +155,9 @@ class LlmLayer:
             if not retry:
                 raise DetectorError("Слой 5: ответ локальной модели не разбирается") from None
             return self._halves(chunk, finder)
+        if rust is not None:
+            selected = rust.select_items(chunk, pairs, frozenset(TYPES), _MAX_VALUE)
+            return [(value, EntityType(kind)) for value, kind in selected if not finder.finditer(value)]
         found = [(value.strip(), kind) for value, kind in pairs]
         return [(value, _type(kind)) for value, kind in found if _acceptable(value, chunk, finder)]
 

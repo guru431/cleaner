@@ -278,6 +278,9 @@ def owners(state: ChatState, key: str) -> list[str]:
     surrogate = table[key]
     ids = [surrogate.entity_id]
     if surrogate.kind == "host" and "." in key:
+        if rust is not None:
+            ids.extend(table[part].entity_id for part, _ in rust.host_parts(table, key, None) if part is not None)
+            return list(dict.fromkeys(ids))
         fakes = key.split(".")
         left = max(0, len(fakes) - (1 if _LABEL.fullmatch(fakes[-1]) else 2))      # части слева от домена
         for fake in [*fakes[:left], ".".join(fakes[left:])]:

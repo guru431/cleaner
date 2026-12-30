@@ -33,13 +33,23 @@ pub struct Address {
 }
 
 fn ipv6_string(ip: Ipv6Addr) -> String {
-    // Python uses hex segments also for IPv4-mapped IPv6.
+    // Keep one representation in the index across Python 3.12 and 3.14.
     if let Some(v4) = ip.to_ipv4_mapped() {
         let v = u32::from(v4);
         format!("::ffff:{:x}:{:x}", v >> 16, v & 65535)
     } else {
         ip.to_string()
     }
+}
+
+pub fn index_key(key: String) -> String {
+    if key.starts_with("::ffff:") && key.contains('.') {
+        let (raw, suffix) = key.split_at(key.find('/').unwrap_or(key.len()));
+        if let Ok(ip) = raw.parse() {
+            return ipv6_string(ip) + suffix;
+        }
+    }
+    key
 }
 
 pub fn addresses(text: &str, v4: bool, v6: bool, padded: bool, mut accept: impl FnMut(Address)) {

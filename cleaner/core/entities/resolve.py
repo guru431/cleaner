@@ -50,8 +50,8 @@ class ResolvedSpan:
 
 def canonical_key(type_: EntityType, value: str) -> str:
     """Ключ, по которому разные написания одного значения сводятся к одной сущности."""
-    if rust is not None and type_ is not T.ORG:
-        return rust.canonical(type_, value)
+    if rust is not None:
+        return rust.org_key(value) if type_ is T.ORG else rust.canonical(type_, value)
     if type_ is T.EMAIL:
         # «%40» и «%2B» в ссылке и журнале веб-сервера — «@» и «+» (слой 1): «ivanov%40contoso.ru» — тот же ящик.
         return _ENCODED_MAIL.sub(lambda m: "@" if m.group() == "%40" else "+", value.lower())
@@ -92,6 +92,11 @@ def _legacy(type_: EntityType, key: str) -> str | None:
 
 
 def _ip_text(value: str) -> str:
+    if rust is not None:
+        address = rust.ip_text(value, True, netmap.MAPPED_DOTTED)
+        if address is None:
+            raise ValueError("invalid IP address")
+        return address
     ip, prefix = netmap.parse(value)
     if prefix is None:
         return str(ip)
@@ -104,7 +109,9 @@ def validate_structured_aliases(type_: EntityType | None, value: str, aliases: t
     if not aliases:
         return
     forms = (value, *aliases)
-    if type_ is T.IP:
+    if rust is not None:
+        valid = rust.valid_aliases(type_ or "", forms)
+    elif type_ is T.IP:
         try:
             addresses = [netmap.parse(_ip_text(form)) for form in forms]
             valid = len({(ip.version, prefix) for ip, prefix in addresses}) == 1
@@ -148,6 +155,8 @@ def _fake_forms(fake: str) -> set[str]:
 
 
 def entity_key(type_: EntityType, value: str, *, written: bool = False) -> str:
+    if rust is not None:
+        return rust.entity_key(type_, value, written, netmap.MAPPED_DOTTED)
     if type_ in (T.HOST, T.DOMAIN) and _NAME.fullmatch(hostmap.dotted(value)):
         name = hostmap.dotted(value)
         return name if written else name.lower()
@@ -174,10 +183,10 @@ class Resolver:
         self.state = state
         self.settings = settings
         self.text = text
-        self.text_lower = text.lower()
+        self.text_lower = text.lower() if rust is None else ""
         self.generic = generic_labels
         self.index = {kind: {} for kind in T}
-        for entity in state.entities.values():
+        for entity in state.entities.values() if rust is None else ():
             self.index[entity.type][entity.key] = entity
         self._detached = set()
         # Режим написаний (чат шлюза, спецификация 2026-10-28, раздел 11): ключ сущности — точное написание, без сведения
@@ -190,7 +199,7 @@ class Resolver:
         # влитой переходят к ней. Ключ, уже занятый другой сущностью, остаётся за той.
         # Так же — адрес с «%40» (до 09.11.2026 его ключ был с «%40», canonical_key): ключи сохранённых чатов не
         # переписываются, сравнение идёт по сегодняшнему ключу написаний. Телефон находит _legacy.
-        for entity in () if self.written else state.entities.values():
+        for entity in () if self.written or rust is not None else state.entities.values():
             encoded = entity.type is T.EMAIL
             for form in entity.forms:
                 if has_invisible(form) or (encoded and "%" in form):
@@ -234,6 +243,8 @@ class Resolver:
     _dictionary_key = staticmethod(entity_key)
 
     def run(self, text: str, spans: list[MergedSpan], people: dict[str, str] | None = None) -> list[ResolvedSpan]:
+        if rust is not None:
+            return self._run_native(text, spans, people)
         for span in spans:
             if span.type is T.IP:
                 try:
@@ -243,6 +254,69 @@ class Resolver:
         return [
             self._resolve(span, text[span.start:span.end] if span.value is None else span.value, people) for span in spans
         ]
+
+    @staticmethod
+    def _row(e: Entity):
+        return (e.id, e.type, e.number, e.key, e.restore_value, e.origin, e.forms, list(e.parts.items()), e.words,
+                e.restore_rank)
+
+    def _run_native(self, text: str, spans: list[MergedSpan], people: dict[str, str] | None) -> list[ResolvedSpan]:
+        if not spans:
+            return []
+        state = self.state
+        # A plain written turn only needs records for the exact keys it touches.
+        # Aliases, secondary spellings and MAC allocation require whole-table lookups.
+        original = None
+        if self.written and not people and not state.key_alias and not any(s.forms or s.type is T.MAC for s in spans):
+            original = dict(index={(e.type, e.key): e for e in state.entities.values()}, entities=state.entities,
+                            issued=state.issued, surrogates=state.surrogates)
+            rows, issued, replacements = [], {}, {}
+        else:
+            rows = [self._row(e) for e in state.entities.values()]
+            issued, replacements = state.issued, state.surrogates
+        snapshot = (rows, state.key_alias, issued, replacements, state.counters, state.net6,
+                    state.reserved_names, state.foreign_labels)
+        strict = {t: STRICTNESS.get(policy, 0) for t, policy in self.settings.policies.items()}
+        reserved = {labels.bare_label(m) for m in labels.TOLERANT.finditer(self.text)} if self._text_labels is None else set()
+        options = (self.written, state.label_style == "square", netmap.MAPPED_DOTTED, NAME_WORDS, hostmap.MAX_NAME,
+                   self.alias, self.manual, self.generic, self.open_values, strict, reserved)
+        inputs = [(s.type, text[s.start:s.end], s.value, s.sources, s.searchable, s.forms, s.follows, s.precedes,
+                   people.get(f"{s.start}:{s.end}") if people else None) for s in spans]
+        result, changed, issued, replacements, counters, net6 = rust.resolve_entities(
+            self.text, state.net_key, self, snapshot, options, inputs, original,
+        )
+        # A written snapshot shares untouched records with the previous turn.
+        # Update existing objects in place only in ordinary (non-agent) chats.
+        for identifier, kind, number, key, value, origin, forms, parts, words, rank in changed:
+            existing = state.entities.get(identifier)
+            if self.written or existing is None:
+                state.entities[identifier] = Entity(identifier, T(kind), number, key, value, origin, forms, dict(parts),
+                                                    words, rank)
+            else:
+                existing.number, existing.restore_value, existing.restore_rank = number, value, rank
+                existing.forms[:], existing.words[:] = forms, words
+                existing.parts.update(parts)
+        state.issued.update(issued)
+        state.surrogates.update((fake, Surrogate(*row)) for fake, row in replacements)
+        state.counters.update(counters)
+        state.net6.update(net6)
+        return [ResolvedSpan(s.start, s.end, entity_id, fake, s.sources, s.validated)
+                for s, (entity_id, fake) in zip(spans, result, strict=True)]
+
+    # Resources shared with the Python detectors, requested lazily during a native pass.
+    @staticmethod
+    def mention(value: str):
+        return names.analyses(names.parse(value))
+
+    def split_name(self, value: str, precedes: bool) -> tuple[list[str], str]:
+        return name_parts(value, precedes, self.name_rules)
+
+    def text_addresses(self) -> set[str]:
+        def tokens():
+            for m in _ADDRESS_TOKEN.finditer(self.text):
+                token = m.group("v6") or m.group()
+                yield token[:-1] if token.endswith(":") and not token.endswith("::") else token
+        return netmap.addresses(tokens())
 
     def _resolve(self, span: MergedSpan, value: str, people: dict[str, str] | None = None) -> ResolvedSpan:
         if people and span.type in (T.PERSON, T.ORG):
@@ -346,6 +420,9 @@ class Resolver:
 
     @staticmethod
     def reserve_names(state: ChatState, text: str) -> None:
+        if rust is not None:
+            state.reserved_names.update(rust.reserve_names([text.lower()], False))
+            return
         state.reserved_names.update(m.group() for m in _ISSUED_NAME.finditer(text.lower()))
 
     def _taken(self, candidate: str) -> bool:

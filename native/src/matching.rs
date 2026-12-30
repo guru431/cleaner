@@ -172,7 +172,14 @@ impl Digits {
     }
 
     pub fn find(&self, text: &str) -> Vec<Hit> {
-        if self.keys.is_empty() {
+        self.find_with(text, None)
+    }
+
+    // Both tables participate in the same longest-match decision. Running
+    // two independent scans could return a partial phone or account number.
+    pub fn find_with(&self, text: &str, tail: Option<(&Self, usize)>) -> Vec<Hit> {
+        let longest = self.longest.max(tail.map_or(0, |(index, _)| index.longest));
+        if longest == 0 {
             return Vec::new();
         }
         let chars: Vec<char> = text.chars().collect();
@@ -188,13 +195,17 @@ impl Digits {
             let mut best = None;
             digits.clear();
             // Only match complete digit groups. A newline always breaks a chain.
-            while j < chars.len() && chars[j].is_ascii_digit() && digits.len() < self.longest {
-                while j < chars.len() && chars[j].is_ascii_digit() && digits.len() <= self.longest {
+            while j < chars.len() && chars[j].is_ascii_digit() && digits.len() < longest {
+                while j < chars.len() && chars[j].is_ascii_digit() && digits.len() <= longest {
                     digits.push(chars[j]);
                     j += 1;
                 }
                 if digits.len() >= 9
-                    && let Some(&payload) = self.keys.get(&digits)
+                    && let Some(payload) = self.keys.get(&digits).copied().or_else(|| {
+                        tail.and_then(|(index, offset)| {
+                            index.keys.get(&digits).map(|&i| i + offset)
+                        })
+                    })
                 {
                     best = Some((j, payload));
                 }

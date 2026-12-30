@@ -4,8 +4,13 @@ import io
 import zipfile
 from contextlib import closing
 
+from cleaner.native import rust
+
 
 def table(rows):
+    if rust is not None:
+        return rust.markdown_table([[str(value) for value in row] for row in rows])
+
     def line(values):
         cells = (str(value).replace("|", r"\|").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>") for value in values)
         return "| " + " | ".join(cells) + " |"

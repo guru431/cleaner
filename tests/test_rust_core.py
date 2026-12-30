@@ -10,13 +10,12 @@ from types import SimpleNamespace
 import pytest
 
 from cleaner import native, selfcheck
-from cleaner.core import cache, leakcheck, match, pipeline, restore, surrogates, validators
+from cleaner.core import cache, leakcheck, pipeline, restore, surrogates
 from cleaner.core.agent import ledger
-from cleaner.core.detect import merge, rules, secrets
-from cleaner.core.entities import netmap, resolve
+from cleaner.core.detect import merge
 from cleaner.core.types import ChatState, DictEntry, EntityType as T, Policy, Settings, Surrogate
 from cleaner.ingest import textfiles
-from cleaner.storage import crypto
+from cleaner.storage import codec, crypto, repo as repository
 
 ROOT = Path(__file__).resolve().parents[1]
 RUST = native.rust
@@ -111,21 +110,27 @@ def test_chat_round_trip_between_engines(repo, monkeypatch):
     aad = "поле:1"
     with monkeypatch.context() as patch:
         patch.setattr(crypto, "rust", None)
+        patch.setattr(codec, "rust", None)
+        patch.setattr(repository, "rust", None)
         user = repo.create_user("test", "hash", "user")
         chat = repo.create_chat(user, "Тема")
         state, version = repo.load_state(chat)
         result = pipeline.sanitize(state, selfcheck.TEXT, Settings())
-        repo.commit_chat(chat, state, version)
+        repo.commit_chat(chat, state, version, [repository.Item("old", 0, "input", selfcheck.TEXT, result.sanitized)])
         token = crypto.seal_token(key, b"example", aad)
     assert crypto.unseal_token(key, token, aad) == b"example"
     state, version = repo.load_state(chat)
+    assert repo.item(chat, "old").original == selfcheck.TEXT
     assert result.sanitized == pipeline.sanitize(state, selfcheck.TEXT, Settings()).sanitized
     repo.rename_chat(chat, "Тема 2")
     second = pipeline.sanitize(state, "phone: 89161234567", Settings())
-    repo.commit_chat(chat, state, version)
+    repo.commit_chat(chat, state, version, [repository.Item("new", 0, "input", "пример", second.sanitized)])
     token = crypto.seal_token(key, b"example", aad)
     with monkeypatch.context() as patch:
         patch.setattr(crypto, "rust", None)
+        patch.setattr(codec, "rust", None)
+        patch.setattr(repository, "rust", None)
+        assert repo.item(chat, "new").sanitized == second.sanitized
         assert crypto.unseal_token(key, token, aad) == b"example"
         state, _ = repo.load_state(chat)
         assert repo.chats(user)[0].title == "Тема 2"
@@ -239,8 +244,9 @@ def test_pipeline_parity_across_turns(monkeypatch):
     for style in ("angle", "square"):
         actual = transcript(style)
         with monkeypatch.context() as patch:
-            for module in (leakcheck, match, pipeline, restore, surrogates, validators, merge, rules, secrets, netmap, resolve):
-                patch.setattr(module, "rust", None)
+            for name, module in list(sys.modules.items()):
+                if name.startswith("cleaner.core.") and module is not None and vars(module).get("rust") is RUST:
+                    patch.setattr(module, "rust", None)
             assert transcript(style) == actual
 
 

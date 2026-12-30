@@ -6,10 +6,11 @@ import re
 from collections.abc import Iterator
 from functools import lru_cache
 
-from cleaner.core.detect.base import DetectContext, load_builtin
+from cleaner.core.detect.base import Builtin, DetectContext, load_builtin
 from cleaner.core.entities import hostmap, macsid, netmap
 from cleaner.core.entities.labels import SHAPE as _LABEL
 from cleaner.core.types import EntityType, Span
+from cleaner.native import rust
 
 name = "infra"
 
@@ -213,6 +214,24 @@ def _ipv6(text: str) -> Iterator[Span]:
             yield Span(start, start + len(candidate), EntityType.IP, name, validated=True)
 
 
+def _native_addresses(text: str) -> Iterator[Span]:
+    ipv4 = []
+    if " ." in text or ". " in text or "\t" in text:
+        ipv4.extend((m.start(), m.span()) for m in _SPACED_IP.finditer(text) if " " in m[0] or "\t" in m[0])
+    ipv4.extend((m.start(), m.span()) for m in _HEX_IP.finditer(text))
+    ipv4.extend((m.start(), m.span("ip")) for m in _DWORD_IP.finditer(text))
+    ipv4.extend((m.start(), m.span()) for m in _IPV4.finditer(text))
+    ipv6 = [m.span("addr") for m in _IPV6.finditer(text)]
+    if "mac" in text.lower():
+        macs = [m.span("plain" if m["plain"] else "compact" if m["compact"] else 0)
+                for m in macsid.MAC_FIELD.finditer(text)]
+    else:
+        macs = [m.span() for m in macsid.MAC_SEPARATED.finditer(text)]
+    if ipv4 or ipv6 or macs:
+        for start, end, kind, validated in rust.detect_addresses(text, ipv4, ipv6, macs):
+            yield Span(start, end, EntityType(kind), name, validated=validated)
+
+
 def _mac(text: str) -> Iterator[Span]:
     allow_plain = "mac" in text.lower()
     pattern = macsid.MAC_FIELD if allow_plain else macsid.MAC_SEPARATED
@@ -302,11 +321,19 @@ def _tenant(name: str, domain: str, listed: frozenset[str], generic: frozenset[s
     return found
 
 
+@lru_cache(maxsize=16)
+def _native_domains(builtin: Builtin):
+    return rust.DomainRules(builtin.well_known_domains, builtin.generic_labels, builtin.ambiguous_suffixes,
+                            builtin.tenant_suffixes)
+
+
 def tenant_suffix(value: str) -> int:
     """Число частей суффикса арендатора у имени под общеизвестным доменом (_tenant; 0 — имя не арендатора). У такого
     имени подменяются только части слева от суффикса, а сам он остаётся открытым (resolve.name_parts): облачный домен
     вендора — не сущность, и его служебные имена в других текстах чата не скрываются."""
     builtin = load_builtin()
+    if rust is not None:
+        return _native_domains(builtin).tenant_suffix(value, hostmap.private_suffix)
     name = hostmap.dotted(value.lower()).strip(".")
     known, longest = builtin.well_known_domains, _longest(builtin.well_known_domains)
     end = len(name)
@@ -322,8 +349,10 @@ def well_known(value: str, ctx: DetectContext) -> bool:
     общеизвестным доменом — с меткой арендатора (_tenant) — общеизвестным не считается, если его нет в списке «никогда не
     скрывать». Суффиксы сверяются справа и не длиннее самого длинного значения списков: цепочка из тысяч частей
     («abc.def.…») иначе проверялась бы квадратичное время. «\\.» и «\\\\.» — точка."""
-    name = hostmap.dotted(value.lower()).strip(".")
     known, never = ctx.builtin.well_known_domains, ctx.settings.never
+    if rust is not None:
+        return _native_domains(ctx.builtin).well_known(value, never, _longest(never), hostmap.private_suffix)
+    name = hostmap.dotted(value.lower()).strip(".")
     if "." not in name:
         return name in known or name in never or name in ctx.builtin.generic_labels
     longest = max(_longest(known), _longest(never))
@@ -414,7 +443,30 @@ def _named(m: re.Match) -> Iterator[tuple[int, str]]:
         yield m.start("hosts") + host.start(), host.group()
 
 
+def _native_hosts(text: str, ctx: DetectContext) -> Iterator[Span]:
+    captures = [(start, start + len(host), "named")
+                for pattern in (_URL_HOST, _UNC_HOST, _PARAM_HOST, _REMOTE_SWITCH, _COMMAND_UNC, _RDP_HOST,
+                                _SYSLOG_HOST, _SHORT_HOST)
+                for m in pattern.finditer(text) for start, host in _named(m)]
+    captures.extend((*m.span("host"), "machine") for m in _MACHINE.finditer(text))
+    captures.extend((*m.span(), "plain") for m in _DOTTED.finditer(text))
+    if "\\." in text:
+        captures.extend((*m.span(), "escaped") for pattern in (_ESCAPED, _BOUNDED) for m in pattern.finditer(text))
+    captures.extend((*m.span(), "labelled") for m in _LABELLED.finditer(text))
+    if captures:
+        known = _native_domains(ctx.builtin)
+        never = ctx.settings.never
+        matches = known.detect_hosts(text, captures, (ctx.issued_domains, ctx.issued_names), (never, _longest(never)),
+                                     hostmap.private_suffix, hostmap.has_known_suffix)
+        for start, end, host in matches:
+            kind = EntityType.HOST if host else _name_type(hostmap.dotted(text[start:end]))
+            yield Span(start, end, kind, name)
+
+
 def _hosts(text: str, ctx: DetectContext) -> Iterator[Span]:
+    if rust is not None:
+        yield from _native_hosts(text, ctx)
+        return
     for pattern in (_URL_HOST, _UNC_HOST, _PARAM_HOST, _REMOTE_SWITCH, _COMMAND_UNC, _RDP_HOST, _SYSLOG_HOST, _SHORT_HOST):
         for m in pattern.finditer(text):
             for start, host in _named(m):
@@ -468,6 +520,26 @@ def _accounts(text: str, ctx: DetectContext) -> Iterator[Span]:
     for entry in ctx.settings.always:
         if entry.type is EntityType.DOMAIN:
             known_domains.update(form.lower() for form in (entry.value, *entry.aliases))
+    if rust is not None:
+        logins = [(m.span("dom"), m.span("login" if m["login"] else "jlogin" if m["jlogin"] else "ulogin"))
+                  for m in _DOMAIN_LOGIN.finditer(text)]
+        profiles = [m.span("spaced" if m["spaced"] else "login") for m in _PROFILE.finditer(text)]
+        if logins or profiles:
+            for start, end, kind, validated in rust.detect_accounts(
+                text, logins, profiles, known_domains, builtin, _PROFILE_PLACEHOLDERS,
+            ):
+                yield Span(start, end, EntityType(kind), name, validated=validated)
+    else:
+        yield from _profile_logins(text, builtin, known_domains)
+    for m in _ONEDRIVE.finditer(text):
+        # Учётная запись — имя входа и домен с известным суффиксом через «_» (не меньше трёх частей): папка
+        # «personal/notes» или «personal/my_notes» — не она.
+        login = m.group("login")
+        if login.count("_") >= 2 and hostmap.has_known_suffix(login.replace("_", ".")):
+            yield Span(m.start("login"), m.end("login"), EntityType.ACCOUNT, name)
+
+
+def _profile_logins(text: str, builtin: frozenset[str], known_domains: set[str]) -> Iterator[Span]:
     # Имя NetBIOS домена Active Directory обычно — первая часть его имени DNS: «contoso» у «contoso.ru».
     known_domains.update([name.split(".", 1)[0] for name in known_domains if "." in name])
     for m in _DOMAIN_LOGIN.finditer(text):
@@ -492,16 +564,11 @@ def _accounts(text: str, ctx: DetectContext) -> Iterator[Span]:
         ):
             start = m.start(group)
             yield Span(start, start + len(login), EntityType.ACCOUNT, name)
-    for m in _ONEDRIVE.finditer(text):
-        # Учётная запись — имя входа и домен с известным суффиксом через «_» (не меньше трёх частей): папка
-        # «personal/notes» или «personal/my_notes» — не она.
-        login = m.group("login")
-        if login.count("_") >= 2 and hostmap.has_known_suffix(login.replace("_", ".")):
-            yield Span(m.start("login"), m.end("login"), EntityType.ACCOUNT, name)
 
 
 def detect(text: str, ctx: DetectContext) -> list[Span]:
-    spans = [*_ipv4(text), *_ipv6(text), *_mac(text), *_hosts(text, ctx), *_accounts(text, ctx)]
+    addresses = _native_addresses(text) if rust is not None else (*_ipv4(text), *_ipv6(text), *_mac(text))
+    spans = [*addresses, *_hosts(text, ctx), *_accounts(text, ctx)]
     spans += [Span(m.start(), m.end(), EntityType.SID, name, validated=True) for m in _SID.finditer(text)]
     spans += [Span(m.start(), m.end(), EntityType.DN, name) for m in _DN.finditer(text)]
     return spans

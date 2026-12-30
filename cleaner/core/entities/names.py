@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from cleaner.core.types import Entity
+from cleaner.native import rust
 
 FIXED_RANK = 1_000_000          # значение для восстановления задал пользователь — разбор его больше не меняет
 _ROLES = (("Surn", "last"), ("Name", "first"), ("Patr", "middle"))
@@ -68,7 +69,12 @@ def _word(token: str) -> Word:
 
 
 def parse(mention: str) -> tuple[Word, ...]:
-    return tuple(_word(token) for token in _TOKEN.findall(mention))
+    tokens = rust.name_tokens(mention) if rust is not None else _TOKEN.findall(mention)
+    return tuple(_word(token) for token in tokens)
+
+
+def analyses(mention: tuple[Word, ...]):
+    return [(word.options, word.initial, word.nominative) for word in mention]
 
 
 @lru_cache(maxsize=8192)
@@ -123,6 +129,11 @@ def _outcome(word: Word, entity: Entity) -> str:
 
 
 def _add(entity: Entity, mention: tuple[Word, ...]) -> None:
+    if rust is not None:
+        parts, words = rust.person_add(list(entity.parts.items()), entity.words, analyses(mention))
+        entity.parts.update(parts)
+        entity.words[:] = words
+        return
     for word in mention:
         if word.initial or not word.options or _outcome(word, entity) == "match":
             continue
@@ -148,6 +159,9 @@ def _initials(mention: tuple[Word, ...]) -> dict[str, str]:
 
 def compatible(mention: tuple[Word, ...], entity: Entity) -> bool:
     _ensure(entity)
+    if rust is not None:
+        earlier = [analyses(parse(form)) for form in entity.forms if "." in form]
+        return rust.person_compatible(list(entity.parts.items()), entity.words, analyses(mention), earlier)
     outcomes = [_outcome(word, entity) for word in mention if not word.initial]
     if entity.words and "first" in entity.parts and "last" not in entity.parts and len(outcomes) >= 2:
         if any(result == "new" and any(role == "last" for role, _ in word.options)
@@ -200,6 +214,8 @@ def word_keys(word: Word) -> set[str]:
 
 def rank(mention: tuple[Word, ...]) -> int:
     """Полнота написания; именительный падеж важнее полноты (раздел 5.9)."""
+    if rust is not None:
+        return rust.person_rank(analyses(mention))
     full = [word for word in mention if not word.initial]
     nominative = bool(full) and all(word.nominative for word in full)
     return 1000 * nominative + 10 * len(full) + (len(mention) - len(full))

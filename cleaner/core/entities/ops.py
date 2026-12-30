@@ -4,12 +4,16 @@ from __future__ import annotations
 from uuid import uuid4
 
 from cleaner.core import surrogates
+from cleaner.core.entities import netmap
 from cleaner.core.entities.names import FIXED_RANK
 from cleaner.core.types import STRICT_TYPES, ChatRule, ChatState, Entity, EntityType, Settings
+from cleaner.native import rust
 
 
 def unmasked(state: ChatState) -> frozenset[str]:
     """Значения, открытые правилом пользователя «открыть» (FR-6.2), в нижнем регистре: «открыто по решению пользователя»."""
+    if rust is not None:
+        return frozenset(rust.unmasked(state.rules))
     return frozenset(rule.value.lower() for rule in state.rules if rule.action == "unmask")
 
 
@@ -24,12 +28,18 @@ def _forget(state: ChatState, value: str) -> None:
 
 def mask(state: ChatState, value: str, type_: EntityType, bounds: str = "none") -> None:
     """Скрывать значение во всех текстах чата. Выделенное пользователем ищется где угодно (5.4)."""
+    if rust is not None:
+        rust.put_chat_rule(state.rules, ChatRule("mask", value, type_, bounds))
+        return
     _forget(state, value)
     state.rules.append(ChatRule("mask", value, type_, bounds))
 
 
 def unmask(state: ChatState, value: str) -> None:
     """Снять замену со значения во всех текстах чата. Прежняя замена остаётся восстановимой."""
+    if rust is not None:
+        rust.put_chat_rule(state.rules, ChatRule("unmask", value))
+        return
     _forget(state, value)
     state.rules.append(ChatRule("unmask", value))
 
@@ -42,6 +52,9 @@ def set_restore_value(state: ChatState, entity_id: str, value: str) -> None:
 
 def split_person(state: ChatState, item_id: str, occurrences: set[str], value: str, type_: EntityType = EntityType.PERSON) -> None:
     """Assign selected occurrences to a separate entity without modifying earlier labels."""
+    if rust is not None:
+        rust.split_occurrences(state, item_id, occurrences, value, type_, Entity, FIXED_RANK)
+        return
     identifier = uuid4().hex
     number = state.counters.get(type_.value, 0) + 1
     state.counters[type_.value] = number
@@ -62,6 +75,9 @@ def _original(state: ChatState, entity: Entity) -> str:
 def retype(state: ChatState, entity_id: str, new_type: EntityType) -> None:
     """Сменить тип: написания переходят в правила с новым типом, старая метка остаётся в таблице.
     У средней части имени узла написаний нет (отдельно она не ищется) — в правило идёт её значение из текста."""
+    if rust is not None:
+        rust.retype_entity(state, entity_id, new_type, (Entity, ChatRule), (FIXED_RANK, STRICT_TYPES, netmap.MAPPED_DOTTED))
+        return
     entity = state.entities[entity_id]
     # Правило ищет то же, что искали до смены типа: значение правила — как прежде (выделенное — где угодно),
     # остальное — с границами известных значений прежнего типа. Без границ часть имени «corp» скрывала бы
@@ -103,6 +119,9 @@ def _final(state: ChatState, entity: Entity) -> Entity:
 
 def merge_entities(state: ChatState, keep_id: str, drop_id: str) -> None:
     """Дальше оба значения получают замену сущности keep."""
+    if rust is not None:
+        rust.merge_entities(state, keep_id, drop_id)
+        return
     keep, drop = state.entities[keep_id], state.entities[drop_id]
     if keep.type is not drop.type:
         raise ValueError("объединять можно только сущности одного типа")
@@ -131,6 +150,9 @@ def revert(state: ChatState, before: ChatState) -> None:
     номер, вернувшийся в счётчик, достался бы другой сущности, а ответ облака восстановился бы чужим значением.
     Поэтому сущности, которых в снимке нет, остаются без написаний — не ищутся, но их замены восстанавливаются, как у
     сущности после смены типа (retype); замены, номера и подсети — объединением со снимком."""
+    if rust is not None:
+        rust.revert_entities(state, before, surrogates.held_types(state), surrogates.held_types(before))
+        return
     created = {key: entity for key, entity in state.entities.items() if key not in before.entities}
     for entity in created.values():
         entity.forms = []

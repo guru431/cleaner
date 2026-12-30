@@ -3,8 +3,9 @@ use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, OsRng, Payload, rand_core::RngCore},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 const TOKEN: &[u8] = b"CLRTOK2\0";
@@ -54,6 +55,24 @@ pub fn unseal_token(secret: &[u8], blob: &[u8], aad: &[u8]) -> Result<Vec<u8>, C
         Some(data) => unseal(&*token_key(secret)?, data, aad),
         None => unseal(secret, blob, aad),
     }
+}
+
+pub fn seal_receipt(secret: &[u8], data: &[u8], context: &str) -> Result<String, CryptoError> {
+    Ok(URL_SAFE.encode(seal_token(secret, data, context.as_bytes())?))
+}
+
+pub fn open_receipt(
+    secret: &[u8],
+    receipt: &str,
+    context: &str,
+) -> Result<(Zeroizing<Vec<u8>>, String), CryptoError> {
+    // Both Base64 alphabets were accepted by b64decode(altchars=b"-_").
+    let normalized = receipt.replace('+', "-").replace('/', "_");
+    let blob = URL_SAFE.decode(normalized).map_err(|_| CryptoError)?;
+    let raw = Zeroizing::new(unseal_token(secret, &blob, context.as_bytes())?);
+    // Idempotence is bound to the authenticated binary token, independent
+    // of the spelling of the Base64 transport.
+    Ok((raw, format!("{:x}", Sha256::digest(blob))))
 }
 
 fn derive(

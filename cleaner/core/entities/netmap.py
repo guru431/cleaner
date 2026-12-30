@@ -11,6 +11,8 @@ from cleaner.core.types import ChatState
 from cleaner.native import rust
 
 Address = ipaddress.IPv4Address | ipaddress.IPv6Address
+# CPython 3.12 and 3.14 format IPv4-mapped addresses differently.
+MAPPED_DOTTED = "." in str(ipaddress.IPv6Address("::ffff:192.0.2.1"))
 
 _KEEP_V4 = tuple(
     ipaddress.ip_network(net)
@@ -31,6 +33,8 @@ _LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
 def unpadded(address: str) -> str:
     """«010.001.002.005» из таблиц и выгрузок — это 10.1.2.5: ipaddress нулей впереди не принимает.
     Только если все четыре числа дополнены до трёх цифр: «01.02.03.04» — скорее номер, чем адрес."""
+    if rust is not None:
+        return rust.unpadded(address)
     octets = address.split(".")
     if len(octets) == 4 and all(len(octet) == 3 and octet.isdecimal() for octet in octets):
         return ".".join(str(int(octet)) for octet in octets)
@@ -42,6 +46,9 @@ def parse(token: str) -> tuple[Address, int | None]:
 
     Запись с нулями впереди читается как обычная (unpadded): у неё та же сущность и та же подмена,
     а восстанавливается обычная запись адреса. «\\.» и «\\\\.» — точка: адрес в регулярном выражении («^10\\.1\\.2\\.5$»)."""
+    if rust is not None:
+        v6, number, prefix = rust.parse_ip(token)
+        return (ipaddress.IPv6Address if v6 else ipaddress.IPv4Address)(number), prefix
     address, _, prefix = hostmap.dotted(token).partition("/")
     if " " in address or "\t" in address:
         address = ".".join(part.strip(" \t") for part in address.split("."))
@@ -74,11 +81,14 @@ def canonical_key(token: str) -> str | None:
         return _KEYS[token]
     except KeyError:
         pass
-    try:
-        ip, prefix = parse(token)
-        key: str | None = str(ip) if prefix is None else f"{ip}/{prefix}"
-    except ValueError:
-        key = None
+    if rust is not None:
+        key = rust.ip_text(token, False, MAPPED_DOTTED)
+    else:
+        try:
+            ip, prefix = parse(token)
+            key = str(ip) if prefix is None else f"{ip}/{prefix}"
+        except ValueError:
+            key = None
     if len(_KEYS) >= _KEYS_MAX:
         _KEYS.clear()
     _KEYS[token] = key
@@ -87,15 +97,21 @@ def canonical_key(token: str) -> str | None:
 
 def addresses(values: Iterable[str]) -> set[str]:
     """Канонические записи всех адресов среди values (список «никогда не скрывать», правила «открыть»)."""
+    if rust is not None:
+        return rust.ip_addresses(list(values), MAPPED_DOTTED)
     return {form for value in values for form in canonical_forms(value)}
 
 
 def is_maskable(ip: Address) -> bool:
+    if rust is not None:
+        return rust.ip_info(ip.version == 6, int(ip))[0]
     keep = _KEEP_V4 if ip.version == 4 else _KEEP_V6
     return not any(ip in net for net in keep)
 
 
 def private_bits(ip: Address) -> int | None:
+    if rust is not None:
+        return rust.ip_info(ip.version == 6, int(ip))[1]
     if ip.version != 4:
         return None
     for net, bits in _PRIVATE_V4:
@@ -108,6 +124,8 @@ def shares_range(ip: Address) -> bool:
     """Выдаётся ли подмена адреса из того же диапазона, где живут настоящие адреса: частный IPv4 переставляется в своём
     диапазоне (6.2), локальный адрес канала IPv6 получает номер в fe80::/10 (6.3). Такая подмена может совпасть с
     настоящим адресом другого узла; подмены публичных адресов и остальных IPv6 — из документационных диапазонов."""
+    if rust is not None:
+        return rust.ip_info(ip.version == 6, int(ip))[2]
     return private_bits(ip) is not None or ip in _LINK_LOCAL_V6
 
 
@@ -163,6 +181,8 @@ def _fake_v6(ip: ipaddress.IPv6Address, state: ChatState) -> str | None:
 
 def fake_ip(token: str, state: ChatState) -> str | None:
     """Подмена для адреса или записи «сеть/префикс». None — выдать подмену нельзя, нужна метка."""
+    if rust is not None:
+        return rust.fake_ip(token, state.net_key, state.counters, state.net6)
     ip, prefix = parse(token)
     bits = private_bits(ip)
     if bits is None:

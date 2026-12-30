@@ -1,0 +1,349 @@
+//! Server admission state. Callers hold their existing per-instance lock
+//! and supply both limits and time. There is no process-global user state.
+use crate::text::space;
+use indexmap::IndexMap;
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+
+type Usage = (u64, u64);
+#[derive(Default)]
+#[cfg_attr(feature = "python", pyo3::pyclass(module = "_cleaner_core"))]
+pub struct QueueUsage {
+    used: HashMap<Option<String>, Usage>,
+    total: Usage,
+}
+
+impl QueueUsage {
+    fn fits((count, bytes): Usage, (jobs, size): Usage, (max_jobs, max_bytes): Usage) -> bool {
+        count.checked_add(jobs).is_some_and(|n| n <= max_jobs)
+            && bytes.checked_add(size).is_some_and(|n| n <= max_bytes)
+    }
+    // Some(true) is the individual limit. Some(false) is the global one.
+    pub fn reserve(
+        &mut self,
+        user: Option<String>,
+        cost: Usage,
+        personal: Usage,
+        global: Usage,
+    ) -> Option<bool> {
+        let own = self.used.get(&user).copied().unwrap_or_default();
+        if user.is_some() && !Self::fits(own, cost, personal) {
+            return Some(true);
+        }
+        if !Self::fits(self.total, cost, global) {
+            return Some(false);
+        }
+        self.total.0 += cost.0;
+        self.total.1 += cost.1;
+        self.used.insert(user, (own.0 + cost.0, own.1 + cost.1));
+        None
+    }
+    pub fn release(&mut self, user: Option<String>, cost: Usage) -> Option<()> {
+        let current = self.used.get_mut(&user)?;
+        *current = (
+            current.0.checked_sub(cost.0)?,
+            current.1.checked_sub(cost.1)?,
+        );
+        if *current == (0, 0) {
+            self.used.remove(&user);
+        }
+        self.total.0 -= cost.0;
+        self.total.1 -= cost.1;
+        Some(())
+    }
+}
+
+type Key = [u8; 32];
+#[cfg_attr(feature = "python", pyo3::pyclass(module = "_cleaner_core"))]
+pub struct Attempts {
+    entries: IndexMap<Key, (usize, i64)>,
+    free: usize,
+    limit: f64,
+    keep: usize,
+}
+
+impl Attempts {
+    pub fn new(free: usize, limit: f64, keep: usize) -> Self {
+        Self {
+            entries: IndexMap::new(),
+            free,
+            limit,
+            keep,
+        }
+    }
+    fn delay(&self, (count, last): (usize, i64), now: i64) -> f64 {
+        if count < self.free {
+            return 0.0;
+        }
+        let seconds = (1u32 << (count - self.free).min(9)) as f64;
+        (seconds.min(self.limit) - now.saturating_sub(last) as f64 / 1e6).max(0.0)
+    }
+    fn forget(&mut self, now: i64) {
+        let mut oldest = None;
+        let mut light = false;
+        for (key, &entry) in &self.entries {
+            if self.delay(entry, now) == 0.0 {
+                oldest.get_or_insert(*key);
+                light |= entry.0 < self.free;
+            }
+        }
+        if light {
+            self.entries.retain(|_, entry| entry.0 >= self.free);
+        } else if let Some(key) = oldest {
+            self.entries.shift_remove(&key);
+        } else {
+            self.entries.shift_remove_index(0);
+        }
+    }
+    pub fn wait(&self, key: &Key, now: i64) -> f64 {
+        self.entries
+            .get(key)
+            .map_or(0.0, |&entry| self.delay(entry, now))
+    }
+    pub fn fail(&mut self, key: Key, now: i64) {
+        let (count, _) = self.entries.shift_remove(&key).unwrap_or_default();
+        if self.entries.len() >= self.keep {
+            self.forget(now);
+        }
+        self.entries.insert(key, (count.saturating_add(1), now));
+    }
+    pub fn cancel(&mut self, key: Key, success: bool) {
+        if !success
+            && let Some(entry) = self.entries.get_mut(&key)
+            && entry.0 > 1
+        {
+            entry.0 -= 1;
+        } else {
+            self.entries.shift_remove(&key);
+        }
+    }
+}
+
+pub fn name(value: &str, limit: usize, login: bool) -> Result<&str, &'static str> {
+    let stripped = value.trim_matches(space);
+    if login && stripped.is_empty() {
+        return Err("Укажите логин и роль");
+    }
+    if value.chars().any(char::is_control) || login && stripped.chars().count() > limit {
+        return Err(if login {
+            "Логин — не более 100 знаков без управляющих символов"
+        } else {
+            "В имени ключа недопустимы управляющие знаки"
+        });
+    }
+    if stripped.is_empty() || stripped.chars().count() > limit {
+        return Err("length");
+    }
+    Ok(stripped)
+}
+
+// Internally use half-open ranges. The exclusive end of 0.0.0.0/0 is 2^32.
+type Network = (u32, u8);
+type Range = (u64, u64);
+fn ranges(nets: Vec<Network>) -> Option<Vec<Range>> {
+    let mut out: Vec<Range> = vec![];
+    for (ip, bits) in nets {
+        let width = 1u64 << 32u8.checked_sub(bits)?;
+        let start = u64::from(ip);
+        if start % width != 0 {
+            return None;
+        }
+        out.push((start, start + width));
+    }
+    out.sort_unstable();
+    let mut merged: Vec<Range> = vec![];
+    for (a, b) in out {
+        if let Some((_, end)) = merged.last_mut().filter(|(_, end)| *end >= a) {
+            *end = (*end).max(b);
+        } else {
+            merged.push((a, b));
+        }
+    }
+    Some(merged)
+}
+fn subnets(ranges: Vec<Range>) -> Vec<Network> {
+    let mut out = vec![];
+    for (mut a, b) in ranges {
+        while a < b {
+            let shift = a.trailing_zeros().min((b - a).ilog2());
+            out.push((a as u32, 32 - shift as u8));
+            a += 1u64 << shift;
+        }
+    }
+    out
+}
+
+pub fn networks(left: Vec<Network>, right: Vec<Network>, operation: &str) -> Option<Vec<Network>> {
+    if operation == "union" {
+        return Some(subnets(ranges(left.into_iter().chain(right).collect())?));
+    }
+    let remove = match operation {
+        "exclude" => true,
+        "intersection" => false,
+        _ => return None,
+    };
+    let (a, b) = (ranges(left)?, ranges(right)?);
+    let mut out = vec![];
+    for (mut start, end) in a {
+        let i = b.partition_point(|&(_, y)| y <= start);
+        for &(x, y) in &b[i..] {
+            if x >= end {
+                break;
+            }
+            if remove {
+                if start < x {
+                    out.push((start, x));
+                }
+            } else {
+                out.push((start.max(x), end.min(y)));
+            }
+            start = start.max(y);
+        }
+        if remove && start < end {
+            out.push((start, end));
+        }
+    }
+    Some(subnets(out))
+}
+
+pub fn permits(peer: &str, host: &str, allowed: &[Network]) -> bool {
+    let Ok(ip) = peer.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    ip.is_loopback()
+        || peer == host
+        || allowed.iter().any(|&(address, bits)| {
+            bits <= 32 && (ip.to_bits() ^ address).leading_zeros() >= u32::from(bits)
+        })
+}
+
+#[cfg(feature = "python")]
+pub use python::register;
+#[cfg(feature = "python")]
+mod python {
+    use super::*;
+    use pyo3::{
+        exceptions::PyValueError,
+        prelude::*,
+        types::{PyBytes, PyDict},
+    };
+
+    #[pymethods]
+    impl QueueUsage {
+        #[new]
+        fn create() -> Self {
+            Self::default()
+        }
+        fn acquire(
+            &mut self,
+            user: Option<String>,
+            cost: Usage,
+            personal: Usage,
+            global: Usage,
+        ) -> Option<bool> {
+            self.reserve(user, cost, personal, global)
+        }
+        fn give_back(&mut self, user: Option<String>, cost: Usage) -> PyResult<()> {
+            self.release(user, cost)
+                .ok_or_else(|| PyValueError::new_err("invalid reservation"))
+        }
+        fn usage(&self) -> Usage {
+            self.total
+        }
+    }
+
+    #[pymethods]
+    impl Attempts {
+        #[new]
+        fn create(free: usize, limit: f64, keep: usize) -> Self {
+            Self::new(free, limit, keep)
+        }
+        fn check(&mut self, key: Key, now: i64, record: bool, limits: (usize, f64, usize)) -> f64 {
+            (self.free, self.limit, self.keep) = limits;
+            let wait = self.wait(&key, now);
+            if wait == 0.0 && record {
+                self.fail(key, now);
+            }
+            wait
+        }
+        fn failed(&mut self, key: Key, now: i64, limits: (usize, f64, usize)) {
+            (self.free, self.limit, self.keep) = limits;
+            self.fail(key, now);
+        }
+        fn reset(&mut self, key: Key, success: bool) {
+            self.cancel(key, success);
+        }
+        fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let out = PyDict::new(py);
+            for (key, entry) in &self.entries {
+                out.set_item(PyBytes::new(py, key), entry)?;
+            }
+            Ok(out)
+        }
+    }
+
+    #[pyfunction]
+    fn account_name(value: &str, limit: usize, login: bool) -> PyResult<&str> {
+        name(value, limit, login).map_err(PyValueError::new_err)
+    }
+    #[pyfunction]
+    fn client_networks(
+        left: Vec<Network>,
+        right: Vec<Network>,
+        operation: &str,
+    ) -> PyResult<Vec<Network>> {
+        networks(left, right, operation).ok_or_else(|| PyValueError::new_err("invalid network"))
+    }
+    #[pyfunction]
+    fn client_permitted(peer: &str, host: &str, allowed: Vec<Network>) -> bool {
+        permits(peer, host, &allowed)
+    }
+    pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_class::<QueueUsage>()?;
+        m.add_class::<Attempts>()?;
+        m.add_function(wrap_pyfunction!(account_name, m)?)?;
+        m.add_function(wrap_pyfunction!(client_networks, m)?)?;
+        m.add_function(wrap_pyfunction!(client_permitted, m)?)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn budget_does_not_change_on_rejection() {
+        let mut queue = QueueUsage::default();
+        let user = Some("test".into());
+        assert_eq!(queue.reserve(user.clone(), (1, 10), (1, 10), (2, 20)), None);
+        assert_eq!(
+            queue.reserve(user.clone(), (1, 0), (1, 10), (2, 20)),
+            Some(true)
+        );
+        assert_eq!(queue.reserve(None, (1, 11), (0, 0), (2, 20)), Some(false));
+        assert_eq!(queue.total, (1, 10));
+        assert!(queue.release(user, (1, 11)).is_none());
+        assert_eq!(queue.total, (1, 10));
+    }
+    #[test]
+    fn admission_at_the_microsecond_boundary() {
+        let mut a = Attempts::new(1, 300.0, 2);
+        a.fail([1; 32], 0);
+        assert!(a.wait(&[1; 32], 999999) > 0.0);
+        assert_eq!(a.wait(&[1; 32], 1000000), 0.0);
+        a.cancel([1; 32], false);
+        assert!(a.entries.is_empty());
+    }
+    #[test]
+    fn all_addresses_include_the_last_address() {
+        let all = vec![(0, 0)];
+        let last = vec![(u32::MAX, 32)];
+        let rest = networks(all.clone(), last.clone(), "exclude").unwrap();
+        assert_eq!(rest.len(), 32);
+        assert_eq!(
+            networks(rest.clone(), last.clone(), "intersection"),
+            Some(vec![])
+        );
+        assert_eq!(networks(rest, last, "union"), Some(all));
+    }
+}

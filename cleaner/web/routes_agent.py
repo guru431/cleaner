@@ -20,6 +20,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Receive, Scope, Send
 
 from cleaner.agent_service import CLIENT, SUBSCRIPTIONS, AgentCall, AgentRefused, AgentReply, AgentService
+from cleaner.native import rust
 from cleaner.storage.repo import API_KEY_PREFIX
 from cleaner.web.deps import AGENT_BODY_BYTES, ApiCaller, get_api_caller, repo_of
 from cleaner.web.drain import AgentExecutor
@@ -65,6 +66,13 @@ def _inflate(raw: bytes, encoding: str) -> bytes:
 
 def _validate_json(value: object) -> None:
     """Проверить глубину и кодируемость строк. В стеке по одному итератору на уровень, даже для широкого массива."""
+    if rust is not None:
+        try:
+            if not rust.valid_request_strings(value, MAX_DEPTH):
+                raise _refused(400, f"тело запроса вложено глубже {MAX_DEPTH} уровней")
+        except UnicodeError:
+            raise _refused(400, "тело запроса — не JSON в UTF-8") from None
+        return
     stack = [iter((value,))]
     while stack:
         node = next(stack[-1], _END)
@@ -348,11 +356,18 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
             raise _client_refused(503, "journal_unavailable", "квитанция содержит неверную ссылку на блок")
         return blocks[number]
 
-    wanted = {"in": [block["digest"] for block in blocks if block["direction"] == "in"], "out": []}
-    for message in outline["messages"]:
-        for number in (*message.get("blocks", ()), *message.get("calls", ()), message.get("reasoning")):
-            if number is not None and (block := referenced(number))["direction"] == "out":
-                wanted["out"].append(block["digest"])
+    if rust is not None:
+        try:
+            incoming, outgoing = rust.receipt_references(blocks, outline["messages"])
+        except (ValueError, TypeError):
+            raise _client_refused(503, "journal_unavailable", "квитанция содержит неверную ссылку на блок") from None
+        wanted = {"in": incoming, "out": outgoing}
+    else:
+        wanted = {"in": [block["digest"] for block in blocks if block["direction"] == "in"], "out": []}
+        for message in outline["messages"]:
+            for number in (*message.get("blocks", ()), *message.get("calls", ()), message.get("reasoning")):
+                if number is not None and (block := referenced(number))["direction"] == "out":
+                    wanted["out"].append(block["digest"])
     entries = {direction: repo.ledger_get(chat_id, receipt["conversation"], direction, digests)
                for direction, digests in wanted.items()}
 
@@ -363,8 +378,20 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
             raise _client_refused(404, "journal_gone", "журнал Cleaner удалён за давностью")
         return json.loads(entry.wire)
 
+    messages = _receipt_messages(outline["messages"], wire)
+    counts: dict[str, int] = {}
+    for digest in wanted["in"]:
+        for type_, count in entries["in"][digest].counts.items() if digest in entries["in"] else ():
+            counts[type_] = counts.get(type_, 0) + count
+    return JSONResponse({"messages": messages, "tools": outline.get("tools", 0), "counts": counts, "delivery": delivery},
+                        headers={"cache-control": "no-store"})
+
+
+def _receipt_messages(rows, wire):
+    if rust is not None:
+        return rust.receipt_messages(rows, wire)
     messages = []
-    for message in outline["messages"]:
+    for message in rows:
         if "content" in message:                        # системное сообщение Cleaner о заменах
             messages.append({"role": message["role"], "content": message["content"]})
             continue
@@ -377,12 +404,7 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
         if message["role"] == "tool" and nodes and isinstance(nodes[0], dict):
             shown.update({key: nodes[0][key] for key in ("tool_call_id", "name") if isinstance(nodes[0].get(key), str)})
         messages.append(shown)
-    counts: dict[str, int] = {}
-    for digest in wanted["in"]:
-        for type_, count in entries["in"][digest].counts.items() if digest in entries["in"] else ():
-            counts[type_] = counts.get(type_, 0) + count
-    return JSONResponse({"messages": messages, "tools": outline.get("tools", 0), "counts": counts, "delivery": delivery},
-                        headers={"cache-control": "no-store"})
+    return messages
 
 
 @openai_router.get("/v1/models")

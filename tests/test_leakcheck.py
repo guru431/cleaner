@@ -79,6 +79,20 @@ def test_tables_kept_between_checks_follow_every_change_of_the_state(state, sett
     assert found() == ["ivanov:a1", "vanya:a1", "sidorov:a2", "010.001.002.005:ip"]
 
 
+def test_extended_index_keeps_longest_number_and_network_priority(state, settings):
+    add(state, "short", T.INN, "1234567890")
+    add(state, "address", T.IP, "10.1.2.5")
+    text = "12345 67890 12  010.001.002.005/24"
+    leaked(text, state, settings)
+    add(state, "long", T.INN, "123456789012")
+    add(state, "network", T.IP, "10.1.2.5/24")
+    assert leaked(text, state, settings) == fresh(text, state, settings) == [
+        ("12345 67890 12", "long"), ("010.001.002.005/24", "network"),
+    ]
+    state.entities["long"].forms[0] = "123456789013"
+    assert leaked(text, state, settings) == fresh(text, state, settings)
+
+
 def test_snapshot_is_checked_against_its_own_state(state, settings):
     """Снимок состояния, который проверяет egress вне замка чата, проверяется по своим сущностям, а не по таблицам
     живого состояния, собранным позже (и наоборот); подмена, выданная после снимка, вырезается только в живом."""

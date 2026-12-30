@@ -8,6 +8,7 @@ from functools import lru_cache
 from cleaner.core.detect.base import load_builtin
 from cleaner.core.entities import hostmap
 from cleaner.core.types import ChatState, EntityType
+from cleaner.native import rust
 
 _STYLES = {"angle": ("<", ">"), "square": ("[[", "]]")}
 
@@ -34,6 +35,8 @@ def format_label(style: str, type_: EntityType, number: int | str) -> str:
 
 def bare_label(match: re.Match[str]) -> str:
     digits = match.group("num")
+    if rust is not None:
+        return rust.bare_label(match.group("type"), digits)
     if not digits.isascii():
         digits = "".join(str(unicodedata.decimal(c)) for c in digits)
     kind = match.group("type").replace("\\", "").upper()

@@ -26,6 +26,7 @@ from cleaner.egress import ProviderError
 from cleaner.egress.cloud import Connection, LeakDetected, _headers, check_url
 from cleaner.egress.pinned import Target
 from cleaner.egress.streaming import EVENT_BYTES, RESPONSE_BYTES, ResponseLimit, bounded_lines
+from cleaner.native import rust
 
 _TIMEOUT = httpx.Timeout(30.0, read=300.0)          # агент с рассуждениями молчит минутами до первого слова
 _PASSED = ("content-type", "request-id", "retry-after")      # заголовки провайдера агенту, если протокол не задал свои
@@ -136,6 +137,8 @@ class ProviderLimit(ProviderError):
 def _wire_secrets(secrets: tuple[str, ...]) -> list[bytes]:
     """Секреты и их вид внутри строки JSON. Длинные первыми: «Bearer <токен>» убирается целиком, а не оставляет
     «Bearer ***»."""
+    if rust is not None:
+        return rust.agent_secrets(secrets)
     raw_secrets = {secret for secret in secrets if secret}
     wire_secrets = raw_secrets | {json.dumps(secret, ensure_ascii=ascii_only)[1:-1]
                                   for secret in raw_secrets for ascii_only in (False, True)}
@@ -233,6 +236,8 @@ class Upstream:
             raise ProviderError("соединение с провайдером оборвалось") from None
         if strict and len(raw) > limit:
             raise ProviderLimit()
+        if rust is not None:
+            return rust.agent_redact(bytes(raw), self._secrets, limit, strict)
         if not self._secrets:
             return bytes(raw) if strict else _utf8_prefix(bytes(raw), limit)
         # Запас нужен только для распознавания секрета, пересекающего исходную границу.

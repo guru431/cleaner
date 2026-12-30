@@ -12,6 +12,7 @@ from cleaner.core.match import find_forms
 from cleaner.core.restore import Segment
 from cleaner.core.types import ChatState
 from cleaner.core.types import EntityType as T
+from cleaner.native import rust
 from cleaner.storage.repo import Item
 from cleaner.web.i18n import identity
 
@@ -48,6 +49,8 @@ Mark = tuple[int, int, dict[str, str]]     # начало, конец, атри�
 
 def highlight(text: str, marks: list[Mark]) -> Markup:
     """Текст с участками <mark>. При пересечении утечка имеет приоритет над другими метками."""
+    if rust is not None:
+        return Markup(rust.highlight(text, marks))
     leaks = []
     for start, end, attrs in sorted((mark for mark in marks if mark[2].get("class") == "leak"), key=lambda mark: mark[:2]):
         if end <= start:
@@ -121,6 +124,17 @@ def sanitized_marks(
     """Те же фрагменты в очищенном тексте (со сдвигом на разницу длин), вставленные замены заблокированных сущностей и
     оригиналы, найденные проверкой утечек."""
     marks: list[Mark] = []
+    if rust is not None:
+        spans, held = rust.project_marks(
+            [(s["start"], s["end"], len(s["surrogate"])) for s in item.spans],
+            [(n["start"], n["end"]) for n in item.notices if (n["start"], n["end"]) in blocked],
+        )
+        marks = [_entity_mark(a, b, item.spans[i], state, blocked, tr=tr) for i, a, b in spans]
+        marks.extend((a, b, {"class": "blocked", "title": tr("Замена сущности с политикой «блокировать»")})
+                     for a, b in held)
+        marks.extend((leak.start, leak.end, {"class": "leak", "title": tr("Оригинал в очищенном тексте")})
+                     for leak in leaks)
+        return marks
     shift = 0
     ends, shifts = [], []           # конец каждого фрагмента в оригинале и сдвиг после него
     for span in sorted(item.spans, key=lambda s: s["start"]):
@@ -151,6 +165,10 @@ def opened_marks(text: str, state: ChatState, marks: list[Mark], *, tr=identity)
     values = ops.unmasked(state)
     if not values:
         return []
+    if rust is not None:
+        hits = find_forms(text, [(value, "letters", None) for value in values])
+        opened = rust.opened_marks([(a, b) for a, b, _ in marks], [(a, b) for a, b, _ in hits])
+        return [(a, b, {"class": "opened", "title": tr(OPENED)}) for a, b in opened]
     taken = sorted((start, end) for start, end, _ in marks)
     starts, reach = [start for start, _ in taken], []
     for _, end in taken:

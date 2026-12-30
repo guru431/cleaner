@@ -495,6 +495,15 @@ def _library_spans(text: str, own: list[Span]) -> list[Span]:
     rules = tuple(regex for regex, words in _library_rules() if (worded or not words) and regex.search(squeezed))
     if not rules:
         return []
+    if rust is not None:
+        rows = []
+        offset = 0
+        for line in text.splitlines(keepends=True):
+            if hits := _library_hits(_SPACES.sub(" ", line), rules):
+                rows.append(((offset, offset + len(line)), list(hits.items())))
+            offset += len(line)
+        return [Span(start, end, EntityType.SECRET, name, validated=True)
+                for start, end in rust.library_secrets(text, [(s.start, s.end) for s in own], rows, _REPEATS)]
     spans: list[Span] = []
     # Занятые знаки — картой, а не перебором найденного: токен, повторённый на строке выгрузки сотни
     # раз, давал кубическое время (каждое повторение сверялось с каждым найденным, и столько же раз).
@@ -828,7 +837,58 @@ def detect_config(text: str) -> list[Span]:
     return spans
 
 
+def _capture(m: re.Match[str]) -> tuple[int, int, bool]:
+    for group in ("dq", "sq", "bare"):
+        if group in m.re.groupindex and m.group(group) is not None:
+            return *m.span(group), group == "bare"
+    raise DetectorError("В правиле секрета нет значения")
+
+
+def _candidates(text: str):
+    """Границы из выражений с проверками назад, ссылками на группы и жадными повторами без возврата."""
+    for m in _ADD_KEY.finditer(text):
+        yield "add", _capture(m), m.span("key")
+    for pattern in (_URL, _ORACLE):
+        for m in pattern.finditer(text):
+            yield "url", _capture(m), None
+    for m in _XML.finditer(text):
+        yield "xml", _capture(m), m.span("tag")
+    for pattern, rule in (
+        (_CLI, "command"), (_SECURE, "secure"), (_AUTH, "auth"), (_BEARER, "auth"),
+        *((pattern, "command") for pattern in _COMMANDS), (_NET_USER, "net"),
+    ):
+        for m in pattern.finditer(text):
+            yield rule, _capture(m), None
+    for m in _DOCKER_AUTH.finditer(text):
+        yield "docker", _capture(m), None
+    for m in _PHRASE.finditer(text):
+        if m["sep"] is None or _dictionary_word_after_words(m):
+            yield "dash", _capture(m), (m.start(), m.start())
+        else:
+            yield "phrase", _capture(m), (m.start(), m.start("sep"))
+    for m in _PROSE.finditer(text):
+        yield "prose", _capture(m), None
+    for m in _SPACE_KEY.finditer(text):
+        yield "wifi" if m["wifi"] else "space", _capture(m), None
+    for m in _TOKEN_PHRASE.finditer(text):
+        yield "password" if m["password"] else "token", _capture(m), m.span("word")
+    for m in _PIN.finditer(text):
+        yield "pin", _capture(m), None
+
+
+def _native_secrets(text: str) -> list[Span]:
+    spans = [Span(start, end, EntityType.SECRET, name, validated=True) for start, end in rust.detect_keys(text)]
+    spans.extend(rust.detect_secrets(
+        text, _candidates(text), (_NOT_SECRET, _PROSE_WORDS, _CODE_OBJECTS),
+        lambda start, end, searchable: Span(start, end, EntityType.SECRET, name, searchable=searchable),
+        lambda start, end: _prose_word(text[start:end].rstrip(_TRAILING)),
+    ))
+    return spans + _library_spans(text, spans)
+
+
 def detect(text: str, ctx: DetectContext) -> list[Span]:
+    if rust is not None:
+        return _native_secrets(text)
     spans = _private_keys(text) + _public_ssh_keys(text) + [
         Span(m.start(), m.end(), EntityType.SECRET, name, validated=True)
         for pattern in (_JWT, _TOKEN, _BITLOCKER)

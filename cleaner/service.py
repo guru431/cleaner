@@ -1,7 +1,6 @@
 """Действия пользователя над чатами: ядро очистки плюс хранилище."""
 from __future__ import annotations
 
-import base64
 import copy
 import hashlib
 import inspect
@@ -35,6 +34,7 @@ from cleaner.core.types import STRICTNESS, ChatState, EntityType, Policy, Settin
 from cleaner.egress import ProviderError, cloud
 from cleaner.engines import local_settings
 from cleaner.local_llm import is_loopback
+from cleaner.native import rust
 from cleaner.queueing import Budget, Reservation
 from cleaner.storage import crypto
 from cleaner.storage.codec import state_to_json
@@ -248,6 +248,12 @@ def _patterns(settings):
 
 def _move_splits(splits, old, new):
     # A single edit outside a split preserves both unchanged ends, including repeated names.
+    if rust is not None:
+        moved = rust.move_splits(list(splits.items()), old, new)
+        if moved is None:
+            raise EditRefused("Не удалось однозначно перенести разделение вхождений. "
+                              "Исходник сохранён. Проверьте разделение перед изменением текста.")
+        return dict(moved)
     prefix = _common_start(old, new)
     suffix = _common_start(old[::-1], new[::-1])
     moved = {}
@@ -278,12 +284,23 @@ def last_included(items):
                  and (i.kind != "answer" or i.status in ("queued", "running") or i.original)), None)
 
 
+def _history(items, exclude=None, replacements=None):
+    return [
+        (i.seq, i.kind, i.source, i.status, bool(i.original), bool(i.meta.get("restored_edited")),
+         bool(i.meta.get("aborted")), i.excluded if exclude is None else i.seq in exclude,
+         len(i.spans) if replacements is None else replacements.get(i.seq, 0))
+        for i in items
+    ]
+
+
 def _in_request(items: list[Item], exclude: frozenset[int] = frozenset(), replacements=None) -> list[int]:
     """«Замен в запросе» (FR-7.5) ответа на месте каждого элемента и ответа после всех: замены во входных текстах
     после предыдущего ответа, у первого — с начала чата. Отказ без текста и ответ, оборванный ошибкой провайдера
     (FR-8.9), границей не считаются: вопрос уходит снова, и в запросе следующего ответа — те же тексты. exclude —
     номера элементов, исключённых пользователем из запроса (раздел 10.1): исключённый текст в счёт не идёт, исключённый
     ответ — не граница (его в запросе нет, и вопросы до и после него уходят одним ходом)."""
+    if rust is not None:
+        return rust.request_counts(_history(items, exclude, replacements))
     counts, count = [], 0
     for item in items:
         counts.append(count)
@@ -393,6 +410,8 @@ def _common_start(a: str, b: str) -> int:
 def _example(before: str, after: str) -> tuple[str, str]:
     """«Было → станет»: окно вокруг первого различия, общее начало и конец отрезаны, середина — не длиннее
     _EXAMPLE_WIDTH. Пример один на текст: правка меняет одно значение, остальные места выглядят так же."""
+    if rust is not None:
+        return rust.edit_example(before, after, _EXAMPLE_CONTEXT, _EXAMPLE_WIDTH)
     start = _common_start(before, after)
     tail = _common_start(before[start:][::-1], after[start:][::-1])
     lead = ("…" if start > _EXAMPLE_CONTEXT else "") + before[max(0, start - _EXAMPLE_CONTEXT):start]
@@ -432,12 +451,19 @@ def _changes(pairs: list[tuple[Item, Item]], items: list[Item]) -> list[TextChan
     for old, fresh in pairs:
         if fresh.sanitized == old.sanitized:
             continue                    # изменилась только отметка слоёв
-        was = {(s["start"], s["end"]): s["surrogate"] for s in old.spans}
-        now = {(s["start"], s["end"]): s["surrogate"] for s in fresh.spans}
+        if rust is not None:
+            hidden, opened, relabeled, newly_exposed = rust.edit_changes(
+                [(s["start"], s["end"], s["surrogate"]) for s in old.spans],
+                [(s["start"], s["end"], s["surrogate"]) for s in fresh.spans], old.exposed, fresh.exposed,
+            )
+        else:
+            was = {(s["start"], s["end"]): s["surrogate"] for s in old.spans}
+            now = {(s["start"], s["end"]): s["surrogate"] for s in fresh.spans}
+            hidden, opened = exposed(now, was), exposed(was, now)
+            relabeled = sum(1 for key in now.keys() & was.keys() if now[key] != was[key])
+            newly_exposed = len(set(fresh.exposed) - set(old.exposed))
         change = TextChange(
-            old.id, old.seq, hidden=exposed(now, was), opened=exposed(was, now),
-            relabeled=sum(1 for key in now.keys() & was.keys() if now[key] != was[key]),
-            exposed=len(set(fresh.exposed) - set(old.exposed)), sent=old.seq in sent, source=old.source,
+            old.id, old.seq, hidden, opened, relabeled, newly_exposed, sent=old.seq in sent, source=old.source,
             uncertain=old.seq not in sent and old.seq < uncertain,
         )
         if len(changes) < _EXAMPLES:
@@ -996,8 +1022,8 @@ class ChatService:
         try:
             if not receipt or len(receipt) > 384:
                 raise ValueError
-            blob = base64.b64decode(receipt, altchars=b"-_", validate=True)
-            data = json.loads(crypto.unseal_token(self.repo.chat_secret(chat_id), blob, f"manual:{chat_id}"))
+            raw, _ = crypto.open_receipt(self.repo.chat_secret(chat_id), receipt, f"manual:{chat_id}")
+            data = json.loads(raw)
             if len(data) not in (2, 3):
                 raise ValueError
             return data
@@ -1018,8 +1044,7 @@ class ChatService:
                 raise EditRefused(_CHANGED)
             self.repo.remember_request(chat_id, {item.seq: item.sanitized})
             payload = json.dumps([manual_turn(self.repo.items(chat_id)), len(item.spans)]).encode()
-            blob = crypto.seal_token(self.repo.chat_secret(chat_id), payload, f"manual:{chat_id}")
-            return base64.urlsafe_b64encode(blob).decode("ascii")
+            return crypto.seal_receipt(self.repo.chat_secret(chat_id), payload, f"manual:{chat_id}")
 
     def remember_manual_request(self, chat_id: str, receipt: str) -> None:
         with self.repo.lock:
@@ -1284,6 +1309,24 @@ class ChatService:
         которые пользователь может включить или исключить. exclude — номера исключённых им: в ходы они не входят."""
         on = self._enabled(chat_id)
         turns, seqs, skipped, candidates = [], [], [], []
+        if rust is not None:
+            try:
+                chosen, skipped = rust.cloud_turns(_history(items, exclude))
+            except ValueError as exc:
+                raise SendRefused(f"Текст {exc} ещё обрабатывается: дождитесь очистки") from None
+            for index, role, edited, supplied in chosen:
+                item = items[index]
+                text = (item.sanitized or "") if edited else item.original
+                candidates.append((item.seq, role, len(text)))
+                if item.seq in exclude:
+                    continue
+                seqs.append(item.seq)
+                if role == "assistant":
+                    turns.append(Turn(role, text, user_supplied=supplied))
+                else:
+                    layers, _ = _cached_layers(item, on)
+                    turns.append(Turn(role, text, layers.cached or (), strict_config=item.strict_config, item_id=item.id))
+            return turns, seqs, skipped, candidates
         for item in items:
             if item.kind == "input":
                 if item.status in ("queued", "running") and item.seq not in exclude:
@@ -1362,8 +1405,7 @@ class ChatService:
         preview.stale = state_to_json(state) != before
         if preview.outgoing and preview.outgoing.sendable and not preview.stale:
             payload = json.dumps([manual_turn(items), preview.in_request, preview.outgoing.context.digest()]).encode()
-            blob = crypto.seal_token(self.repo.chat_secret(chat_id), payload, f"manual:{chat_id}")
-            preview.manual_receipt = base64.urlsafe_b64encode(blob).decode("ascii")
+            preview.manual_receipt = crypto.seal_receipt(self.repo.chat_secret(chat_id), payload, f"manual:{chat_id}")
         return preview
 
     def request_changes(self, chat_id: str, preview: Preview) -> list[tuple[int, str, str, str]] | None:
@@ -1624,6 +1666,22 @@ class ChatService:
         """FR-9.4: локальной модели — оригиналы; ответы облака — восстановленными, локальные — как есть."""
         system, messages = [], []
         restore_answer = restore_answers(state, settings)
+        if rust is not None:
+            plan = rust.local_turns(_history(items), require_question)
+            if plan is None:
+                raise SendRefused("Последним в чате должен быть вопрос: вставьте текст")
+            rows = []
+            for index, role, source in plan:
+                item = items[index]
+                text = item.original
+                if source == "edited":
+                    text = item.sanitized or ""
+                elif source == "restore":
+                    text = restore_answer(text).text
+                rows.append((role, text))
+                if seqs is not None:
+                    seqs.append(item.seq)
+            return [{"role": role, "content": text} for role, text in rust.dialogue(rows)]
         for item in items:
             if item.excluded or item.meta.get("aborted"):
                 continue

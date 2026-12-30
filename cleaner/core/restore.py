@@ -201,15 +201,24 @@ _MD_DECODED = re.compile(rf"\\[!-/:-@\[-`{{-~]|{_MD_NUMERIC.pattern}|&[A-Za-z][A
 _ENCODED_BACKSLASH = "\0"
 
 
+@functools.lru_cache(maxsize=1)
+def _readers():
+    return rust.LinkReaders(_ENTITIES, [html.unescape(f"&#{n};") for n in range(160)])
+
+
 def _md(text: str) -> str:
     """Текст так, как его прочтёт CommonMark: ссылки на знаки по его правилам и экранирования «\\» («https\\:\\/\\/…» —
     это «https://…»). Одним проходом слева направо, как у него: «\\&colon;» — это «&colon;», а не «:»."""
+    if rust is not None:
+        return _readers().md(text, False)[0]
     return _MD_DECODED.sub(lambda m: m.group()[1] if m.group()[0] == "\\" else _charref(m.group(), "md"), text)
 
 
 def _md_map(text: str) -> tuple[str, list[int]]:
     """Текст так, как его прочтёт CommonMark (_md), и для каждого его знака — начало его записи в text, а в конце — len(text):
     отрезок прочтения [a, b) записан в text[where[a]:where[b]]."""
+    if rust is not None:
+        return _readers().md(text, True)
     out: list[str] = []
     where: list[int] = []
     position = 0
@@ -239,6 +248,9 @@ def _readings(text: str, markdown: bool = False) -> Iterator[str]:
     # Callers stop at the first disallowed reading. Decode the remaining variants only on demand.
     yield text
     if "&" not in text and not (markdown and "\\" in text):
+        return
+    if rust is not None:
+        yield from _readers().variants(text, markdown)
         return
     seen = {text}
     for reader in ("html", "attr", "md"):
@@ -384,6 +396,9 @@ def retained_segments(before: str, after: str, segments: list[Segment]) -> list[
     """Move complete marks through edits using only unchanged ranges."""
     if not segments or before == after:
         return segments
+    if rust is not None:
+        retained = rust.retained_marks(before, after, [(s.start, s.end) for s in segments])
+        return [replace(segments[i], start=start, end=end) for i, start, end in retained]
     shortest = min(len(before), len(after))
     prefix = next((i for i, (a, b) in enumerate(zip(before, after)) if a != b), shortest)
     suffix = next((i for i, (a, b) in enumerate(zip(reversed(before[prefix:]), reversed(after[prefix:]))) if a != b),
@@ -426,6 +441,11 @@ def _nowhere(token: str) -> bool:
         not re.search(r"(?<!\\)\.|[%。@\[]", text) and len(hosts) <= 1
         and not any(re.fullmatch(r"\d+|0x[0-9a-f]*", host, re.IGNORECASE) for host in hosts)
     )
+
+
+@functools.lru_cache(maxsize=1)
+def _bare_links():
+    return rust.BareLinks(_FUZZY_LETTER, _FUZZY_TLD.pattern)
 
 
 def _fuzzy_host(text: str, start: int, dot: int) -> int | None:
@@ -541,11 +561,19 @@ class _Restorer:
         self.macs = {}
         self.generic = load_builtin().generic_labels
         self._suffixes = hostmap.active_suffixes()
-        for text, surrogate in state.surrogates.items():
-            if surrogate.kind == "ip":
-                self.fake_nets.add(int(ipaddress.IPv4Address(text.split("/")[0])) >> 8)
-            elif surrogate.kind == "mac":
-                self.macs[macsid.mac_key(text)] = text
+        self._native_extras = None
+        if rust is not None:
+            ips = [text for text, s in state.surrogates.items() if s.kind == "ip"]
+            macs = [text for text, s in state.surrogates.items() if s.kind == "mac"]
+            if ips or macs:
+                opened = netmap.addresses(ops.open_values(state, settings)) if ips else set()
+                self._native_extras = rust.RestoreExtras(ips, macs, opened)
+        else:
+            for text, surrogate in state.surrogates.items():
+                if surrogate.kind == "ip":
+                    self.fake_nets.add(int(ipaddress.IPv4Address(text.split("/")[0])) >> 8)
+                elif surrogate.kind == "mac":
+                    self.macs[macsid.mac_key(text)] = text
         self.counters = dict.fromkeys(
             ("restored", "altered", "derived", "unknown", "kept", "foreign_links"), 0
         )
@@ -556,7 +584,7 @@ class _Restorer:
         self.held = 0
 
     @functools.cached_property
-    def _link_hosts(self) -> tuple[dict[str | None, dict], set[str], set[str]]:
+    def _link_hosts(self):
         """Индекс выданных имён и доменов собирается при первой проверке хоста ссылки."""
         state = self.state
         # Имя длиннее 253 знаков чаты, сохранённые до 15.10.2026, хранят целиком; его части выданы и сами, и оно
@@ -572,6 +600,11 @@ class _Restorer:
         label_domains: set[str] = set()
         with hostmap.using_suffixes(self._suffixes):
             domains = labels.domain_labels(state)
+        issued = {fake.lower() for slot, fake in state.issued.items() if slot.endswith("|dns")}
+        if rust is not None:
+            marked = [(text, text in domains) for text, s in state.surrogates.items()
+                      if s.kind == "label" and (text in domains or state.entities[s.entity_id].type in _HOST_TYPES)]
+            return rust.LinkHosts(own_hosts, marked, issued, self.generic)
         for text, surrogate in state.surrogates.items():
             if surrogate.kind != "label":
                 continue
@@ -592,8 +625,7 @@ class _Restorer:
             for part in host.split("."):
                 node = node.setdefault(part, {})
             node[None] = {}
-        domains = {fake.lower() for slot, fake in state.issued.items() if slot.endswith("|dns")}
-        return tree, label_domains, domains
+        return tree, label_domains, issued
 
     def run(self, pieces: list[Piece], links: bool, tolerant: bool = True) -> list[Piece]:
         """tolerant — восстанавливать и искажённые записи меток (FR-7.3); без него — только точные."""
@@ -611,14 +643,20 @@ class _Restorer:
             self.held += counts.pop("held", 0)
             for name, count in counts.items():
                 self.counters[name] += count
+            if self._native_extras is not None:
+                pieces, counts = self._native_extras.apply(
+                    pieces, self.state.net_key, self.settings.policies.get(EntityType.IP, Policy.MASK), self._lookup_mac,
+                )
+                for name, count in counts.items():
+                    self.counters[name] += count
         else:
             pieces = _split(pieces, self.exact, self._exact)
             if tolerant:
                 pieces = _split(pieces, labels.TOLERANT, self._label)
                 pieces = _split(pieces, labels.WRAPPED, self._unknown_label)
-        pieces = _split(pieces, _IPV4, self._derived_ip)
-        if self.macs:
-            pieces = _split(pieces, macsid.MAC, self._mac)
+            pieces = _split(pieces, _IPV4, self._derived_ip)
+            if self.macs:
+                pieces = _split(pieces, macsid.MAC, self._mac)
         return self._fuzzy(pieces) if links else pieces
 
     def join(self, pieces: list[Piece]) -> str:
@@ -652,6 +690,10 @@ class _Restorer:
             pieces = self._foreign_links(pieces, starts, sorted(links))
             text, starts = _joined(pieces)
         restored = _restored_from(pieces)
+        if rust is not None:
+            links = [(start, end) for start, host_end, end in _bare_links().candidates(text)
+                     if self._fuzzy_foreign(pieces, starts, restored, text, start, host_end, end)]
+            return self._foreign_links(pieces, starts, links) if links else pieces
         links, position, end = [], 0, 0
         while m := _FUZZY_NAME.search(text, position):
             position = m.end()      # имена в пути найденной ссылки — тоже начала ссылок (_FUZZY_PATH)
@@ -708,9 +750,13 @@ class _Restorer:
         if "\\" in text or "&" in text:
             decoded, where = _md_map(text)
             if decoded != text:
-                decoded_links = sorted(
-                    link for m in _EMAIL_AT.finditer(decoded) for link in self._email(pieces, starts, decoded, m.start(), where)
-                )
+                if rust is not None:
+                    self._native_emails(decoded_links, pieces, starts, decoded, where)
+                    decoded_links.sort()
+                else:
+                    decoded_links = sorted(
+                        link for m in _EMAIL_AT.finditer(decoded) for link in self._email(pieces, starts, decoded, m.start(), where)
+                    )
         links: list[tuple[int, int]] = []
 
         def reverted(position: int) -> bool:
@@ -726,9 +772,33 @@ class _Restorer:
                     return True
             return False
 
-        for m in _EMAIL_AT.finditer(text):
-            links += self._email(pieces, starts, text, m.start(), reverted=reverted)
+        if rust is not None:
+            self._native_emails(links, pieces, starts, text, reverted=reverted)
+        else:
+            for m in _EMAIL_AT.finditer(text):
+                links += self._email(pieces, starts, text, m.start(), reverted=reverted)
         return decoded_links + links
+
+    def _native_emails(
+        self, out: list[tuple[int, int]], pieces: list[Piece], starts: list[int], text: str, where: list[int] | None = None,
+        reverted: Callable[[int], bool] | None = None,
+    ) -> None:
+        mapped = where or range(len(text) + 1)
+        for at, gfm, fuzzy, run, domains in _bare_links().addresses(text):
+            if fuzzy > run and reverted is not None and reverted(run - 1):
+                fuzzy = run
+            name = min(gfm, fuzzy)
+            if name == at or not any(
+                pieces[i][1] in _RESTORED for i in range(_at(starts, mapped[name]), _at(starts, mapped[at] - 1) + 1)
+            ):
+                continue
+            links = []
+            for loose, end, tld in domains:
+                if not loose:
+                    links.append((gfm, end))
+                elif where is None and fuzzy < at and (tld or self._cuttable(pieces, starts, at + 1, end)):
+                    links.append((fuzzy, end))
+            out.extend(self._email_links(pieces, starts, text, mapped, at, links))
 
     def _email(
         self, pieces: list[Piece], starts: list[int], text: str, at: int, where: list[int] | None = None,
@@ -764,6 +834,12 @@ class _Restorer:
                 tld = fuzzy_domain.group().rpartition(".")[2]
                 if _FUZZY_TLD.fullmatch(tld) or tld.isdigit() or self._cuttable(pieces, starts, at + 1, end):
                     links.append((fuzzy, end))
+        return self._email_links(pieces, starts, text, mapped, at, links)
+
+    def _email_links(
+        self, pieces: list[Piece], starts: list[int], text: str, mapped: list[int] | range, at: int,
+        links: list[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
         links = list(dict.fromkeys(links))
         if any(     # первой чужой ссылки довольно: поиск кончается на ней
             self._email_foreign(pieces, starts, mapped[start], mapped[at], mapped[at + 1], mapped[end], text[at + 1:end])
@@ -819,6 +895,11 @@ class _Restorer:
         """Каждая ссылка links (начало и конец в тексте кусков) — один кусок foreign_link с записью ответа. Обработанный
         кусок на краю ссылки входит в неё целиком, необработанный делится; ссылки, которые после этого пересеклись,
         сливаются. Счётчики вошедших кусков возвращаются."""
+        if rust is not None:
+            pieces, adjustments = rust.foreign_links(pieces, links)
+            for name, count in adjustments.items():
+                self.counters[name] += count
+            return pieces
         spans: list[tuple[int, int]] = []
         for start, end in links:
             first, last = _at(starts, start), _at(starts, end - 1)
@@ -878,6 +959,8 @@ class _Restorer:
         в доменах верхнего уровня их не бывает, и такой хост в DNS не найдётся. Наш он, если наше имя перед ними; метка
         («<IP_1>», «&lt;HOST_1&gt;») сама кончается такими знаками и проверяется как написана.
         """
+        if rust is not None:
+            return self._link_hosts.is_ours(host)
         host = _unbracket(host)
         bare = _UNRESOLVABLE_TAIL.sub("", host)
         return self._reaches_end(host.lower().split(".")) or (
@@ -1066,6 +1149,8 @@ class _Restorer:
         (host-1.<ORG_1>). У замены, которая не составное имя, частей нет."""
         if surrogate.kind != "host" or key in self.issued:
             return []
+        if rust is not None:
+            return rust.host_parts(self.state.surrogates, key, surrogate.original or "")
         fakes, parts = key.split("."), (surrogate.original or "").split(".")
         left = len(fakes) - (1 if labels.SHAPE.fullmatch(fakes[-1]) else 2)     # части слева от домена
         if left < 1 or len(fakes) > len(parts):
@@ -1275,6 +1360,11 @@ class _Restorer:
             return m.group(), "foreign_link"
         return self.join(pieces), "held"
 
+    def _lookup_mac(self, key: str) -> tuple[str, bool]:
+        if self._kept(key):
+            return "", True
+        return self._original(key, self.state.surrogates[key]), False
+
     def _mac(self, m: re.Match[str]) -> Replaced | None:
         key = self.macs.get(macsid.mac_key(m.group()))
         if key is None:
@@ -1319,8 +1409,20 @@ def _restore(restorer: _Restorer, answer: str, *, streaming: bool = False, raw_m
     parts: list[str] = []
     segments: list[Segment] = []
     raw_segments: list[Segment] = []
+    pieces = restorer.run([(answer, None, answer)], links=True)
+    if rust is not None:
+        result, marks = rust.restore_marks(pieces, raw_marks)
+        for start, end, raw_start, raw_end, kind in marks:
+            type_ = None
+            if raw_marks:
+                surrogate = restorer.state.surrogates.get(answer[raw_start:raw_end])
+                entity = restorer.state.entities.get(surrogate.entity_id) if surrogate else None
+                type_ = entity.type.value if entity else None
+                raw_segments.append(Segment(raw_start, raw_end, kind, type_))
+            segments.append(Segment(start, end, kind, type_))
+        return RestoreResult(result, segments, restorer.counters, raw_segments)
     position = raw_position = 0
-    for piece, kind, raw in restorer.run([(answer, None, answer)], links=True):
+    for piece, kind, raw in pieces:
         if kind is not None:
             type_ = None
             if raw_marks:
@@ -1371,6 +1473,8 @@ class SecretGuard:
             return False
         if self._lower is None:
             self._lower = self.trusted.lower()
+        if rust is not None:
+            return rust.trusted_host(self._lower, host)
         return re.search(rf"(?<![\w.-]){re.escape(host)}(?!(?:\.)?[\w-])", self._lower) is not None
 
 
@@ -1454,6 +1558,8 @@ def safe_cut(text: str) -> int:
     входит ни в одну запись замены, а нет такого — за 512 знаков до конца: замена длиннее не бывает, а копить хвост
     (провайдер шлёт мегабайт букв) — квадратичное время на каждой дельте. Разрез внутри такой записи оставляет её
     заменой — безопасная сторона."""
+    if rust is not None:
+        return rust.agent_safe_cut(text)
     end = _whitespace_cut(text)
     if len(text) - end > _HOLD:
         tail = text[end:]

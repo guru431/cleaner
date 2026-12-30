@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 
+from cleaner.native import rust
 from cleaner.core.agent import walk
 
 _ATTRIBUTION = re.compile(
@@ -15,6 +16,8 @@ _ENVELOPE = frozenset({"model", "system", "messages", "input", "instructions", "
 
 
 def identity(unit: walk.Unit) -> str:
+    if rust is not None:
+        return rust.agent_identity(unit.node, unit.role, unit.kind, unit.path[-1] if unit.keyed else None)
     # Large results are already strings. Hash their bytes without re-escaping the full log
     # at each boundary. The canonical header includes the field name and every other field.
     node = unit.node
@@ -35,6 +38,8 @@ def identity(unit: walk.Unit) -> str:
 
 def validate(body: object, path=(), *, schema: bool = False, names: bool = False) -> None:
     """Cache hints are movable protocol data, never an arbitrary side channel."""
+    if rust is not None and not path and not schema and not names:
+        return rust.agent_validate(body)
     if isinstance(body, list):
         for index, item in enumerate(body):
             validate(item, (*path, index), schema=schema)
@@ -54,6 +59,8 @@ def validate(body: object, path=(), *, schema: bool = False, names: bool = False
 
 
 def validate_opaque(unit: walk.Unit) -> None:
+    if rust is not None and unit.kind == "opaque":
+        return rust.agent_validate_opaque(unit.node, unit.role, unit.path == ("system", 0))
     if unit.kind != "opaque":
         return
     if unit.role == "system":
@@ -66,6 +73,8 @@ def validate_opaque(unit: walk.Unit) -> None:
 
 
 def checked(body: dict, protocol: str, frozen: tuple[str, ...] = ()) -> list[str]:
+    if rust is not None:
+        return rust.agent_checked(body, protocol, frozen)
     # Import here: protocol implementations themselves use the walker.
     from cleaner.core.agent import chat, responses
     from cleaner.core.agent.protocol import PROTOCOLS

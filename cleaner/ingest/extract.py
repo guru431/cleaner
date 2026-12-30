@@ -26,6 +26,7 @@ from cleaner.config import Config
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError
 from cleaner.ingest import textfiles, visible
+from cleaner.native import rust
 
 OCR_DPI = 200                       # страница A4 — около 1650×2340 точек, в пределах ocr-ru
 # Изображения покрывают не меньше этой доли страницы — на них может быть основное содержимое: скан с цифровым
@@ -143,6 +144,14 @@ def _pdf_signature(data: bytes, ext: str) -> bool:
 def detect_kind(filename: str, data: bytes) -> str:
     """Вид файла по сигнатуре и расширению. Имя файла используется только здесь и нигде не сохраняется."""
     ext = PurePath(filename).suffix.lower().lstrip(".")
+    if rust is not None:
+        try:
+            return rust.document_kind(ext, data)
+        except ValueError as exc:
+            reasons = {"empty": "Файл пустой", "legacy": _LEGACY_REFUSED, "locked": _LOCKED,
+                       "mismatch": _MISMATCH, "unknown": "Формат файла не поддерживается",
+                       "rtf": "Формат файла не поддерживается: RTF сохраните как .docx или .txt"}
+            raise ExtractError(reasons[str(exc)]) from None
     if not data:
         raise ExtractError("Файл пустой")
     if ext in _LEGACY:
@@ -208,6 +217,42 @@ def _point(ref: str, end: bool) -> tuple[int, int]:
         column = column * 26 + ord(letter) - 64
     row = int(digits) if digits else (_SHEET_MAX[0] if end else 1)
     return row, column or (_SHEET_MAX[1] if end else 1)
+
+
+class _NativeOffice:
+    """Keep ZIP and Expat streaming limits in the same place for both engines."""
+
+    def __init__(self, kind: str, max_chars: int):
+        self.scan = rust.OfficeScan(kind)
+        self.max_chars = max_chars
+        self.buffer = kind != "xlsx"
+
+    def cells(self):
+        return self.scan.area
+
+    def text_too_long(self):
+        return self.scan.shown * _CELL_CHARS > self.max_chars
+
+    def too_long(self):
+        return self.scan.chars > self.max_chars
+
+    def full(self):
+        return self.too_long() or self.text_too_long() or self.cells() > _SHEET_AREA
+
+    def _start(self, name, attrs):
+        status = self.scan.on_start(name, attrs)
+        if status is None:
+            raise ExtractError(_MISMATCH)
+        if not status:
+            raise _OtherPart
+
+    def read(self, package, part, *, visible=True):
+        self.scan.begin_part(visible)
+        parser = expat.ParserCreate()
+        parser.buffer_text = self.buffer
+        parser.StartElementHandler, parser.EndElementHandler = self._start, self.scan.on_end
+        parser.CharacterDataHandler = self.scan.on_text
+        _parse(package, part, parser, self.full)
 
 
 class _Cells:
@@ -476,7 +521,8 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, in
     отклонён: ZIP-бомба, слишком много XML, таблица с заведомо длинным текстом или огромной областью листов,
     документ или презентация с заведомо длинным текстом.
     Ответ — число скрытых листов книги (у DOCX и PPTX — 0) и число рисунков пакета, текст которых не распознаётся."""
-    cells = _Cells(max_chars)
+    cells = _NativeOffice(kind, max_chars) if rust is not None else _Cells(max_chars)
+    stats = cells.scan if rust is not None else cells
     try:
         package = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
@@ -494,7 +540,7 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, in
         markup = _check_parts(package, parts)
         if kind == "xlsx":             # таблица — точнее, по ячейкам: причина отказа понятнее пользователю
             hidden = _hidden_worksheets(package)
-            cells.formatted_styles = _number_styles(package)
+            stats.formatted_styles = _number_styles(package)
             for part in parts:
                 if part.filename not in markup:
                     continue
@@ -509,7 +555,7 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, in
                         f"{_SPLIT_TABLE}"
                     )
         if kind in _TEXT_PATHS:        # после предела разметки: дольше всего читается XML без текста
-            text = _Text(kind, max_chars)
+            text = cells if rust is not None else _Text(kind, max_chars)
             for part in parts:
                 if part.filename not in markup:
                     continue
@@ -518,7 +564,7 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, in
                     raise ExtractError(
                         f"Документ слишком большой: его текст заведомо длиннее {max_chars} знаков. Разделите его на части"
                     )
-    return cells.hidden, images, cells.uncached, tuple(sorted(cells.formatted_columns))
+    return stats.hidden, images, stats.uncached, tuple(sorted(stats.formatted_columns))
 
 
 @contextmanager
@@ -613,9 +659,18 @@ def _page_kinds(data: bytes, pdf=None) -> list[tuple[str, bool, int]]:
                 width, height = page.get_size()
                 if not (0 < width <= _OCR_SIDE / 2 and 0 < height <= _OCR_SIDE / 2 and width * height <= 25_000_000):
                     raise ExtractError("Превышен размер страницы PDF")
-                chars = len("".join(textpage.get_text_range().replace("\x00", "").split()))
+                text = textpage.get_text_range()
                 found, boxes, truncated = _images(page)
                 left, bottom, right, top = _bounds(page)
+                if rust is not None:
+                    chars, covered = rust.pdf_classify(text, (left, bottom, right, top), boxes, found, truncated, _IMAGE_SHARE)
+                    if covered < 0:
+                        kind = "mixed" if chars else "scan"
+                    else:
+                        kind = "text" if not covered or _layer_inside(textpage, boxes) * _LAYER_AREA >= covered else "mixed"
+                    result.append((kind, found or truncated, chars))
+                    continue
+                chars = len("".join(text.replace("\x00", "").split()))
                 area = (right - left) * (top - bottom)
                 # Перекрытия не вычитаются — доля оценивается сверху; но площадь изображений не больше страницы: сжатие
                 # MRC кладёт под слой распознавания два растра на всю страницу (фон и маску букв).
@@ -655,6 +710,9 @@ class PdfEstimate:
 
 
 def _estimate(found: list[tuple[str, bool, int]], ocr_all: bool) -> PdfEstimate:
+    if rust is not None:
+        _, ocr, chars = rust.pdf_plan(found, ocr_all)
+        return PdfEstimate(len(found), len(ocr), chars)
     ocr = sum(1 for kind, _, _ in found if ocr_all or kind != "text")
     return PdfEstimate(len(found), ocr, sum(chars for kind, _, chars in found if kind != "scan"))
 
@@ -680,6 +738,11 @@ def _numeric_conflicts(recognised: str, layer: str) -> bool:
         return words, numbers
 
     lines = [line for line in recognised.splitlines() if line.strip()]
+    if rust is not None:
+        return rust.pdf_conflicts(
+            [_key(" ".join(lines[i:j])) for i in range(len(lines)) for j in range(i + 1, min(i + 3, len(lines)) + 1)],
+            [_key(line) for line in layer.splitlines()],
+        )
     candidates: dict[str, set] = {}
     for index in range(len(lines)):
         for end in range(index + 1, min(index + 3, len(lines)) + 1):
@@ -701,6 +764,8 @@ def _merge(recognised: str, layer: str) -> str:
     ocr_lines = recognised.splitlines()
     ocr_keys = [_key(line) for line in ocr_lines]
     layer_lines = [(line, _key(line)) for line in layer.splitlines()]
+    if rust is not None:
+        return rust.pdf_merge(list(zip(ocr_lines, ocr_keys)), layer_lines)
     ocr_counts = Counter(ocr_keys)
     available = ocr_counts.copy()
     digital = Counter(key for _, key in layer_lines)
@@ -961,12 +1026,14 @@ class Extractor:
 
     def _pdf_open(self, pdf, data: bytes, progress: Progress, ocr_all: bool) -> Extracted:
         found = _page_kinds(data, pdf)
-        _estimate(found, ocr_all).check(self.max_chars)
         kinds = [kind for kind, _, _ in found]
-        if ocr_all:
-            kinds = ["scan" if kind == "scan" else "mixed" for kind in kinds]
-        text_pages = [number for number, kind in enumerate(kinds, 1) if kind != "scan"]
-        ocr_pages = [number for number, kind in enumerate(kinds, 1) if kind != "text"]
+        if rust is not None:
+            text_pages, ocr_pages, chars = rust.pdf_plan(found, ocr_all)
+            PdfEstimate(len(found), len(ocr_pages), chars).check(self.max_chars)
+        else:
+            _estimate(found, ocr_all).check(self.max_chars)
+            text_pages = [number for number, kind in enumerate(kinds, 1) if kind != "scan"]
+            ocr_pages = [number for number, kind in enumerate(kinds, 1) if ocr_all or kind != "text"]
         texts = self.documents.pdf_pages(data, text_pages, ocr_pages=ocr_pages) if text_pages else {}
         self._too_long(texts)
         unread: list[int] = []
@@ -1008,14 +1075,17 @@ class Extractor:
                 self._too_long(texts)
         if ocr_pages:
             progress(len(ocr_pages), len(ocr_pages))
-        pages = [self._page_text(texts.get(number, "")) for number in range(1, len(kinds) + 1)]
-        text = "\n\n".join(page for page in pages if page)
-        bounds = []
-        offset = 0
-        for number, page in enumerate(pages, 1):
-            if page:
-                bounds.append((number, offset, offset + len(page)))
-                offset += len(page) + 2
+        if rust is not None:
+            text, bounds = rust.pdf_assemble([texts.get(number, "") for number in range(1, len(kinds) + 1)])
+        else:
+            pages = [self._page_text(texts.get(number, "")) for number in range(1, len(kinds) + 1)]
+            text = "\n\n".join(page for page in pages if page)
+            bounds = []
+            offset = 0
+            for number, page in enumerate(pages, 1):
+                if page:
+                    bounds.append((number, offset, offset + len(page)))
+                    offset += len(page) + 2
         if refused is not None and not text:
             raise ExtractError(str(refused))        # причина отказа полезнее, чем «в файле не найден текст»
         return Extracted(

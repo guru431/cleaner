@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import groupby
 
+from cleaner.native import rust
 from cleaner.core.agent import ledger
 
 Path = tuple[str | int, ...]
@@ -67,6 +68,8 @@ _SIGNED = ("signature", "encrypted_content")
 def hold_media(node: object, text_type: str = "text") -> tuple[object, bool]:
     """Узел, в котором изображения и файлы на любой глубине заменены пометкой удержания (7.4): часть медиа — частью
     text_type с пометкой, строка data: или base64 — самой пометкой. Второе — было ли что заменить; без замен узел тот же."""
+    if rust is not None:
+        return rust.agent_hold_media(node, text_type, ledger.placeholder(ledger.REASONS["media"]))
     text = ledger.placeholder(ledger.REASONS["media"])
     if isinstance(node, str):
         return (text, True) if _DATA_URL.search(node) or (
@@ -116,6 +119,8 @@ def _content(units: list[Unit], path: Path, role: str, content: object) -> None:
 
 
 def anthropic_units(body: dict) -> list[Unit]:
+    if rust is not None:
+        return [Unit(*row) for row in rust.agent_units("anthropic", body)]
     units: list[Unit] = []
     system = body.get("system")
     if isinstance(system, list):
@@ -142,6 +147,8 @@ def anthropic_units(body: dict) -> list[Unit]:
 
 def first_user(body: dict) -> object:
     """Первое сообщение пользователя — для отпечатка разговора (6.3): блоками, без cache_control у каждого."""
+    if rust is not None:
+        return rust.agent_first(body, False)
     for message in body.get("messages") or ():
         if isinstance(message, dict) and message.get("role") == "user":
             content = message.get("content")
@@ -151,6 +158,9 @@ def first_user(body: dict) -> object:
 
 
 def strings_of(value: object, *, keys: bool = True) -> Iterator[str]:
+    if rust is not None:
+        yield from rust.agent_strings(value, keys)
+        return
     if type(value) in (float, int):
         yield str(value)
         if isinstance(value, float) and value.is_integer():
@@ -170,6 +180,8 @@ def strings_of(value: object, *, keys: bool = True) -> Iterator[str]:
 def structural(body: dict) -> list[str]:
     """Служебные строки: модель, имена инструментов (в описаниях и в вызовах истории), параметры запроса. Уходят как
     есть — проверка утечек их видит (раздел 17, риск 3)."""
+    if rust is not None:
+        return rust.agent_structural("anthropic", body)
     out = [body["model"]] if isinstance(body.get("model"), str) else []
     out += [tool["name"] for tool in body.get("tools") or () if isinstance(tool, dict) and isinstance(tool.get("name"), str)]
     for message in body.get("messages") or ():
@@ -231,6 +243,9 @@ def checked_strings(kind: str, node: object, *, schema: bool = False, names: boo
     схемы: шлюз их, как и сами имена свойств, не очищает, а совпадение имени свойства с найденной сущностью (учётная
     запись «name» из примера пути «/Users/name/» в описании bash у OpenCode) отказывало бы каждому запросу агента.
     Остальные служебные значения схемы (format, $ref, $schema) уходят как есть и проверяются."""
+    if rust is not None:
+        yield from rust.agent_checked_strings(kind, node, schema, names)
+        return
     if kind != "tool_def":
         if not isinstance(node, dict):
             yield from strings_of(node)
@@ -335,6 +350,8 @@ def known_fields(kind: str, node: dict, protocol: str = "anthropic") -> dict:
 def extra_paths(unit: Unit, protocol: str = "anthropic") -> list[Path]:
     """Пути незнакомых полей блока известного вида (относительно блока) — для квитанции: ключи вне известных полей,
     у вызова Chat Completions — и в function, содержимое результата инструмента не строкой и не списком."""
+    if rust is not None:
+        return rust.agent_extra_paths(protocol, unit.kind, unit.node)
     node = unit.node
     if unit.kind not in ("text", "tool_result", "tool_use") or not isinstance(node, dict):
         return []
@@ -370,6 +387,9 @@ def adjacent_user_text(units: list[Unit]) -> Iterator[list[Unit]]:
 
 def text_runs(parts: list) -> Iterator[tuple[int, list[str]]]:
     """Adjacent text parts of one result. A file or another structured part ends the run."""
+    if rust is not None:
+        yield from rust.agent_text_runs(parts)
+        return
     texts = []
     for i, part in enumerate(parts):
         if (isinstance(part, dict) and part.get("type") in (None, "text", "input_text", "output_text")
@@ -393,6 +413,8 @@ def _result_part(part: object, clean: Callable[[str], str]) -> object:
 
 def contains_media(unit: Unit) -> bool:
     """Изображение или файл в блоке — удержание с причиной media (7.4)."""
+    if rust is not None:
+        return rust.agent_contains_media("anthropic", unit.kind, unit.node)
     if unit.kind == "media":
         return True
     content = unit.node.get("content") if unit.kind == "tool_result" and isinstance(unit.node, dict) else None
@@ -401,6 +423,8 @@ def contains_media(unit: Unit) -> bool:
 
 def sanitize_unit(unit: Unit, clean: Callable[[str], str]) -> object:
     """Новый узел с очищенным текстом; строение блока не меняется."""
+    if rust is not None:
+        return rust.agent_sanitize("anthropic", unit.kind, unit.node, clean, ledger.placeholder(ledger.REASONS["media"]))
     node = unit.node
     if unit.kind in ("text", "tool_result", "tool_use"):
         node = extra_fields(unit.kind, node, clean)
@@ -432,6 +456,9 @@ def is_model_block(unit: Unit) -> bool:
 
 def placeholder(unit: Unit, reason: str) -> object:
     """Пометка удержанного блока того же вида (7.4): у результата инструмента — его содержимым."""
+    if rust is not None:
+        return rust.agent_placeholder("anthropic", unit.kind, unit.node, ledger.placeholder(reason),
+                                      unit.role == "params", len(unit.path) == 2 and unit.path[0] == "input")
     text = ledger.placeholder(reason)
     node = unit.node if isinstance(unit.node, dict) else {}     # описание инструмента не объектом («tools»: ["x"])
     if unit.kind == "tool_result":
@@ -447,6 +474,8 @@ def placeholder(unit: Unit, reason: str) -> object:
 def add_instruction(body: dict, text: str) -> dict:
     """Служебная инструкция — последним блоком system (8.8); строка system дополняется через пустую строку. body — уже
     новое тело (rebuild)."""
+    if rust is not None:
+        return rust.agent_instruction("anthropic", body, text)
     system = body.get("system")
     if isinstance(system, list):
         body["system"] = [*system, {"type": "text", "text": text}]
@@ -470,6 +499,8 @@ def parsed_arguments(raw: object) -> object:
 def rebuild(body: dict, replaced: dict[Path, object], keep: tuple[str, ...] = ("cache_control",)) -> dict:
     """Новое тело: узлы по путям заменены, у блоков — поля keep из присланного тела (cache_control); строковое
     содержимое остаётся строкой. Присланное тело не меняется: копируются только контейнеры на путях замен."""
+    if rust is not None:
+        return rust.agent_rebuild(body, replaced, keep, False)
     out = dict(body)
     copied = {id(out)}
     # У узла Responses reasoning может быть отдельная замена summary: она применяется после замены всего узла.

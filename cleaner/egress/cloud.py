@@ -25,6 +25,7 @@ from cleaner.core.types import ChatState, Settings
 from cleaner.egress import ProviderError, StreamEnd
 from cleaner.egress.protocols import anthropic, openai, provider_error, responses
 from cleaner.egress.streaming import DONE, EVENT_BYTES, RESPONSE_BYTES, bounded_lines, events
+from cleaner.native import rust
 
 PROTOCOLS = {"openai": openai, "anthropic": anthropic, "responses": responses}
 # passthrough — доступ шлюза по подписке: ключа подключения нет, вход агента уже в заголовках запроса (раздел 9.4).
@@ -97,6 +98,8 @@ def check_url(url: str) -> None:
 
 
 def check_extra_body(extra: object, protocol: str = "") -> None:
+    if rust is not None:
+        return rust.agent_check_extra(extra, protocol == "openai", FORBIDDEN_EXTRA)
     if not isinstance(extra, dict):
         raise ValueError("дополнительные параметры — объект JSON")
     if protocol == "openai" and "n" in extra and (type(extra["n"]) is not int or extra["n"] != 1):
@@ -111,6 +114,8 @@ def session_headers(base_url: str, seed: str) -> dict[str, str]:
     name = SESSION_HEADERS.get((urlsplit(base_url).hostname or "").lower())
     if name is None:
         return {}
+    if rust is not None:
+        return {name: rust.agent_session_id(seed)}
     return {name: str(uuid.UUID(hex=hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32], version=4))}
 
 
@@ -124,6 +129,9 @@ def _headers(connection: Connection) -> dict[str, str]:
 
 def _scrub(error: ProviderError, key: str) -> ProviderError:
     """Скрывает ключ до сокращения сообщения и форматирования сохраняемого объяснения."""
+    if rust is not None:
+        kind, detail = rust.agent_scrub(error.kind, error.detail, key)
+        return ProviderError(status=error.status, kind=kind, detail=detail)
     detail = error.detail.replace(key, "***") if key else error.detail
     kind = "" if key and key in error.kind else error.kind
     return ProviderError(status=error.status, kind=kind, detail=detail[:300])
@@ -147,6 +155,8 @@ def _error(response: httpx.Response, key: str) -> ProviderError:
 
 
 def _redact_piece(text: str, key: str) -> tuple[str, str]:
+    if rust is not None:
+        return rust.agent_redact_piece(text, key)
     if not key:
         return text, ""
     head, match, tail = text.rpartition(key)

@@ -9,6 +9,7 @@ import re
 
 from cleaner.core.detect.base import DetectContext
 from cleaner.core.types import EntityType, Span
+from cleaner.native import rust
 
 name = "rules"
 
@@ -23,6 +24,8 @@ LEGAL_PREFIX = re.compile(rf"^{_FORMS}\s*(?={_QUOTED})", re.IGNORECASE)
 
 
 def legal_form(value: str) -> str:
+    if rust is not None:
+        return rust.org_legal_form(value)
     match = LEGAL_PREFIX.match(value)
     if not match:
         return ""
@@ -43,4 +46,6 @@ _ORG = re.compile(rf"(?<!\w){_FORMS}\s*{_QUOTED}", re.IGNORECASE)
 
 
 def detect(text: str, ctx: DetectContext) -> list[Span]:
+    if rust is not None:
+        return [Span(start, end, EntityType.ORG, name) for start, end in rust.detect_orgs(text)]
     return [Span(m.start(), m.end(), EntityType.ORG, name) for m in _ORG.finditer(text)]

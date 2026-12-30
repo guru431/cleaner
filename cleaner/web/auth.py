@@ -7,13 +7,14 @@ import secrets
 import threading
 import unicodedata
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 from starlette.responses import Response
 
 from cleaner.clock import Clock
+from cleaner.native import rust
 from cleaner.storage.repo import API_KEY_PREFIX
 
 MIN_PASSWORD = 12
@@ -29,6 +30,8 @@ def set_workspace_cookie(response: Response, key: str, value: str, *, max_age: i
 
 
 def local_login(value: str) -> str:
+    if rust is not None:
+        return rust.account_name(value, 100, True)
     login = value.strip()
     if not login:
         raise ValueError("Укажите логин и роль")
@@ -38,6 +41,13 @@ def local_login(value: str) -> str:
 
 
 def api_key_name(value: str) -> str:
+    if rust is not None:
+        try:
+            return rust.account_name(value, API_KEY_NAME, False)
+        except ValueError as exc:
+            if str(exc) != "length":
+                raise
+            raise ValueError(f"Имя ключа — от 1 до {API_KEY_NAME} знаков") from None
     """Имя ключа пригодно для формы и табличного вывода CLI."""
     if any(unicodedata.category(char) == "Cc" for char in value):
         raise ValueError("В имени ключа недопустимы управляющие знаки")
@@ -117,6 +127,10 @@ def throttle_key(login: str) -> bytes:
     return hashlib.sha256(login.lower().encode("utf-8", "surrogatepass")).digest()
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_MICROSECOND = timedelta(microseconds=1)
+
+
 class Throttle:
     """После пяти неудач подряд вход по логину откладывается: 1, 2, 4… секунды, не больше 5 минут.
 
@@ -131,8 +145,22 @@ class Throttle:
 
     def __init__(self, clock: Clock):
         self.clock = clock
-        self.failures: dict[bytes, tuple[int, datetime]] = {}
+        self._failures: dict[bytes, tuple[int, datetime]] = {}
+        self._native = rust.Attempts(self.FREE, self.LIMIT, self._KEEP) if rust is not None else None
         self.lock = threading.Lock()
+
+    @property
+    def failures(self) -> dict[bytes, tuple[int, datetime]]:
+        if self._native is None:
+            return self._failures
+        return {key: (count, _EPOCH + micros * _MICROSECOND)
+                for key, (count, micros) in self._native.snapshot().items()}
+
+    def _micros(self) -> int:
+        return (self.clock.now() - _EPOCH) // _MICROSECOND
+
+    def _limits(self):
+        return self.FREE, self.LIMIT, self._KEEP
 
     def _wait(self, key: bytes) -> float:
         count, last = self.failures.get(key, (0, None))
@@ -143,10 +171,15 @@ class Throttle:
 
     def wait(self, login: str) -> float:
         with self.lock:
+            if self._native is not None:
+                return self._native.check(throttle_key(login), self._micros(), False, self._limits())
             return self._wait(throttle_key(login))
 
     def failed(self, login: str) -> None:
         with self.lock:
+            if self._native is not None:
+                self._native.failed(throttle_key(login), self._micros(), self._limits())
+                return
             self._fail(throttle_key(login))
 
     def _fail(self, key: bytes) -> None:
@@ -160,6 +193,8 @@ class Throttle:
         снимает счёт (succeeded), непроверенный возвращает попытку (cancel). Одновременных проверок
         одного логина поэтому не больше, чем последовательных: пять до первой паузы, затем по одной на паузу."""
         with self.lock:
+            if self._native is not None:
+                return self._native.check(throttle_key(login), self._micros(), True, self._limits())
             wait = self._wait(throttle_key(login))
             if not wait:
                 self._fail(throttle_key(login))
@@ -168,6 +203,9 @@ class Throttle:
     def cancel(self, login: str) -> None:
         """Попытка не состоялась (пароль не проверялся): одна неудача из счёта снимается."""
         with self.lock:
+            if self._native is not None:
+                self._native.reset(throttle_key(login), False)
+                return
             count, last = self.failures.get(throttle_key(login), (0, None))
             if count > 1:
                 self.failures[throttle_key(login)] = (count - 1, last)
@@ -187,4 +225,7 @@ class Throttle:
 
     def succeeded(self, login: str) -> None:
         with self.lock:
+            if self._native is not None:
+                self._native.reset(throttle_key(login), True)
+                return
             self.failures.pop(throttle_key(login), None)

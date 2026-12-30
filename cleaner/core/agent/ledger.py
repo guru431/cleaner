@@ -20,6 +20,8 @@ REASONS = {
 def canonical(node: object) -> bytes:
     """Канонический JSON: ключи по порядку, без пробелов. cache_control блока верхнего уровня не входит — агент
     переносит его с блока на блок от хода к ходу (проверка 18.1d)."""
+    if rust is not None:
+        return rust.agent_canonical(node)
     if isinstance(node, dict):
         node = {key: value for key, value in node.items() if key != "cache_control"}
     return json.dumps(node, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

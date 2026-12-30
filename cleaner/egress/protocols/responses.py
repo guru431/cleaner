@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from cleaner.egress import ProviderError
 from cleaner.egress.protocols import provider_error
+from cleaner.native import rust
 
 if TYPE_CHECKING:
     from cleaner.core.pipeline import OutgoingContext
@@ -13,6 +14,9 @@ if TYPE_CHECKING:
 
 
 def request(ctx: OutgoingContext, connection: Connection) -> tuple[str, dict[str, str], dict]:
+    if rust is not None:
+        body = rust.agent_request("responses", ctx, connection.max_tokens, dict(connection.extra_body))
+        return f"{connection.base_url.rstrip('/')}/responses", {}, body
     # Системная часть — сообщением developer; ответ у провайдера не хранится (store: false).
     items = [{"role": "developer", "content": ctx.system}] if ctx.system else []
     items += [{"role": message.role, "content": message.text} for message in ctx.messages]
@@ -38,6 +42,7 @@ class TextStream:
     """Сверяет дельты с итогами частей, сообщений и ответа."""
 
     def __init__(self) -> None:
+        self._native = rust.AgentProviderStream() if rust is not None else None
         self.parts: dict[tuple[int, int], list[str]] = {}
         self.indices: dict[str, int] = {}
 
@@ -69,6 +74,16 @@ class TextStream:
             raise provider_error({"code": event.get("code"), "message": event.get("message")})
         if kind == "response.failed":
             raise provider_error(_object(event.get("response", {})).get("error"))
+        if self._native is not None:
+            try:
+                return self._native.feed(event)
+            except ValueError as exc:
+                reason = {
+                    "index": "провайдер изменил индекс сообщения",
+                    "final": "итоговый текст провайдера расходится с потоком",
+                    "delta": "провайдер вернул неверный фрагмент текста",
+                }.get(str(exc), "неверный формат события потока ответа")
+                raise ProviderError(reason) from None
         if kind in ("response.output_text.delta", "response.output_text.done", "response.content_part.done"):
             key = self._index(event, event.get("item_id")), event.get("content_index", 0)
             if kind == "response.output_text.delta":

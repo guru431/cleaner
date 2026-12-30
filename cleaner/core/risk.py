@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError, Completer, chunks, load_json
+from cleaner.native import rust
 
 KINDS = {"org": "организация", "person": "человек", "place": "место"}
 MAX_TOKENS = 1024
@@ -60,12 +61,16 @@ def _parse(raw: str) -> tuple[list[tuple[str, str, str]], bool]:
 
 def check(completer: Completer, sanitized: str, send_schema: bool = True) -> list[Guess]:
     found: dict[tuple[str, str], Guess] = {}
+    native = rust.RiskGuesses(set(KINDS), MAX_GUESSES) if rust is not None else None
     partial = False
     for start, end in chunks(sanitized):
         chunk = sanitized[start:end]
         messages = [{"role": "system", "content": PROMPT}, {"role": "user", "content": chunk}]
         try:
             raw = completer.complete(messages, max_tokens=MAX_TOKENS, json_schema=SCHEMA if send_schema else None)
+            if native is not None:
+                native.add(chunk, raw)
+                continue
             guesses, invalid = _parse(raw)
             partial |= invalid
         except CompletionError as exc:
@@ -75,9 +80,13 @@ def check(completer: Completer, sanitized: str, send_schema: bool = True) -> lis
         for kind, guess, clue in guesses:
             guess, clue = guess.strip()[:200], clue.strip()
             found.setdefault((kind, guess.lower()), Guess(kind, guess, clue[:300] if clue and clue in chunk else ""))
-    if partial and not found:
+    if native is not None:
+        rows, partial = native.results()
+        result = Guesses(Guess(*row) for row in rows)
+    else:
+        result = Guesses(list(found.values())[:MAX_GUESSES])
+    if partial and not result:
         raise DetectorError("Проверка остаточного риска: в ответе нет пригодных догадок")
-    result = Guesses(list(found.values())[:MAX_GUESSES])
     result.partial = partial
     return result
 

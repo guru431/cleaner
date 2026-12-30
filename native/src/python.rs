@@ -5,10 +5,10 @@ use crate::restore;
 use crate::{
     address, config, crypto, identifiers, ingest, leak,
     matching::{self, Bounds, Hit},
-    merge, models, numbers, settings, surrogates, text,
+    merge, models, numbers, policy, settings, surrogates, text,
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn invalid() -> PyErr {
     PyValueError::new_err("invalid Cleaner data")
@@ -59,17 +59,6 @@ fn conversation_id<'py>(
 ) -> Bound<'py, PyBytes> {
     let tag = py.detach(|| ledger::conversation(secret, id, first, session, epoch));
     PyBytes::new(py, &tag)
-}
-
-#[pyfunction]
-fn detect_numbers(
-    py: Python<'_>,
-    text: &str,
-    runs: Vec<numbers::Range>,
-    numbers: Vec<numbers::Range>,
-) -> PyResult<Vec<numbers::Detected>> {
-    py.detach(|| numbers::detect(text, &runs, &numbers))
-        .ok_or_else(invalid)
 }
 
 #[pyfunction]
@@ -137,8 +126,31 @@ fn merge_spans(
 }
 
 #[pyfunction]
-fn held(resolved: Vec<(usize, usize)>, found: Vec<(String, usize, usize)>) -> Vec<Vec<String>> {
-    merge::held(&resolved, found)
+fn held(
+    py: Python<'_>,
+    text: &str,
+    resolved: Vec<(usize, usize)>,
+    found: Vec<policy::Detection>,
+    open: HashSet<String>,
+) -> PyResult<Vec<Vec<String>>> {
+    py.detach(|| policy::held(text, &resolved, found, &open))
+        .ok_or_else(invalid)
+}
+
+#[pyfunction]
+fn pasted_types(
+    py: Python<'_>,
+    rows: Vec<policy::Pasted>,
+    owners: HashMap<String, (String, Vec<String>)>,
+    open: HashSet<String>,
+    blocked: Vec<String>,
+) -> Vec<Vec<String>> {
+    py.detach(|| policy::pasted(rows, owners, &open, &blocked))
+}
+
+#[pyfunction]
+fn config_covered(values: Vec<(usize, usize)>, resolved: Vec<(usize, usize)>) -> bool {
+    policy::covered(&values, &resolved)
 }
 
 #[pyfunction]
@@ -236,29 +248,51 @@ impl Surrogates {
 }
 
 #[pyclass(frozen, module = "_cleaner_core")]
-struct Leaks(leak::Index);
+struct Leaks {
+    base: std::sync::Arc<leak::Index>,
+    #[pyo3(get)]
+    base_size: usize,
+    tail: Option<leak::Index>,
+}
 
 #[pymethods]
 impl Leaks {
     #[new]
     fn new(
         py: Python<'_>,
-        open: Vec<String>,
-        rows: Vec<(String, String, leak::Owner)>,
-        ips: HashMap<String, leak::Owner>,
-        digits: HashMap<String, leak::Owner>,
+        open: HashSet<String>,
+        rows: Vec<policy::Source>,
+        disabled: HashSet<String>,
     ) -> PyResult<Self> {
-        let rows = rows
-            .into_iter()
-            .map(|(s, m, id)| Ok((s, bounds(&m)?, id)))
-            .collect::<PyResult<_>>()?;
-        py.detach(|| leak::Index::new(open, rows, ips, digits))
-            .map(Self)
+        let base_size = rows.len();
+        py.detach(|| policy::index(open, rows, &disabled))
+            .map(|index| Self {
+                base: index.into(),
+                base_size,
+                tail: None,
+            })
             .map_err(|_| invalid())
     }
 
+    fn extended(
+        &self,
+        py: Python<'_>,
+        open: HashSet<String>,
+        rows: Vec<policy::Source>,
+        disabled: HashSet<String>,
+    ) -> PyResult<Self> {
+        let tail = py
+            .detach(|| policy::index(open, rows, &disabled))
+            .map_err(|_| invalid())?;
+        Ok(Self {
+            base: self.base.clone(),
+            base_size: self.base_size,
+            tail: Some(tail),
+        })
+    }
+
     fn check(&self, py: Python<'_>, text: &str, table: &Surrogates) -> Vec<leak::Leak> {
-        py.detach(|| self.0.check(text, &table.0))
+        py.detach(|| self.base.check_with(text, &table.0, self.tail.as_ref()))
     }
 }
 
@@ -355,6 +389,25 @@ wrap_aead!(seal_token);
 wrap_aead!(unseal_token);
 
 #[pyfunction]
+fn seal_receipt(py: Python<'_>, key: &[u8], data: &[u8], context: &str) -> PyResult<String> {
+    py.detach(|| crypto::seal_receipt(key, data, context))
+        .map_err(|_| invalid())
+}
+
+#[pyfunction]
+fn open_receipt<'py>(
+    py: Python<'py>,
+    key: &[u8],
+    receipt: &str,
+    context: &str,
+) -> PyResult<(Bound<'py, PyBytes>, String)> {
+    let (data, stamp) = py
+        .detach(|| crypto::open_receipt(key, receipt, context))
+        .map_err(|_| invalid())?;
+    Ok((PyBytes::new(py, &data), stamp))
+}
+
+#[pyfunction]
 fn export_key<'py>(py: Python<'py>, key: &[u8], passphrase: &str) -> PyResult<Bound<'py, PyBytes>> {
     let blob = py
         .detach(|| crypto::export_key(key, passphrase.as_bytes()))
@@ -376,16 +429,30 @@ fn import_key<'py>(
 
 #[pymodule]
 fn _cleaner_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    crate::chat::register(m)?;
+    crate::admission::register(m)?;
+    crate::api::register(m)?;
+    crate::codec::register(m)?;
+    crate::detectors::register(m)?;
+    crate::documents::register(m)?;
+    m.add_class::<crate::office::OfficeScan>()?;
+    crate::entities::register(m)?;
+    crate::exchange::register(m)?;
+    crate::gateway::register(m)?;
+    crate::review::register(m)?;
+    crate::impact::register(m)?;
+    crate::storage::register(m)?;
     m.add("SOURCE_ID", option_env!("CLEANER_SOURCE_ID").unwrap_or(""))?;
     m.add_class::<Forms>()?;
     m.add_function(wrap_pyfunction!(classify_contacts, m)?)?;
     m.add_function(wrap_pyfunction!(ledger_key, m)?)?;
     m.add_function(wrap_pyfunction!(block_digest, m)?)?;
     m.add_function(wrap_pyfunction!(conversation_id, m)?)?;
-    m.add_function(wrap_pyfunction!(detect_numbers, m)?)?;
     m.add_function(wrap_pyfunction!(decode_text, m)?)?;
     m.add_function(wrap_pyfunction!(merge_spans, m)?)?;
     m.add_function(wrap_pyfunction!(held, m)?)?;
+    m.add_function(wrap_pyfunction!(pasted_types, m)?)?;
+    m.add_function(wrap_pyfunction!(config_covered, m)?)?;
     m.add_function(wrap_pyfunction!(hash_model_file, m)?)?;
     m.add_function(wrap_pyfunction!(load_config, m)?)?;
     m.add_function(wrap_pyfunction!(check_transport, m)?)?;
@@ -405,6 +472,8 @@ fn _cleaner_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(unseal, m)?)?;
     m.add_function(wrap_pyfunction!(seal_token, m)?)?;
     m.add_function(wrap_pyfunction!(unseal_token, m)?)?;
+    m.add_function(wrap_pyfunction!(seal_receipt, m)?)?;
+    m.add_function(wrap_pyfunction!(open_receipt, m)?)?;
     m.add_function(wrap_pyfunction!(export_key, m)?)?;
     m.add_function(wrap_pyfunction!(import_key, m)?)?;
     Ok(())

@@ -16,6 +16,7 @@ python = ["dep:pyo3"]
 
 [dependencies]
 aho-corasick = "1.1.4"
+base64 = "0.23.1"
 encoding_rs = "0.8.35"
 regex = "1.12"
 unicode-normalization = "0.1.24"
@@ -27,5 +28,6 @@ scrypt = { version = "0.11", default-features = false }
 zeroize = "1.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+indexmap = { version = "2", features = ["serde"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
-pyo3 = { version = "0.27.2", optional = true, features = ["abi3-py312", "extension-module", "generate-import-lib"] }
+pyo3 = { version = "0.27.2", optional = true, features = ["abi3-py312", "extension-module", "generate-import-lib", "indexmap"] }

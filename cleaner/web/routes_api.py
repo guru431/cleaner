@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cleaner.agent_service import CLIENT
+from cleaner.native import rust
 from cleaner.core.types import ChatState, EntityType
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError
@@ -296,6 +297,8 @@ def send_local_request(request: Request, chat_id: str, body: SendRequestIn,
 
 
 def replacements(item, state: ChatState) -> list[dict]:
+    if rust is not None:
+        return rust.api_replacements(item.spans, state.entities)
     return [
         {"start": s["start"], "end": s["end"], "type": state.entities[s["entity_id"]].type.value, "replacement": s["surrogate"]}
         for s in item.spans if s["entity_id"] in state.entities
@@ -303,6 +306,8 @@ def replacements(item, state: ChatState) -> list[dict]:
 
 
 def extraction_fields(item) -> dict:
+    if rust is not None:
+        return rust.api_extraction(item.meta)
     result = {}
     for field in ("kind", "pages", "unread_pages", "failed_pages", "doubtful_pages", "hidden_sheets",
                   "images", "omitted_attachments", "edited", "truncated_utf8", "ambiguous_encoding",
@@ -317,6 +322,8 @@ def extraction_fields(item) -> dict:
 def _text_result(view: InputView, state: ChatState) -> dict:
     """Состояние и результат входного текста. Позиции замен — в исходном тексте; очищенный текст — только
     выдаваемый (SEC-2, FR-4.2), как у скачивания на странице."""
+    if rust is not None:
+        return rust.api_text_result(view, state.entities)
     item = view.item
     if item.status in _WORKING:
         return {"item_id": item.id, "status": item.status}

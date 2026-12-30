@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from cleaner.core.detect.base import DetectContext
 from cleaner.core.detect.infra import well_known
 from cleaner.core.types import EntityType, Settings
+from cleaner.native import rust
 
 T = EntityType
 
@@ -150,14 +151,22 @@ def evaluate(
         if example.source:
             report.sources.add(example.source)
         predicted = (strict_predict if example.strict_config and strict_predict else predict)(example.text)
-        ranges = [(start, end) for start, end, _ in predicted]
-        gold = [(span.start, span.end) for span in example.spans]
+        if rust is not None:
+            closed_spans, matched, length, outside, marked_chars, candidates, overmasked = rust.score_spans(
+                predicted, [(s.start, s.end, s.type) for s in example.spans], _candidates(example.text),
+            )
+        else:
+            ranges = [(start, end) for start, end, _ in predicted]
+            gold = [(span.start, span.end) for span in example.spans]
+            closed_spans = [covered(s.start, s.end, ranges) for s in example.spans]
         by_entity: dict[int, list[GoldSpan]] = {}
-        for span in example.spans:
+        covered_mentions: dict[int, list[bool]] = {}
+        for span, closed in zip(example.spans, closed_spans, strict=True):
             by_entity.setdefault(span.entity, []).append(span)
+            covered_mentions.setdefault(span.entity, []).append(closed)
         for mentions in by_entity.values():
             first = mentions[0]
-            closed = [covered(m.start, m.end, ranges) for m in mentions]
+            closed = covered_mentions[first.entity]
             hidden = all(closed)
             report.entities[first.type] += 1
             report.protected[first.type] += hidden
@@ -177,6 +186,17 @@ def evaluate(
                 counts[1] += 1
             if observe is not None:
                 observe(classes, hidden)
+        if rust is not None:
+            for (_, _, type_), (correct, typed) in zip(predicted, matched, strict=True):
+                report.found[type_] += 1
+                report.correct[type_] += correct
+                report.typed[type_] += typed
+            report.chars_masked += length
+            report.chars_outside += outside
+            report.chars_free += len(example.text) - marked_chars
+            report.candidates += candidates
+            report.overmasked += overmasked
+            continue
         for start, end, type_ in predicted:
             report.found[type_] += 1
             report.correct[type_] += _overlaps(start, end, gold)

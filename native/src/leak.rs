@@ -38,13 +38,20 @@ impl Index {
             opened,
             values: forms,
             owners,
-            ips,
+            ips: ips
+                .into_iter()
+                .map(|(key, owner)| (address::index_key(key), owner))
+                .collect(),
             digits: Digits::new(keys),
             numbers,
         })
     }
 
     pub fn check(&self, text: &str, table: &Table) -> Vec<Leak> {
+        self.check_with(text, table, None)
+    }
+
+    pub fn check_with(&self, text: &str, table: &Table, tail: Option<&Self>) -> Vec<Leak> {
         let fakes = table.find(text, true);
         let remaining = if fakes.is_empty() {
             Cow::Borrowed(text)
@@ -71,13 +78,15 @@ impl Index {
             i == 0 || allowed[i - 1].1 < end
         };
         let mut hits = BTreeMap::new();
-        for (start, end, payload) in self.values.find(&remaining) {
-            if outside(start, end) {
-                hits.entry((start, end))
-                    .or_insert_with(|| self.owners[payload].clone());
+        for segment in std::iter::once(self).chain(tail) {
+            for (start, end, payload) in segment.values.find(&remaining) {
+                if outside(start, end) {
+                    hits.entry((start, end))
+                        .or_insert_with(|| segment.owners[payload].clone());
+                }
             }
         }
-        if !self.ips.is_empty() {
+        if !self.ips.is_empty() || tail.is_some_and(|t| !t.ips.is_empty()) {
             let offsets = Offsets::new(&remaining);
             let mut max_end = 0;
             let spans: Vec<_> = hits
@@ -88,7 +97,8 @@ impl Index {
                 })
                 .collect();
             address::addresses(&remaining, true, true, true, |ip| {
-                let Some(owner) = self.ips.get(&ip.key).or_else(|| self.ips.get(&ip.bare)) else {
+                let lookup = |k: &str| self.ips.get(k).or_else(|| tail.and_then(|t| t.ips.get(k)));
+                let Some(owner) = lookup(&ip.key).or_else(|| lookup(&ip.bare)) else {
                     return;
                 };
                 if table.addresses.contains(&ip.bare) || table.addresses.contains(&ip.key) {
@@ -101,10 +111,17 @@ impl Index {
                 }
             });
         }
-        for (a, b, i) in self.digits.find(&remaining) {
+        for (a, b, i) in self
+            .digits
+            .find_with(&remaining, tail.map(|t| (&t.digits, self.numbers.len())))
+        {
             if outside(a, b) {
-                hits.entry((a, b))
-                    .or_insert_with(|| self.numbers[i].clone());
+                hits.entry((a, b)).or_insert_with(|| {
+                    self.numbers
+                        .get(i)
+                        .unwrap_or_else(|| &tail.unwrap().numbers[i - self.numbers.len()])
+                        .clone()
+                });
             }
         }
         hits.into_iter()
@@ -116,6 +133,19 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mapped_ipv6_lookup_is_independent_of_host_formatting() {
+        let token = "0:0:0:0:0:ffff:c000:0201/120";
+        for key in ["::ffff:192.0.2.1/120", "::ffff:c000:201/120"] {
+            let ips = HashMap::from([(key.into(), Some("e".into()))]);
+            let idx = Index::new(vec![], vec![], ips, HashMap::new()).unwrap();
+            assert_eq!(
+                idx.check(token, &Table::default()),
+                [(0, token.len(), Some("e".into()))]
+            );
+        }
+    }
+
     #[test]
     fn exact_exceptions_and_encoded_originals() {
         let idx = Index::new(

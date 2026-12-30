@@ -9,6 +9,8 @@ from pathlib import Path
 
 import tldextract
 
+from cleaner.native import rust
+
 _SUFFIXES = Path(__file__).resolve().parents[2] / "data" / "internal_suffixes.txt"
 # Встроенный список внутренних суффиксов (FR-10.5); дополнения администратора — set_extra_suffixes.
 INTERNAL_SUFFIXES = tuple(dict.fromkeys(
@@ -24,11 +26,15 @@ _ESCAPED_DOT = re.compile(r"(?<!\\)\\{1,2}\.")
 
 def dotted(value: str) -> str:
     """Имя или адрес IPv4 через точку: «\\.» и «\\\\.» — точка."""
+    if rust is not None:
+        return rust.dotted(value)
     return _ESCAPED_DOT.sub(".", value) if "\\." in value else value
 
 
 def separator(value: str) -> str:
     """Разделитель частей, которым записано имя или адрес: «\\\\.», «\\.» или точка. Подмену пишут им же."""
+    if rust is not None:
+        return rust.separator(value)
     return "\\\\." if "\\\\." in value else "\\." if "\\." in value else "."
 
 extra_suffixes: tuple[str, ...] = ()
@@ -80,9 +86,11 @@ def set_extra_suffixes(values: tuple[str, ...]) -> bool:
 
 def split_name(name: str) -> tuple[list[str], str]:
     """Части слева от регистрируемого домена и сам домен. Для неизвестного суффикса домен — ''."""
-    labels = name.strip(".").split(".")
     lookup = _known_suffix if len(name) <= MAX_NAME else _domain_size
     tail = lookup(name, active_suffixes())
+    if rust is not None:
+        return rust.split_name(name, tail, False)
+    labels = name.strip(".").split(".")
     if not tail:
         return labels, ""
     return labels[:-tail], ".".join(labels[-tail:])
@@ -97,6 +105,9 @@ def private_suffix(name: str) -> tuple[str, str]:
 def parts(name: str) -> tuple[list[str], str]:
     """Части, которые подменяются по отдельности: слева от домена и сам домен. Для неизвестного
     суффикса домен — две последние части."""
+    if rust is not None:
+        lookup = _known_suffix if len(name) <= MAX_NAME else _domain_size
+        return rust.split_name(name, lookup(name, active_suffixes()), True)
     left, registrable = split_name(name)
     if not registrable:
         left, registrable = left[:-2], ".".join(left[-2:])
@@ -123,6 +134,8 @@ def code_like(name: str, ambiguous: frozenset[str]) -> bool:
     """Имя с точками похоже на файл или код, а не на узел (5.4): часть в смешанном регистре (System.Net), все части,
     кроме последней, — числа (1.2.3.dev), последняя — расширение файла или слово кода (ambiguous — встроенный список:
     README.md, setup.py). Так судят слой 3 об имени в тексте и labels.domain_labels о значении метки."""
+    if rust is not None:
+        return rust.code_like(name, ambiguous)
     if "." not in name:
         return False
     labels = name.split(".")

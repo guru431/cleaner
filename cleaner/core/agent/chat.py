@@ -11,6 +11,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from cleaner.native import rust
 from cleaner.core.agent import ledger
 from cleaner.core.agent.stream import DeltaRestorer, RestorationBudget, map_strings, usage_numbers
 from cleaner.core.agent.walk import (
@@ -52,6 +53,8 @@ def _call_node(call: object) -> object:
 
 
 def chat_units(body: dict) -> list[Unit]:
+    if rust is not None:
+        return [Unit(*row) for row in rust.agent_units("chat", body)]
     units: list[Unit] = []
     for i, message in enumerate(body.get("messages") or ()):
         if not isinstance(message, dict):
@@ -91,6 +94,8 @@ def _name(node: object) -> str | None:
 
 def structural(body: dict) -> list[str]:
     """Служебные строки: модель, имена инструментов (в описаниях и в вызовах истории), параметры запроса."""
+    if rust is not None:
+        return rust.agent_structural("chat", body)
     out = [name for tool in body.get("tools") or () if (name := _name(tool))]
     for message in body.get("messages") or ():
         calls = message.get("tool_calls") if isinstance(message, dict) else None
@@ -127,6 +132,8 @@ def _tool_def(node: dict, clean: Callable[[str], str]) -> dict:
 
 def sanitize_unit(unit: Unit, clean: Callable[[str], str]) -> object:
     """Новый узел с очищенным текстом в виде запроса: аргументы вызова — снова строкой JSON."""
+    if rust is not None:
+        return rust.agent_sanitize("chat", unit.kind, unit.node, clean, ledger.placeholder(ledger.REASONS["media"]))
     node = unit.node
     call = unit.kind == "tool_use" and isinstance(node, dict) and isinstance(node.get("function"), dict)
     if unit.kind in ("text", "tool_result") or call:
@@ -156,6 +163,8 @@ def sanitize_unit(unit: Unit, clean: Callable[[str], str]) -> object:
 
 
 def contains_media(unit: Unit) -> bool:
+    if rust is not None:
+        return rust.agent_contains_media("chat", unit.kind, unit.node)
     if unit.kind == "media":
         return True
     content = unit.node.get("content") if unit.kind == "tool_result" and isinstance(unit.node, dict) else None
@@ -164,6 +173,9 @@ def contains_media(unit: Unit) -> bool:
 
 def placeholder(unit: Unit, reason: str) -> object:
     """Пометка удержанного блока того же вида (7.4): у результата инструмента — его содержимым."""
+    if rust is not None:
+        return rust.agent_placeholder("chat", unit.kind, unit.node, ledger.placeholder(reason),
+                                      unit.role == "params", len(unit.path) == 2 and unit.path[0] == "input")
     text = ledger.placeholder(reason)
     node = unit.node if isinstance(unit.node, dict) else {}
     if unit.kind == "reasoning":
@@ -188,6 +200,8 @@ def model_kind(node: dict) -> str:
 
 def add_instruction(body: dict, text: str) -> dict:
     """Служебная инструкция — сообщением system перед первым сообщением пользователя (8.8); нет его — в конце."""
+    if rust is not None:
+        return rust.agent_instruction("chat", body, text)
     messages = list(body.get("messages") or ())
     at = next((i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "user"), len(messages))
     messages.insert(at, {"role": "system", "content": text})
@@ -196,6 +210,8 @@ def add_instruction(body: dict, text: str) -> dict:
 
 
 def sse(event: dict) -> bytes:
+    if rust is not None:
+        return rust.agent_sse(event, False)
     return f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n".encode("utf-8")
 
 
@@ -221,6 +237,7 @@ class _Choice:
     shown: list[str] = field(default_factory=list)      # отданный агенту текст
     calls: dict[int, _Call] = field(default_factory=dict)
     last: int = 0                                       # номер последнего вызова — для частей без index
+    native: object | None = field(default_factory=lambda: rust.AgentCalls() if rust is not None else None)
 
 
 class ChatStream:
@@ -287,6 +304,8 @@ class ChatStream:
 
     def _heads(self, slot: _Choice, parts: object) -> list[dict]:
         """Части вызовов: первая часть каждого уходит сразу с пустыми аргументами, аргументы копятся."""
+        if slot.native is not None:
+            return slot.native.heads(parts, self.tool_names, self.hold)
         heads = []
         for part in parts if isinstance(parts, list) else ():
             if not isinstance(part, dict):
@@ -325,6 +344,15 @@ class ChatStream:
     def _close(self, slot: _Choice, *, complete: bool = False) -> list[dict]:
         """Конец ответа: аргументы каждого вызова целиком, восстановленные точно (инструмент из hold — как прислала
         модель); пары — в pairs."""
+        out = self._close_calls(slot, complete)
+        if slot.parts:
+            self.pairs.append(({"type": "text", "text": "".join(slot.shown)}, {"type": "text", "text": "".join(slot.parts)}))
+            slot.parts, slot.shown = [], []
+        return out
+
+    def _close_calls(self, slot: _Choice, complete: bool) -> list[dict]:
+        if slot.native is not None:
+            return slot.native.close(self._restore_arguments, self.hold, self.tool_names, complete, self.pairs)
         out = []
         for index in sorted(slot.calls):
             call = slot.calls[index]
@@ -350,12 +378,11 @@ class ChatStream:
                 {**head, "function": {"name": name, "arguments": restored}}, {**head, "function": {"name": name, "arguments": raw}},
             ))
         slot.calls.clear()
-        if slot.parts:
-            self.pairs.append(({"type": "text", "text": "".join(slot.shown)}, {"type": "text", "text": "".join(slot.parts)}))
-            slot.parts, slot.shown = [], []
         return out
 
     def feed(self, event: dict) -> list[dict]:
+        if rust is not None:
+            return rust.agent_chat_feed(self, event)
         if event.get("error") is not None or event.get("type") == "error":
             failure = event if isinstance(event.get("error"), dict) else error_event("Cleaner: провайдер прервал поток")
             return self.cut() + [failure]
@@ -435,7 +462,7 @@ class ChatStream:
             rest = slot.restorer.finish()
             if rest:
                 out.append(self._part(index, {"content": rest}))
-            calls = [
+            calls = slot.native.cut() if slot.native is not None else [
                 {"index": k, "function": {"arguments": "".join(call.parts)}} for k, call in sorted(slot.calls.items())
                 if "".join(call.parts)
             ]
@@ -446,6 +473,8 @@ class ChatStream:
 
     def complete(self, body: dict) -> dict:
         """Ответ без потока: тот же текст, что дала бы склейка частей, и те же аргументы."""
+        if rust is not None:
+            return rust.agent_chat_complete(self, body)
         choices = []
         rows = body.get("choices")
         if not isinstance(rows, list) or not rows or body.get("error"):

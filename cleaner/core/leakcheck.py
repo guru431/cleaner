@@ -141,7 +141,14 @@ def _index(state: ChatState, settings: Settings) -> _Index:
                     _indexes.move_to_end(state.chat_id)
             return index
         count = len(before[0])
-        if rust is None and count < len(entities[0]) and all(now[:count] == was for now, was in zip(entities, before)):
+        if rust is not None and not rest[0] and index.base_size < len(entities[0]) <= 2 * index.base_size and all(
+            now[:index.base_size] == was[:index.base_size] for now, was in zip(entities, before)
+        ):
+            # Keep one immutable base and rebuild only its tail. A dictionary
+            # must follow every chat spelling, so use the full build with one.
+            rows = _native_rows(tuple(column[index.base_size:] for column in entities))
+            index = index.extended(set(rest[2]), rows, set(rest[1]))
+        elif rust is None and count < len(entities[0]) and all(now[:count] == was for now, was in zip(entities, before)):
             index = _extend(index, tuple(now[count:] for now in entities), rest[1])
         else:
             index = _build(entities, *rest)
@@ -201,17 +208,22 @@ def _searched(
     return forms, keys, digits
 
 
+def _native_rows(entities):
+    return [(owner, kind, (v,) if isinstance(v, str) else v) for owner, kind, v in zip(*entities)]
+
+
 def _build(
     entities: _Entities, always: tuple[DictEntry, ...], off: frozenset[EntityType], open_values: frozenset[str],
 ) -> _Index:
+    if rust is not None:
+        rows = _native_rows(entities)
+        rows.extend((None, entry.type, (entry.value, *entry.aliases)) for entry in always)
+        return rust.Leaks(set(open_values), rows, set(off))
     opened = _opened(open_values)
     entity_forms, entity_keys, entity_digits = _searched(zip(*entities), off, opened)
     always_forms, always_keys, always_digits = _searched(
         ((None, entry.type, (entry.value, *entry.aliases)) for entry in always), off, opened,
     )
-    if rust is not None:
-        return rust.Leaks(list(open_values), entity_forms + always_forms, always_keys | entity_keys,
-                          always_digits | entity_digits)
     return _Index(
         open_values, Forms([(value, "letters", None) for value in open_values]), Forms(entity_forms),
         Forms(always_forms), entity_keys, always_keys | entity_keys, entity_digits, Digits(always_digits | entity_digits),

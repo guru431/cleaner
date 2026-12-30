@@ -7,6 +7,7 @@ import json
 from pydantic_core import to_json
 
 from cleaner.core.types import ChatRule, ChatState, Entity, EntityType, Surrogate
+from cleaner.native import rust
 
 # Список сверяется с полями ChatState тестом: новое поле без сериализации — красный тест.
 FIELDS = (
@@ -16,6 +17,8 @@ FIELDS = (
 
 
 def state_to_json(state: ChatState) -> bytes:
+    if rust is not None:
+        return rust.state_to_json(state)
     data = {
         "chat_id": state.chat_id,
         "net_key": base64.b64encode(state.net_key).decode("ascii"),
@@ -40,6 +43,8 @@ def state_to_json(state: ChatState) -> bytes:
 
 def state_from_json(raw: bytes) -> ChatState:
     try:
+        if rust is not None:
+            return ChatState(**rust.state_from_json(raw, EntityType, Entity, Surrogate, ChatRule))
         return _state_from_json(raw)
     except (ValueError, KeyError, TypeError, AttributeError, IndexError):
         raise ValueError("Повреждено состояние чата: неверный формат данных") from None

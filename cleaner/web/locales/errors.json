@@ -2,6 +2,7 @@
   "Ответ ограничен фильтром провайдера": "The provider's filter limited the reply",
   "фильтр модели прервал распознавание страницы": "the model's filter interrupted page recognition",
   "Пользовательский шаблон выполняется слишком долго": "A custom pattern took too long to run",
+  "В правиле секрета нет значения": "The secret detection rule matched no value",
   "слоёв 4–5 в службе нет": "Layers 4 and 5 are unavailable on this server",
   "Для подключения Studio нужен ключ Cleaner с доступом к облачному подключению": "Studio requires a Cleaner key with access to a cloud connection",
   "Модель недоступна этому ключу Cleaner": "This Cleaner key cannot access the model",

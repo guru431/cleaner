@@ -1,0 +1,448 @@
+//! OpenAI event routing. Text restorers are owned by the active response,
+//! including its accumulated budget and per-choice link context.
+use super::*;
+
+fn changed<'py>(row: &Dict<'py>, key: &str, value: &Obj<'py>) -> PyResult<Dict<'py>> {
+    let result = row.copy()?;
+    result.set_item(key, value)?;
+    Ok(result)
+}
+
+fn pop<'py>(row: &Dict<'py>, key: &str) -> PyResult<Obj<'py>> {
+    let value = field(row, key)?;
+    if row.contains(key)? {
+        row.del_item(key)?
+    }
+    Ok(value)
+}
+
+#[pyfunction]
+fn agent_chat_feed<'py>(owner: &Obj<'py>, event: &Dict<'py>) -> PyResult<Bound<'py, PyList>> {
+    let py = event.py();
+    let error = field(event, "error")?;
+    if !error.is_none() || label(&tag(event)?)? == "error" {
+        let out = owner.call_method0("cut")?.cast_into::<PyList>()?;
+        if error.is_instance_of::<PyDict>() {
+            out.append(event)?
+        } else {
+            out.append(record!(py,"error"=>record!(py,"message"=>"Cleaner: провайдер прервал поток","type"=>"server_error","code"=>"server_error")))?
+        }
+        return Ok(out);
+    }
+    let choices = field(event, "choices")?
+        .cast_into::<PyList>()
+        .map_err(|_| invalid("choices"))?;
+    if choices.is_empty() {
+        return PyList::new(py, [event]);
+    }
+    owner.setattr("_head", without(event, &["choices", "usage"])?)?;
+    let before = PyList::empty(py);
+    let kept = PyList::empty(py);
+    let finished = owner.getattr("_finished_choices")?;
+    let usage = field(event, "usage")?.is_truthy()?;
+    for row in choices.iter() {
+        let choice = row.cast::<PyDict>().map_err(|_| invalid("choice"))?;
+        let initial = field(choice, "delta")?;
+        let end = field(choice, "finish_reason")?.is_truthy()?;
+        if usage && !initial.is_truthy()? && !end {
+            continue;
+        }
+        let index = choice
+            .get_item("index")?
+            .unwrap_or_else(|| 0_usize.into_pyobject(py).unwrap().into_any());
+        if !index.is_exact_instance_of::<PyInt>() || index.lt(0)? || finished.contains(&index)? {
+            return Err(invalid("choice index"));
+        }
+        let delta = if initial.is_none() {
+            PyDict::new(py)
+        } else {
+            initial
+                .cast::<PyDict>()
+                .map_err(|_| invalid("delta"))?
+                .copy()?
+        };
+        let slot = owner.call_method1("_slot", (&index,))?;
+        let content = pop(&delta, "content")?;
+        if !content.is_none() && !content.is_instance_of::<PyString>() {
+            return Err(invalid("content"));
+        }
+        let heads = owner.call_method1("_heads", (&slot, pop(&delta, "tool_calls")?))?;
+        let restorer = slot.getattr("restorer")?;
+        let mut shown = if content.is_truthy()? {
+            slot.getattr("parts")?.call_method1("append", (&content,))?;
+            restorer.call_method1("feed", (content,))?
+        } else {
+            text(py, "")
+        };
+        if end {
+            if index.lt(owner.getattr("expected_choices")?)? {
+                finished.call_method1("add", (&index,))?;
+            }
+            let emit = |key: &str, value: &Obj<'py>| -> PyResult<()> {
+                if value.is_truthy()? {
+                    before
+                        .append(owner.call_method1("_part", (&index, record!(py,key=>value)))?)?;
+                }
+                Ok(())
+            };
+            emit("tool_calls", &heads)?;
+            shown = shown.add(restorer.call_method0("finish")?)?;
+            if shown.is_truthy()? {
+                slot.getattr("shown")?.call_method1("append", (&shown,))?;
+                emit("content", &shown)?;
+            }
+            emit("tool_calls", &owner.call_method1("_close", (&slot,))?)?;
+        } else {
+            if shown.is_truthy()? {
+                slot.getattr("shown")?.call_method1("append", (&shown,))?;
+                delta.set_item("content", shown)?;
+            }
+            if heads.is_truthy()? {
+                delta.set_item("tool_calls", heads)?
+            }
+        }
+        if end || !delta.is_empty() {
+            kept.append(changed(choice, "delta", &delta)?)?
+        }
+    }
+    if !kept.is_empty() || usage {
+        before.append(changed(event, "choices", &kept)?)?
+    }
+    Ok(before)
+}
+
+fn input<'py>(owner: &Obj<'py>, key: &Obj<'py>, part: &Obj<'py>) -> PyResult<()> {
+    let inputs = owner.getattr("inputs")?;
+    let parts = inputs.call_method1("setdefault", (key, PyList::empty(owner.py())))?;
+    parts.call_method1("append", (part,))?;
+    Ok(())
+}
+
+#[pyfunction]
+fn agent_responses_feed<'py>(owner: &Obj<'py>, event: &Dict<'py>) -> PyResult<Bound<'py, PyList>> {
+    let py = owner.py();
+    let name = event_name(event)?;
+    let id = field(event, "item_id")?;
+    let index = field(event, "output_index")?;
+    let key = owner.call_method1("_item_key", (&id, &index))?;
+    let out = PyList::empty(py);
+    let extend = |values: Obj<'py>| -> PyResult<()> {
+        out.call_method1("extend", (values,))?;
+        Ok(())
+    };
+    let slot =
+        || -> PyResult<(Obj<'py>, Obj<'py>)> { owner.call_method1("_slot", (event,))?.extract() };
+    match name.as_str() {
+        "response.output_text.delta" => {
+            let (key, part) = slot()?;
+            let value = field(event, "delta")?;
+            if !value.is_instance_of::<PyString>() {
+                return Err(invalid("output delta"));
+            }
+            part.getattr("parts")?.call_method1("append", (&value,))?;
+            let shown = part.getattr("restorer")?.call_method1("feed", (value,))?;
+            extend(owner.call_method1("_delta", (key, part, shown))?)?;
+        }
+        "response.output_text.done" | "response.content_part.done" => {
+            let nested = name == "response.content_part.done";
+            let part = field(event, "part")?;
+            if nested && label(&tag(&part)?)? != "output_text" {
+                out.append(event)?;
+                return Ok(out);
+            }
+            let target = if nested {
+                part.cast::<PyDict>()?
+            } else {
+                event
+            };
+            extend(owner.call_method1("_whole", (event, field(target, "text")?))?)?;
+            let shown = text(py, "").call_method1("join", (slot()?.1.getattr("shown")?,))?;
+            let result = changed(target, "text", &shown)?;
+            out.append(if nested {
+                changed(event, "part", &result)?
+            } else {
+                result
+            })?;
+        }
+        "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+            let value = field(event, "delta")?;
+            if !value.is_instance_of::<PyString>() {
+                return Err(invalid("tool delta"));
+            }
+            input(owner, &key, &value)?;
+        }
+        "response.function_call_arguments.done" | "response.custom_tool_call_input.done" => {
+            let custom = name == "response.custom_tool_call_input.done";
+            let field_name = if custom { "input" } else { "arguments" };
+            let mut raw = field(event, field_name)?;
+            if !raw.is_instance_of::<PyString>() {
+                let fragments = owner
+                    .getattr("inputs")?
+                    .call_method1("get", (&key, PyList::empty(py)))?;
+                raw = text(py, "").call_method1("join", (fragments,))?;
+            }
+            let restored = owner.call_method1("_tool_input", (key, field_name, raw))?;
+            if custom {
+                out.append(record!(py,"type"=>"response.custom_tool_call_input.delta","item_id"=>id,"output_index"=>index,"delta"=>&restored))?;
+            }
+            out.append(changed(event, field_name, &restored)?)?;
+        }
+        "response.output_item.added" => {
+            let item = field(event, "item")?;
+            for field_name in ["arguments", "input"] {
+                let value = field(&item, field_name)?;
+                if value.is_instance_of::<PyString>() && value.is_truthy()? {
+                    let k = owner.call_method1("_item_key", (field(&item, "id")?, index))?;
+                    input(owner, &k, &value)?;
+                    let start = changed(item.cast()?, field_name, &text(py, ""))?;
+                    out.append(changed(event, "item", &start)?)?;
+                    return Ok(out);
+                }
+            }
+            out.append(event)?;
+        }
+        "response.output_item.done" => {
+            let item = field(event, "item")?;
+            if !item.is_instance_of::<PyDict>() {
+                return Err(invalid("output item"));
+            }
+            extend(owner.call_method1("_complete_texts", (&item, &index))?)?;
+            extend(owner.call_method1("_close", (field(&item, "id")?, &index))?)?;
+            let restored = owner.call_method1("_item", (item, index))?;
+            out.append(changed(event, "item", &restored)?)?;
+        }
+        "response.completed" | "response.incomplete" => {
+            let response = field(event, "response")?;
+            if let Ok(d) = response.cast::<PyDict>() {
+                if let Some(output) = d.get_item("output")? {
+                    let items = output
+                        .cast::<PyList>()
+                        .map_err(|_| invalid("response output"))?;
+                    if !items.iter().all(|item| item.is_instance_of::<PyDict>()) {
+                        return Err(invalid("response output"));
+                    }
+                    for (i, item) in items.iter().enumerate() {
+                        extend(owner.call_method1("_complete_texts", (item, i))?)?;
+                    }
+                    extend(owner.call_method0("_close")?)?;
+                    let restored = PyList::empty(py);
+                    for (i, item) in items.iter().enumerate() {
+                        restored.append(owner.call_method1("_item", (item, i))?)?;
+                    }
+                    let data = changed(d, "output", &restored)?;
+                    out.append(changed(event, "response", &data)?)?;
+                    return Ok(out);
+                }
+                extend(owner.call_method0("_close")?)?;
+            }
+            out.append(event)?;
+        }
+        "error" | "response.failed" => {
+            extend(owner.call_method0("cut")?)?;
+            out.append(event)?;
+        }
+        _ => out.append(event)?,
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+fn agent_chat_complete<'py>(owner: &Obj<'py>, body: &Dict<'py>) -> PyResult<Dict<'py>> {
+    let py = owner.py();
+    let rows = field(body, "choices")?
+        .cast_into::<PyList>()
+        .map_err(|_| invalid("choices"))?;
+    if rows.is_empty() || field(body, "error")?.is_truthy()? {
+        return Err(invalid("choices"));
+    }
+    if !owner.getattr("expected_choices")?.eq(rows.len())? {
+        return Err(invalid("choice count"));
+    }
+    let mut seen = vec![false; rows.len()];
+    for (i, row) in rows.iter().enumerate() {
+        if !row.is_instance_of::<PyDict>() {
+            return Err(invalid("choice count"));
+        }
+        let index = if let Some(idx) = member(&row, "index")? {
+            idx.extract::<usize>()
+                .map_err(|_| invalid("choice count"))?
+        } else {
+            i
+        };
+        if index >= seen.len() || seen[index] {
+            return Err(invalid("choice count"));
+        }
+        seen[index] = true;
+    }
+    let choices = PyList::empty(py);
+    let pairs = owner.getattr("pairs")?.cast_into::<PyList>()?;
+    for choice in rows.iter() {
+        let message = field(&choice, "message")?
+            .cast_into::<PyDict>()
+            .map_err(|_| invalid("message"))?
+            .copy()?;
+        let value = field(&message, "content")?;
+        let calls = field(&message, "tool_calls")?;
+        if value.is_none() {
+            if !calls.is_truthy()? && !field(&message, "refusal")?.is_instance_of::<PyString>() {
+                return Err(invalid("content missing"));
+            }
+        } else {
+            if !value.is_instance_of::<PyString>() {
+                return Err(invalid("content"));
+            }
+            let shown = owner.call_method1("_restore_text", (&value,))?;
+            message.set_item("content", &shown)?;
+            pairs.append((block("text", &shown)?, block("text", &value)?))?;
+        }
+        if let Ok(parts) = calls.cast::<PyList>() {
+            let mut active = super::tools::AgentCalls::default();
+            active.complete(&calls)?;
+            let result = active.close(
+                &owner.getattr("_restore_arguments")?,
+                owner.getattr("hold")?.extract()?,
+                owner.getattr("tool_names")?.extract()?,
+                true,
+                &pairs,
+            )?;
+            let restored = parts.get_slice(0, parts.len());
+            for entry in result.iter() {
+                let i = entry.get_item("index")?.extract::<usize>()?;
+                let call = parts.get_item(i)?;
+                let args = entry.get_item("function")?.get_item("arguments")?;
+                let function = changed(call.get_item("function")?.cast()?, "arguments", &args)?;
+                restored.set_item(i, changed(call.cast()?, "function", &function)?)?;
+            }
+            message.set_item("tool_calls", restored)?;
+        }
+        choices.append(changed(choice.cast()?, "message", &message)?)?;
+    }
+    changed(body, "choices", &choices)
+}
+
+fn message_result<'py>(
+    owner: &Obj<'py>,
+    item: &Dict<'py>,
+    key: &Obj<'py>,
+    pairs: &Bound<'py, PyList>,
+) -> PyResult<Dict<'py>> {
+    let py = owner.py();
+    let parts = owner.call_method1("_content", (item,))?;
+    let texts = owner.getattr("texts")?;
+    let result = PyList::empty(py);
+    for (i, part) in rows(&parts).enumerate() {
+        if label(&tag(&part)?)? != "output_text" {
+            result.append(part)?;
+            continue;
+        }
+        let streamed = texts.call_method1("get", ((key, i),))?;
+        let value = if streamed.is_none() {
+            owner.call_method1("_restore_text", (part.get_item("text")?,))?
+        } else {
+            text(py, "").call_method1("join", (streamed.getattr("shown")?,))?
+        };
+        let d = part.cast::<PyDict>()?;
+        let local = changed(d, "text", &value)?;
+        result.append(&local)?;
+        pairs.append((local.copy()?, d.copy()?))?;
+    }
+    changed(item, "content", &result)
+}
+
+#[pyfunction]
+fn agent_response_item<'py>(
+    owner: &Obj<'py>,
+    item: &Dict<'py>,
+    index: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let id = field(item, "id")?;
+    let key = owner.call_method1("_item_key", (&id, index))?;
+    let kind = tag(item)?;
+    let kind = kind
+        .extract::<&str>()
+        .map_err(|_| invalid("output item type"))?;
+    let items = owner.getattr("items")?.cast_into::<PyDict>()?;
+    let cached = items.get_item(&key)?;
+    let pairs = owner.getattr("pairs")?.cast_into::<PyList>()?;
+    let restored = if matches!(kind, "function_call" | "custom_tool_call") {
+        let name = if kind == "function_call" {
+            "arguments"
+        } else {
+            "input"
+        };
+        let raw = field(item, name)?;
+        if !raw.is_instance_of::<PyString>() {
+            return Err(invalid("tool input"));
+        }
+        let data = owner.call_method1("_tool_input", (&key, name, &raw))?;
+        // A repeated event still has to agree with the first raw call.
+        if let Some(previous) = cached {
+            return Ok(previous);
+        }
+        let local = changed(item, name, &data)?;
+        let add = if name == "arguments" {
+            let parsed = super::walk::parsed(raw)?;
+            parsed.is_instance_of::<PyDict>() || parsed.is_instance_of::<PyList>()
+        } else {
+            true
+        };
+        if add {
+            owner.call_method1("_pair", (item, &local))?;
+        }
+        local.into_any()
+    } else if let Some(previous) = cached {
+        return Ok(previous);
+    } else if kind == "message" {
+        message_result(owner, item, &key, &pairs)?.into_any()
+    } else if kind == "local_shell_call" && item.contains("action")? {
+        let action = owner.call_method1("_restore_exact", (field(item, "action")?,))?;
+        let local = changed(item, "action", &action)?;
+        owner.call_method1("_pair", (item, &local))?;
+        local.into_any()
+    } else {
+        if super::walk::opaque(kind) {
+            let local = if field(item, "content")?.is_none() {
+                without(item, &["content"])?
+            } else {
+                item.copy()?.into_any()
+            };
+            pairs.append((local, item.copy()?))?;
+        }
+        item.clone().into_any()
+    };
+    if !id.is_none() || !index.is_none() {
+        items.set_item(key, &restored)?
+    }
+    Ok(restored)
+}
+
+#[pyfunction]
+fn agent_responses_complete<'py>(owner: &Obj<'py>, body: &Dict<'py>) -> PyResult<Dict<'py>> {
+    let parts = field(body, "output")?
+        .cast_into::<PyList>()
+        .map_err(|_| invalid("output"))?;
+    if parts.is_empty() || !parts.iter().all(|v| v.is_instance_of::<PyDict>()) {
+        return Err(invalid("output"));
+    }
+    let output = PyList::empty(body.py());
+    for (i, item) in parts.iter().enumerate() {
+        output.append(agent_response_item(
+            owner,
+            item.cast()?,
+            i.into_pyobject(body.py())?.as_any(),
+        )?)?;
+    }
+    changed(body, "output", &output)
+}
+
+pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    export!(
+        m,
+        agent_chat_feed,
+        agent_responses_feed,
+        agent_chat_complete,
+        agent_responses_complete,
+        agent_response_item
+    );
+    Ok(())
+}

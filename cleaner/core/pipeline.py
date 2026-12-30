@@ -184,6 +184,35 @@ def _placed(
     return [replace(span, follows=follows, precedes=precedes)]
 
 
+def _native_outside(
+    text: str, spans: list[MergedSpan], ranges: list[tuple[int, int]], ctx: DetectContext,
+    originals: Callable[[str], str],
+) -> list[MergedSpan]:
+    if not ranges and not any(s.parted for s in spans):
+        return spans
+    records = [(s.start, s.end, s.type, s.ruled, s.mail, s.parted) for s in spans]
+    rules = name_rules((value, type_) for value, type_, _ in ctx.manual)
+    retyped = {normalize(value): kind for value, kind, _ in ctx.manual
+               if kind is not None and kind not in (EntityType.HOST, EntityType.DOMAIN)}
+    limits = (
+        {kind: STRICTNESS.get(policy, 0) for kind, policy in ctx.settings.policies.items()}, retyped,
+        ctx.builtin.builtin_accounts | _ROLE_MAILBOXES, ctx.builtin.generic_labels, STRICTNESS[Policy.BLOCK],
+    )
+    parts = rust.outside_spans(text, records, ranges, limits, lambda value: infra.well_known(value, ctx),
+                               lambda value, precedes: name_parts(value, precedes, rules))
+    out = []
+    for index, start, end, kind, follows, precedes, split, whole_email in parts:
+        span = spans[index]
+        if split:
+            span = MergedSpan(start, end, EntityType(kind), span.sources, follows=follows, precedes=precedes)
+        elif whole_email:
+            span = replace(span, value=originals(text[start:end]))
+        elif follows or precedes:
+            span = replace(span, follows=follows, precedes=precedes)
+        out.append(span)
+    return out
+
+
 class SecondPass(Protocol):
     """Слой 5: по тексту, очищенному слоями 1–4, находит пропущенное; позиции — в оригинале (раздел 5.6)."""
 
@@ -294,9 +323,11 @@ def _passes(
             else:
                 found.extend(detector.detect(text, ctx))
         found.extend(extra)
-        merged = [
-            part for m in merge(text, found, ctx) for part in _outside(text, m, protected, starts, ctx, originals)
-        ]
+        merged = merge(text, found, ctx)
+        if rust is not None:
+            merged = _native_outside(text, merged, protected, ctx, originals)
+        else:
+            merged = [part for m in merged for part in _outside(text, m, protected, starts, ctx, originals)]
         if not merged:
             return [], found
         resolved = Resolver(state, settings, text, ctx.builtin.generic_labels, reserve_text_labels=False).run(text, merged, people)
@@ -318,6 +349,17 @@ def _held(
     (FR-3.6, FR-6.2) не держит ничего, как и вне фрагмента; правило пользователя — не находка. Находки одного типа
     сливаются, и каждый фрагмент проходится один раз на интервал слияния: время линейно."""
     opened = ops.open_values(state, settings)
+    if rust is not None:
+        if not resolved:
+            return resolved
+        groups = rust.held(text, [(s.start, s.end) for s in resolved],
+                           [(s.type, s.start, s.end, s.source == "manual") for s in found], set(opened))
+        out = []
+        for span, group in zip(resolved, groups, strict=True):
+            own = state.entities[span.entity_id].type
+            nested = tuple(EntityType(name) for name in group if name != own)
+            out.append(replace(span, held=nested) if nested else span)
+        return out
     longest = max(map(len, opened), default=0)
     addresses: set[str] | None = None
     intervals: dict[EntityType, list[tuple[int, int]]] = {}
@@ -339,15 +381,6 @@ def _held(
         intervals.setdefault(span.type, []).append((span.start, span.end))
     if not intervals or not resolved:
         return resolved
-    if rust is not None:
-        groups = rust.held([(s.start, s.end) for s in resolved],
-                           [(kind, a, b) for kind, pieces in intervals.items() for a, b in pieces])
-        out = []
-        for span, group in zip(resolved, groups, strict=True):
-            own = state.entities[span.entity_id].type
-            nested = tuple(EntityType(name) for name in group if name != own)
-            out.append(replace(span, held=nested) if nested else span)
-        return out
     ends = [span.end for span in resolved]
     held: list[list[EntityType]] = [[] for _ in resolved]
     for type_, pieces in intervals.items():
@@ -382,6 +415,14 @@ def _pasted(state: ChatState, settings: Settings, hits: list[surrogates.Hit]) ->
     by_entity: dict[str, EntityType | None] = {}
     by_key: dict[str, tuple[EntityType, ...]] = {}
     held_types = surrogates.held_types(state)
+    if rust is not None:
+        keys = dict.fromkeys(hit.key for hit in hits)
+        rows = [(surrogates.owners(state, key), held_types.get(key, ())) for key in keys]
+        owners = {i: (e.type, e.forms) for ids, _ in rows for i in ids if (e := state.entities.get(i))}
+        blocked = [t for t, policy in settings.policies.items() if policy is Policy.BLOCK]
+        groups = rust.pasted_types(rows, owners, set(opened), blocked)
+        by_key = {key: tuple(map(EntityType, group)) for key, group in zip(keys, groups, strict=True)}
+        return [by_key[hit.key] for hit in hits]
 
     def own(entity_id: str) -> EntityType | None:
         if entity_id not in by_entity:
@@ -422,6 +463,12 @@ def pasted_notices(state: ChatState, settings: Settings, hits: list[surrogates.H
 
 
 def _check_config_coverage(values: list[Span], resolved: list[ResolvedSpan]) -> None:
+    if not values:
+        return
+    if rust is not None:
+        if not rust.config_covered([(v.start, v.end) for v in values], [(s.start, s.end) for s in resolved]):
+            raise StrictConfigError("Исключение из очистки оставляет значение .env открытым")
+        return
     replacements = iter(resolved)
     replacement = next(replacements, None)
     for value in values:
@@ -485,7 +532,7 @@ def sanitize(
     if layers.cached is None and layers.llm is not None:
         # Слой 5 видит похожие на пароли находки NER для уточнения типа.
         # При итоговой очистке исходные находки участвуют в выборе замены и политик.
-        visible = [span for span in extra if not ner.identifier(text, span)]
+        visible = ner.visible(text, extra)
         resolved, found = _passes(state, text, settings, protected, starts, visible + config_spans + split_spans,
                                  detectors, people)
         _check_config_coverage(config_spans, resolved)
@@ -571,6 +618,9 @@ class OutgoingContext:
 
     def digest(self) -> str:
         """Отпечаток показанного на экране подтверждения: отправляется только он (FR-8.4)."""
+        if rust is not None:
+            return rust.outgoing_digest(self.provider_id, self.model, self.system,
+                                        [(m.role, m.text) for m in self.messages], self.connection_binding)
         payload = [self.provider_id, self.model, self.system, [[m.role, m.text] for m in self.messages], self.connection_binding]
         return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()
 
@@ -615,18 +665,24 @@ def build_outgoing(
     в ответах модели заменяются известные значения (FR-8.11). Соседние ходы одной роли склеиваются:
     Anthropic требует чередования. Ответы до первого вопроса пропускаются — первым идёт вопрос.
     """
-    dialogue = [turn.role for turn in turns if turn.role != "system"]      # инструкция — не ход диалога
-    if not dialogue or dialogue[-1] != "user":
+    if rust is not None:
+        skipped = rust.skip_answers([turn.role for turn in turns])
+    else:
+        dialogue = [turn.role for turn in turns if turn.role != "system"]
+        skipped = [] if dialogue and dialogue[-1] == "user" else None
+    if skipped is None:
         raise NotSendable("Последним в чате должен быть вопрос: вставьте текст и дождитесь очистки")
     system = [system_prompt(state.label_style)]
     messages: list[list[str]] = []
     blocked = 0
-    skipped = []
+    omit = set(skipped)
     elements = {}
     counts = {}
     for number, turn in enumerate(turns):
         if turn.role == "assistant":
-            if not messages:
+            if number in omit:
+                continue
+            if rust is None and not messages:
                 skipped.append(number)
                 continue
             if turn.user_supplied:
@@ -645,12 +701,17 @@ def build_outgoing(
             counts[number] = len(result.spans)
         blocked += len(result.blocked)
         elements[number] = result.sanitized
+        if rust is not None:
+            continue
         if turn.role == "system":
             system.append(result.sanitized)
         elif messages and messages[-1][0] == turn.role:
             messages[-1][1] += "\n\n" + result.sanitized
         else:
             messages.append([turn.role, result.sanitized])
+    if rust is not None:
+        instruction, *messages = rust.dialogue([("system", system[0]), *((turns[i].role, s) for i, s in elements.items())])
+        system = [instruction[1]]
     context = OutgoingContext(
         state.chat_id, provider_id, model, "\n\n".join(system),
         tuple(OutMessage(role, text) for role, text in messages),
@@ -698,11 +759,15 @@ def build_agent_outgoing(
     ключи агента и X-Cleaner-Key тоже. Значение не из ASCII заголовком HTTP не отправить — такой заголовок отбрасывается,
     а не роняет запрос."""
     query, _ = agent_transport(query, (), path)
-    kept = tuple(
-        (name.lower(), value) for name, value in headers.items()
-        if (name.lower() in allowed or name.lower().startswith(prefixes)) and value.isascii()
-    )
-    raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if rust is not None:
+        kept = tuple(rust.agent_headers(list(headers.items()), set(allowed), prefixes))
+        raw = rust.agent_json(body)
+    else:
+        kept = tuple(
+            (name.lower(), value) for name, value in headers.items()
+            if (name.lower() in allowed or name.lower().startswith(prefixes)) and value.isascii()
+        )
+        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     _, transport = agent_transport(query, kept, path)
     if protocol:
         from cleaner.core.agent.coverage import checked as body_checked
@@ -715,6 +780,9 @@ def agent_transport(query: str, headers: Iterable[tuple[str, str]], path: str) -
     """SEC-2 covers decoded query fields and forwarded headers, including their names. Provider credentials are a
     separate channel: Authorization is supplied only for the pinned subscription endpoint and is never inspected or
     recorded as user content. The sole supported query switch is Anthropic's beta=true|false."""
+    if rust is not None:
+        canonical, checked = rust.agent_transport(query, list(headers), path)
+        return canonical, tuple(checked)
     try:
         pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=16)
     except (ValueError, UnicodeError):

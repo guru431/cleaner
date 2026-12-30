@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from cleaner.native import rust
+
 SID = re.compile(r"S-1-5-21-(\d+-\d+-\d+)(?:-(\d+))?")
 
 _MAC_SEPARATED = (
@@ -20,17 +22,23 @@ MAC_FIELD = re.compile(
 
 
 def mac_key(value: str) -> str:
+    if rust is not None:
+        return rust.canonical("MAC", value)
     return re.sub(r"[^0-9A-Fa-f]", "", value).lower()
 
 
 def style_of(value: str) -> str:
     """Вид записи: разделитель и регистр, например ':U' или '-l'."""
+    if rust is not None:
+        return rust.mac_style(value)
     separator = "." if "." in value else ":" if ":" in value else "-" if "-" in value else ""
     return separator + ("U" if any(char in "ABCDEF" for char in value) else "l")
 
 
 def fake_mac(number: int, style: str) -> str:
     """Адрес из локально администрируемого диапазона в заданном виде записи."""
+    if rust is not None:
+        return rust.fake_mac(number, style)
     digits = f"020000{number:06x}"
     separator = style[:-1]
     step = 4 if separator == "." else 2
@@ -39,4 +47,6 @@ def fake_mac(number: int, style: str) -> str:
 
 
 def fake_sid_prefix(number: int) -> str:
+    if rust is not None:
+        return rust.fake_sid_prefix(number)
     return f"S-1-5-21-1111111111-2222222222-{3333333330 + number}"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import os
 from collections.abc import Mapping
@@ -85,6 +86,19 @@ def unseal_token(secret: bytes, blob: bytes, aad: str) -> bytes:
         return unseal(secret, blob, aad)
     key = hmac.digest(secret, b"cleaner/chat-token/aead/v2", "sha256")
     return unseal(key, blob[len(_TOKEN_MAGIC):], aad)
+
+
+def seal_receipt(secret: bytes, data: bytes, context: str) -> str:
+    if rust is not None:
+        return rust.seal_receipt(secret, data, context)
+    return base64.urlsafe_b64encode(seal_token(secret, data, context)).decode("ascii")
+
+
+def open_receipt(secret: bytes, receipt: str, context: str) -> tuple[bytes, str]:
+    if rust is not None:
+        return rust.open_receipt(secret, receipt, context)
+    blob = base64.b64decode(receipt, altchars=b"-_", validate=True)
+    return unseal_token(secret, blob, context), hashlib.sha256(blob).hexdigest()
 
 
 def _from_passphrase(passphrase: str, salt: bytes, *, legacy: bool = False) -> bytes:

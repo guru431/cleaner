@@ -25,6 +25,7 @@ from cleaner.core.detect import dictionary
 from cleaner.core.entities import hostmap
 from cleaner.core.types import ChatState, CustomPattern, EntityType, Policy, Settings, default_policies
 from cleaner.storage import crypto, db
+from cleaner.native import rust
 from cleaner.storage.codec import state_from_json, state_to_json
 from cleaner.storage.db import transaction
 
@@ -883,11 +884,14 @@ class Repository:
             key = self._dek(chat_id)
             if validate is not None:
                 validate()
-            seq = self.conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM items WHERE chat_id = ?", (chat_id,)
-            ).fetchone()[0]
-            self._insert_item(key, chat_id, item, seq, now)
-            self.conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now, chat_id))
+            if rust is not None:
+                seq = rust.enqueue_item(self.conn, key, chat_id, item, now)
+            else:
+                seq = self.conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM items WHERE chat_id = ?", (chat_id,)
+                ).fetchone()[0]
+                self._insert_item(key, chat_id, item, seq, now)
+                self.conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now, chat_id))
         return replace(item, seq=seq, created_at=now)
 
     def commit_chat(
@@ -907,6 +911,11 @@ class Repository:
             key = self._dek(chat_id)
             if validate is not None:
                 validate()
+            if rust is not None:
+                if not rust.commit_chat(self.conn, key, chat_id, state_to_json(state), version, now,
+                                        (new_items, updated_items, ledger)):
+                    raise StaleState(chat_id)
+                return
             cursor = self.conn.execute(
                 "UPDATE chats SET state_enc = ?, version = version + 1, updated_at = ?, "
                 "undo_enc = NULL, undo_action = NULL, undo_version = NULL WHERE id = ? AND version = ?",
@@ -1382,6 +1391,8 @@ class Repository:
     def _insert_ledger(self, key: bytes, entries: Iterable[LedgerEntry], now: str) -> list[LedgerEntry]:
         """Под замком и в транзакции вызывающего. INSERT OR IGNORE: блок, записанный параллельным запросом, остаётся
         первым — его вид уже ушёл провайдеру."""
+        if rust is not None:
+            return rust.store_ledger(self.conn, key, entries, now)
         ignored = []
         for e in entries:
             cursor = self.conn.execute(

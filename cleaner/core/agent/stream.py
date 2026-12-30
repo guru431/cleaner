@@ -11,6 +11,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
+from cleaner.native import rust
 from cleaner.core.restore import (
     ATTR_EQUAL, ATTR_VALUE, LINE, REF_NEXT_LINE, LinkContext, RestoreLimit, SecretGuard, link_spans, open_ends,
     opener_tail, originals, pending_opener, safe_cut,
@@ -124,6 +125,8 @@ class DeltaRestorer:
         if self.links:
             return self._feed_links(chunk)
         self.text += chunk
+        if rust is not None:
+            return self._emit(rust.agent_cut(self.text, False))
         cut = safe_cut(self.text)
         # Начало искажённой метки удерживается и тогда, когда модель разделяет тип и номер пробелами и разрывами
         # дельт, — но не больше LABEL_SPACE_BYTES пробелов и LABEL_CHARS знаков (_holds_label): сверх того хвост
@@ -131,6 +134,9 @@ class DeltaRestorer:
         tail = _LABEL_TAIL.search(self.text, max(0, cut - LABEL_CHARS - 1), cut)
         if tail is not None and _holds_label(self.text, tail.start(), cut):
             cut = tail.start()
+        return self._emit(cut)
+
+    def _emit(self, cut: int) -> str:
         if not cut:
             return ""
         piece, self.text = self.text[:cut], self.text[cut:]
@@ -153,10 +159,13 @@ class DeltaRestorer:
         if self._held > LINK_BYTES or self._spent > PARSE_FACTOR * len(self.text) + 4096:
             return shown + self._overflow()
         text = self.text
-        cut = max(text.rfind(ch) for ch in _WS) + 1
-        tail = _LABEL_TAIL.search(text, max(0, cut - LABEL_CHARS - 1), cut)
-        if tail is not None and _holds_label(text, tail.start(), cut):
-            cut = _run_start(text, tail.start())
+        if rust is not None:
+            cut = rust.agent_cut(text, True)
+        else:
+            cut = max(text.rfind(ch) for ch in _WS) + 1
+            tail = _LABEL_TAIL.search(text, max(0, cut - LABEL_CHARS - 1), cut)
+            if tail is not None and _holds_label(text, tail.start(), cut):
+                cut = _run_start(text, tail.start())
         spans = link_spans(text, cut, LINK_OPENERS)     # один проход; начал больше предела — до поиска концов
         if spans is None:
             return shown + self._overflow()
@@ -215,6 +224,9 @@ class DeltaRestorer:
 
     def _raw_part(self, chunk: str) -> tuple[str, str]:
         """Часть дельты, которая ещё идёт «сырой», и остаток для обычного разбора."""
+        if rust is not None:
+            at, self._raw = rust.agent_raw(chunk, self._raw)
+            return chunk[:at], chunk[at:]
         at = 0
         while self._raw:
             if self._raw[0] in (ATTR_EQUAL, ATTR_VALUE):
@@ -260,6 +272,8 @@ class DeltaRestorer:
 def usage_numbers(usage: object, names: Mapping[str, str]) -> dict[str, int]:
     """Числа usage провайдера под короткими именами журнала; имя вида «a.b» — вложенное поле. Строки и прочее — прочь:
     в журнал событий идут только числа."""
+    if rust is not None:
+        return rust.agent_usage(usage, names)
     out = {}
     for name, short in names.items():
         value = usage
@@ -292,6 +306,8 @@ def event_name(event: dict) -> str:
 
 def named_sse(event: dict) -> bytes:
     """Событие с именем — «event: <type>» и «data: …» (Anthropic, Responses)."""
+    if rust is not None:
+        return rust.agent_sse(event, True)
     data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
     return f"event: {event_name(event)}\ndata: {data}\n\n".encode("utf-8")
 
@@ -302,6 +318,8 @@ def anthropic_error(message: str) -> dict:
 
 def map_strings(value: object, fn: Callable[[str], str]) -> object:
     """Строки на любой глубине через fn; ключи объектов не трогаются."""
+    if rust is not None:
+        return rust.agent_map(value, fn)
     if isinstance(value, str):
         return fn(value)
     if isinstance(value, list):
@@ -347,7 +365,13 @@ class AnthropicStream:
     def finished(event: dict) -> bool:
         return event.get("type") == "message_stop"
 
+    def _open(self, kind: str, start: dict) -> _Block:
+        restorer = DeltaRestorer(self.state, self.settings, self._restore_text) if kind == "text" else None
+        return _Block(kind, start, restorer=restorer)
+
     def feed(self, event: dict) -> list[dict]:
+        if rust is not None:
+            return rust.agent_anthropic_feed(event, self.blocks, self._open, self._restore_input, self.pairs)
         type_ = event_name(event)
         index = event.get("index")
         if type_ == "message_stop" and self.blocks:
@@ -357,7 +381,7 @@ class AnthropicStream:
             # пустым, а присланное — как дельты, восстановленными (аргументы — в конце блока, _close).
             block = event.get("content_block") or {}
             if block.get("type") == "text":
-                opened = _Block("text", block, restorer=DeltaRestorer(self.state, self.settings, self._restore_text))
+                opened = self._open("text", block)
                 self.blocks[index] = opened
                 initial = block.get("text", "")
                 if not isinstance(initial, str):
@@ -442,6 +466,8 @@ class AnthropicStream:
 
     def cut(self) -> list[dict]:
         """Поток оборвался: несколько знаков текста и незаконченные аргументы — как пришли; пар у этих блоков нет."""
+        if rust is not None:
+            return rust.agent_anthropic_cut(self.blocks, self.pairs)
         out = []
         for index, block in self.blocks.items():
             if block.kind == "text":
@@ -453,6 +479,8 @@ class AnthropicStream:
 
     def complete(self, message: dict) -> dict:
         """Ответ без потока: тот же текст, что дала бы склейка дельт, и те же аргументы."""
+        if rust is not None:
+            return rust.agent_anthropic_complete(message, self._restore_text, self._restore_input, self.pairs)
         content = []
         rows = message.get("content")
         if not isinstance(rows, list) or not rows:

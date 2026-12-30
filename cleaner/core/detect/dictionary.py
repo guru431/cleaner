@@ -4,19 +4,27 @@ from __future__ import annotations
 import threading
 from functools import lru_cache
 from os.path import commonprefix
+from typing import Protocol
 
 import regex
 
 from cleaner.core.detect.base import DetectContext, DetectorError
 from cleaner.core.match import DIGIT_TYPES, Digits, Forms, digit_keys
 from cleaner.core.types import STRICT_TYPES, DictEntry, EntityType, Span
+from cleaner.native import rust
 
 name = "dict"
 
 PATTERN_TIMEOUT = 1.0   # секунд на один пользовательский шаблон
 _CACHE = 8              # таблиц написаний в памяти (_compiled)
 _Key = tuple[tuple[str, ...], tuple[str, ...], tuple[int, ...]]    # написания, режимы, номера нагрузок
-_Tables = tuple[Forms[int], Digits[tuple[int, ...]]]          # написания и ключи цифровых значений (match.digit_keys)
+
+
+class _NativeTable(Protocol):
+    def find(self, text: str) -> list[tuple[int, int, int]]: ...
+
+
+_Tables = tuple[Forms[int], Digits[tuple[int, ...]]] | _NativeTable
 _cache: list[tuple[_Key, _Tables]] = []
 _cache_lock = threading.Lock()
 _generation = 0
@@ -24,6 +32,7 @@ _generation = 0
 _PAYLOADS = [(type_, source) for type_ in EntityType for source in (name, "manual")]
 _PAYLOAD = {payload: number for number, payload in enumerate(_PAYLOADS)}
 _DIGIT_PAYLOADS = frozenset(_PAYLOAD[type_, name] for type_ in DIGIT_TYPES)     # ищутся и по цифрам (_digits)
+_DIGIT_KINDS = {payload: _PAYLOADS[payload][0] for payload in _DIGIT_PAYLOADS}
 
 
 def clear_cache() -> None:
@@ -59,12 +68,14 @@ def _compiled(forms: _Key, lease=None) -> _Tables:
             if key == forms:
                 _cache.append(_cache.pop(i))
                 return compiled
-        prefixes = [(key, compiled) for key, compiled in _cache if len(key[0]) < count] if allowed else []
+        prefixes = [(key, compiled) for key, compiled in _cache if len(key[0]) < count] if allowed and rust is None else []
     start = max(
         (key for key, _ in prefixes if all(now[:len(was)] == was for now, was in zip(forms, key))),
         key=lambda key: len(key[0]), default=None,
     )
-    if start is None:
+    if rust is not None:
+        compiled = rust.Dictionary(*forms, _DIGIT_KINDS)
+    elif start is None:
         compiled = Forms(zip(*forms)), Digits(_digits(forms[0], forms[2]))
     else:
         done = len(start[0])
@@ -95,10 +106,15 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
         tuple([_PAYLOAD[type_, name] for _, type_ in always] + [_PAYLOAD[type_, name] for _, type_ in ctx.known]
               + [_PAYLOAD[type_, "manual"] for _, type_, _ in ctx.manual]),
     )
-    written, numbers = _compiled(forms, ctx.cache_lease)
-    found = written.find(text)
+    table = _compiled(forms, ctx.cache_lease)
+    if isinstance(table, tuple):
+        written, numbers = table
+        found = written.find(text)
+    else:
+        numbers = None
+        found = table.find(text)
     # Номер в другой записи: «9031112233» и «903 111-22-33» при известном «+7 (903) 111-22-33» (FR-3.4).
-    if numbers.keys:
+    if numbers is not None and numbers.keys:
         seen = set(found)
         found.extend((start, end, p) for start, end, payloads in numbers.find(text)
                      for p in payloads if (start, end, p) not in seen)
@@ -144,6 +160,18 @@ def _cased(original: str, word: str) -> str:
     return "-".join(part[:1].upper() + part[1:] for part in word.split("-")) if original[:1].isupper() else word
 
 
+def _form(parsed, original: str, case: str) -> str | None:
+    # Остаёмся в парадигме исходного написания, включая превосходную степень и род.
+    if parsed.tag.POS == "ADJF" and "Supr" in parsed.tag:
+        base = original.lower()
+        forms = (f for f in parsed.lexeme if f.tag.case == case and f.tag.gender == parsed.tag.gender
+                 and f.tag.number == parsed.tag.number and "Supr" in f.tag)
+        form = max(forms, key=lambda candidate: len(commonprefix((base, candidate.word))), default=None)
+    else:
+        form = parsed.inflect({case})
+    return form.word if form is not None else None
+
+
 @lru_cache(maxsize=16384)
 def inflected(type_: EntityType, value: str) -> tuple[str, ...]:
     """Падежные формы значения, кроме него самого; () — тип не склоняется или склонять нечего."""
@@ -158,6 +186,15 @@ def inflected(type_: EntityType, value: str) -> tuple[str, ...]:
         and (type_ is EntityType.PERSON or len(piece) == 1 or not piece.isupper())
     ]
     person = type_ is EntityType.PERSON
+    if rust is not None:
+        analyses = {i: [p for p in _morph().parse(pieces[i]) if "nomn" in p.tag] for i in words}
+        tags = [(i, [(p.tag.POS, "plur" in p.tag, "Name" in p.tag or "Patr" in p.tag, "Surn" in p.tag, p.tag.gender)
+                     for p in choices]) for i, choices in analyses.items()]
+
+        def cases(i: int, j: int):
+            return [_form(analyses[i][j], pieces[i], case) for case in _CASES]
+
+        return tuple(rust.dictionary_forms(pieces, tags, person, cases))
     gender = None           # род фразы: у людей — по имени или отчеству, у прочих — по первому существительному
     for i in words:
         for p in _morph().parse(pieces[i]):
@@ -177,16 +214,9 @@ def inflected(type_: EntityType, value: str) -> tuple[str, ...]:
                 parsed = parses[i]
                 if parsed is None:
                     continue
-                # Остаёмся в парадигме исходного написания, включая превосходную степень и род.
-                if parsed.tag.POS == "ADJF" and "Supr" in parsed.tag:
-                    base = pieces[i].lower()
-                    forms = (f for f in parsed.lexeme if f.tag.case == case and f.tag.gender == parsed.tag.gender
-                             and f.tag.number == parsed.tag.number and "Supr" in f.tag)
-                    form = max(forms, key=lambda candidate: len(commonprefix((base, candidate.word))), default=None)
-                else:
-                    form = parsed.inflect({case})
+                form = _form(parsed, pieces[i], case)
                 if form is not None:
-                    changed[i] = _cased(pieces[i], form.word)
+                    changed[i] = _cased(pieces[i], form)
             out.setdefault("".join(changed), None)
     return tuple(form for form in out if form.lower() != value.lower())
 

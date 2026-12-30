@@ -9,6 +9,7 @@ from typing import Protocol
 from cleaner.core.detect.base import DetectContext
 from cleaner.core.entities.names import animate, common_nouns
 from cleaner.core.types import EntityType, Span
+from cleaner.native import rust
 
 name = "ner"
 THRESHOLD = 0.25          # низкий порог — в пользу полноты (раздел 5.5)
@@ -70,6 +71,9 @@ def windows(
     splitter: Callable[[str], Iterable[tuple[str, int, int]]] | None = None,
 ) -> list[tuple[int, int]]:
     """Окна по токенам модели с перекрытием и смещениями в исходном тексте."""
+    if rust is not None:
+        tokens = [(start, end) for _, start, end in splitter(text)] if splitter is not None else None
+        return rust.model_windows(text, size, overlap, tokens)
     words = ([(start, end) for _, start, end in splitter(text)] if splitter is not None
              else [m.span() for m in _WORD.finditer(text)])
     out: list[tuple[int, int]] = []
@@ -238,12 +242,29 @@ def _sentence_noun(text: str, found: Found, russian: bytearray) -> bool:
 def identifier(text: str, span: Span) -> bool:
     """PERSON или ORG, похожий на пароль («sunflower77»); слово берётся целиком — модель может пометить «sunflower»
     внутри «sunflower77»."""
+    if rust is not None:
+        return span.type in (EntityType.PERSON, EntityType.ORG) and rust.model_passwords(text, [(span.start, span.end)])[0]
     start, end = span.start, span.end
     while start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
         start -= 1
     while end < len(text) and (text[end].isalnum() or text[end] == "_"):
         end += 1
     return span.type in (EntityType.PERSON, EntityType.ORG) and _IDENTIFIER.search(text, start, end) is not None
+
+
+def visible(text: str, spans: list[Span]) -> list[Span]:
+    """Перед слоем 5 оставляем значения, похожие на пароль, доступными для распознавания."""
+    if rust is None:
+        return [s for s in spans if not identifier(text, s)]
+    candidates = [(s.start, s.end) for s in spans if s.type in (EntityType.PERSON, EntityType.ORG)]
+    if not candidates:
+        return spans
+    password = iter(rust.model_passwords(text, candidates))
+    return [s for s in spans if s.type not in (EntityType.PERSON, EntityType.ORG) or not next(password)]
+
+
+def _noun(value: str, inanimate: bool) -> bool:
+    return common_nouns(value) and (not inanimate or not animate(value.lower()))
 
 
 def _street(text: str, part: Found) -> bool:
@@ -285,11 +306,19 @@ class NerLayer:
 
     def detect(self, text: str, ctx: DetectContext | None = None) -> list[Span]:
         found: list[Found] = []
+        models = []
         for tagger in self.taggers:
             results = tagger.tag(text, progress=self.progress) if self.progress else tagger.tag(text)
+            if rust is not None:
+                models.append([(f.start, f.end, f.label, f.score) for f in results])
+                continue
             found += [f for f in _joined([
                 f for f in results if f.label in _CATEGORY and f.score >= THRESHOLD and 0 <= f.start < f.end <= len(text)
             ]) if not _technical(text, f) and not _common_words(text, f) and not _not_organisation(text, f)]
+        if rust is not None:
+            lists = (_NOT_ORGANISATIONS, _TABLE_WORDS, _MONTHS)
+            hits = rust.detect_ner(text, models, _CATEGORY, THRESHOLD, lists, ADDRESS_GAP_MAX, _noun)
+            return [Span(start, end, EntityType(kind), name, score) for start, end, kind, score in hits]
         russian = bytearray(len(text))          # картой, а не перебором: находок на длинном тексте тысячи
         for f in found:
             if f.label in _RUSSIAN_PERSON:

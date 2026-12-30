@@ -3,6 +3,7 @@ import json
 import re
 
 from cleaner.egress import ProviderError
+from cleaner.native import rust
 
 RESPONSE_BYTES = 32 * 1024 * 1024
 EVENT_BYTES = 2 * 1024 * 1024
@@ -23,6 +24,20 @@ def _decode(line: bytes) -> str:
 
 
 def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BYTES, max_lines=None):
+    if rust is not None:
+        decoder = rust.AgentLines(response_bytes, event_bytes, max_lines)
+        try:
+            for chunk in chunks:
+                decoder.push(bytes(chunk))
+                yield from decoder
+            last = decoder.finish()
+            if last is not None:
+                yield last
+        except OverflowError:
+            raise ResponseLimit() from None
+        except UnicodeError:
+            raise ProviderError("неверная кодировка события потока ответа") from None
+        return
     pending, total, count = bytearray(), 0, 0
     for chunk in chunks:
         total += len(chunk)
@@ -47,8 +62,18 @@ def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BY
             raise ResponseLimit()
         yield _decode(pending.rstrip(b"\r"))
 
-def events(lines, *, event_bytes=EVENT_BYTES):
-    """Assemble data fields at SSE event boundaries and reject damaged payloads."""
+
+def _payloads(lines, event_bytes):
+    if rust is not None:
+        decoder = rust.AgentEvents(event_bytes)
+        for line in lines:
+            try:
+                payload = decoder.feed(line)
+            except OverflowError:
+                raise ResponseLimit() from None
+            if payload is not None:
+                yield payload
+        return
     data = []
     size = 0
     for number, line in enumerate(lines):
@@ -64,16 +89,21 @@ def events(lines, *, event_bytes=EVENT_BYTES):
             payload = "\n".join(data).strip()
             data.clear()
             size = 0
-            if not payload:
-                continue
-            if payload == "[DONE]":
-                yield DONE
-                return
-            try:
-                event = json.loads(payload)
-            except ValueError:
-                raise ProviderError("повреждённое событие потока ответа") from None
-            if not isinstance(event, dict):
-                raise ProviderError("неверный формат события потока ответа")
-            yield event
+            if payload:
+                yield payload
     # SSE discards pending data at EOF. The protocol caller still requires a complete stop event.
+
+
+def events(lines, *, event_bytes=EVENT_BYTES):
+    """Assemble data fields at SSE event boundaries and reject damaged payloads."""
+    for payload in _payloads(lines, event_bytes):
+        if payload == "[DONE]":
+            yield DONE
+            return
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            raise ProviderError("повреждённое событие потока ответа") from None
+        if not isinstance(event, dict):
+            raise ProviderError("неверный формат события потока ответа")
+        yield event

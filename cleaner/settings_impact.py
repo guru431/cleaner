@@ -18,6 +18,7 @@ from cleaner.core.detect.base import StrictConfigError
 from cleaner.core.entities import hostmap
 from cleaner.core.types import ChatState, EntityType, Policy
 from cleaner.eval import runner
+from cleaner.native import rust
 from cleaner.service import STUDIO_MANUAL, _cached_layers
 from cleaner.storage import crypto, db
 from cleaner.storage.db import transaction
@@ -50,6 +51,14 @@ def _fields(row):
 def listed(before, config):
     """Изменения конфигурации по спискам: удаляемые и добавляемые записи, изменяемые записи (было, станет) и
     изменяемые политики (тип, было, станет). Значения словаря — для страницы оценки администратора, не для журнала."""
+    if rust is not None:
+        old, new = before["dictionary"], config["dictionary"]
+        removed, added, edited, policies = rust.settings_diff(
+            [(r["id"], *_fields(r)) for r in old], [(r["id"], *_fields(r)) for r in new],
+            before["policies"], config["policies"],
+        )
+        return {"removed": [old[i] for i in removed], "added": [new[i] for i in added],
+                "edited": [(old[i], new[j]) for i, j in edited], "policies": policies}
     was = {r["id"]: r for r in before["dictionary"]}
     will = {r["id"] for r in config["dictionary"]}
     return {"removed": [r for r in before["dictionary"] if r["id"] not in will],
@@ -107,11 +116,21 @@ def _undo(repo):
     return json.loads(crypto.unseal(repo.global_key, base64.b64decode(raw), _UNDO))
 
 
+def _entries(rows):
+    return [(r["id"], r["list"], r["value"], r.get("created_at") or "") for r in rows]
+
+
 def changed(repo, operation, before):
     config = {"policies": before["policies"].copy(), "dictionary": before["dictionary"].copy()}
     if operation["kind"] == "policies":
         config["policies"].update(operation["policies"])
     elif operation["kind"] == "add":
+        if rust is not None:
+            rows = [*config["dictionary"], *operation["rows"]]
+            indices = rust.dictionary_add(_entries(rows), len(config["dictionary"]), bool(operation.get("import")))
+            if indices is None:
+                raise ValueError("Такое значение уже есть в этом списке")
+            return config | {"dictionary": [rows[i] for i in indices]}
         present = {(r["list"], r["value"].lower()) for r in config["dictionary"]}
         for row in operation["rows"]:
             key = row["list"], row["value"].lower()
@@ -136,12 +155,17 @@ def changed(repo, operation, before):
         # добавление, импорт), и политики, изменённые потом, остаются. Возвращённая запись, значение которой уже снова
         # есть в том же списке, не дублируется.
         added = set(undo["added"])
-        config["dictionary"] = [r for r in config["dictionary"] if r["id"] not in added]
-        present = {(r["list"], r["value"].lower()) for r in config["dictionary"]}
-        config["dictionary"].extend(r for r in undo["removed"] if (r["list"], r["value"].lower()) not in present)
-        former = {r["id"]: r for r in undo.get("edited", ())}
-        config["dictionary"] = [former.get(r["id"], r) for r in config["dictionary"]]
-        config["dictionary"].sort(key=lambda row: (not row.get("created_at"), row.get("created_at", ""), row["id"]))
+        if rust is not None:
+            rows = [*config["dictionary"], *undo["removed"], *undo.get("edited", ())]
+            indices = rust.dictionary_undo(_entries(rows), len(config["dictionary"]), len(undo["removed"]), added)
+            config["dictionary"] = [rows[i] for i in indices]
+        else:
+            config["dictionary"] = [r for r in config["dictionary"] if r["id"] not in added]
+            present = {(r["list"], r["value"].lower()) for r in config["dictionary"]}
+            config["dictionary"].extend(r for r in undo["removed"] if (r["list"], r["value"].lower()) not in present)
+            former = {r["id"]: r for r in undo.get("edited", ())}
+            config["dictionary"] = [former.get(r["id"], r) for r in config["dictionary"]]
+            config["dictionary"].sort(key=lambda row: (not row.get("created_at"), row.get("created_at", ""), row["id"]))
         for type_, (was, applied) in undo["policies"].items():
             if config["policies"].get(type_) == applied:
                 config["policies"][type_] = was
@@ -196,11 +220,16 @@ def _changes(before, config, imported=False):
 def _intersection(config):
     """Пересечения фактически проверяемых форм и цифровых ключей."""
     index, result = {}, {}
-    for number, row in enumerate(config["dictionary"]):
+    rows = config["dictionary"]
+    forms = []
+    for number, row in enumerate(rows):
         kind = EntityType(row["type"]) if row["type"] else None
         aliases = tuple(row["aliases"])
         if kind:
             aliases = dictionary.entry(kind, row["value"], aliases, row.get("inflect", False)).aliases
+        if rust is not None:
+            forms.append((row["id"] or row["list"] + ":" + row["value"], kind, [row["value"], *aliases]))
+            continue
         for value in (row["value"], *aliases):
             keys = [("Написание", normalize(value))]
             if kind:
@@ -228,6 +257,9 @@ def _intersection(config):
                         decisions = [(original, policies[0]), (value, policies[1])]
                     result[signature] = (first, row, reason, decisions)
                 matches[number] = row, value
+    if rust is not None:
+        return {key: (rows[i], rows[j], reason, decisions)
+                for key, i, j, reason, decisions in rust.settings_conflicts(forms, config["policies"])}
     return result
 
 
