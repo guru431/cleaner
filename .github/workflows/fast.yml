@@ -45,3 +45,20 @@ jobs:
         run: |
           node --version
           python -c "import subprocess, sys; sys.exit(subprocess.run([sys.executable, '-m', 'pytest', '--durations=10'], timeout=60).returncode)"
+      - name: Check and test Rust without Python
+        run: |
+          cargo fmt --manifest-path native/Cargo.toml --check
+          cargo test --release --locked --manifest-path native/Cargo.toml
+          cargo build --release --locked --manifest-path native/Cargo.toml --bin cleaner
+      - name: Build and lint the Python extension
+        run: |
+          python native/build.py
+          cargo clippy --release --locked --manifest-path native/Cargo.toml --all-targets --features python -- -D warnings
+      - name: Run fast suite with Rust and check key interoperability
+        env:
+          CLEANER_CORE: rust
+          PYTEST_ADDOPTS: ${{ runner.os == 'Windows' && '--dist=worksteal --assert=plain' || '' }}
+        run: |
+          python -m cleaner verify
+          python -c "import subprocess, sys; sys.exit(subprocess.run([sys.executable, '-m', 'pytest', '--durations=10'], timeout=60).returncode)"
+          python -m pytest -n 0 tests/test_rust_core.py tests/test_crypto.py -m integration

@@ -113,9 +113,10 @@ def test_address_key_of_an_entity_added_later_wins_over_the_dictionary(state):
         ("2a00:1450:4010::65", "x 2a00:1450:4010:0000::0065, y", "2a00:1450:4010:0000::0065"),
         ("2a00:1450:4010::65", "Source:2A00:1450:4010:0::65: занят", "2A00:1450:4010:0::65"),
         ("10.1.2.5", "x 010.001.002.005 y", "010.001.002.005"),
+        ("10.1.2.5", "x ٠١٠.٠٠١.٠٠٢.٠٠٥ y", "٠١٠.٠٠١.٠٠٢.٠٠٥"),
         ("10.1.2.5", "маршрут 010.001.002.005/24", "010.001.002.005/24"),
     ],
-    ids=["full", "padded", "after_label", "ipv4_zeros", "ipv4_with_prefix"],
+    ids=["full", "padded", "after_label", "ipv4_zeros", "ipv4_decimal", "ipv4_with_prefix"],
 )
 def test_ip_address_is_found_in_a_notation_the_chat_has_not_seen(state, settings, written, other, found):
     """FINDINGS «Restore round of 15.10», (1): написания сущности — только записи, которые чат видел, а адрес бывает

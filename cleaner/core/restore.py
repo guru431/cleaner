@@ -19,6 +19,7 @@ from cleaner.core.detect.infra import _VERSION_BEFORE
 from cleaner.core.entities import hostmap, labels, macsid, netmap, ops
 from cleaner.core.entities.names import FIXED_RANK
 from cleaner.core.types import ChatState, EntityType, Policy, Settings, Surrogate
+from cleaner.native import rust
 
 Replaced = tuple[str, str]          # текст и вид выделения
 Piece = tuple[str, str | None, str]     # текст, вид выделения (None — кусок ещё не обработан) и его запись в ответе
@@ -599,10 +600,22 @@ class _Restorer:
         if links:
             pieces = _split(pieces, _LINK, self._link)
             pieces = _split(pieces, _WORD, self._prose)
-        pieces = _split(pieces, self.exact, self._exact)
-        if tolerant:
-            pieces = _split(pieces, labels.TOLERANT, self._label)
-            pieces = _split(pieces, labels.WRAPPED, self._unknown_label)
+        if rust is not None:
+            result = self.exact.native.restore(
+                pieces, tolerant, self.state.label_style == "square", self.state.foreign_labels, self._lookup,
+                self.max_bytes,
+            )
+            if result is None:
+                raise RestoreLimit("response_expansion_limit")
+            pieces, counts = result
+            self.held += counts.pop("held", 0)
+            for name, count in counts.items():
+                self.counters[name] += count
+        else:
+            pieces = _split(pieces, self.exact, self._exact)
+            if tolerant:
+                pieces = _split(pieces, labels.TOLERANT, self._label)
+                pieces = _split(pieces, labels.WRAPPED, self._unknown_label)
         pieces = _split(pieces, _IPV4, self._derived_ip)
         if self.macs:
             pieces = _split(pieces, macsid.MAC, self._mac)
@@ -1087,6 +1100,18 @@ class _Restorer:
     def _held_by_guard(self, key: str) -> bool:
         hidden = self._held_types.get(key, ())
         return self._type_of(key) in self.hold or hidden is None or not self.hold.isdisjoint(hidden)
+
+    def _lookup(self, key: str, exact: bool) -> tuple[str, bool, str, bool, bool]:
+        """Only release the matching original after checking its parts and the current guard."""
+        surrogate = self.state.surrogates[key]
+        entity = self.state.entities[surrogate.entity_id]
+        keys = [key]
+        if exact:
+            keys.extend(part for part, _ in self._parts(key, surrogate) if part)
+        kept = any(map(self._kept, keys))
+        held = exact and bool(self.hold) and any(map(self._held_by_guard, keys))
+        value = "" if kept or held else self._original(key, surrogate) if exact else entity.restore_value
+        return surrogate.kind, entity.type is EntityType.IP, value, kept, held
 
     def _exact(self, m: surrogates.Hit) -> Replaced:
         text = m.group()

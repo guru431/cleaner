@@ -10,6 +10,8 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
+from cleaner.native import rust
+
 MASTER_KEY_ENV = "CLEANER_MASTER_KEY"
 _NONCE = 12
 _LEGACY_EXPORT = b"CLEANERKEY1"
@@ -23,17 +25,23 @@ class CryptoError(Exception):
 
 
 def new_key() -> bytes:
+    if rust is not None:
+        return rust.new_key()
     return AESGCM.generate_key(bit_length=256)
 
 
 def seal(key: bytes, data: bytes, aad: str) -> bytes:
     """Шифрует data; aad привязывает шифртекст к месту хранения (таблица, столбец, строка)."""
+    if rust is not None:
+        return rust.seal(key, data, aad)
     nonce = os.urandom(_NONCE)
     return nonce + AESGCM(key).encrypt(nonce, data, aad.encode("utf-8"))
 
 
 def unseal(key: bytes, blob: bytes, aad: str) -> bytes:
     try:
+        if rust is not None:
+            return rust.unseal(key, blob, aad)
         return AESGCM(key).decrypt(blob[:_NONCE], blob[_NONCE:], aad.encode("utf-8"))
     except (InvalidTag, ValueError) as exc:
         raise CryptoError("данные не расшифровываются: другой ключ или повреждение") from exc
@@ -61,11 +69,18 @@ def master_key_from_env(environ: Mapping[str, str] = os.environ) -> bytes:
 
 
 def seal_token(secret: bytes, data: bytes, aad: str) -> bytes:
+    if rust is not None:
+        return rust.seal_token(secret, data, aad)
     key = hmac.digest(secret, b"cleaner/chat-token/aead/v2", "sha256")
     return _TOKEN_MAGIC + seal(key, data, aad)
 
 
 def unseal_token(secret: bytes, blob: bytes, aad: str) -> bytes:
+    if rust is not None:
+        try:
+            return rust.unseal_token(secret, blob, aad)
+        except ValueError as exc:
+            raise CryptoError("данные не расшифровываются: другой ключ или повреждение") from exc
     if not blob.startswith(_TOKEN_MAGIC):
         return unseal(secret, blob, aad)
     key = hmac.digest(secret, b"cleaner/chat-token/aead/v2", "sha256")
@@ -78,6 +93,8 @@ def _from_passphrase(passphrase: str, salt: bytes, *, legacy: bool = False) -> b
 
 def export_key(key: bytes, passphrase: str) -> bytes:
     """Главный ключ в файл для переноса: зашифрован ключом из пароля (scrypt)."""
+    if rust is not None:
+        return rust.export_key(key, passphrase)
     salt = os.urandom(_SALT)
     return _EXPORT_MAGIC + salt + seal(_from_passphrase(passphrase, salt), key, "key-export")
 
@@ -86,6 +103,11 @@ def import_key(blob: bytes, passphrase: str) -> bytes:
     offset = len(_EXPORT_MAGIC) + _SALT
     if not blob.startswith((_EXPORT_MAGIC, _LEGACY_EXPORT)) or len(blob) != offset + _NONCE + 32 + 16:
         raise CryptoError("это не файл ключа Cleaner")
+    if rust is not None:
+        try:
+            return rust.import_key(blob, passphrase)
+        except ValueError as exc:
+            raise CryptoError("данные не расшифровываются: другой ключ или повреждение") from exc
     salt = blob[len(_EXPORT_MAGIC):offset]
     return unseal(_from_passphrase(passphrase, salt, legacy=blob.startswith(_LEGACY_EXPORT)),
                   blob[offset:], "key-export")

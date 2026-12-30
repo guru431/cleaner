@@ -14,6 +14,7 @@ from cleaner.core.detect.base import DetectContext, DetectorError
 from cleaner.core.entities import labels
 from cleaner.core.entities.names import part_of_speech
 from cleaner.core.types import EntityType, Span
+from cleaner.native import rust
 
 name = "secrets"
 
@@ -805,6 +806,12 @@ def _status_code(text: str, m: re.Match[str]) -> bool:
 
 def detect_config(text: str) -> list[Span]:
     """В режиме .env каждое значение и текст комментария скрываются независимо от имени и вида значения."""
+    if rust is not None:
+        try:
+            return [Span(start, end, EntityType.SECRET, name, searchable=searchable)
+                    for start, end, searchable in rust.detect_config(text)]
+        except ValueError as exc:
+            raise DetectorError(f"Строка {exc.args[0]} не подходит для строгой очистки .env") from None
     spans: list[Span] = []
     offset = 0
     for number, line in enumerate(text.split("\n"), 1):

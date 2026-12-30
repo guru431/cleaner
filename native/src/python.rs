@@ -1,0 +1,411 @@
+//! Python adapters. No Python objects are retained by a Rust search index.
+use crate::contacts;
+use crate::ledger;
+use crate::restore;
+use crate::{
+    address, config, crypto, identifiers, ingest, leak,
+    matching::{self, Bounds, Hit},
+    merge, models, numbers, settings, surrogates, text,
+};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
+use std::collections::HashMap;
+
+fn invalid() -> PyErr {
+    PyValueError::new_err("invalid Cleaner data")
+}
+
+#[pyfunction]
+fn classify_contacts(
+    py: Python<'_>,
+    text: &str,
+    emails: Vec<numbers::Range>,
+    logins: Vec<numbers::Range>,
+    skip: std::collections::HashSet<String>,
+    domains: std::collections::HashSet<String>,
+) -> PyResult<Vec<numbers::Detected>> {
+    py.detach(|| contacts::classify(text, &emails, &logins, &skip, &domains))
+        .ok_or_else(invalid)
+}
+
+#[pyfunction]
+fn ledger_key<'py>(py: Python<'py>, secret: &[u8], conversation: bool) -> Bound<'py, PyBytes> {
+    PyBytes::new(
+        py,
+        &*zeroize::Zeroizing::new(ledger::key(secret, conversation)),
+    )
+}
+
+#[pyfunction]
+fn block_digest<'py>(
+    py: Python<'py>,
+    secret: &[u8],
+    protocol: &str,
+    role: &str,
+    kind: &str,
+    node: &[u8],
+) -> Bound<'py, PyBytes> {
+    let tag = py.detach(|| ledger::block(secret, protocol, role, kind, node));
+    PyBytes::new(py, &tag)
+}
+
+#[pyfunction]
+fn conversation_id<'py>(
+    py: Python<'py>,
+    secret: &[u8],
+    id: &str,
+    first: &[u8],
+    session: &str,
+    epoch: i64,
+) -> Bound<'py, PyBytes> {
+    let tag = py.detach(|| ledger::conversation(secret, id, first, session, epoch));
+    PyBytes::new(py, &tag)
+}
+
+#[pyfunction]
+fn detect_numbers(
+    py: Python<'_>,
+    text: &str,
+    runs: Vec<numbers::Range>,
+    numbers: Vec<numbers::Range>,
+) -> PyResult<Vec<numbers::Detected>> {
+    py.detach(|| numbers::detect(text, &runs, &numbers))
+        .ok_or_else(invalid)
+}
+
+#[pyfunction]
+fn decode_text(py: Python<'_>, data: &[u8], encoding: &str) -> PyResult<ingest::Decoded> {
+    py.detach(|| ingest::decode(data, encoding))
+        .map_err(PyValueError::new_err)
+}
+
+type FindingRow = (usize, usize, String, String, bool, bool, u8);
+type MergedRow = (
+    usize,
+    usize,
+    usize,
+    Vec<usize>,
+    bool,
+    Vec<usize>,
+    Vec<usize>,
+    bool,
+    bool,
+    bool,
+);
+
+#[pyfunction]
+fn merge_spans(
+    rows: Vec<FindingRow>,
+    opened: &Bound<'_, PyAny>,
+    keep: &Bound<'_, PyAny>,
+) -> PyResult<Vec<MergedRow>> {
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(
+            |(start, end, kind, source, validated, searchable, strictness)| merge::Finding {
+                start,
+                end,
+                kind,
+                source,
+                validated,
+                searchable,
+                strictness,
+            },
+        )
+        .collect();
+    let spans = merge::merge::<PyErr>(
+        &rows,
+        |a, b, i, ip| opened.call1((a, b, i, ip))?.extract(),
+        |group, a, b| keep.call1((group.to_vec(), a, b))?.extract(),
+    )?;
+    Ok(spans
+        .into_iter()
+        .map(|s| {
+            (
+                s.start,
+                s.end,
+                s.selected,
+                s.sources,
+                s.searchable,
+                s.forms,
+                s.ruled,
+                s.mail,
+                s.parted,
+                s.validated,
+            )
+        })
+        .collect())
+}
+
+#[pyfunction]
+fn held(resolved: Vec<(usize, usize)>, found: Vec<(String, usize, usize)>) -> Vec<Vec<String>> {
+    merge::held(&resolved, found)
+}
+
+#[pyfunction]
+fn hash_model_file(py: Python<'_>, path: std::path::PathBuf) -> PyResult<String> {
+    py.detach(|| models::hash_file(&path))
+        .map_err(PyValueError::new_err)
+}
+
+type SettingsRow = (String, i64, String, String, String, String, i64, i64, i64);
+
+#[pyfunction]
+fn load_config(text: &str) -> PyResult<SettingsRow> {
+    let c = settings::parse(text).map_err(PyValueError::new_err)?;
+    Ok((
+        c.host,
+        c.port,
+        c.tls_cert,
+        c.tls_key,
+        c.data_dir,
+        c.models_dir,
+        c.max_text_chars,
+        c.max_file_mb,
+        c.utc_offset_hours,
+    ))
+}
+
+#[pyfunction]
+fn check_transport(host: &str, tls: bool) -> PyResult<()> {
+    settings::check_transport(host, tls).map_err(PyValueError::new_err)
+}
+
+#[pyfunction]
+fn valid(kind: &str, value: &str, bik: &str) -> bool {
+    identifiers::valid(kind, value, bik)
+}
+
+#[pyfunction]
+fn canonical(kind: &str, value: &str) -> String {
+    identifiers::canonical(kind, value)
+}
+
+fn bounds(mode: &str) -> PyResult<Bounds> {
+    match mode {
+        "letters" => Ok(Bounds::Letters),
+        "strict" => Ok(Bounds::Strict),
+        "none" => Ok(Bounds::None),
+        _ => Err(invalid()),
+    }
+}
+
+#[pyclass(frozen, module = "_cleaner_core")]
+struct Surrogates(surrogates::Table);
+
+type Restored = (Vec<restore::Piece>, HashMap<&'static str, usize>);
+
+#[pymethods]
+impl Surrogates {
+    fn restore(
+        &self,
+        pieces: Vec<restore::Piece>,
+        tolerant: bool,
+        square: bool,
+        foreign: std::collections::HashSet<String>,
+        lookup: &Bound<'_, PyAny>,
+        max_bytes: Option<usize>,
+    ) -> PyResult<Option<Restored>> {
+        let out = self.0.restore(
+            pieces,
+            tolerant,
+            square,
+            &foreign,
+            |key, exact| {
+                let (kind, ip, original, kept, held) = lookup.call1((key, exact))?.extract()?;
+                Ok::<_, PyErr>(restore::Value {
+                    kind,
+                    ip,
+                    original,
+                    kept,
+                    held,
+                })
+            },
+            max_bytes,
+        )?;
+        Ok(out.map(|out| (out.pieces, out.counters)))
+    }
+
+    #[new]
+    fn new(py: Python<'_>, rows: Vec<(String, String, bool)>) -> Self {
+        Self(py.detach(|| surrogates::Table::new(rows)))
+    }
+
+    fn find(&self, py: Python<'_>, text: &str, loose: bool) -> Vec<surrogates::Match> {
+        py.detach(|| self.0.find(text, loose))
+    }
+}
+
+#[pyclass(frozen, module = "_cleaner_core")]
+struct Leaks(leak::Index);
+
+#[pymethods]
+impl Leaks {
+    #[new]
+    fn new(
+        py: Python<'_>,
+        open: Vec<String>,
+        rows: Vec<(String, String, leak::Owner)>,
+        ips: HashMap<String, leak::Owner>,
+        digits: HashMap<String, leak::Owner>,
+    ) -> PyResult<Self> {
+        let rows = rows
+            .into_iter()
+            .map(|(s, m, id)| Ok((s, bounds(&m)?, id)))
+            .collect::<PyResult<_>>()?;
+        py.detach(|| leak::Index::new(open, rows, ips, digits))
+            .map(Self)
+            .map_err(|_| invalid())
+    }
+
+    fn check(&self, py: Python<'_>, text: &str, table: &Surrogates) -> Vec<leak::Leak> {
+        py.detach(|| self.0.check(text, &table.0))
+    }
+}
+
+#[pyfunction]
+fn map_private(address: u32, fixed: u8, key: &[u8], reverse: bool) -> PyResult<u32> {
+    address::map_private(address, fixed, key, reverse).ok_or_else(invalid)
+}
+
+#[pyclass(frozen, module = "_cleaner_core")]
+struct Forms(matching::Forms);
+
+#[pymethods]
+impl Forms {
+    #[new]
+    fn new(py: Python<'_>, forms: Vec<(String, String)>) -> PyResult<Self> {
+        let inputs = forms
+            .iter()
+            .map(|(value, mode)| Ok((value.as_str(), bounds(mode)?)))
+            .collect::<PyResult<Vec<_>>>()?;
+        py.detach(|| matching::Forms::new(inputs))
+            .map(Self)
+            .map_err(|_| invalid())
+    }
+
+    fn find(&self, py: Python<'_>, text: &str) -> Vec<Hit> {
+        py.detach(|| self.0.find(text))
+    }
+}
+
+#[pyclass(frozen, module = "_cleaner_core")]
+struct Digits(matching::Digits);
+
+#[pymethods]
+impl Digits {
+    #[new]
+    fn new(keys: Vec<String>) -> Self {
+        Self(matching::Digits::new(keys))
+    }
+
+    fn find(&self, py: Python<'_>, text: &str) -> Vec<Hit> {
+        py.detach(|| self.0.find(text))
+    }
+}
+
+#[pyfunction]
+fn digit_keys(kind: &str, value: &str) -> Vec<String> {
+    matching::digit_keys(kind, value)
+}
+
+#[pyfunction]
+fn normalize(text: &str) -> String {
+    text::normalize(text)
+}
+
+#[pyfunction]
+fn detect_config(py: Python<'_>, text: &str) -> PyResult<Vec<config::Secret>> {
+    py.detach(|| config::detect(text))
+        .map_err(PyValueError::new_err)
+}
+
+#[pyfunction]
+fn replace(py: Python<'_>, text: &str, spans: Vec<text::Replacement>) -> PyResult<String> {
+    py.detach(|| text::replace(text, &spans))
+        .ok_or_else(invalid)
+}
+
+#[pyfunction]
+fn new_key(py: Python<'_>) -> PyResult<Bound<'_, PyBytes>> {
+    Ok(PyBytes::new(
+        py,
+        &crypto::random::<32>().map_err(|_| invalid())?,
+    ))
+}
+
+macro_rules! wrap_aead {
+    ($name:ident) => {
+        #[pyfunction]
+        fn $name<'py>(
+            py: Python<'py>,
+            key: &[u8],
+            data: &[u8],
+            aad: &str,
+        ) -> PyResult<Bound<'py, PyBytes>> {
+            let result = py
+                .detach(|| crypto::$name(key, data, aad.as_bytes()))
+                .map_err(|_| invalid())?;
+            Ok(PyBytes::new(py, &zeroize::Zeroizing::new(result)))
+        }
+    };
+}
+wrap_aead!(seal);
+wrap_aead!(unseal);
+wrap_aead!(seal_token);
+wrap_aead!(unseal_token);
+
+#[pyfunction]
+fn export_key<'py>(py: Python<'py>, key: &[u8], passphrase: &str) -> PyResult<Bound<'py, PyBytes>> {
+    let blob = py
+        .detach(|| crypto::export_key(key, passphrase.as_bytes()))
+        .map_err(|_| invalid())?;
+    Ok(PyBytes::new(py, &blob))
+}
+
+#[pyfunction]
+fn import_key<'py>(
+    py: Python<'py>,
+    blob: &[u8],
+    passphrase: &str,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let key = py
+        .detach(|| crypto::import_key(blob, passphrase.as_bytes()))
+        .map_err(|_| invalid())?;
+    Ok(PyBytes::new(py, &zeroize::Zeroizing::new(key)))
+}
+
+#[pymodule]
+fn _cleaner_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("SOURCE_ID", option_env!("CLEANER_SOURCE_ID").unwrap_or(""))?;
+    m.add_class::<Forms>()?;
+    m.add_function(wrap_pyfunction!(classify_contacts, m)?)?;
+    m.add_function(wrap_pyfunction!(ledger_key, m)?)?;
+    m.add_function(wrap_pyfunction!(block_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(conversation_id, m)?)?;
+    m.add_function(wrap_pyfunction!(detect_numbers, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_text, m)?)?;
+    m.add_function(wrap_pyfunction!(merge_spans, m)?)?;
+    m.add_function(wrap_pyfunction!(held, m)?)?;
+    m.add_function(wrap_pyfunction!(hash_model_file, m)?)?;
+    m.add_function(wrap_pyfunction!(load_config, m)?)?;
+    m.add_function(wrap_pyfunction!(check_transport, m)?)?;
+    m.add_function(wrap_pyfunction!(valid, m)?)?;
+    m.add_function(wrap_pyfunction!(canonical, m)?)?;
+    m.add_class::<Digits>()?;
+    m.add_class::<Leaks>()?;
+    m.add_class::<Surrogates>()?;
+    m.add("TYPES", restore::TYPES)?;
+    m.add_function(wrap_pyfunction!(map_private, m)?)?;
+    m.add_function(wrap_pyfunction!(digit_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(normalize, m)?)?;
+    m.add_function(wrap_pyfunction!(detect_config, m)?)?;
+    m.add_function(wrap_pyfunction!(replace, m)?)?;
+    m.add_function(wrap_pyfunction!(new_key, m)?)?;
+    m.add_function(wrap_pyfunction!(seal, m)?)?;
+    m.add_function(wrap_pyfunction!(unseal, m)?)?;
+    m.add_function(wrap_pyfunction!(seal_token, m)?)?;
+    m.add_function(wrap_pyfunction!(unseal_token, m)?)?;
+    m.add_function(wrap_pyfunction!(export_key, m)?)?;
+    m.add_function(wrap_pyfunction!(import_key, m)?)?;
+    Ok(())
+}

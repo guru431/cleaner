@@ -311,7 +311,10 @@ def code_fingerprint() -> str:
         for directory in _CODE for path in (root / directory).rglob("*")
         if path.is_file() and "__pycache__" not in path.parts
     )
+    from cleaner.native import rust
     digest = hashlib.sha256()
+    if rust is not None:
+        digest.update(b"rust\0" + rust.SOURCE_ID.encode("ascii") + b"\0")
     for name, path in files:
         digest.update(name.encode("utf-8") + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return digest.hexdigest()

@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from cleaner.native import rust
+
 PACKAGE = Path(__file__).resolve().parent
 
 
@@ -32,6 +34,8 @@ def fingerprint(root: Path = PACKAGE) -> Build:
         for path in root.rglob("*") if path.is_file() and "__pycache__" not in path.parts
     )
     digest, newest = hashlib.sha256(), 0.0
+    if root == PACKAGE and rust is not None:
+        digest.update(b"rust\0" + rust.SOURCE_ID.encode("ascii") + b"\0")
     for name, path in files:
         digest.update(name.encode("utf-8") + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
         newest = max(newest, path.stat().st_mtime)

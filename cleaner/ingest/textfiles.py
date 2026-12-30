@@ -5,6 +5,8 @@ import codecs
 import re
 from unicodedata import category
 
+from cleaner.native import rust
+
 _BOMS = (
     (codecs.BOM_UTF8, "utf-8-sig"),
     (codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
@@ -62,6 +64,14 @@ def _russian_share(text: str) -> float:
 
 def decode(data: bytes, *, warnings: set[str] | None = None, encoding: str = "") -> str:
     """Текст файла. NotText — для двоичного файла."""
+    if rust is not None:
+        try:
+            text, warning = rust.decode_text(data, encoding)
+        except ValueError as exc:
+            raise NotText(str(exc)) from None
+        if warning and warnings is not None:
+            warnings.add(warning)
+        return text
     if encoding and encoding not in ENCODINGS:
         raise NotText("неизвестная кодировка")
     if encoding and encoding != "utf-8":

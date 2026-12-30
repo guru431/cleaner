@@ -12,6 +12,7 @@ from cleaner.core import surrogates
 from cleaner.core.entities import netmap, ops
 from cleaner.core.match import DIGIT_TYPES, Digits, Forms, digit_keys
 from cleaner.core.types import STRICT_TYPES, ChatState, DictEntry, EntityType, Policy, Settings
+from cleaner.native import rust
 
 # Записи адресов — как их находит слой 3: IPv4 (и с нулями впереди, и через «\.» или «\\.») с длиной префикса и без, IPv6
 # в любой записи, в том числе сразу за подписью («Source:2a00:…»; подпись в запись не входит). У IPv6 берётся и длина
@@ -140,7 +141,7 @@ def _index(state: ChatState, settings: Settings) -> _Index:
                     _indexes.move_to_end(state.chat_id)
             return index
         count = len(before[0])
-        if count < len(entities[0]) and all(now[:count] == was for now, was in zip(entities, before)):
+        if rust is None and count < len(entities[0]) and all(now[:count] == was for now, was in zip(entities, before)):
             index = _extend(index, tuple(now[count:] for now in entities), rest[1])
         else:
             index = _build(entities, *rest)
@@ -208,6 +209,9 @@ def _build(
     always_forms, always_keys, always_digits = _searched(
         ((None, entry.type, (entry.value, *entry.aliases)) for entry in always), off, opened,
     )
+    if rust is not None:
+        return rust.Leaks(list(open_values), entity_forms + always_forms, always_keys | entity_keys,
+                          always_digits | entity_digits)
     return _Index(
         open_values, Forms([(value, "letters", None) for value in open_values]), Forms(entity_forms),
         Forms(always_forms), entity_keys, always_keys | entity_keys, entity_digits, Digits(always_digits | entity_digits),
@@ -227,6 +231,8 @@ def _extend(index: _Index, entities: _Entities, off: frozenset[EntityType]) -> _
 
 def check(text: str, state: ChatState, settings: Settings) -> list[Leak]:
     index = _index(state, settings)
+    if rust is not None:
+        return [Leak(*hit) for hit in index.check(text, surrogates._tables_of(state).native)]
     # Выданные замены вырезаются: подмена может случайно совпасть с настоящим значением.
     remaining = text
     ranges = surrogates.find(state, text)

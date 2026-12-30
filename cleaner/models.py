@@ -18,12 +18,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
+from cleaner.native import rust
+
 MANIFEST = ".cleaner-manifest.json"
 RUBERT_DIR = "rubert-base-pii-ner"
 GLINER_DIR = "gliner-pii-base-v1.0"
 DOCLING_DIR = "docling"
-_RUBERT = ("redmadrobot-rnd/rubert-base-pii-ner", "c802e8cd26f85d1cf920973ea6f83965a0618d63")
-_GLINER = ("knowledgator/gliner-pii-base-v1.0", "61726e0ad791dcab3e29339bbec3ad42ded65641")
+_SPECS = json.loads((Path(__file__).parent / "data" / "model-specs.json").read_text(encoding="utf-8"))
+_PINNED = {item["directory"]: item for item in _SPECS}
 CACHE = ".hf-download"
 _DOWNLOAD_CACHES = {"HF_HOME": "", "HF_HUB_CACHE": "hub", "HUGGINGFACE_HUB_CACHE": "hub", "HF_XET_CACHE": "xet"}
 _DOWNLOAD_ENV = (*_DOWNLOAD_CACHES, "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HUB_DISABLE_TELEMETRY")
@@ -43,7 +45,7 @@ def _fetch_rubert(target: Path) -> None:
     from huggingface_hub import snapshot_download
 
     snapshot_download(
-        _RUBERT[0], revision=_RUBERT[1], local_dir=target,
+        _PINNED[RUBERT_DIR]["source"], revision=_PINNED[RUBERT_DIR]["revision"], local_dir=target,
         allow_patterns=["config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json", "LICENSE", "README.md"],
     )
 
@@ -56,7 +58,7 @@ def _fetch_gliner(target: Path) -> None:
     source = target.with_name(target.name + ".source")
     shutil.rmtree(source, ignore_errors=True)
     snapshot_download(
-        _GLINER[0], revision=_GLINER[1], local_dir=source,
+        _PINNED[GLINER_DIR]["source"], revision=_PINNED[GLINER_DIR]["revision"], local_dir=source,
         allow_patterns=["gliner_config.json", "pytorch_model.bin", "onnx/model_quint8.onnx", "tokenizer*.json",
                         "spm.model", "special_tokens_map.json", "added_tokens.json"],
     )
@@ -91,17 +93,16 @@ def _fetch_docling(target: Path) -> None:
                           local_dir=target / f"docling-project--{name}")
 
 
-SPECS = (
-    ModelSpec(RUBERT_DIR, _RUBERT[0], lambda: _RUBERT[1], _fetch_rubert,
-              ("config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json"),
-              ("6053e7fd00f1aa129cbf87238ff6c10164c0c1d62f8589712b1a678f63bbf611",)),
-    ModelSpec(GLINER_DIR, _GLINER[0], lambda: _GLINER[1], _fetch_gliner,
-              ("gliner_config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json", "onnx/model_quint8.onnx"),
-              ("3e6c8e946dff16ab86b88c5efe50d9bbb90ffc65b92f998a9167a3c68bc9e5b8",)),
-    ModelSpec(DOCLING_DIR, "docling", lambda: importlib.metadata.version("docling-slim"), _fetch_docling,
-              hashes=("c3150a3c5451ed714cfc454dc3d01c68367c25e21cc98cba6627b89d4e2c8821",
-                      "a6b83b9caf5aa7a1e0c062575b5f8741fe87b57e2eb4b3caa2166eebe56d8abd")),
-)
+def _spec(directory: str, fetch: Callable[[Path], None]) -> ModelSpec:
+    pinned = _PINNED[directory]
+
+    def revision() -> str:
+        return importlib.metadata.version("docling-slim") if directory == DOCLING_DIR else pinned["revision"]
+
+    return ModelSpec(directory, pinned["source"], revision, fetch, tuple(pinned["required"]), tuple(pinned["hashes"]))
+
+
+SPECS = (_spec(RUBERT_DIR, _fetch_rubert), _spec(GLINER_DIR, _fetch_gliner), _spec(DOCLING_DIR, _fetch_docling))
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _REDOWNLOAD = "удалите каталог и выполните models download"
 
@@ -120,6 +121,9 @@ def _files(directory: Path) -> dict[str, str]:
         if path.is_symlink() or path.is_junction():
             raise ValueError("Ссылки в каталоге модели запрещены")
         if path.is_file() and path.name != MANIFEST:
+            if rust is not None:
+                result[path.relative_to(directory).as_posix()] = rust.hash_model_file(path)
+                continue
             digest = hashlib.sha256()
             with path.open("rb") as handle:
                 for block in iter(lambda: handle.read(1 << 20), b""):

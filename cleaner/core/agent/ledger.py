@@ -6,6 +6,8 @@ import hashlib
 import hmac
 import json
 
+from cleaner.native import rust
+
 # Причины удержания блока (7.4): постоянный текст — пометка повторяется дословно от хода к ходу.
 REASONS = {
     "media": "изображение или файл не передаётся",
@@ -28,12 +30,16 @@ def _hmac(secret: bytes, *parts: bytes) -> str:
 
 
 def block_digest(secret: bytes, protocol: str, role: str, kind: str, node: object) -> str:
+    if rust is not None:
+        return rust.block_digest(secret, protocol, role, kind, canonical(node)).hex()
     return _hmac(secret, protocol.encode(), role.encode(), kind.encode(), canonical(node))
 
 
 def conversation_id(secret: bytes, key_id: str, first: object, *, session: str = "", epoch: int = 0) -> str:
     """Stable client conversation id plus first user message and key. Without an id, first-message fallback is scoped
     to the key's persistent reset epoch. Keeping epoch zero's encoding lets existing fallback histories resume."""
+    if rust is not None:
+        return rust.conversation_id(secret, key_id, canonical(first), session, epoch).hex()
     parts = [key_id.encode(), canonical(first)]
     if session:
         parts += [b"session", session.encode()]
@@ -44,10 +50,14 @@ def conversation_id(secret: bytes, key_id: str, first: object, *, session: str =
 
 def chat_secret(dek: bytes) -> bytes:
     """Ключ отпечатков блоков — свой у каждого чата, выведенный из его ключа."""
+    if rust is not None:
+        return rust.ledger_key(dek, False)
     return hmac.new(dek, b"cleaner-agent-ledger", hashlib.sha256).digest()
 
 
 def conversation_secret(global_key: bytes) -> bytes:
+    if rust is not None:
+        return rust.ledger_key(global_key, True)
     return hmac.new(global_key, b"cleaner-agent-conversation", hashlib.sha256).digest()
 
 

@@ -8,6 +8,7 @@ from collections.abc import Iterable
 
 from cleaner.core.entities import hostmap
 from cleaner.core.types import ChatState
+from cleaner.native import rust
 
 Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 
@@ -117,6 +118,8 @@ def _flip(key: bytes, position: int, prefix: int) -> int:
 
 def map_private(addr: int, fixed_bits: int, key: bytes) -> int:
     """Перестановка с сохранением префиксов: первые fixed_bits и последний октет не меняются."""
+    if rust is not None:
+        return rust.map_private(addr, fixed_bits, key, False)
     out = addr & (((1 << fixed_bits) - 1) << (32 - fixed_bits))
     for i in range(fixed_bits, 24):
         bit = (addr >> (31 - i)) & 1
@@ -125,6 +128,8 @@ def map_private(addr: int, fixed_bits: int, key: bytes) -> int:
 
 
 def unmap_private(fake: int, fixed_bits: int, key: bytes) -> int:
+    if rust is not None:
+        return rust.map_private(fake, fixed_bits, key, True)
     orig = fake & (((1 << fixed_bits) - 1) << (32 - fixed_bits))
     for i in range(fixed_bits, 24):
         bit = (fake >> (31 - i)) & 1

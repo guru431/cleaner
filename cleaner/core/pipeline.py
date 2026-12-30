@@ -22,6 +22,7 @@ from cleaner.core.entities.resolve import ResolvedSpan, Resolver, name_parts, na
 from cleaner.core.leakcheck import Leak
 from cleaner.core.match import normalize
 from cleaner.core.types import STRICTNESS, ChatState, EntityType, Policy, Settings, Span
+from cleaner.native import rust
 
 DETECTORS = (rules, secrets, infra, dictionary, orgs, credentials)
 
@@ -257,6 +258,8 @@ def _forms(state: ChatState) -> set[str]:
 
 
 def _apply(text: str, spans: list[ResolvedSpan]) -> str:
+    if rust is not None:
+        return rust.replace(text, [(s.start, s.end, s.surrogate) for s in spans])
     pieces, position = [], 0
     for span in spans:
         pieces += [text[position:span.start], span.surrogate]
@@ -336,6 +339,15 @@ def _held(
         intervals.setdefault(span.type, []).append((span.start, span.end))
     if not intervals or not resolved:
         return resolved
+    if rust is not None:
+        groups = rust.held([(s.start, s.end) for s in resolved],
+                           [(kind, a, b) for kind, pieces in intervals.items() for a, b in pieces])
+        out = []
+        for span, group in zip(resolved, groups, strict=True):
+            own = state.entities[span.entity_id].type
+            nested = tuple(EntityType(name) for name in group if name != own)
+            out.append(replace(span, held=nested) if nested else span)
+        return out
     ends = [span.end for span in resolved]
     held: list[list[EntityType]] = [[] for _ in resolved]
     for type_, pieces in intervals.items():

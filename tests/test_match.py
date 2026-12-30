@@ -130,3 +130,9 @@ def test_yo_and_decomposed_letters_match_their_plain_forms():
     text = "Семенов, Семёнов и СЕМЁНОВ"
     found = hits(text, ("Семёнов", "letters", 1))
     assert found == sorted([("Семенов", 1), ("Семёнов", 1), ("СЕМЁНОВ", 1)])
+
+
+def test_removing_format_controls_can_make_new_combinations():
+    name = "Семе\u200b\u0308нов"
+    assert normalize(name) == "семенов"
+    assert hits(f"✉ {name}", ("Семёнов", "letters", 1)) == [(name, 1)]

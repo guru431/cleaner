@@ -1,6 +1,8 @@
 """SEC-1: сетевые библиотеки доступны только модулям выхода в сеть."""
 import ast
+import re
 import socket
+import tomllib
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -58,6 +60,16 @@ def test_network_libraries_are_imported_only_by_egress_modules(sources):
             if any(name == bad or name.startswith(bad + ".") for bad in FORBIDDEN):
                 offenders.append(f"{path.relative_to(PACKAGE)}: {name}")
     assert offenders == []
+
+
+def test_native_core_does_not_add_a_second_network_client():
+    """Rust sockets would not go through the Python audit hook."""
+    root = PACKAGE.parent / "native"
+    packages = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))["package"]
+    clients = {"reqwest", "hyper", "ureq", "curl", "isahc", "socket2", "rustls", "native-tls"}
+    assert not clients.intersection(p["name"] for p in packages)
+    sockets = re.compile(r"\b(?:TcpStream|TcpListener|UdpSocket|ToSocketAddrs|TcpSocket|to_socket_addrs)\b")
+    assert not [p.name for p in (root / "src").rglob("*.rs") if sockets.search(p.read_text(encoding="utf-8"))]
 
 
 @pytest.mark.parametrize("constructor", ["OutgoingContext", "AgentOutgoing"])

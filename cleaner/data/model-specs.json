@@ -1,0 +1,26 @@
+[
+  {
+    "directory": "rubert-base-pii-ner",
+    "source": "redmadrobot-rnd/rubert-base-pii-ner",
+    "revision": "c802e8cd26f85d1cf920973ea6f83965a0618d63",
+    "required": ["config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json"],
+    "hashes": ["6053e7fd00f1aa129cbf87238ff6c10164c0c1d62f8589712b1a678f63bbf611"]
+  },
+  {
+    "directory": "gliner-pii-base-v1.0",
+    "source": "knowledgator/gliner-pii-base-v1.0",
+    "revision": "61726e0ad791dcab3e29339bbec3ad42ded65641",
+    "required": ["gliner_config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json", "onnx/model_quint8.onnx"],
+    "hashes": ["3e6c8e946dff16ab86b88c5efe50d9bbb90ffc65b92f998a9167a3c68bc9e5b8"]
+  },
+  {
+    "directory": "docling",
+    "source": "docling",
+    "revision": "2.131.0",
+    "required": [],
+    "hashes": [
+      "c3150a3c5451ed714cfc454dc3d01c68367c25e21cc98cba6627b89d4e2c8821",
+      "a6b83b9caf5aa7a1e0c062575b5f8741fe87b57e2eb4b3caa2166eebe56d8abd"
+    ]
+  }
+]

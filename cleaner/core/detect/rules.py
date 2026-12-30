@@ -11,6 +11,7 @@ from cleaner.core.detect.base import DetectContext
 from cleaner.core.entities import hostmap
 from cleaner.core.entities.labels import SHAPE as _LABEL
 from cleaner.core.types import EntityType, Span
+from cleaner.native import rust
 
 name = "rules"
 
@@ -375,13 +376,15 @@ def _number(text: str, m: re.Match[str], add: Add) -> None:
         add(start, end, EntityType.OMS)
 
 
-def detect(text: str, ctx: DetectContext) -> list[Span]:
-    spans: list[Span] = []
-
-    def add(start: int, end: int, type_: EntityType, validated: bool = False) -> None:
-        spans.append(Span(start, end, type_, name, validated=validated))
-
+def _contacts(text: str, ctx: DetectContext, add: Add) -> None:
     skip = ctx.builtin.builtin_accounts | _URL_SERVICE_LOGINS
+    if rust is not None:
+        emails = [m.span() for m in _EMAIL.finditer(text)] if "@" in text or "%40" in text else []
+        logins = [m.span("login") for m in _URL_LOGIN.finditer(text)] if "://" in text else []
+        if emails or logins:
+            for start, end, kind, validated in rust.classify_contacts(text, emails, logins, skip, ctx.issued_domains):
+                add(start, end, EntityType(kind), validated)
+        return
     for m in _EMAIL.finditer(text):
         local, at, domain = m.group().rpartition("@" if "@" in m.group() else "%40")
         if "." not in domain and domain.lower() not in ctx.issued_domains:
@@ -417,6 +420,15 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
         login = m.group("login").rstrip("\\")
         if login and login.lower() not in skip:
             add(m.start("login"), m.start("login") + len(login), EntityType.ACCOUNT)
+
+
+def detect(text: str, ctx: DetectContext) -> list[Span]:
+    spans: list[Span] = []
+
+    def add(start: int, end: int, type_: EntityType, validated: bool = False) -> None:
+        spans.append(Span(start, end, type_, name, validated=validated))
+
+    _contacts(text, ctx, add)
     if _TYPOGRAPHIC.search(text):
         # дальше — номера: та же длина, позиции те же (_PLAIN)
         text = _DASH_BETWEEN_DIGITS.sub(r"\1-", text).translate(_PLAIN)
@@ -436,14 +448,30 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
     for m in _PHONE_LOCAL.finditer(text):
         if _phone_near(text, m.start(), m.end()):
             add(m.start(), m.end(), EntityType.PHONE)
-    for m in _DIGIT_RUN.finditer(text):
-        _cards(text, m, add)
-        _grouped(text, m, add)
+    if rust is not None:
+        runs = [m for m in _DIGIT_RUN.finditer(text) if m.end() - m.start() >= 9]
+        cards = iter(rust.detect_numbers(text, [m.span() for m in runs], []))
+        card = next(cards, None)
+        for m in runs:
+            while card and card[0] < m.end():
+                start, end, kind, validated = card
+                add(start, end, EntityType(kind), validated)
+                card = next(cards, None)
+            if not m.group().isdecimal():
+                _grouped(text, m, add)
+    else:
+        for m in _DIGIT_RUN.finditer(text):
+            _cards(text, m, add)
+            _grouped(text, m, add)
     for m in _SNILS.finditer(text):
         if not _ipv4(m.group()) and validators.snils(_digits(m.group())):
             add(m.start(), m.end(), EntityType.SNILS, True)
-    for m in _NUMBER.finditer(text):
-        _number(text, m, add)
+    if rust is not None:
+        for start, end, kind, validated in rust.detect_numbers(text, [], [m.span() for m in _NUMBER.finditer(text)]):
+            add(start, end, EntityType(kind), validated)
+    else:
+        for m in _NUMBER.finditer(text):
+            _number(text, m, add)
     for m in _IBAN.finditer(text):
         if validators.iban(m.group()):
             add(m.start(), m.end(), EntityType.BANK_ACCOUNT, True)

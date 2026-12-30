@@ -9,6 +9,7 @@ from typing import Any, Generic, TypeVar
 import regex
 
 from cleaner.core.types import EntityType
+from cleaner.native import rust
 
 T = TypeVar("T")
 _TOKEN = re.compile(r"[^\W\d_]+|\d+")
@@ -141,6 +142,8 @@ def _normalize(text: str) -> tuple[str, list[int], list[int]]:
 
 def normalize(text: str) -> str:
     """Та же нормализация, что при поиске, — для ключей сопоставления написаний."""
+    if rust is not None:
+        return rust.normalize(text)
     if text.isascii():
         return " ".join(text.lower().split())
     return _normalize(text)[0].strip()
@@ -227,9 +230,13 @@ class Forms(Generic[T]):
     """Таблица написаний для find_forms, собранная один раз: её можно искать во многих текстах. После сборки не
     меняется — общая для потоков."""
 
-    __slots__ = ("index", "long", "loose")
+    __slots__ = ("index", "long", "loose", "_native", "_forms")
 
     def __init__(self, forms: Iterable[tuple[str, str, T]]):
+        if rust is not None:
+            self._forms = tuple(forms)
+            self._native = rust.Forms([(form, mode) for form, mode, _ in self._forms])
+            return
         # первое слово написания -> длина написания -> написание -> ((режим, нагрузка), …).
         # Группировка по длине нужна, чтобы тысячи логинов с общим началом («user00001», «i.ivanov»)
         # проверялись одним обращением к словарю, а не перебором. Написание длиннее _PREFIX — деревом кусков по _PREFIX
@@ -259,6 +266,8 @@ class Forms(Generic[T]):
     def extended(self, forms: Iterable[tuple[str, str, T]]) -> Forms[T]:
         """Таблица этих написаний и forms после них — та же, что Forms(прежние + forms), без разбора прежних заново. Эта
         таблица не меняется: узлы, в которые добавляется написание, копируются (другие потоки ищут по ней)."""
+        if rust is not None:
+            return Forms((*self._forms, *forms))
         out: Forms[T] = Forms(())
         out.index, out.long, out.loose = dict(self.index), dict(self.long), list(self.loose)
         owned: set[int] = set()
@@ -301,6 +310,8 @@ class Forms(Generic[T]):
 
     def find(self, text: str) -> list[tuple[int, int, T]]:
         """То же, что find_forms(text, forms)."""
+        if rust is not None:
+            return [(start, end, self._forms[i][2]) for start, end, i in self._native.find(text)]
         return _find(text, self.index, self.long, self.loose)
 
 
@@ -328,6 +339,8 @@ _DIGIT_RUN = re.compile(r"[0-9]+")
 
 def digit_keys(type_: EntityType, form: str) -> tuple[str, ...]:
     """Цифры, по которым написание form значения типа type_ ищется в любой записи (Digits); () — не ищется по цифрам."""
+    if rust is not None:
+        return tuple(rust.digit_keys(type_, form))
     if type_ is EntityType.PHONE:
         digits = _NOT_DIGIT.sub("", form)
         if len(digits) < _PHONE_TAIL:
@@ -352,10 +365,14 @@ class Digits(Generic[T]):
     """Ключи цифровых значений (digit_keys) -> нагрузка; ищет их в цепочках чисел с разделителями. После сборки не
     меняется — общая для потоков."""
 
-    __slots__ = ("keys", "heads", "longest")
+    __slots__ = ("keys", "heads", "longest", "_native", "_payloads")
 
     def __init__(self, keys: dict[str, T]):
         self.keys = keys
+        if rust is not None:
+            self._payloads = tuple(keys.values())
+            self._native = rust.Digits(list(keys))
+            return
         self.heads = frozenset(key[:_HEAD] for key in keys)
         self.longest = max(map(len, keys), default=0)
 
@@ -363,6 +380,8 @@ class Digits(Generic[T]):
         """Таблица с ключами keys поверх этих: нагрузка ключа из keys заменяет прежнюю."""
         if not keys:
             return self
+        if rust is not None:
+            return Digits(self.keys | keys)
         out: Digits[T] = Digits({})
         out.keys = self.keys | keys
         out.heads = self.heads | {key[:_HEAD] for key in keys}
@@ -375,6 +394,10 @@ class Digits(Generic[T]):
         не номер. «+» перед номером и скобка вокруг кода входят во вхождение."""
         if not self.keys:
             return []
+        if rust is not None:
+            existing = set(found)
+            return [(start, end, self._payloads[i]) for start, end, i in self._native.find(text)
+                    if (start, end) not in existing]
         keys, heads, longest = self.keys, self.heads, self.longest
         hits: list[tuple[int, int, T]] = []
         for chain in _DIGIT_CHAIN.finditer(text):

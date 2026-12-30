@@ -12,6 +12,7 @@ from collections import OrderedDict
 
 from cleaner.core.entities import hostmap, macsid
 from cleaner.core.types import ChatState, EntityType, Surrogate
+from cleaner.native import rust
 
 _LABEL = re.compile(r"<[A-Z]+(?:_[A-Z]+)*_\d+>|\[\[[A-Z]+(?:_[A-Z]+)*_\d+\]\]")
 # Адрес через «\.» или «\\.» (регулярное выражение, в том числе в строке JSON) — та же подмена: восстановление пишет
@@ -62,10 +63,15 @@ class Hit:
 class _Tables:
     """Таблицы поиска замен одной таблицы чата; table — её копия. После сборки не меняются — общие для потоков."""
 
-    __slots__ = ("table", "hosts", "macs", "macs_by_digits", "kinds")
+    __slots__ = ("table", "hosts", "macs", "macs_by_digits", "kinds", "native")
 
     def __init__(self, table: dict[str, Surrogate]):
         self.table = table
+        if rust is not None:
+            self.native = rust.Surrogates([
+                (key, s.kind, len(s.original or "") <= hostmap.MAX_NAME) for key, s in table.items()
+            ])
+            return
         # Имена узлов — деревом частей в нижнем регистре; None — замена, которой кончается цепочка. Имя длиннее 253
         # знаков чаты, сохранённые до 15.10.2026, хранят целиком: оно находится по своим частям (6.4), а в дереве
         # было бы глубиной в тысячи частей, и проход с каждой части текста шёл бы на всю эту глубину.
@@ -131,8 +137,11 @@ class Finder:
     def __init__(self, state: ChatState, loose: bool = False):
         tables = _tables_of(state)
         self.table = tables.table
-        self.kinds = tables.kinds
         self.loose = loose
+        if rust is not None:
+            self.native = tables.native
+            return
+        self.kinds = tables.kinds
         self.hosts = tables.hosts
         self.macs = tables.macs
         self.macs_by_digits = tables.macs_by_digits
@@ -140,6 +149,8 @@ class Finder:
     def finditer(self, text: str) -> list[Hit]:
         if not self.table:
             return []
+        if rust is not None:
+            return [Hit(start, end, key, text) for start, end, key in self.native.find(text, self.loose)]
         hits = self._labels(text) if "_" in text else []
         if "ip" in self.kinds and "." in text:
             hits.extend(self._ipv4(text))

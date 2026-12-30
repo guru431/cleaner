@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from cleaner.core.detect.base import DetectContext
 from cleaner.core.entities import hostmap, netmap
 from cleaner.core.types import STRICTNESS, EntityType, Policy, Span
+from cleaner.native import rust
 
 
 @dataclass(frozen=True)
@@ -177,7 +178,43 @@ def _opened(value: str, type_: EntityType, ctx: DetectContext) -> bool:
     return value in ctx.settings.never or value in ctx.unmask
 
 
+def _native_merge(text: str, spans: Iterable[Span], ctx: DetectContext) -> list[MergedSpan]:
+    policies = ctx.settings.policies
+    active = [s for s in spans if s.end > s.start and policies.get(s.type) is not Policy.OFF]
+    addresses = None
+
+    def opened(start: int, end: int, index: int, whole: bool) -> bool:
+        nonlocal addresses
+        if not ctx.settings.never and not ctx.unmask:
+            return False
+        kind = active[index].type
+        value = text[start:end]
+        if whole and kind is EntityType.IP:
+            if addresses is None:
+                addresses = netmap.addresses(ctx.settings.never | ctx.unmask)
+            if netmap.canonical_forms(value.lower()) & addresses:
+                return True
+        return _opened(value, kind, ctx)
+
+    def keep(indices, start, end):
+        return _name_kept(text, [active[i] for i in indices], start, end, policies, ctx)
+
+    rows = [(s.start, s.end, s.type, s.source, s.validated, s.searchable, STRICTNESS.get(policies.get(s.type), 0))
+            for s in active]
+    result = []
+    for a, b, index, sources, searchable, forms, ruled, mail, parted, validated in rust.merge_spans(rows, opened, keep):
+        result.append(MergedSpan(
+            a, b, active[index].type, tuple(active[i].source for i in sources), searchable,
+            tuple(dict.fromkeys(text[active[i].start:active[i].end] for i in forms)),
+            tuple((active[i].start, active[i].end, active[i].type) for i in ruled),
+            mail, parted=parted, validated=validated,
+        ))
+    return _join_names(text, result)
+
+
 def merge(text: str, spans: Iterable[Span], ctx: DetectContext) -> list[MergedSpan]:
+    if rust is not None:
+        return _native_merge(text, spans, ctx)
     policies = ctx.settings.policies
     active = sorted(
         (s for s in spans if s.end > s.start and policies.get(s.type, Policy.MASK) is not Policy.OFF),

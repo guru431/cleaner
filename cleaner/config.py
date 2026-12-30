@@ -6,6 +6,8 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from cleaner.native import rust
+
 
 @dataclass(frozen=True)
 class Config:
@@ -25,7 +27,11 @@ class Config:
 
 
 def load(path: Path) -> Config:
-    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    text = path.read_text(encoding="utf-8")
+    if rust is not None:
+        host, port, cert, key, data, models, chars, mb, offset = rust.load_config(text)
+        return Config(host, port, cert, key, Path(data), Path(models), chars, mb, offset)
+    raw = tomllib.loads(text)
     sections = {
         "server": {"host": str, "port": int, "tls_cert": str, "tls_key": str},
         "paths": {"data_dir": str, "models_dir": str},
@@ -60,6 +66,9 @@ def load(path: Path) -> Config:
 
 def check_transport(config: Config) -> None:
     """SEC-8: один адрес привязки, TLS обязателен вне петлевого адреса."""
+    if rust is not None:
+        rust.check_transport(config.host, bool(config.tls_cert and config.tls_key))
+        return
     if config.host == "localhost":
         return
     try:

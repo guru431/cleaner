@@ -1,5 +1,8 @@
 .gitattributes text eol=lf
 *.py      text eol=lf
+*.rs      text eol=lf
+cleaner/data/model-specs.json text eol=lf
+Cargo.lock text eol=lf
 *.sh      text eol=lf
 *.service text eol=lf
 *.timer   text eol=lf

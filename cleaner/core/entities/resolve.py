@@ -12,6 +12,7 @@ from cleaner.core.detect.merge import NAME_WORDS, MergedSpan
 from cleaner.core.entities import hostmap, labels, macsid, names, netmap, ops
 from cleaner.core.match import has_invisible, normalize
 from cleaner.core.types import STRICTNESS, ChatState, Entity, EntityType, Settings, Surrogate
+from cleaner.native import rust
 
 T = EntityType
 _DIGIT_TYPES = frozenset({T.INN, T.SNILS, T.OGRN, T.KPP, T.OMS, T.CARD, T.PASSPORT})
@@ -49,6 +50,8 @@ class ResolvedSpan:
 
 def canonical_key(type_: EntityType, value: str) -> str:
     """Ключ, по которому разные написания одного значения сводятся к одной сущности."""
+    if rust is not None and type_ is not T.ORG:
+        return rust.canonical(type_, value)
     if type_ is T.EMAIL:
         # «%40» и «%2B» в ссылке и журнале веб-сервера — «@» и «+» (слой 1): «ivanov%40contoso.ru» — тот же ящик.
         return _ENCODED_MAIL.sub(lambda m: "@" if m.group() == "%40" else "+", value.lower())

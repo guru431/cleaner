@@ -99,6 +99,8 @@ Run the commands for your platform from the repository root. The web app and man
 
 ### Local installation
 
+The [Rust migration guide](docs/rust.md) covers standalone model verification and the optional native core. The following installation still works without Rust.
+
 Run `init` once. It asks for the administrator password and writes the master key to a new file in your home directory. Keep this file outside the repository and separate from the database. The model download needs internet access.
 
 <details open>

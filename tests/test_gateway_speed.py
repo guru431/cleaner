@@ -117,8 +117,13 @@ def check_and_record(request, times: list[float], base: float, limit: float, by_
     added = (p50 if by_median else p95) - base
     history = json.loads(HISTORY.read_text(encoding="utf-8")) if HISTORY.exists() else {}
     previous = history.get(name)
+    # A direct sample taken under unrelated load can be slower than the
+    # complete gateway request. Such a difference is not a usable baseline.
+    if previous is not None and previous <= 0:
+        previous = None
     change = f" previous={previous:.3f} ({(added / previous - 1) * 100:+.0f} %)" if previous else ""
     print(f"gateway-speed {name}: p50={p50:.3f} p95={p95:.3f} direct={base:.3f} added={added:.3f}{change}")
+    assert round(added, 4) > 0, "прямой запрос не быстрее шлюза, повторите замер на свободной машине"
     assert added <= limit
     if previous:            # выросшая добавка не становится новой точкой отсчёта сама собой
         assert not (added > previous * GROWTH and added - previous > GROWTH_ABS), (
