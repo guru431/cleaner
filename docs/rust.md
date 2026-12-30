@@ -10,9 +10,7 @@
 На Windows подойдёт MSVC с Build Tools или Rust GNU с комплектным компоновщиком.
 Первой сборке нужен доступ к реестру crates.io либо заполненный локальный кэш Cargo.
 
-Перед распространением проверьте лицензии [зафиксированных зависимостей](../native/Cargo.lock)
-по NFR-9. В метаданных unicode-ident и unicode-normalization дополнительно указана Unicode-3.0,
-в метаданных target-lexicon указано исключение LLVM для Apache-2.0.
+Перед передачей сборки приложите [уведомления о лицензиях зависимостей](#лицензии-зависимостей-rust).
 
 ```powershell
 cargo build --release --locked --manifest-path native/Cargo.toml --bin cleaner
@@ -116,9 +114,36 @@ Python вызывает PyTorch, Docling, OCR, морфологический с
 Проверка моделей в CLI подтверждает целостность файлов. Для оценки качества распознавания
 используйте [методику eval](quality-control.md).
 
+## Лицензии зависимостей Rust
+
+В [NFR-9](../TZ.md) отсутствуют условия Unicode для таблиц и вариант
+`Apache-2.0 WITH LLVM-exception`. Для распространения текущих сборок Rust
+требуется согласовать их с владельцем проекта.
+
+К автономной программе и расширению PyO3 прилагайте
+[THIRD-PARTY-NOTICES.txt](../native/THIRD-PARTY-NOTICES.txt) целиком. В нём учтены все внешние пакеты
+из [Cargo.lock](../native/Cargo.lock), включая инструменты сборки и зависимости других платформ.
+При выборе между лицензиями используется MIT. Для данных WHATWG в `encoding_rs` дополнительно
+сохранены условия BSD-3-Clause. Комплект охватывает зависимости Cargo. Для конкретного бинарного
+дистрибутива отдельно приложите уведомления его стандартной библиотеки Rust
+(`share/doc/rust/COPYRIGHT-library.html` и `licenses/` из комплекта сборки) и других поставляемых библиотек.
+
+| Пакет | Где используется | Какие условия сохранены |
+| --- | --- | --- |
+| `unicode-normalization` 0.1.26 и `unicode-ident` 1.0.27 | [Нормализация текста](../native/src/text.rs) и процедурные макросы через `syn` и `proc-macro2` | MIT для кода и [Unicode-3.0](https://www.unicode.org/license.txt) для таблиц [UCD 18](https://www.unicode.org/Public/18.0.0/ucd/ReadMe.txt). Обязательны оба уведомления. |
+| `unicode-general-category` 1.1.0 и `regex-syntax` 0.8.12 | Категории символов и регулярные выражения | Для кода соответственно Apache-2.0 и MIT. Для [UCD 16](https://www.unicode.org/Public/16.0.0/ucd/ReadMe.txt) сохранено [уведомление Unicode](https://www.unicode.org/copyright.html). Из `regex-syntax/src/unicode_tables/LICENSE-UNICODE` также включён текст [Unicode-DFS-2016](https://spdx.org/licenses/Unicode-DFS-2016.html). |
+| `target-lexicon` 0.13.6 | Определение целевой платформы через `pyo3-build-config` при сборке расширения | Полный текст [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) вместе с [исключением LLVM](https://spdx.org/licenses/LLVM-exception.html). Оно допускает послабления для кода, встроенного при компиляции. Cleaner сохраняет уведомления и в этом случае. |
+
+При обновлении зависимостей сверяйте по NFR-9 лицензии кода, таблиц данных и вложенные уведомления.
+Проверьте версии UCD в исходниках пакетов. Затем запустите `.venv/Scripts/python.exe native/notices.py`
+и проверьте изменения текста вместе с изменениями Cargo.lock. [Скрипт](../native/notices.py)
+использует `cargo metadata --locked --all-features`. Нужны исходники для всех платформ в кэше Cargo
+или доступ к crates.io. В CI ключ `--check` сравнивает комплект с исходниками без перезаписи.
+
 ## Проверки
 
 ```powershell
+.venv/Scripts/python.exe native/notices.py --check
 cargo fmt --manifest-path native/Cargo.toml --check
 cargo test --release --locked --manifest-path native/Cargo.toml
 cargo clippy --release --locked --manifest-path native/Cargo.toml --all-targets --features python -- -D warnings

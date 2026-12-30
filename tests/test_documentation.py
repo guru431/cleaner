@@ -1,12 +1,26 @@
-"""Relative Markdown links and the dimensions of the published screenshots."""
+"""Relative Markdown links, notices and the dimensions of the published screenshots."""
+import hashlib
 import json
 import re
 import struct
+import tomllib
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_native_notices_cover_locked_dependencies():
+    native = ROOT / "native"
+    lock = (native / "Cargo.lock").read_text(encoding="utf-8")
+    notices = (native / "THIRD-PARTY-NOTICES.txt").read_text(encoding="utf-8")
+    assert f"Cargo.lock SHA-256: {hashlib.sha256(lock.encode()).hexdigest()}" in notices
+    expected = {(p["name"], p["version"]) for p in tomllib.loads(lock)["package"] if "source" in p}
+    assert set(re.findall(r"^(\S+) (\S+) / \S*LICENSE", notices, re.M)) == expected
+    assert "UNICODE LICENSE V3" in notices
+    assert "UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE" in notices
+    assert "LLVM Exceptions to the Apache 2.0 License" in notices
 
 
 def test_documentation_links():

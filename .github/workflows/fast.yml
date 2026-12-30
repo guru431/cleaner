@@ -50,6 +50,8 @@ jobs:
           cargo fmt --manifest-path native/Cargo.toml --check
           cargo test --release --locked --manifest-path native/Cargo.toml
           cargo build --release --locked --manifest-path native/Cargo.toml --bin cleaner
+      - name: Verify third-party notices against locked Cargo sources
+        run: python native/notices.py --check
       - name: Build and lint the Python extension
         run: |
           python native/build.py
