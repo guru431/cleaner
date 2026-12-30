@@ -30,6 +30,7 @@ from cleaner.web.jobs import Jobs
 
 _CSRF = re.compile(r'name="csrf" value="([^"]+)"')
 TEST_PASSWORD = "пароль-для-тестов"
+_TIMED_MODULES = {"test_gateway_speed.py", "test_long_input.py"}
 
 
 def pytest_configure(config):
@@ -48,6 +49,12 @@ def pytest_configure(config):
     for name in ("TMPDIR", "TEMP", "TMP"):
         patch.setenv(name, str(folder))
     patch.setattr(tempfile, "tempdir", str(folder))  # gettempdir() кэширует путь в текущем процессе
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items):
+    # После загрузки Docling одна полная сборка мусора может превысить бюджет всего замера.
+    items.sort(key=lambda item: item.path.name not in _TIMED_MODULES)
 
 
 def _loopback(host) -> bool:
@@ -235,7 +242,7 @@ def jobs() -> Jobs:
 
 @pytest.fixture(autouse=True)
 def benchmark_load(request):
-    if request.node.path.name not in {"test_speed_stage2.py", "test_gateway_speed.py", "test_long_input.py"}:
+    if request.node.path.name not in _TIMED_MODULES and request.node.path.name != "test_speed_stage2.py":
         yield
         return
     import time
