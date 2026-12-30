@@ -1,7 +1,23 @@
 """Проверки окружения этапа 1: библиотеки работают на установленном Python и без сети."""
+import os
+from pathlib import Path
+import sys
+import tempfile
+
 import pytest
 import regex
 import tldextract
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="размещение временных баз на Windows")
+def test_windows_temp_off_system_drive(tmp_path, pytestconfig):
+    system = os.environ["SystemDrive"].lower()
+    project = pytestconfig.rootpath.drive.lower()
+    if len(project) != 2 or project == system:
+        pytest.skip("нужна рабочая копия на другом локальном диске")
+    assert Path(tempfile.gettempdir()).drive.lower() != system
+    if not os.environ.get("PYTEST_DEBUG_TEMPROOT") and not pytestconfig.getoption("basetemp"):
+        assert tmp_path.drive.lower() != system
 
 
 def test_tldextract_works_offline_with_bundled_list():

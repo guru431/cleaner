@@ -1,8 +1,12 @@
 import contextlib
 import ipaddress
+import os
+from pathlib import Path
 import re
 import shutil
 import socket
+import sys
+import tempfile
 from concurrent.futures import Executor, Future
 from datetime import datetime, timedelta, timezone
 
@@ -26,6 +30,24 @@ from cleaner.web.jobs import Jobs
 
 _CSRF = re.compile(r'name="csrf" value="([^"]+)"')
 TEST_PASSWORD = "пароль-для-тестов"
+
+
+def pytest_configure(config):
+    """До запуска xdist вынести временные базы с системного диска Windows."""
+    if sys.platform != "win32":
+        return
+    system = os.environ["SystemDrive"].lower()
+    project = config.rootpath.drive.lower()
+    if len(project) != 2 or project == system or Path(tempfile.gettempdir()).drive.lower() != system:
+        return
+
+    folder = config.rootpath / ".tmp"
+    folder.mkdir(exist_ok=True)
+    patch = pytest.MonkeyPatch()
+    config.add_cleanup(patch.undo)
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        patch.setenv(name, str(folder))
+    patch.setattr(tempfile, "tempdir", str(folder))  # gettempdir() кэширует путь в текущем процессе
 
 
 def _loopback(host) -> bool:

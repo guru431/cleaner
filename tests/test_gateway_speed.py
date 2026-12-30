@@ -7,7 +7,7 @@
 100 000 знаков нового содержимого (NFR-4). Только integration: первый запрос очищает 1 МиБ (около 15 с), пороги в
 секундах краснеют от нагрузки машины.
 
-Абсолютный порог не видит, как тает запас: каждая добавка сравнивается и с прошлым замером на этой же машине
+Абсолютный порог не видит, как тает запас: каждая добавка сравнивается и с прошлым замером того же ядра на этой машине
 (`data/gateway-speed.json`, вне Git; кэш pytest не годится — его отключают через PYTEST_ADDOPTS). Рост больше чем в
 полтора раза и больше чем на 50 мс — отказ с обоими числами, а выросшее значение точкой отсчёта не становится; после
 осознанного изменения файл удаляют (аудит 09.11.2026: добавка выросла на 54 % за пять дней).
@@ -24,6 +24,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from cleaner import native
 from cleaner.agent_service import AgentCall, AgentService
 from cleaner.storage.repo import Provider
 from cleaner.web import auth
@@ -111,8 +112,9 @@ def direct(stub: StubProvider) -> float:
 
 def check_and_record(request, times: list[float], base: float, limit: float, by_median: bool = False) -> None:
     """Добавка: p95 (или медиана) времени через шлюз минус прямое время; строка «gateway-speed …» — в вывод теста.
-    Сравнение с прошлым замером этого теста на этой машине — до проверки абсолютного порога."""
-    name = request.node.name
+    Сравнение с прошлым замером того же ядра идёт после проверки абсолютного порога."""
+    mode = "rust" if native.rust is not None else "python"
+    name = f"{mode}:{request.node.name}"
     p50, p95 = statistics.median(times), sorted(times)[math.ceil(0.95 * len(times)) - 1]
     added = (p50 if by_median else p95) - base
     history = json.loads(HISTORY.read_text(encoding="utf-8")) if HISTORY.exists() else {}

@@ -28,12 +28,17 @@ def test_gateway_comparison_keeps_last_measurable_result(tmp_path, monkeypatch):
     history = tmp_path / "history.json"
     monkeypatch.setattr(speed, "HISTORY", history)
     request = SimpleNamespace(node=SimpleNamespace(name="sample"))
-    history.write_text('{"sample": -0.008}', encoding="utf-8")
+    history.write_text('{"sample": 0.015, "rust:sample": -0.008}', encoding="utf-8")
+    monkeypatch.setattr(native, "rust", object())
+    speed.check_and_record(request, [0.03], 0.02, 0.3)
+    monkeypatch.setattr(native, "rust", None)
     speed.check_and_record(request, [0.09], 0.02, 0.3)
     for measurement in (0.01, 0.02, 0.26, 0.4):
         with pytest.raises(AssertionError):
             speed.check_and_record(request, [measurement], 0.02, 0.3)
-        assert json.loads(history.read_text(encoding="utf-8")) == {"sample": 0.07}
+        assert json.loads(history.read_text(encoding="utf-8")) == {
+            "sample": 0.015, "rust:sample": 0.01, "python:sample": 0.07,
+        }
 
 
 def test_docling_pin_matches_both_python_locks():
