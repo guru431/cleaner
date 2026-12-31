@@ -319,9 +319,11 @@ def test_partial_extraction_is_shown_in_the_feed_and_on_the_review(ivan, repo):
     chat_id = ivan.chat()
     state, version = repo.load_state(chat_id)
     layers = ["ner", "llm"]
-    scan = Item(uuid.uuid4().hex, 0, "input", "Сотрудник", "Сотрудник", source="file", meta={
+    text = "🍃\nА\nБ\nВ\nГ"
+    scan = Item(uuid.uuid4().hex, 0, "input", text, text, source="file", meta={
         "kind": "pdf", "pages": 7, "ocr_pages": [1, 2, 3, 4], "unread_pages": [2], "doubtful_pages": [5],
         "failed_pages": [7], "layers": layers,
+        "page_bounds": [[1, 0, 1], [3, 2, 3], [4, 4, 5], [5, 6, 7], [6, 8, 9]],
     })
     deck = Item(uuid.uuid4().hex, 0, "input", "Сотрудник", "Сотрудник", source="file",
                 meta={"kind": "pptx", "images": 3, "layers": layers})
@@ -334,7 +336,12 @@ def test_partial_extraction_is_shown_in_the_feed_and_on_the_review(ivan, repo):
     assert "Извлечено частично. На страницах 2 распознавание не нашло текста" in review
     assert "Извлечено частично. Страницы 7 распознать не удалось: их содержимое в очищенный текст не попало" in review
     assert "Извлечено частично. Распознавание не дало текста на страницах 5" in review
+    assert 'data-pdf-gaps="3,7,9"' in review
+    assert re.findall(r'data-pdf-offset="(\d+)">Страница (\d+)', review) == [
+        ("0", "1"), ("3", "3"), ("5", "4"), ("7", "5"), ("9", "6"),
+    ]
     review = ivan.get(f"/chats/{chat_id}/items/{deck.id}").text
+    assert "data-pdf-offset" not in review
     assert "Встроенных изображений в документе — 3: текст на них не распознаётся" in review
     assert "Извлечено частично" not in review and "PDF, страниц" not in review
 

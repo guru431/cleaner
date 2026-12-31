@@ -36,7 +36,7 @@ def test_input_is_sanitized_stored_and_logged_without_the_text(repo, chat):
 
 def test_deleting_a_chat_evicts_originals_from_process_caches(repo, chat):
     from cleaner.agent_service import AgentService
-    from cleaner.core import match, surrogates
+    from cleaner.core import surrogates
     from cleaner.core.detect import dictionary
 
     user, chat_id = chat
@@ -46,11 +46,11 @@ def test_deleting_a_chat_evicts_originals_from_process_caches(repo, chat):
     gateway = AgentService(repo, None, repo.clock)
     gateway._remember(chat_id, version, state)
     assert chat_id in leakcheck._indexes and chat_id in surrogates._tables
+    assert "cache-original@contoso.ru" in repr(dictionary._cache)
     service.delete_chat(chat_id, user)
     assert chat_id not in leakcheck._indexes and chat_id not in surrogates._tables
     assert chat_id not in gateway._states
     assert "cache-original@contoso.ru" not in repr(dictionary._cache)
-    assert "cache-original@contoso.ru" not in match._NEEDLES
 
 
 @pytest.mark.parametrize("save_first", [False, True])
@@ -88,7 +88,7 @@ def test_saving_the_same_chat_item_updates_one_gold_example(repo, chat):
 
 
 def test_deleted_chat_is_not_put_back_by_an_index_being_built(state, settings, monkeypatch):
-    from cleaner.core import cache, match
+    from cleaner.core import cache
     from cleaner.core.pipeline import sanitize
 
     sanitize(state, "почта cache-race@contoso.ru", settings)
@@ -102,11 +102,10 @@ def test_deleted_chat_is_not_put_back_by_an_index_being_built(state, settings, m
     monkeypatch.setattr(leakcheck, "_build", interrupted)
     leakcheck.check("чистый текст", state, settings)
     assert state.chat_id not in leakcheck._indexes
-    assert "cache-race@contoso.ru" not in match._NEEDLES
 
 
 def test_work_finishing_after_chat_deletion_cannot_repopulate_caches(repo, chat):
-    from cleaner.core import match, surrogates
+    from cleaner.core import surrogates
     from cleaner.core.detect import dictionary
     from cleaner.core.pipeline import sanitize
 
@@ -117,7 +116,6 @@ def test_work_finishing_after_chat_deletion_cannot_repopulate_caches(repo, chat)
     sanitize(state, "ещё late-original@contoso.ru", repo.settings())
     assert chat_id not in leakcheck._indexes and chat_id not in surrogates._tables
     assert "late-original@contoso.ru" not in repr(dictionary._cache)
-    assert "late-original@contoso.ru" not in match._NEEDLES
 
 
 def test_failing_layer_fails_the_text_and_leaves_the_chat_untouched(repo, chat, monkeypatch):

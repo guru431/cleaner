@@ -299,26 +299,6 @@ impl Forms {
     }
 }
 
-#[pyclass(frozen, module = "_cleaner_core")]
-struct Digits(matching::Digits);
-
-#[pymethods]
-impl Digits {
-    #[new]
-    fn new(keys: Vec<String>) -> Self {
-        Self(matching::Digits::new(keys))
-    }
-
-    fn find(&self, py: Python<'_>, text: &str) -> Vec<Hit> {
-        py.detach(|| self.0.find(text))
-    }
-}
-
-#[pyfunction]
-fn digit_keys(kind: &str, value: &str) -> Vec<String> {
-    matching::digit_keys(kind, value)
-}
-
 #[pyfunction]
 fn normalize(text: &str) -> String {
     text::normalize(text)
@@ -447,12 +427,10 @@ fn _cleaner_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(check_transport, m)?)?;
     m.add_function(wrap_pyfunction!(valid, m)?)?;
     m.add_function(wrap_pyfunction!(canonical, m)?)?;
-    m.add_class::<Digits>()?;
     m.add_class::<Leaks>()?;
     m.add_class::<Surrogates>()?;
     m.add("TYPES", restore::TYPES)?;
     m.add_function(wrap_pyfunction!(map_private, m)?)?;
-    m.add_function(wrap_pyfunction!(digit_keys, m)?)?;
     m.add_function(wrap_pyfunction!(normalize, m)?)?;
     m.add_function(wrap_pyfunction!(detect_config, m)?)?;
     m.add_function(wrap_pyfunction!(replace, m)?)?;

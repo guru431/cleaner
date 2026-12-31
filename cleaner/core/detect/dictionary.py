@@ -23,8 +23,7 @@ _generation = 0
 # Нагрузка написания — номер пары (тип, источник): кортежи и таблицы из строк и чисел сборщик мусора не обходит.
 _PAYLOADS = [(type_, source) for type_ in EntityType for source in (name, "manual")]
 _PAYLOAD = {payload: number for number, payload in enumerate(_PAYLOADS)}
-_DIGIT_PAYLOADS = frozenset(_PAYLOAD[type_, name] for type_ in DIGIT_TYPES)     # ищутся и по цифрам (_digits)
-_DIGIT_KINDS = {payload: _PAYLOADS[payload][0] for payload in _DIGIT_PAYLOADS}
+_DIGIT_KINDS = {_PAYLOAD[kind, name]: kind for kind in DIGIT_TYPES}
 
 
 def clear_cache() -> None:

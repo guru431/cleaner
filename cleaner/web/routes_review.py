@@ -293,49 +293,12 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
     if risk:
         clues = rust.risk_clues(item.original, sanitized, [(s["start"], s["end"], len(s["surrogate"])) for s in item.spans],
                                 [g["clue"] for g in risk["guesses"] if g.get("clue")])
-    elif risk:
-        # Only unchanged intervals can be mapped to an original without crossing a replacement.
-        original_start = clean_start = 0
-        for span in [*item.spans, {"start": len(item.original), "end": len(item.original), "surrogate": ""}]:
-            part = item.original[original_start:span["start"]]
-            if sanitized.startswith(part, clean_start):
-                for guess in risk["guesses"]:
-                    clue = guess.get("clue")
-                    if clue:
-                        places = clues.setdefault(clue, [])
-                        offset = part.find(clue)
-                        while offset >= 0 and len(places) < 30:
-                            position = original_start + offset
-                            places.append(position + 1 - item.original.count("\r\n", 0, position))
-                            offset = part.find(clue, offset + len(clue))
-            original_start = span["end"]
-            clean_start += len(part) + len(span["surrogate"])
     next_review = repo.next_ready_input(chat_id, item.seq)
     provider_id, model = repo.chat_provider(chat_id)
     unavailable = _unavailable(request, provider_id, model)
-    bounds = item.meta.get("page_bounds", ())
     pdf_pages, gaps = [], []
-    if bounds:
+    if item.meta.get("page_bounds"):
         pdf_pages, gaps = rust.pdf_navigation(item.original, item.meta)
-    elif bounds:
-        offsets = {}
-        previous = position = 0
-        for number, start, _ in bounds:
-            position += len(item.original[previous:start].encode("utf-16-le")) // 2
-            offsets[number] = position
-            previous = start
-        incomplete = set(item.meta.get("unread_pages", ())) | set(item.meta.get("failed_pages", ())) | set(
-            item.meta.get("doubtful_pages", ())
-        )
-        ocr = set(extraction_ocr_pages(item.meta))
-        following = len(item.original.encode("utf-16-le")) // 2 - 1
-        for number in range(item.meta["pages"], 0, -1):
-            offset = offsets.get(number)
-            if offset is not None:
-                following = offset
-            if number in incomplete:
-                gaps.append(following)
-            pdf_pages.append({"number": number, "offset": offset, "gap": number in incomplete, "ocr": number in ocr})
     repo, service = repo_of(request), service_of(request)
     with repo.lock:
         gold, contexts = service.gold_defaults(chat_id, item)

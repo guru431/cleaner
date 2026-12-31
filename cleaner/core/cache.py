@@ -2,7 +2,7 @@
 import threading
 from weakref import WeakValueDictionary
 
-from cleaner.core import leakcheck, match, surrogates
+from cleaner.core import leakcheck, surrogates
 from cleaner.core.detect import dictionary
 from cleaner.core.entities import hostmap, labels, names, netmap
 from cleaner.core.types import CacheLease, ChatState
@@ -43,7 +43,6 @@ def forget_chat(chat_id: str) -> None:
 
 def clear_strings() -> None:
     """В том числе записи, которые успели нормализовать во время удаления, но уже не будут сохранять таблицей."""
-    match._NEEDLES.clear()
     netmap._KEYS.clear()
     hostmap._known_suffix.cache_clear()
     labels._domain_name.cache_clear()
