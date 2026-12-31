@@ -4,8 +4,6 @@ from __future__ import annotations
 import base64
 import binascii
 import re
-from bisect import bisect_right
-from collections.abc import Callable
 from functools import lru_cache
 
 import regex
@@ -311,11 +309,6 @@ _IDENTIFIER = re.compile(rf"{_NAME_PART}(?:[_/-]{_NAME_PART})++")
 # «AB12-CD34-EF56-GH78» по частям похожи на слова и числа, и до 12 % случайных ключей из групп по четыре оставались
 # открытыми (второе ревью). Имя из слов одной длины («user-data-test-mode») после «ключ» — цена: оно скрывается.
 _KEY_GROUPS = re.compile(r"[_/-]")
-
-
-def _key_groups(value: str) -> bool:
-    parts = _KEY_GROUPS.split(value)
-    return len(parts) >= 3 and len(parts[0]) >= 4 and all(len(part) == len(parts[0]) for part in parts)
 # Русское слово через дефис («по-прежнему», «кто-то») похоже на пароль только дефисом, а то же слово
 # без дефиса паролем в тексте и так не считается.
 _HYPHENATED_WORD = re.compile(r"[а-яё]+(?:-[а-яё]+)+", re.IGNORECASE)
@@ -468,23 +461,6 @@ def _library_hits(squeezed: str, rules: tuple[re.Pattern[str], ...]) -> dict[str
     return hits
 
 
-def _unsqueezed(line: str) -> Callable[[int], int]:
-    """Позиция в строке со сжатыми рядами пробелов -> позиция в настоящей строке."""
-    after: list[int] = []      # первая позиция сжатой строки после ряда
-    removed: list[int] = []    # сколько пробелов выброшено до неё
-    total = 0
-    for m in _SPACES.finditer(line):
-        total += m.end() - m.start() - 1
-        after.append(m.end() - total)
-        removed.append(total)
-
-    def original(position: int) -> int:
-        index = bisect_right(after, position)
-        return position + (removed[index - 1] if index else 0)
-
-    return original
-
-
 def _library_spans(text: str, own: list[Span]) -> list[Span]:
     """Токены известных сервисов по правилам detect-secrets — там, где свои правила ничего не нашли."""
     # По строкам идут только правила, которые нашли что-то во всём тексте: вызов правила на строке стоит около 0,4 мкс,
@@ -495,41 +471,14 @@ def _library_spans(text: str, own: list[Span]) -> list[Span]:
     rules = tuple(regex for regex, words in _library_rules() if (worded or not words) and regex.search(squeezed))
     if not rules:
         return []
-    if rust is not None:
-        rows = []
-        offset = 0
-        for line in text.splitlines(keepends=True):
-            if hits := _library_hits(_SPACES.sub(" ", line), rules):
-                rows.append(((offset, offset + len(line)), list(hits.items())))
-            offset += len(line)
-        return [Span(start, end, EntityType.SECRET, name, validated=True)
-                for start, end in rust.library_secrets(text, [(s.start, s.end) for s in own], rows, _REPEATS)]
-    spans: list[Span] = []
-    # Занятые знаки — картой, а не перебором найденного: токен, повторённый на строке выгрузки сотни
-    # раз, давал кубическое время (каждое повторение сверялось с каждым найденным, и столько же раз).
-    taken = bytearray(len(text))
-    for span in own:
-        taken[span.start:span.end] = b"\x01" * (span.end - span.start)
+    rows = []
     offset = 0
     for line in text.splitlines(keepends=True):
-        hits = _library_hits(_SPACES.sub(" ", line), rules)
-        original = _unsqueezed(line) if len(hits) > _REPEATS else None
-        for index, (value, starts) in enumerate(hits.items()):
-            if original is None or index < _REPEATS:
-                places = []                    # все вхождения, и там, где правило значения не видит
-                position = line.find(value)    # значение ищется в настоящей строке, не в сжатой
-                while position >= 0:
-                    places.append(position)
-                    position = line.find(value, position + 1)
-            else:                              # значение с рядом пробелов внутри в настоящей строке другое
-                places = [p for p in map(original, starts) if line.startswith(value, p)]
-            for position in places:
-                start, end = offset + position, offset + position + len(value)
-                if taken.find(1, start, end) < 0:
-                    spans.append(Span(start, end, EntityType.SECRET, name, validated=True))
-                    taken[start:end] = b"\x01" * len(value)
+        if hits := _library_hits(_SPACES.sub(" ", line), rules):
+            rows.append(((offset, offset + len(line)), list(hits.items())))
         offset += len(line)
-    return spans
+    return [Span(start, end, EntityType.SECRET, name, validated=True)
+            for start, end in rust.library_secrets(text, [(s.start, s.end) for s in own], rows, _REPEATS)]
 
 
 def _value(m: re.Match[str], minimum: int = 3, code: bool = False) -> tuple[int, int] | None:
@@ -598,93 +547,6 @@ def _code_object(name: str) -> bool:
     return name.startswith("$") or "_" in name or _CAMEL.search(name) is not None or name in _CODE_OBJECTS
 
 
-def _in_code(text: str, key: str, key_start: int, value_end: int) -> bool:
-    """Ключ text[key_start:…] из знаков ASCII и значение до value_end — присваивание в коде, а не поле строки
-    подключения (_NEXT_FIELD) и не русское «Пароль:» (там пишут пароль, а не код)."""
-    return (
-        key.isascii() and not (key_start > 0 and text[key_start - 1] == ";")
-        and _NEXT_FIELD.match(text, value_end) is None
-    )
-
-
-def _private_keys(text: str) -> list[Span]:
-    """Блоки приватных ключей (_PEM_BEGIN, _PUTTY). Поиск идёт после конца предыдущего блока: заголовок внутри блока до
-    конца текста иначе снова искал бы END до конца — квадратичное время на тексте из одних заголовков. По той же причине
-    заголовок внутри строк «Имя: значение» заголовка без тела (failed_until) тело не ищет: его строки кончаются там же."""
-    spans: list[Span] = []
-    position = failed_until = 0
-    while (m := _PEM_BEGIN.search(text, position)) is not None:
-        start = m.start()
-        while start > position and text[start - 1] in _DASHES:
-            start -= 1
-        if m.start() - start >= 2 and m.group("dashes"):
-            end = _PEM_END.search(text, m.end())
-            position = end.end() if end else len(text)
-        elif m.end() <= failed_until:
-            position = m.end()
-            continue
-        elif body := _PEM_BODY.match(text, armour := _PEM_ARMOUR.match(text, m.end()).end()):
-            if start == m.start() and start > position and text[start - 1] in " \t":    # ряд через пробел — SSH2
-                run = start - 1
-                while run > position and text[run - 1] in _DASHES:
-                    run -= 1
-                start = run if start - 1 - run >= 2 else start
-            position = body.end()
-        else:
-            failed_until, position = armour, m.end()
-            continue
-        spans.append(Span(start, position, EntityType.SECRET, name, validated=True))
-    spans += [
-        Span(m.start(), m.end(), EntityType.SECRET, name, validated=True)
-        for m in _PUTTY.finditer(text) if _KEY_LINE.search(text, m.start(), m.end())
-    ]
-    return spans
-
-
-def _ssh_public_type(encoded: str) -> str:
-    """Читает имя формата SSH из поля после четырёхбайтовой длины."""
-    try:
-        blob = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
-        end = 4 + int.from_bytes(blob[:4], "big")
-        if 4 < end < len(blob):
-            return blob[4:end].decode("ascii")
-    except ValueError:
-        pass
-    return ""
-
-
-def _public_ssh_keys(text: str) -> list[Span]:
-    spans: list[Span] = []
-    previous_end = 0
-    for match in _OPENSSH_PUBLIC.finditer(text):
-        start, end = match.span()
-        if start < previous_end or (start and (text[start - 1].isalnum() or text[start - 1] in "_.@-")):
-            continue
-        if _ssh_public_type(match["blob"]) != match["kind"]:
-            continue
-        # Комментарий — часть значения в кавычках или отдельной строки ключа. Поиск начала строки ограничен
-        # предыдущей находкой, чтобы ряд ключей на одной строке обходился за один проход.
-        line_start = max(text.rfind("\n", previous_end, start), text.rfind("\r", previous_end, start)) + 1
-        quoted = _VALUE_AT.match(text, start - 1) if start and text[start - 1] in "\"'" else None
-        if quoted and quoted.end() > end:
-            end = quoted.end() - 1
-        elif line_start >= previous_end and not text[line_start:start].strip(" \t"):
-            comment = _SSH_COMMENT.match(text, end)
-            if comment:
-                end += len(comment[0].rstrip(" \t"))
-        spans.append(Span(start, end, EntityType.SECRET, name, validated=True))
-        previous_end = end
-    position = 0
-    while (begin := _SSH2_BEGIN.search(text, position)) is not None:
-        # Продолженный комментарий может содержать следующий заголовок. Его строки читаются один раз.
-        position = _PEM_ARMOUR.match(text, begin.end()).end()
-        if (body := _SSH2_BODY.match(text, position)) is not None:
-            position = body.end()
-            if _SSH_PUBLIC_TYPE.fullmatch(_ssh_public_type("".join(body["body"].splitlines()))):
-                spans.append(Span(begin.start(), position, EntityType.SECRET, name, validated=True))
-    return spans
-
-
 def _looks_like_password(value: str) -> bool:
     kinds = (
         any(c.islower() for c in value),
@@ -705,10 +567,6 @@ def _prose_word(value: str) -> bool:
     )
 
 
-def _copula(m: re.Match[str]) -> bool:
-    return (m.group("bare") or "").rstrip(_TRAILING).lower() in _COPULAS
-
-
 def _dictionary_word_after_words(m: re.Match[str]) -> bool:
     """Значение без кавычек после слов между «пароль» и «:» — слово словаря, не похожее на пароль: в стенограмме
     «…указал пароль клиент: пользователь заблокирован» это речь, и такое слово проверяется, как после тире (_after_dash).
@@ -724,68 +582,12 @@ def _dictionary_word_after_words(m: re.Match[str]) -> bool:
     )
 
 
-def _after_dash(m: re.Match[str]) -> Span | None:
-    """Значение после «Пароль —» (а также после связки за «:» и после четырёх слов и «:», см. _PHRASE) или None — там
-    проза. Знаки в конце в проверку не входят, но скрываются со значением.
-    Обычное слово, не похожее на пароль, скрывается только на этом месте и искомым написанием чата (5.4) не становится:
-    «Пароль — Windows не принимает» иначе скрыло бы Windows во всех текстах чата, без восстановления в ответах.
-    Значение в кавычках написано как есть, а не словом фразы, — оно искомое."""
-    if _copula(m):
-        m = _NEXT_VALUE.match(m.string, m.end())
-    bounds = _value(m) if m else None
-    if not bounds:
-        return None
-    if m.group("bare") is None:
-        return Span(*bounds, EntityType.SECRET, name)
-    word = m.string[bounds[0]:bounds[1]].rstrip(_TRAILING)
-    # Русское слово через дефис похоже на пароль только дефисом («по-прежнему», см. _HYPHENATED_WORD) — его решает словарь.
-    if _looks_like_password(word) and not _HYPHENATED_WORD.fullmatch(word):
-        return Span(*bounds, EntityType.SECRET, name)
-    return None if not word or _prose_word(word) else Span(*bounds, EntityType.SECRET, name, searchable=False)
-
-
-def _secret_key(key: str) -> bool:
-    return bool(_KEY_WORD.search(key)) and not (_NOT_SECRET_KEY.fullmatch(key) and not _SECRET_END.search(key))
-
-
-def _not_a_value(key: str, value: str) -> bool:
-    """Значение под ключом со словом секрета, которое секретом не является: имя той же переменной
-    («cancellationToken: cancellationToken», «accessToken: AccessToken;»; но «password: password» —
-    слабый пароль), вызов команды и число под ключом токена — счётчик («max_new_tokens: 1024»).
-    Токенов из одних цифр не бывает, а пароль из цифр обычен, поэтому числа — только у «token» и у passes (число проходов:
-    Argon2-Passes ключа PuTTY, num_passes; «wifi_passes: Summer2024» — пароль).
-    PWD и OLDPWD с путём — рабочий каталог оболочки, а не поле Pwd строки подключения."""
-    return (
-        (value.lower() == key.lower() and not _KEY_WORD.fullmatch(key))
-        or _CMDLET.fullmatch(value) is not None
-        or (value.isdigit() and all(word.lower() == "token" for word in _KEY_WORD.findall(key)))
-        or (value.isdigit() and "passes" in key.lower())
-        or (key.upper() in ("PWD", "OLDPWD") and value.startswith(("/", "~")))
-    )
-
-
 def _net_user_password(m: re.Match[str]) -> tuple[int, int] | None:
     """Границы пароля в «net user имя пароль» (_NET_USER) или None. Русское слово или слово прозы без кавычек —
     продолжение фразы, а не пароль: цена — такой пароль открыт."""
     bounds = _value(m, minimum=2)
     word = m.string[bounds[0]:bounds[1]].rstrip(_TRAILING).lower() if bounds and m.group("bare") is not None else ""
     return bounds if bounds and not (_RUSSIAN_WORD.fullmatch(word) or word in _PROSE_WORDS) else None
-
-
-def _next_field(text: str, pos: int, sep: str) -> bool:
-    """С pos начинается следующее поле, а не значение пустого ключа с разделителем sep: имя-ключ (в кавычках — всегда)
-    и тот же разделитель. Имя без кавычек в обоих регистрах с цифрой («Zx9=…», «dGhpc2…==») или перед «=» в конце строки
-    и «==» после имени — хвост base64, а не ключ."""
-    m = _FIELD.match(text, pos)
-    if m is None or m.group("sep") != sep:
-        return False
-    if m.group("q"):
-        return True
-    name, after = m.group("name"), text[m.end():m.end() + 1]
-    if sep == "=" and after == "=":
-        return False
-    mixed = any(c.isupper() for c in name) and any(c.islower() for c in name)
-    return not (mixed and (any(c.isdigit() for c in name) or (sep == "=" and after in ("", "\r", "\n"))))
 
 
 def _docker_auth(value: str) -> bool:
@@ -798,43 +600,13 @@ def _docker_auth(value: str) -> bool:
     return bool(colon and password) and decoded.isprintable()
 
 
-def _bitlocker(key: str) -> bool:
-    return all(int(group) % 11 == 0 and int(group) < 65536 * 11 for group in key.split("-"))
-
-
-def _status_code(text: str, m: re.Match[str]) -> bool:
-    """Код из цифр после «код» (_TOKEN_PHRASE) — код ошибки или классификатора (_STATUS_WORD): слово такого кода между «код»
-    и числом или прямо перед «код». Слово перед ним ищется в сорока знаках: поиск по всему тексту назад был бы квадратичным."""
-    if _STATUS_WORD.search(text, m.end("word"), m.start("bare")):
-        return True
-    before = text[max(0, m.start() - 40):m.start()].split()
-    if before and before[-1].lower() in _PREPOSITIONS:
-        before.pop()
-    return bool(before) and _STATUS_WORD.fullmatch(before[-1]) is not None
-
-
 def detect_config(text: str) -> list[Span]:
     """В режиме .env каждое значение и текст комментария скрываются независимо от имени и вида значения."""
-    if rust is not None:
-        try:
-            return [Span(start, end, EntityType.SECRET, name, searchable=searchable)
-                    for start, end, searchable in rust.detect_config(text)]
-        except ValueError as exc:
-            raise DetectorError(f"Строка {exc.args[0]} не подходит для строгой очистки .env") from None
-    spans: list[Span] = []
-    offset = 0
-    for number, line in enumerate(text.split("\n"), 1):
-        match = _CONFIG_LINE.fullmatch(line.removesuffix("\r"))
-        if match is None:
-            raise DetectorError(f"Строка {number} не подходит для строгой очистки .env")
-        for group in ("dq", "sq", "bare", "comment"):
-            start, end = match.span(group)
-            if start < end:
-                # Короткие значения вроде «1» и «on» не становятся искомыми словами во всём чате.
-                spans.append(Span(offset + start, offset + end, EntityType.SECRET, name,
-                                  searchable=group != "comment" and len(line[start:end].strip()) >= 4))
-        offset += len(line) + 1
-    return spans
+    try:
+        return [Span(start, end, EntityType.SECRET, name, searchable=searchable)
+                for start, end, searchable in rust.detect_config(text)]
+    except ValueError as exc:
+        raise DetectorError(f"Строка {exc.args[0]} не подходит для строгой очистки .env") from None
 
 
 def _capture(m: re.Match[str]) -> tuple[int, int, bool]:
@@ -887,94 +659,4 @@ def _native_secrets(text: str) -> list[Span]:
 
 
 def detect(text: str, ctx: DetectContext) -> list[Span]:
-    if rust is not None:
-        return _native_secrets(text)
-    spans = _private_keys(text) + _public_ssh_keys(text) + [
-        Span(m.start(), m.end(), EntityType.SECRET, name, validated=True)
-        for pattern in (_JWT, _TOKEN, _BITLOCKER)
-        for m in pattern.finditer(text) if pattern is not _BITLOCKER or _bitlocker(m.group())
-    ]
-    parsed_until = 0
-    for m in _KEY_NAME.finditer(text):
-        key = m.group("key")
-        # Пара внутри уже разобранного значения пропускается: её значение кончается там же, а без этого
-        # «token=token=…» или «PWD=/PWD=/…» разбирали значение до конца строки от каждого ключа.
-        # Цена — пара внутри отвергнутого значения («PWD=/x?token=…») не ищется.
-        if m.start() < parsed_until or not _secret_key(key):
-            continue
-        if ("\n" in m.group("gap") or "\r" in m.group("gap")) and _next_field(text, m.end(), m.group("sep")):
-            continue                           # поле пусто, на следующей строке — другое поле
-        value = _VALUE_AT.match(text, m.end())
-        if not value:
-            continue
-        parsed_until = value.end()
-        if _copula(value):                     # «Пароль: это строка» — значение после связки, как после тире
-            if span := _after_dash(value):
-                spans.append(span)
-            continue
-        bounds = _value(value, minimum=2, code=_in_code(text, key, m.start(), value.end()))
-        if bounds and not _not_a_value(key, text[bounds[0]:bounds[1]]):
-            spans.append(Span(*bounds, EntityType.SECRET, name))
-    for m in _ADD_KEY.finditer(text):
-        bounds = _value(m, minimum=2) if _secret_key(m.group("key")) else None
-        if bounds and not _not_a_value(m.group("key"), text[bounds[0]:bounds[1]]):
-            spans.append(Span(*bounds, EntityType.SECRET, name))
-    xml_names = set()
-    for pattern in (_URL, _ORACLE):
-        for m in pattern.finditer(text):
-            # В URL конец пароля задаёт последний @ в реквизитах, включая пароль с точкой на конце.
-            if not _TEMPLATE.match(m["bare"]):
-                spans.append(Span(*m.span("bare"), EntityType.SECRET, name))
-    for pattern in (_XML, _CLI, _SECURE, _AUTH, _BEARER, *_COMMANDS):
-        for m in pattern.finditer(text):
-            if pattern is _XML:
-                xml_names.add(m.start("tag") + m["tag"].rfind(":") + 1)
-            if pattern is _XML and not _secret_key(m.group("tag")):
-                continue                       # тег — как ключ пары: <total_tokens>, <max_tokens> — счётчики
-            bounds = _value(m, minimum=2 if pattern is _CLI or pattern in _COMMANDS else 3)
-            if bounds and not (pattern in (_AUTH, _BEARER) and _WORDS.fullmatch(text, *bounds)):
-                spans.append(Span(*bounds, EntityType.SECRET, name))
-    for m in _NET_USER.finditer(text):
-        if bounds := _net_user_password(m):
-            spans.append(Span(*bounds, EntityType.SECRET, name))
-    for m in _DOCKER_AUTH.finditer(text):
-        if _docker_auth(m.group("dq")):
-            spans.append(Span(*m.span("dq"), EntityType.SECRET, name))
-    for m in _PHRASE.finditer(text):
-        if m.start() in xml_names:
-            continue  # Password Type=... is an XML attribute, not a password phrase.
-        if m.group("sep") is None or _copula(m) or _dictionary_word_after_words(m):
-            span = _after_dash(m)
-        else:
-            # «password = …» без слов перед «=» — тот же ключ присваивания, что видит _KEY_NAME.
-            keyword = text[m.start():m.start("sep")]
-            bounds = _value(m, code=keyword.lower() == "password" and _in_code(text, keyword, m.start(), m.end()))
-            span = Span(*bounds, EntityType.SECRET, name) if bounds else None
-        if span:
-            spans.append(span)
-    for m in _PROSE.finditer(text):
-        bounds = _value(m)
-        if bounds and _looks_like_password(text[bounds[0]:bounds[1]]) and not _HYPHENATED_WORD.fullmatch(text, *bounds):
-            spans.append(Span(*bounds, EntityType.SECRET, name))
-        elif bounds and _DIGIT_PASSWORD.fullmatch(text, *bounds):
-            spans.append(Span(*bounds, EntityType.SECRET, name, searchable=False))
-    for m in _SPACE_KEY.finditer(text):
-        if bounds := _value(m):
-            value = text[slice(*bounds)]
-            if m["wifi"] and _DIGIT_PASSWORD.fullmatch(value):
-                spans.append(Span(*bounds, EntityType.SECRET, name, searchable=False))
-                continue
-            if (_looks_like_password(value) and not value.startswith("(") and not any(c.isspace() for c in value)
-                    and not _HYPHENATED_WORD.fullmatch(value) and not _code(text, *bounds)
-                    and not (_IDENTIFIER.fullmatch(value) and not _key_groups(value))):
-                spans.append(Span(*bounds, EntityType.SECRET, name))
-    for m in _TOKEN_PHRASE.finditer(text):
-        value = m.group("bare")
-        # Код ошибки — не секрет; имя из слов — не токен, но после «пароль» это пароль из слов.
-        if _status_code(text, m) if value.isdigit() else (
-            m.group("password") is None and _IDENTIFIER.fullmatch(value) and not _key_groups(value)
-        ):
-            continue
-        spans.append(Span(*m.span("bare"), EntityType.SECRET, name, searchable=_looks_like_password(value)))
-    spans += [Span(*m.span("bare"), EntityType.SECRET, name, searchable=False) for m in _PIN.finditer(text)]
-    return spans + _library_spans(text, spans)
+    return _native_secrets(text)

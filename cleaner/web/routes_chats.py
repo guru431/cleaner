@@ -78,9 +78,7 @@ def partial_extraction(meta: dict[str, object], *, tr=identity) -> str:
 
 
 def extraction_ocr_pages(meta: dict) -> list[int]:
-    if rust is not None:
-        return rust.ocr_pages(meta)
-    return sorted(set(meta.get("ocr_pages", ())) - set(meta.get("unread_pages", ())) - set(meta.get("failed_pages", ())))
+    return rust.ocr_pages(meta)
 
 
 @dataclass(frozen=True)
@@ -99,29 +97,12 @@ def chat_filter(request: Request) -> str:
     return selected if selected in ("all", "chat", "agent") else "all"
 
 
-# Состояния, которые требуют действия пользователя: отбор «требует действия» в списке чатов.
-NEEDS_ACTION = ("review", "failed")
-
-
 def list_state(items: list[tuple[str, str, bool]]) -> str:
     """Значок чата в списке (идея аудита 09.11.2026) — по состоянию элементов, без расшифровки и без
     проверки утечек: в том же порядке, что маршрут чата (route). Неотмеченный текст — «требуется проверка», и
     заблокированный тоже: блокировку и «проверено» решают проверка утечек и нынешние политики, их знает только страница
     чата, поэтому в списке ни «проверено», ни «блокировка» не утверждаются."""
-    if rust is not None:
-        return rust.chat_list_state(items)
-    if next((status for kind, status, _ in reversed(items) if kind == "answer"), "") == "failed":
-        return "failed"
-    inputs = [(status, reviewed) for kind, status, reviewed in items if kind == "input"]
-    if any(status == "failed" for status, _ in inputs):
-        return "failed"
-    if any(status in ("queued", "running") for status, _ in inputs):
-        return "processing"
-    if any(kind == "answer" and status in ("queued", "running") for kind, status, _ in items):
-        return "answering"
-    if any(status == "done" and not reviewed for status, reviewed in inputs):
-        return "review"
-    return ""
+    return rust.chat_list_state(items)
 
 
 def _day_group(request: Request, iso: str) -> str:
@@ -138,31 +119,14 @@ def chat_list(request: Request, viewer: Viewer, query: str = "") -> list[ListedC
     selected = request.state.chat_kind = chat_filter(request)
     keys = {key.id: key.name for key in repo.api_keys(viewer.user.id)}
     states = repo.item_states(viewer.user.id)
-    chats = []
     displayed = [display_chat(request, chat) for chat in repo.chats(viewer.user.id, skip_kind=CLIENT)]
     agent_activity = (repo.agent_conversation_activity(viewer.user.id)
                       if selected in ("agent", "all") and any(chat.kind == "agent" for chat in displayed) else {})
-    if rust is not None:
-        rows = rust.chat_index([(c.id, c.title, c.kind) for c in displayed], keys, states, agent_activity, selected,
-                               request.query_params.get("need") == "1", query)
-        return [ListedChat(**vars(displayed[i]), agent_key=names, last_request=last, state=state,
-                           messages=count, duplicate=duplicate, group=_day_group(request, displayed[i].updated_at))
-                for i, names, last, state, count, duplicate in rows]
-    titles = Counter(chat.title for chat in displayed)
-    for chat in displayed:
-        if selected != "all" and chat.kind != selected:
-            continue
-        conversations = agent_activity.get(chat.id, ())
-        names = ", ".join(dict.fromkeys(keys[key] for key, _ in conversations if key in keys))
-        last = max((last_seen for _, last_seen in conversations), default="")
-        state = list_state(states.get(chat.id, [])) if chat.kind != "agent" else ""
-        chats.append(ListedChat(**vars(chat), agent_key=names, last_request=last, state=state,
-                                messages=len(states.get(chat.id, ())), duplicate=titles[chat.title] > 1,
-                                group=_day_group(request, chat.updated_at)))
-    if request.query_params.get("need") == "1":
-        chats = [chat for chat in chats if chat.state in NEEDS_ACTION]
-    needle = query.strip().lower()
-    return [chat for chat in chats if needle in f"{chat.title} {chat.agent_key}".lower()] if needle else chats
+    rows = rust.chat_index([(c.id, c.title, c.kind) for c in displayed], keys, states, agent_activity, selected,
+                           request.query_params.get("need") == "1", query)
+    return [ListedChat(**vars(displayed[i]), agent_key=names, last_request=last, state=state,
+                       messages=count, duplicate=duplicate, group=_day_group(request, displayed[i].updated_at))
+            for i, names, last, state, count, duplicate in rows]
 
 
 def queued_jobs(request: Request, viewer: Viewer) -> int:
@@ -227,41 +191,7 @@ def route(view: ChatView, chat_id: str, chosen: bool, off: str = "") -> dict[str
     текст, изменённый правкой после прошлого ответа, уйдёт в новом виде. Подсказка, а не запрет: копирование и
     отправку решают проверка утечек и политики, как прежде. chosen — выбранная модель доступна для отправки;
     off — почему выбранная недоступна (подключение выключено): тогда ручной перенос с этой подсказкой."""
-    if rust is not None:
-        return rust.chat_route(view.items, chat_id, chosen, off, last_included([e.item for e in view.items]))
-    entries = [e for e in view.items if not e.item.excluded and e.item.source != "local"]
-    if not entries:
-        return {"stage": 0, "state": "", "action": None, "hint": "Вставьте текст или загрузите файл ниже"}
-    last = last_included([e.item for e in entries])
-    inputs = [entry for entry in entries if isinstance(entry, InputView)]
-    if last and last.kind == "answer":
-        # Проверка пройдена, только если все тексты отмечены проверенными; иначе этап «пропущен», а не зелёная галочка.
-        skipped = (1,) if any(entry.readiness not in ("reviewed", "failed") for entry in inputs) else ()
-        if last.status in ("queued", "running"):
-            return {"stage": 3, "state": "", "action": None, "hint": "Модель отвечает…", "skipped": skipped}
-        return {"stage": 3, "state": "", "action": None, "hint": "Продолжить — следующий текст или вопрос ниже",
-                "skipped": skipped}
-    ready = [entry.readiness for entry in inputs]
-    if "processing" in ready:
-        return {"stage": 0, "state": "processing", "action": None, "hint": "Дождитесь очистки"}
-    # Пустой или оборванный ответ не входит в историю. Предлагаем снова подтвердить вопрос (FR-8.9).
-    if entries[-1].item.kind == "answer" and last is not None:
-        return {"stage": 2, "state": "failed", "action": ("Повторить", f"/chats/{chat_id}/send") if chosen else None,
-                "hint": "Ответ не получен"}
-    for state in ("blocked", "review"):
-        first = next((entry for entry in inputs if entry.readiness == state), None)
-        if first is not None:
-            return {"stage": 1, "state": state, "action": ("Проверить", f"/chats/{chat_id}/items/{first.item.id}"), "hint": ""}
-    if "reviewed" not in ready:
-        first = inputs[-1] if inputs else None
-        return {"stage": 0, "state": "failed" if first else "", "hint": "",
-                "action": ("Открыть", f"#item-{first.item.id}") if first else None}
-    if last is None:
-        return {"stage": 0, "state": "", "action": None, "hint": "Вставьте текст или загрузите файл ниже"}
-    if chosen:
-        return {"stage": 2, "state": "reviewed", "action": ("Подтвердить отправку…", f"/chats/{chat_id}/send"), "hint": ""}
-    return {"stage": 2, "state": "reviewed", "action": ("Подготовить диалог…", f"/chats/{chat_id}/manual"),
-            "hint": off or "ответ модели — затем во вкладку «Ответ вручную»"}
+    return rust.chat_route(view.items, chat_id, chosen, off, last_included([e.item for e in view.items]))
 
 
 def _unavailable(request: Request, provider_id: str | None, model: str) -> str:
@@ -714,27 +644,12 @@ def _my_jobs(request: Request, viewer: Viewer) -> list[dict]:
             rows.append(job | {"chat_title": display_chat(request, chat).title,
                                "name": tr(JOB_NAMES.get(job["kind"], "Обработка")),
                                "progress": progress_text(tr, item.meta) if item else ""})
-    if rust is not None:
-        return rust.job_positions(rows)
-    rows.sort(key=lambda row: row["created_at"])
-    positions = Counter()
-    for row in rows:
-        if row["status"] == "queued":
-            pool = row["kind"] if row["kind"] in ("file", "send") else "general"
-            positions[pool] += 1
-            row["position"] = positions[pool]
-    return rows
+    return rust.job_positions(rows)
 
 
 def _jobs_snapshot(request: Request, viewer: Viewer) -> dict:
     recent = repo_of(request).recent_batches(viewer.user.id)
-    if rust is not None:
-        batches, active = rust.job_batches(recent)
-    else:
-        batches = {}
-        for row in recent:
-            batches.setdefault(row["batch"], []).append(dict(row) | {"cancelled": (row["error"] or "").startswith("Отменено")})
-        active = any(row["status"] in ("queued", "running") for row in recent)
+    batches, active = rust.job_batches(recent)
     jobs = _my_jobs(request, viewer)
     active = bool(jobs) or active
     version = hashlib.sha256(json.dumps([jobs, batches], sort_keys=True).encode()).hexdigest()

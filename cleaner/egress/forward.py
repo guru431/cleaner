@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import socket
-import json
 import sys
 import threading
 from collections import OrderedDict
@@ -19,8 +18,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from cleaner.core.pipeline import AgentOutgoing, agent_transport, checked_leaks
-from cleaner.core.agent import coverage
+from cleaner.core.pipeline import AgentOutgoing, checked_leaks
 from cleaner.core.types import ChatState, Settings
 from cleaner.egress import ProviderError
 from cleaner.egress.cloud import Connection, LeakDetected, _headers, check_url
@@ -137,25 +135,11 @@ class ProviderLimit(ProviderError):
 def _wire_secrets(secrets: tuple[str, ...]) -> list[bytes]:
     """Секреты и их вид внутри строки JSON. Длинные первыми: «Bearer <токен>» убирается целиком, а не оставляет
     «Bearer ***»."""
-    if rust is not None:
-        return rust.agent_secrets(secrets)
-    raw_secrets = {secret for secret in secrets if secret}
-    wire_secrets = raw_secrets | {json.dumps(secret, ensure_ascii=ascii_only)[1:-1]
-                                  for secret in raw_secrets for ascii_only in (False, True)}
-    return sorted((secret.encode("utf-8") for secret in wire_secrets), key=len, reverse=True)
+    return rust.agent_secrets(secrets)
 
 
 def _passed_headers(response: httpx.Response, passed: tuple[str, ...], secrets: list[bytes]) -> dict[str, str]:
-    if rust is not None:
-        return rust.agent_passed_headers(response.headers, passed, secrets)
-    headers = {}
-    for name in passed:
-        if name in response.headers:
-            value = response.headers[name]
-            for secret in secrets:
-                value = value.replace(secret.decode("utf-8"), "***")
-            headers[name] = value
-    return headers
+    return rust.agent_passed_headers(response.headers, passed, secrets)
 
 
 def _pin(url: str, target: Target) -> tuple[httpx.URL, dict[str, str], dict[str, str]]:
@@ -171,21 +155,6 @@ def _pin(url: str, target: Target) -> tuple[httpx.URL, dict[str, str], dict[str,
     name = f"[{target.host}]" if ":" in target.host else target.host
     host = name if port == 443 else f"{name}:{port}"
     return parsed.copy_with(host=target.address), {"Host": host}, {"sni_hostname": target.host}
-
-
-def _utf8_prefix(data: bytes, limit: int) -> bytes:
-    """Keep an incomplete final character out of a size-limited provider error."""
-    data = data[:limit]
-    if data and data[-1] >= 128:
-        start = len(data) - 1
-        while start > 0 and data[start] & 0xC0 == 0x80:
-            start -= 1
-        try:
-            data[start:].decode("utf-8")
-        except UnicodeDecodeError as exc:
-            if exc.reason == "unexpected end of data":
-                return data[:start]
-    return data
 
 
 class Upstream:
@@ -221,39 +190,15 @@ class Upstream:
     def read(self, limit: int, *, strict: bool = False) -> bytes:
         """Тело до limit байт — ответ без потока или ошибка провайдера; ключ подключения и вход агента по подписке, если
         провайдер их повторил, — прочь."""
-        raw = bytearray()
-        read_limit = limit + (1 if strict else max(map(len, self._secrets), default=0))
         try:
-            if rust is not None:
-                try:
-                    return native_body(self._response.iter_bytes(), limit, strict, self._secrets)
-                except OverflowError:
-                    raise ProviderLimit() from None
-            for chunk in self._response.iter_bytes():
-                raw.extend(chunk[:read_limit - len(raw)])
-                if len(raw) >= read_limit:
-                    break
+            try:
+                return native_body(self._response.iter_bytes(), limit, strict, self._secrets)
+            except OverflowError:
+                raise ProviderLimit() from None
         except httpx.TimeoutException:
             raise ProviderTimeout() from None
         except (httpx.HTTPError, httpx.StreamError):
             raise ProviderError("соединение с провайдером оборвалось") from None
-        if strict and len(raw) > limit:
-            raise ProviderLimit()
-        if not self._secrets:
-            return bytes(raw) if strict else _utf8_prefix(bytes(raw), limit)
-        # Запас нужен только для распознавания секрета, пересекающего исходную границу.
-        # После сокращения заменой он не должен подтянуть в вывод хвост следующего секрета.
-        parts, copied = [], 0
-        positions = [raw.find(secret) for secret in self._secrets]
-        while any(0 <= start < limit for start in positions):
-            start, index = min((start, index) for index, start in enumerate(positions) if start >= 0)
-            if start >= copied:
-                parts.extend((raw[copied:start], b"***"))
-            copied = max(copied, start + len(self._secrets[index]))
-            positions[index] = raw.find(self._secrets[index], start + 1)
-        parts.append(raw[copied:limit])
-        result = b"".join(parts)
-        return result[:limit] if strict else _utf8_prefix(result, limit)
 
     def abort(self) -> None:
         """Агент ушёл: оборвать ответ из другого потока. Поток, который ждёт молчащего провайдера, получает обрыв сразу, а
@@ -326,29 +271,17 @@ def get(
     pinned, host, extensions = _pin(url, target)
     client, release = _pinned_client(url, target, transport)
     try:
-        if rust is not None:
-            secrets = _wire_secrets(tuple(rust.agent_login_values(headers)))
-            sent = rust.agent_pinned_headers(headers, host)
-        else:
-            logins = [value for name, value in headers.items() if name.lower() == "authorization"]
-            secrets = _wire_secrets((*logins, *(login.partition(" ")[2].strip() for login in logins)))
-            sent = {name: value for name, value in headers.items() if name.lower() != "host"} | host
+        secrets = _wire_secrets(tuple(rust.agent_login_values(headers)))
+        sent = rust.agent_pinned_headers(headers, host)
         request = client.build_request("GET", pinned, headers=sent, extensions=extensions, timeout=_REACH_TIMEOUT)
         response = client.send(request, stream=True)
         try:
             if 300 <= response.status_code < 400:
                 raise ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code)
-            if rust is not None:
-                try:
-                    raw = native_body(response.iter_bytes(), limit)
-                except OverflowError:
-                    raise ProviderLimit() from None
-            else:
-                raw = bytearray()
-                for chunk in response.iter_bytes():
-                    raw.extend(chunk)
-                    if len(raw) > limit:
-                        raise ProviderLimit()
+            try:
+                raw = native_body(response.iter_bytes(), limit)
+            except OverflowError:
+                raise ProviderLimit() from None
         finally:
             response.close()
         for secret in secrets:
@@ -370,13 +303,7 @@ def forward(
     присланного клиентом (pinned.public_target): соединение — с его IP, SNI и Host — имя из адреса подключения."""
     if not isinstance(out, AgentOutgoing):
         raise TypeError("egress.forward принимает только AgentOutgoing, собранный pipeline")
-    if rust is not None:
-        query, checked = rust.agent_recheck(out)
-    else:
-        query, transport_checked = agent_transport(out.query, out.headers, out.path)
-        protocol = out.protocol or ("anthropic" if "/messages" in out.path else "responses" if "/responses" in out.path else "chat")
-        body_checked = coverage.checked(json.loads(out.body), protocol, out.frozen)
-        checked = (*out.checked, *transport_checked, *body_checked)
+    query, checked = rust.agent_recheck(out)
     leaks = checked_leaks(checked, state, settings)
     if leaks:
         raise LeakDetected(len(leaks))
@@ -389,10 +316,7 @@ def forward(
         pinned, host, extensions = _pin(url, target)
         if query:
             pinned = pinned.copy_with(query=query.encode("ascii"))
-        if rust is not None:
-            headers = rust.agent_pinned_headers(headers, host)
-        else:
-            headers = {name: value for name, value in headers.items() if name.lower() != "host"} | host
+        headers = rust.agent_pinned_headers(headers, host)
         client, release = _pinned_client(url, target, transport)
     else:
         pinned = url + (f"?{query}" if query else "")

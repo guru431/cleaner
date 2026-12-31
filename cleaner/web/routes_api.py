@@ -4,7 +4,6 @@ import asyncio
 import json
 import re
 import time
-from collections import Counter
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -26,7 +25,7 @@ from cleaner.web.deps import (
     MAX_BODY_BYTES, ApiCaller, Upload, api_chat, api_writable_chat, bearer_token, get_api_caller, get_api_upload,
     failed_key_attempt, repo_of, service_of,
 )
-from cleaner.web.routes_chats import extraction_ocr_pages, input_view
+from cleaner.web.routes_chats import input_view
 from cleaner.web.jobs import MAX_WAIT
 
 
@@ -297,47 +296,13 @@ def send_local_request(request: Request, chat_id: str, body: SendRequestIn,
 
 
 def replacements(item, state: ChatState) -> list[dict]:
-    if rust is not None:
-        return rust.api_replacements(item.spans, state.entities)
-    return [
-        {"start": s["start"], "end": s["end"], "type": state.entities[s["entity_id"]].type.value, "replacement": s["surrogate"]}
-        for s in item.spans if s["entity_id"] in state.entities
-    ]
-
-
-def extraction_fields(item) -> dict:
-    if rust is not None:
-        return rust.api_extraction(item.meta)
-    result = {}
-    for field in ("kind", "pages", "unread_pages", "failed_pages", "doubtful_pages", "hidden_sheets",
-                  "images", "omitted_attachments", "edited", "truncated_utf8", "ambiguous_encoding",
-                  "uncached_formulas", "formatted_columns", "numeric_conflicts"):
-        if value := item.meta.get(field):
-            result[field] = value
-    if pages := extraction_ocr_pages(item.meta):
-        result["ocr_pages"] = pages
-    return result
+    return rust.api_replacements(item.spans, state.entities)
 
 
 def _text_result(view: InputView, state: ChatState) -> dict:
     """Состояние и результат входного текста. Позиции замен — в исходном тексте; очищенный текст — только
     выдаваемый (SEC-2, FR-4.2), как у скачивания на странице."""
-    if rust is not None:
-        return rust.api_text_result(view, state.entities)
-    item = view.item
-    if item.status in _WORKING:
-        return {"item_id": item.id, "status": item.status}
-    if item.status != "done":
-        return {"item_id": item.id, "status": "failed", "error": item.meta.get("error", "")}
-    result: dict[str, object] = {"item_id": item.id, "status": "done", "deliverable": view.deliverable}
-    if view.deliverable:
-        result["sanitized"] = item.sanitized
-    result.update(extraction_fields(item))
-    return result | {
-        "replacements": replacements(item, state),
-        "notices": [{"code": n["code"], "start": n["start"], "end": n["end"]} for n in item.notices],
-        "leaks": len(view.leaks), "blocked": len(view.blocked),
-    }
+    return rust.api_text_result(view, state.entities)
 
 
 def _item_result(request: Request, chat_id: str, item_id: str) -> dict:
@@ -473,12 +438,7 @@ def restore(request: Request, chat_id: str, body: AnswerIn, caller: ApiCaller = 
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     result = answer.result                          # элемент — ответ модели: вид — AnswerView
-    if rust is not None:
-        return JSONResponse(rust.api_restore(item.id, result))
-    return JSONResponse({
-        "item_id": item.id, "restored": result.text, "counters": result.counters,
-        "unknown": [result.text[s.start:s.end] for s in result.segments if s.kind == "unknown"],
-    })
+    return JSONResponse(rust.api_restore(item.id, result))
 
 
 @router.get("/chats/{chat_id}/entities")
@@ -493,16 +453,7 @@ def entities(request: Request, chat_id: str, caller: ApiCaller = Depends(get_api
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     names = render.surrogates_by_entity(state)
-    if rust is not None:
-        return JSONResponse(rust.api_entities(state.entities, names, items))
-    counts = Counter(span["entity_id"] for item in items if item.kind == "input" for span in item.spans)
-    return JSONResponse([
-        {
-            "id": e.id, "type": e.type.value, "replacements": names.get(e.id, []), "original": e.restore_value,
-            "forms": e.forms, "count": counts[e.id],
-        }
-        for e in sorted(state.entities.values(), key=lambda e: (e.type.value, e.number))
-    ])
+    return JSONResponse(rust.api_entities(state.entities, names, items))
 
 
 @router.post("/chats/{chat_id}/rules")

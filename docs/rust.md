@@ -2,7 +2,6 @@
 
 [Библиотека](../native/src/lib.rs) собирается отдельно от CPython. Основная сборка Cleaner использует
 ядро Rust через [расширение PyO3](../native/src/python.rs). CPython нужен для CLI, сервера и моделей.
-Режим `CLEANER_CORE=python` служит сравнительным тестам реализации на Python.
 
 ## Проверка моделей без Python
 
@@ -49,12 +48,11 @@ cargo build --release --locked --manifest-path native/Cargo.toml --bin cleaner
 
 Для запуска веб-интерфейса с уже настроенным окружением используйте обычную команду
 `python -m cleaner serve` из виртуального окружения. systemd запускает ядро Rust.
-Для сравнительного прогона задайте `CLEANER_CORE=python` в отдельной оболочке.
 
 [Сборщик](../native/build.py) помещает расширение со встроенным отпечатком исходников в `cleaner/_native/`.
 Нужна новая сборка после изменений в `native/src/`, Cargo.toml, Cargo.lock или model-specs.json.
-Отсутствующее или устаревшее расширение прерывает запуск в режиме Rust. Отпечаток версии и отчёт
-`eval` учитывают режим и исходники Rust. Отпечаток помогает обнаружить устаревшую сборку.
+Отсутствующее или устаревшее расширение прерывает запуск Cleaner. Отпечаток версии и отчёт
+`eval` учитывают исходники Rust. Отпечаток помогает обнаружить устаревшую сборку.
 Загружайте расширение только из доверенной локальной сборки. Файлы в каталоге проекта
 и `cleaner/_native/` должны быть защищены от записи посторонними.
 
@@ -147,13 +145,13 @@ cargo test --release --locked --manifest-path native/Cargo.toml
 cargo clippy --release --locked --manifest-path native/Cargo.toml --all-targets --features python -- -D warnings
 ```
 
-Запустите [быстрый набор](../CLAUDE.md#tests) в обоих режимах. Сравнения с Python охватывают
+Запустите [быстрый набор](../CLAUDE.md#tests). Проверки охватывают
 [сервер](../tests/test_rust_server.py), [детекторы](../tests/test_rust_detectors.py),
 [сущности](../tests/test_rust_entities.py), [шлюз](../tests/test_rust_gateway.py),
 [конвейер, документы и оценку](../tests/test_rust_processing.py), [репозиторий](../tests/test_rust_repository.py),
 [веб-обработчики](../tests/test_rust_web.py) и [протоколы и потоки](../tests/test_rust_transport.py).
 С включённым Rust выполните
 `.venv/Scripts/python.exe -m pytest -n 0 tests/test_rust_core.py tests/test_crypto.py -m "not manual"`
-для проверки [совместимости](../tests/test_rust_core.py) в обе стороны. Выполните
+для проверки [совместимости с ранее сохранёнными данными](../tests/test_rust_core.py). Выполните
 [замеры ядра и шлюза](development.md#замеры) по очереди и полный набор тестов.
 Готовность к установке на сервер проверяется отдельно по [критериям приёмки](../TZ.md#11-приёмка).

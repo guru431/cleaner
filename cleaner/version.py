@@ -35,7 +35,7 @@ def fingerprint(root: Path = PACKAGE) -> Build:
         if path.is_file() and "__pycache__" not in path.parts and path.relative_to(root).parts[0] != "_native"
     )
     digest, newest = hashlib.sha256(), 0.0
-    if root == PACKAGE and rust is not None:
+    if root == PACKAGE:
         digest.update(b"rust\0" + rust.SOURCE_ID.encode("ascii") + b"\0")
     for name, path in files:
         digest.update(name.encode("utf-8") + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")

@@ -38,14 +38,6 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Install locked dependencies
         run: python -m pip install --require-hashes -r requirements${{ matrix.suffix }}.txt -r requirements-dev${{ matrix.suffix }}.txt
-      - name: Run Python reference suite within 60 seconds
-        env:
-          CLEANER_CORE: python
-          # Balance the Windows workers and avoid rewriting assertions in each worker at startup.
-          PYTEST_ADDOPTS: ${{ runner.os == 'Windows' && '--dist=worksteal --assert=plain' || '' }}
-        run: |
-          node --version
-          python -c "import subprocess, sys; sys.exit(subprocess.run([sys.executable, '-m', 'pytest', '--durations=10'], timeout=60).returncode)"
       - name: Check and test Rust without Python
         run: |
           cargo fmt --manifest-path native/Cargo.toml --check
@@ -53,14 +45,16 @@ jobs:
           cargo build --release --locked --manifest-path native/Cargo.toml --bin cleaner
       - name: Verify third-party notices against locked Cargo sources
         run: python native/notices.py --check
-      - name: Build and lint the Python extension
+      - name: Build and lint the Rust extension
         run: |
           python native/build.py
           cargo clippy --release --locked --manifest-path native/Cargo.toml --all-targets --features python -- -D warnings
-      - name: Run fast suite with the default Rust core and check key interoperability
+      - name: Run fast suite and check data compatibility
         env:
+          # Balance the Windows workers and avoid rewriting assertions in each worker at startup.
           PYTEST_ADDOPTS: ${{ runner.os == 'Windows' && '--dist=worksteal --assert=plain' || '' }}
         run: |
+          node --version
           python -m cleaner verify
           python -c "import subprocess, sys; sys.exit(subprocess.run([sys.executable, '-m', 'pytest', '--durations=10'], timeout=60).returncode)"
           python -m pytest -n 0 tests/test_rust_core.py tests/test_crypto.py -m integration

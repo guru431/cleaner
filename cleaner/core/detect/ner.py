@@ -27,12 +27,6 @@ _CATEGORY = {
 }
 # Адреса GLiNER («location address») здесь нет: это часть адреса наравне с частями русской модели (_addresses).
 _TYPES = {"person": EntityType.PERSON, "org": EntityType.ORG, "document": EntityType.PASSPORT}
-# Между частями одного почтового адреса — запятые, точки, пробелы и служебные слова.
-ADDRESS_GAP = re.compile(
-    r"(?:[\s,.:№-]|\b(?:г|гор|город|ул|улица|пр|просп|проспект|пер|переулок|ш|шоссе|наб|набережная|б-р|бульвар|"
-    r"пл|площадь|д|дом|корп|к|стр|строение|кв|квартира|оф|офис|обл|область|р-н|район|пос|пгт|с|дер|мкр)\b)*",
-    re.IGNORECASE,
-)
 ADDRESS_GAP_MAX = 40
 # Адрес GLiNER — адрес и без улицы: открытые наборы размечают адресом и место («в Москве», «на Мойке»), и правило
 # русской модели «город сам не скрывается» снизило бы полноту «Организаций и почтовых адресов» на hivetrace с 0,886
@@ -71,20 +65,8 @@ def windows(
     splitter: Callable[[str], Iterable[tuple[str, int, int]]] | None = None,
 ) -> list[tuple[int, int]]:
     """Окна по токенам модели с перекрытием и смещениями в исходном тексте."""
-    if rust is not None:
-        tokens = [(start, end) for _, start, end in splitter(text)] if splitter is not None else None
-        return rust.model_windows(text, size, overlap, tokens)
-    words = ([(start, end) for _, start, end in splitter(text)] if splitter is not None
-             else [m.span() for m in _WORD.finditer(text)])
-    out: list[tuple[int, int]] = []
-    index = 0
-    while index < len(words):
-        end = min(index + size, len(words))
-        out.append((words[index][0], words[end - 1][1]))
-        if end == len(words):
-            break
-        index += size - overlap
-    return out
+    tokens = [(start, end) for _, start, end in splitter(text)] if splitter is not None else None
+    return rust.model_windows(text, size, overlap, tokens)
 
 
 def _joined(found: list[Found]) -> list[Found]:
@@ -97,22 +79,6 @@ def _joined(found: list[Found]) -> list[Found]:
         else:
             out.append(item)
     return out
-
-
-def _common_words(text: str, found: Found) -> bool:
-    """Организация из обычных слов: GLiNER при пороге 0,25 так называет «банк», «бухгалтерии», «отдел кадров».
-
-    Строчная находка ORG из одних существительных отбрасывается (находок ORG на hivetrace — 152 вместо 318,
-    на jayguard — 787 вместо 1329; полнота классов QA-3 на трёх открытых наборах не меняется). Заглавная буква,
-    цифра, прилагательное или слово не из словаря находку оставляют: в чатах строчными пишут и имена, и улицы
-    («алексей с новослободской 7»), и названия («автосити»).
-    Порог для одной метки не годится: «Краснодар» в адресе модель тоже называет организацией с уверенностью 0,26–0,68.
-    """
-    value = text[found.start:found.end]
-    return (
-        _CATEGORY[found.label] == "org" and value == value.lower() and not any(c.isdigit() for c in value)
-        and common_nouns(value)
-    )
 
 
 # Не организации, хотя GLiNER при пороге 0,25 называет их так, заглавными и без названия рядом: номера документов
@@ -150,56 +116,6 @@ _MONTHS = frozenset("январь февраль март апрель май и
 _SEPARATOR = re.compile(r"\s*\|?\s*:?-{3,}:?\s*\|")
 
 
-def _table_cell(text: str, found: Found, value: str) -> bool:
-    # Only the generic English-model labels can be confused with ordinary cell contents.
-    if found.label not in ("name", "organization") or not (value.istitle() or value.islower()):
-        return False
-    if not (text[max(0, found.start - 10):found.start].rstrip().endswith("|")
-            and text[found.end:found.end + 10].lstrip().startswith("|")):
-        return False
-    end = text.find("\n", found.end, found.end + 4096)
-    if end >= 0 and _SEPARATOR.match(text, end + 1):
-        return value.lower() in _TABLE_WORDS
-    # A month or product only has this meaning under its own column heading.
-    lines = text[max(0, found.start - 4096):found.start].split("\n")
-    column = lines[-1].count("|")
-    for i in range(len(lines) - 2, 0, -1):
-        if _SEPARATOR.match(lines[i]):
-            header = lines[i - 1].split("|")
-            if column >= len(header):
-                return False
-            label = header[column].strip().lower()
-            return ((label == "месяц" and value.lower() in _MONTHS)
-                    or (label == "товар" and found.label == "organization" and common_nouns(value)
-                        and not animate(value.lower())))
-        if "|" not in lines[i]:
-            break
-    return False
-
-
-def _technical(text: str, found: Found) -> bool:
-    value = text[found.start:found.end].strip(_EDGE)
-    if _table_cell(text, found, value):
-        return True
-    if not (_SOFTWARE.fullmatch(value) or _COLUMN.fullmatch(value) or value.lower() in ("найди", "дд.мм.гггг")):
-        return False
-    nearby = text[max(0, found.start - 120):found.end + 120].lower()
-    if _SOFTWARE.fullmatch(value):
-        return bool(re.search(r"устан[ао]|сравн|формул|столб|таблиц|верси", nearby)
-                    or re.search(r"\d", value) or re.match(r"\s+\d", text[found.end:found.end + 6]))
-    column = _COLUMN.fullmatch(value)
-    if column and len(column["column"]) == 3:
-        if column["column"] > "XFD" or not re.search("excel|ячейк|формул", nearby):
-            return False
-    if column and not value.startswith("столб"):
-        return bool(re.search(r"столб(?:ец|ц[аеуы])\s*$", text[max(0, found.start - 16):found.start], re.I))
-    return any(key in nearby for key in ("excel", "столбц", "столбец", "ячейк", "формат дат"))
-
-
-def _not_organisation(text: str, found: Found) -> bool:
-    return _CATEGORY[found.label] == "org" and text[found.start:found.end].strip(_EDGE).lower() in _NOT_ORGANISATIONS
-
-
 # Перед началом предложения — конец предыдущего («.», «!», «?», «…») или перевод строки; между ними — пробелы,
 # кавычки, скобки, тире и знаки списка. Точка после слова до четырёх букв — сокращение («проф. Лебедь», «исп. Берёза»).
 _OPENERS = "\"'«„“([—–-•*"
@@ -209,53 +125,14 @@ _LETTERS = re.compile(r"[^\W\d_]+")
 _RUSSIAN_PERSON = frozenset({"FIRST_NAME", "LAST_NAME", "MIDDLE_NAME"})
 
 
-def _abbreviation(text: str, dot: int) -> bool:
-    start = dot
-    while start > 0 and dot - start <= _ABBREVIATION and text[start - 1].isalpha():
-        start -= 1
-    return text[dot] == "." and 0 < dot - start <= _ABBREVIATION
-
-
-def _sentence_start(text: str, start: int) -> bool:
-    position = start
-    while position > 0 and (text[position - 1].isspace() or text[position - 1] in _OPENERS):
-        position -= 1
-    return position == 0 or "\n" in text[position:start] or (
-        text[position - 1] in _SENTENCE_END and not _abbreviation(text, position - 1)
-    )
-
-
-def _sentence_noun(text: str, found: Found, russian: bytearray) -> bool:
-    """Человек GLiNER — одно неодушевлённое нарицательное существительное словаря в начале предложения («Копию
-    отправил Петров»): заглавная буква там ничего не говорит. Имя, фамилия и отчество по словарю (раздел 5.9) и
-    существительное, у которого есть одушевлённый разбор, остаются: фамилии «Волк», «Кузнец», «Ворона» — тоже
-    существительные. Находку русской модели на том же месте (russian — знаки, занятые её людьми) правило не трогает.
-    Цена — фамилия из неодушевлённого существительного («Берёза») в начале предложения, которую нашёл только GLiNER,
-    остаётся открытой, а слово о человеке («Клиент», «Директор») там остаётся человеком."""
-    value = text[found.start:found.end]
-    return (
-        found.label == "name" and _LETTERS.fullmatch(value) is not None and _sentence_start(text, found.start)
-        and common_nouns(value) and not animate(value.lower()) and russian.find(1, found.start, found.end) < 0
-    )
-
-
 def identifier(text: str, span: Span) -> bool:
     """PERSON или ORG, похожий на пароль («sunflower77»); слово берётся целиком — модель может пометить «sunflower»
     внутри «sunflower77»."""
-    if rust is not None:
-        return span.type in (EntityType.PERSON, EntityType.ORG) and rust.model_passwords(text, [(span.start, span.end)])[0]
-    start, end = span.start, span.end
-    while start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
-        start -= 1
-    while end < len(text) and (text[end].isalnum() or text[end] == "_"):
-        end += 1
-    return span.type in (EntityType.PERSON, EntityType.ORG) and _IDENTIFIER.search(text, start, end) is not None
+    return span.type in (EntityType.PERSON, EntityType.ORG) and rust.model_passwords(text, [(span.start, span.end)])[0]
 
 
 def visible(text: str, spans: list[Span]) -> list[Span]:
     """Перед слоем 5 оставляем значения, похожие на пароль, доступными для распознавания."""
-    if rust is None:
-        return [s for s in spans if not identifier(text, s)]
     candidates = [(s.start, s.end) for s in spans if s.type in (EntityType.PERSON, EntityType.ORG)]
     if not candidates:
         return spans
@@ -265,34 +142,6 @@ def visible(text: str, spans: list[Span]) -> list[Span]:
 
 def _noun(value: str, inanimate: bool) -> bool:
     return common_nouns(value) and (not inanimate or not animate(value.lower()))
-
-
-def _street(text: str, part: Found) -> bool:
-    """Часть, с которой соседние части становятся адресом: улица или дом русской модели, адрес GLiNER (см. _HOUSE)."""
-    if _CATEGORY[part.label] != "address":
-        return _CATEGORY[part.label] == "street"
-    value = text[part.start:part.end]
-    return not any(c.isdigit() for c in value) or _HOUSE.search(value) is not None
-
-
-def _addresses(text: str, parts: list[Found]) -> list[tuple[int, int, float]]:
-    """Части адреса подряд — один ADDRESS, если среди них есть улица или дом: город или страна сами не скрываются.
-    Адрес GLiNER рядом с частями русской модели входит в тот же ADDRESS: двумя находками запятая между ними
-    оставалась открытой."""
-    groups: list[list[Found]] = []
-    group_end = 0
-    for part in sorted(parts, key=lambda f: f.start):
-        gap = text[group_end:part.start]
-        if groups and len(gap) <= ADDRESS_GAP_MAX and ADDRESS_GAP.fullmatch(gap):
-            groups[-1].append(part)
-            group_end = max(group_end, part.end)
-        else:
-            groups.append([part])
-            group_end = part.end
-    return [
-        (group[0].start, max(p.end for p in group), max(p.score for p in group))
-        for group in groups if any(_street(text, p) for p in group)
-    ]
 
 
 class NerLayer:
@@ -305,29 +154,11 @@ class NerLayer:
         self.taggers = tuple(taggers)
 
     def detect(self, text: str, ctx: DetectContext | None = None) -> list[Span]:
-        found: list[Found] = []
         models = []
         for tagger in self.taggers:
             results = tagger.tag(text, progress=self.progress) if self.progress else tagger.tag(text)
-            if rust is not None:
-                models.append([(f.start, f.end, f.label, f.score) for f in results])
-                continue
-            found += [f for f in _joined([
-                f for f in results if f.label in _CATEGORY and f.score >= THRESHOLD and 0 <= f.start < f.end <= len(text)
-            ]) if not _technical(text, f) and not _common_words(text, f) and not _not_organisation(text, f)]
-        if rust is not None:
-            lists = (_NOT_ORGANISATIONS, _TABLE_WORDS, _MONTHS)
-            hits = rust.detect_ner(text, models, _CATEGORY, THRESHOLD, lists, ADDRESS_GAP_MAX, _noun)
-            return [Span(start, end, EntityType(kind), name, score) for start, end, kind, score in hits]
-        russian = bytearray(len(text))          # картой, а не перебором: находок на длинном тексте тысячи
-        for f in found:
-            if f.label in _RUSSIAN_PERSON:
-                russian[f.start:f.end] = b"\x01" * (f.end - f.start)
-        found = [f for f in found if not _sentence_noun(text, f, russian)]
-        spans = [
-            Span(f.start, f.end, _TYPES[_CATEGORY[f.label]], name, f.score)
-            for f in found if _CATEGORY[f.label] in _TYPES
-        ]
-        places = [f for f in found if _CATEGORY[f.label] in ("street", "place", "address")]
-        spans += [Span(start, end, EntityType.ADDRESS, name, score) for start, end, score in _addresses(text, places)]
-        return spans
+            models.append([(f.start, f.end, f.label, f.score) for f in results])
+            continue
+        lists = (_NOT_ORGANISATIONS, _TABLE_WORDS, _MONTHS)
+        hits = rust.detect_ner(text, models, _CATEGORY, THRESHOLD, lists, ADDRESS_GAP_MAX, _noun)
+        return [Span(start, end, EntityType(kind), name, score) for start, end, kind, score in hits]

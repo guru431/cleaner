@@ -1,5 +1,4 @@
 """Studio's manual-text workspace, with no completion or provider route."""
-import hashlib
 import uuid
 from dataclasses import dataclass
 from typing import Annotated
@@ -8,7 +7,6 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import Field
 
-from cleaner.core.restore import Segment
 from cleaner.egress import studio_oidc
 from cleaner.native import rust
 from cleaner.service import STUDIO_MANUAL, EditRefused, InputView, SendRefused, TextTooLong, last_included
@@ -16,7 +14,7 @@ from cleaner.storage.db import transaction
 from cleaner.web import render
 from cleaner.web.deps import bearer_token, display_chat, get_api_caller, repo_of, service_of
 from cleaner.web.i18n import identity
-from cleaner.web.routes_api import RuleIn, StudioBody, edit_rule, extraction_fields, replacements
+from cleaner.web.routes_api import RuleIn, StudioBody, edit_rule
 from cleaner.web.routes_chats import list_state, shown_digest
 
 router = APIRouter(prefix="/api/v1/manual")
@@ -181,15 +179,7 @@ def _preview(request: Request, chat_id: str, items) -> dict:
         return result
     context = outgoing.context
     version = repo.chat_version(chat_id)
-    if rust is not None:
-        return result | rust.manual_preview(context, version, render.ROLE_NAMES) | {"receipt": preview.manual_receipt}
-    result["digest"] = hashlib.sha256(f"{version}:{context.digest()}".encode()).hexdigest()
-    result["body"] = "\n\n".join(
-        render.dialogue_heading(role) + content
-        for role, content in ((m.role, m.text) for m in context.messages)
-    )
-    result["text"] = render.dialogue_heading("system") + context.system + "\n\n" + result["body"]
-    return result | {"receipt": preview.manual_receipt}
+    return result | rust.manual_preview(context, version, render.ROLE_NAMES) | {"receipt": preview.manual_receipt}
 
 
 @router.get("/chats/{chat_id}")
@@ -217,51 +207,11 @@ def view(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner))
 
 
 def _input_output(entry: InputView, state) -> dict:
-    if rust is not None:
-        return rust.manual_input(entry, state.entities, render.TYPE_NAMES, identity)
-    item = entry.item
-    result = {"id": item.id, "role": "system" if item.source == "instruction" else "user",
-              "source": item.source, **extraction_fields(item), "text": item.original, "status": item.status,
-              "replacements": replacements(item, state), "error": item.meta.get("error", ""),
-              "readiness": entry.readiness}
-    if item.status in ("done", "failed"):
-        result["edit_digest"] = hashlib.sha256(item.original.encode()).hexdigest()
-    if entry.deliverable:
-        result["sanitized"] = item.sanitized
-        result["review_digest"] = shown_digest(item)
-        result["marks"] = [{"start": start, "end": end, "title": props["title"]}
-                           for start, end, props in render.sanitized_marks(item, state, [])]
-    elif item.status == "done":
-        result["blocked"] = True
-    return result
+    return rust.manual_input(entry, state.entities, render.TYPE_NAMES, identity)
 
 
 def _answer_output(item, entry=None) -> dict:
-    if rust is not None:
-        return rust.manual_answer(item, render.SEGMENT_NAMES, entry.result if entry else None)
-    result = {"id": item.id, "role": "assistant", "text": entry.result.text if entry else item.sanitized,
-              "status": item.status,
-              "unknown": item.meta.get("unknown", entry.result.counters.get("unknown", 0) if entry else 0),
-              "error": item.meta.get("error", "")}
-    if item.source != "local":
-        result["raw"] = item.original
-        if "received_counts" in item.meta:
-            result["received_counts"] = item.meta["received_counts"]
-        if item.meta.get("restored_edited"):
-            result["edited"] = True
-    if item.status in ("done", "partial"):
-        result["edit_digest"] = hashlib.sha256(result["text"].encode()).hexdigest()
-        segments = entry.result.segments if entry else [Segment(**mark) for mark in item.meta.get("restored_segments", ())]
-        result["marks"] = _answer_marks(segments)
-        if "raw" in result:
-            raw_segments = entry.result.raw_segments if entry else [Segment(**mark) for mark in item.meta.get("raw_segments", ())]
-            result["raw_marks"] = _answer_marks(raw_segments)
-    return result
-
-
-def _answer_marks(segments: list[Segment]) -> list[dict]:
-    return [{"start": mark.start, "end": mark.end, "type": mark.type, "kind": mark.kind,
-             "title": render.SEGMENT_NAMES.get(mark.kind, mark.kind)} for mark in segments]
+    return rust.manual_answer(item, render.SEGMENT_NAMES, entry.result if entry else None)
 
 
 @router.post("/chats/{chat_id}/items/{item_id}/reviewed", status_code=204)

@@ -7,9 +7,7 @@
 """
 from __future__ import annotations
 
-import base64
 import ipaddress
-import json
 import socket
 import sys
 import time
@@ -120,20 +118,8 @@ def _code(response: httpx.Response) -> str:
     return str(body.get("code", "")) if isinstance(body, dict) else ""
 
 
-def _retry_after(response: httpx.Response) -> float:
-    try:
-        return float(min(60, max(1, int(response.headers.get("Retry-After", "10")))))
-    except ValueError:
-        return 10.0
-
-
 def _raise_for_status(response: httpx.Response) -> None:
-    if rust is not None:
-        return rust.local_status(response.status_code, LocalLLMError)
-    if response.status_code in (401, 403):
-        raise LocalLLMError("auth", f"шлюз отклонил ключ ({response.status_code})")
-    if response.status_code >= 400:
-        raise LocalLLMError("http", f"шлюз ответил {response.status_code}")
+    return rust.local_status(response.status_code, LocalLLMError)
 
 
 def _native_result(response: httpx.Response, mode: str):
@@ -167,17 +153,10 @@ class LocalLLM:
     def _post(self, url: str, body: dict, timeout: float) -> httpx.Response:
         try:
             with self._client.stream("POST", url, json=body, timeout=httpx.Timeout(30, read=timeout)) as response:
-                if rust is not None:
-                    try:
-                        data = native_body(response.iter_bytes(), _BODY_BYTES)
-                    except OverflowError:
-                        raise LocalLLMError("bad_response", "Превышен предел размера ответа локальной модели") from None
-                else:
-                    data = bytearray()
-                    for chunk in response.iter_bytes():
-                        if len(data) + len(chunk) > _BODY_BYTES:
-                            raise LocalLLMError("bad_response", "Превышен предел размера ответа локальной модели")
-                        data.extend(chunk)
+                try:
+                    data = native_body(response.iter_bytes(), _BODY_BYTES)
+                except OverflowError:
+                    raise LocalLLMError("bad_response", "Превышен предел размера ответа локальной модели") from None
                 headers = {key: value for key, value in response.headers.items()
                            if key not in ("content-length", "content-encoding", "transfer-encoding")}
                 return httpx.Response(response.status_code, headers=headers, content=bytes(data))
@@ -204,14 +183,10 @@ class LocalLLM:
         from cleaner.egress import cloud
         from cleaner.egress import ProviderError
         from cleaner.egress.protocols import openai
-        from cleaner.egress.streaming import DONE, events
+        from cleaner.egress.streaming import events
         if cancel.is_set():
             return
-        if rust is not None:
-            body = rust.local_request(self.config.model, messages, max_tokens, True, None)
-        else:
-            body = {"model": self.config.model, "messages": messages, "temperature": 0,
-                    "max_tokens": max_tokens, "stream": True}
+        body = rust.local_request(self.config.model, messages, max_tokens, True, None)
         # Streaming consultation owns the connection it may have to interrupt from a different thread.
         client_scope = nullcontext(self._client) if self._test_transport else httpx.Client(
             trust_env=False, follow_redirects=False, headers=self._client.headers,
@@ -237,30 +212,11 @@ class LocalLLM:
                 _raise_for_status(response)
                 if response.is_redirect:
                     raise LocalLLMError("http", f"локальная модель ответила {response.status_code}")
-                if rust is not None:
-                    ended = yield from cloud._native_answer(events(cloud._lines(response.iter_bytes())), "local",
-                                                            openai.text, cancel, outcome, "")
-                    if not ended:
-                        raise LocalLLMError("unavailable", "поток локальной модели оборвался")
-                    return
-                ended = False
-                for event in events(cloud._lines(response.iter_bytes())):
-                    if cancel.is_set():
-                        return
-                    if event is DONE or openai.finished(event):
-                        ended = True
-                    if event is not DONE:
-                        reason = openai.finish_reason(event)
-                        if reason == "length":
-                            outcome["truncated"] = True
-                        elif reason == "content_filter":
-                            outcome["incomplete"] = "Ответ ограничен фильтром провайдера"
-                    if event is not DONE:
-                        piece = openai.text(event)
-                        if piece:
-                            yield piece
+                ended = yield from cloud._native_answer(events(cloud._lines(response.iter_bytes())), "local",
+                                                        openai.text, cancel, outcome, "")
                 if not ended:
                     raise LocalLLMError("unavailable", "поток локальной модели оборвался")
+                return
         except (httpx.HTTPError, httpx.StreamError):
             if not cancel.is_set():
                 raise LocalLLMError("unavailable", "локальная модель недоступна") from None
@@ -269,25 +225,9 @@ class LocalLLM:
 
     def _chat(self, messages: list[dict[str, str]], max_tokens: int, json_schema: dict | None,
               *, strict: bool = False) -> tuple[str, bool | str]:
-        if rust is not None:
-            body = rust.local_request(self.config.model, messages, max_tokens, False, json_schema)
-            response = self._post(f"{self._base}/chat/completions", body, self.config.timeout)
-            return _native_result(response, "complete" if strict else "chat")
-        body: dict = {"model": self.config.model, "messages": messages, "temperature": 0, "max_tokens": max_tokens}
-        if json_schema is not None:
-            body["response_format"] = {
-                "type": "json_schema", "json_schema": {"name": "cleaner", "schema": json_schema, "strict": True},
-            }
+        body = rust.local_request(self.config.model, messages, max_tokens, False, json_schema)
         response = self._post(f"{self._base}/chat/completions", body, self.config.timeout)
-        _raise_for_status(response)
-        content, finish = _message(response)
-        if not isinstance(content, str) or not content.strip():
-            if finish == "content_filter":
-                raise LocalLLMError("content_filter", "Ответ ограничен фильтром провайдера")
-            if finish == "length":
-                raise LocalLLMError("length", "ответ локальной модели обрезан по длине")
-            raise LocalLLMError("empty", "локальная модель вернула пустой ответ")
-        return content, "content_filter" if finish == "content_filter" else finish == "length"
+        return _native_result(response, "complete" if strict else "chat")
 
     def ocr_page(self, image: bytes, mime: str) -> str:
         """Markdown одной страницы: службой ocr-ru или, если задана модель распознавания, моделью зрения (_ocr_chat). Очередь
@@ -296,86 +236,11 @@ class LocalLLM:
             raise LocalLLMError("ocr_format", "распознаются только изображения PNG и JPEG")
         if len(image) > _OCR_MAX_BYTES:
             raise LocalLLMError("ocr_too_large", _OCR_MESSAGES["ocr_too_large"])
-        if rust is not None:
-            vision = self.config.ocr_model
-            body = rust.local_ocr_request(vision or OCR_MODEL, image, mime, _OCR_MAX_TOKENS, _OCR_PROMPT if vision else None)
-            for _ in range(_OCR_ATTEMPTS):
-                result = _native_result(self._post(self.ocr_url, body, OCR_TIMEOUT), "vision" if vision else "ocr")
-                if isinstance(result, str):
-                    return result
-                self._sleep(result)
-            raise LocalLLMError("unavailable", "очередь распознавания занята слишком долго")
-        if self.config.ocr_model:
-            return self._ocr_chat(image, mime)
-        body = {"model": OCR_MODEL, "image": base64.b64encode(image).decode("ascii")}
+        vision = self.config.ocr_model
+        body = rust.local_ocr_request(vision or OCR_MODEL, image, mime, _OCR_MAX_TOKENS, _OCR_PROMPT if vision else None)
         for _ in range(_OCR_ATTEMPTS):
-            response = self._post(self.ocr_url, body, OCR_TIMEOUT)
-            if response.status_code == 503 and _code(response) in ("overloaded", "loading"):
-                self._sleep(_retry_after(response))
-                continue
-            code = _OCR_CODES.get(response.status_code)
-            if code:
-                raise LocalLLMError(code, _OCR_MESSAGES[code])
-            _raise_for_status(response)
-            try:
-                markdown = response.json()["markdown"]
-                if not isinstance(markdown, str):
-                    raise TypeError("markdown")
-            except (ValueError, KeyError, TypeError):
-                raise LocalLLMError("bad_response", "ответ распознавания не разбирается") from None
-            if not markdown.strip():
-                raise LocalLLMError("ocr_empty", _OCR_MESSAGES["ocr_empty"])
-            return markdown
+            result = _native_result(self._post(self.ocr_url, body, OCR_TIMEOUT), "vision" if vision else "ocr")
+            if isinstance(result, str):
+                return result
+            self._sleep(result)
         raise LocalLLMError("unavailable", "очередь распознавания занята слишком долго")
-
-    def _ocr_chat(self, image: bytes, mime: str) -> str:
-        """Страница — сообщением с изображением на маршрут /pages/ocr: на local-gateway он ведёт в /v1/chat/completions HunyuanOCR, а
-        слот модели поднимает и ждёт шлюз. Обрезанный по длине ответ — отказ, а не половина страницы; пустой ответ и карта
-        блоков без текста (_layout_only) — страница без знаков, как у ocr-ru."""
-        body = {
-            "model": self.config.ocr_model, "temperature": 0, "max_tokens": _OCR_MAX_TOKENS,
-            "messages": [
-                {"role": "system", "content": ""},
-                {"role": "user", "content": [
-                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(image).decode('ascii')}"}},
-                    {"type": "text", "text": _OCR_PROMPT},
-                ]},
-            ],
-        }
-        response = self._post(self.ocr_url, body, OCR_TIMEOUT)
-        if response.status_code == 413:
-            raise LocalLLMError("ocr_too_large", _OCR_MESSAGES["ocr_too_large"])
-        _raise_for_status(response)
-        content, finish = _message(response)
-        if finish == "length":
-            raise LocalLLMError("ocr_truncated", "распознанный текст страницы обрезан по длине ответа модели")
-        if finish == "content_filter":
-            raise LocalLLMError("ocr_truncated", "фильтр модели прервал распознавание страницы")
-        if not isinstance(content, str) or not content.strip() or _layout_only(content):
-            raise LocalLLMError("ocr_empty", _OCR_MESSAGES["ocr_empty"])
-        return content
-
-
-def _message(response: httpx.Response) -> tuple[object, object]:
-    """Текст первого варианта ответа OpenAI и причина его конца."""
-    try:
-        choice = response.json()["choices"][0]
-        return choice["message"].get("content"), choice.get("finish_reason")
-    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-        raise LocalLLMError("bad_response", "ответ шлюза не разбирается") from None
-
-
-def _layout_only(text: str) -> bool:
-    """Ответ HunyuanOCR — карта блоков с координатами без содержимого, а не текст страницы: такой отказ модели на сложных
-    сканах замерил translate (ocr_router.looks_like_layout_json). Проверка узкая — массив объектов без поля с текстом."""
-    text = text.strip()
-    if not text.startswith("[") or "layout_type" not in text:
-        return False
-    try:
-        blocks = json.loads(text)
-    except ValueError:
-        return '"text"' not in text and '"content"' not in text      # оборванный JSON того же вида
-    return isinstance(blocks, list) and bool(blocks) and all(
-        isinstance(block, dict) and not any(str(block.get(key) or "").strip() for key in ("text", "content", "markdown"))
-        for block in blocks
-    )

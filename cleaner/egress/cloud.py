@@ -7,12 +7,10 @@
 """
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import json
 import secrets
 import threading
-import uuid
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -22,7 +20,7 @@ import httpx
 from cleaner.core import leakcheck
 from cleaner.core.pipeline import OutgoingContext
 from cleaner.core.types import ChatState, Settings
-from cleaner.egress import ProviderError, StreamEnd
+from cleaner.egress import ProviderError
 from cleaner.egress.protocols import anthropic, openai, provider_error, responses
 from cleaner.egress.streaming import DONE, EVENT_BYTES, RESPONSE_BYTES, bounded_lines, events, native_body
 from cleaner.native import rust
@@ -98,15 +96,7 @@ def check_url(url: str) -> None:
 
 
 def check_extra_body(extra: object, protocol: str = "") -> None:
-    if rust is not None:
-        return rust.agent_check_extra(extra, protocol == "openai", FORBIDDEN_EXTRA)
-    if not isinstance(extra, dict):
-        raise ValueError("дополнительные параметры — объект JSON")
-    if protocol == "openai" and "n" in extra and (type(extra["n"]) is not int or extra["n"] != 1):
-        raise ValueError("обычный чат поддерживает только один вариант ответа (n=1)")
-    forbidden = sorted(set(extra) & FORBIDDEN_EXTRA)
-    if forbidden:
-        raise ValueError(f"эти поля задаёт сам Cleaner или они запрещены: {', '.join(forbidden)}")
+    return rust.agent_check_extra(extra, protocol == "openai", FORBIDDEN_EXTRA)
 
 
 def session_headers(base_url: str, seed: str) -> dict[str, str]:
@@ -114,45 +104,26 @@ def session_headers(base_url: str, seed: str) -> dict[str, str]:
     name = SESSION_HEADERS.get((urlsplit(base_url).hostname or "").lower())
     if name is None:
         return {}
-    if rust is not None:
-        return {name: rust.agent_session_id(seed)}
-    return {name: str(uuid.UUID(hex=hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32], version=4))}
+    return {name: rust.agent_session_id(seed)}
 
 
 def _headers(connection: Connection) -> dict[str, str]:
-    if rust is not None:
-        return rust.agent_auth(connection.auth_style, connection.api_key)
-    if connection.auth_style == "passthrough":
-        return {}
-    if connection.auth_style == "x-api-key":
-        return {"x-api-key": connection.api_key}
-    return {"Authorization": f"Bearer {connection.api_key}"}
+    return rust.agent_auth(connection.auth_style, connection.api_key)
 
 
 def _scrub(error: ProviderError, key: str) -> ProviderError:
     """Скрывает ключ до сокращения сообщения и форматирования сохраняемого объяснения."""
-    if rust is not None:
-        kind, detail = rust.agent_scrub(error.kind, error.detail, key)
-        return ProviderError(status=error.status, kind=kind, detail=detail)
-    detail = error.detail.replace(key, "***") if key else error.detail
-    kind = "" if key and key in error.kind else error.kind
-    return ProviderError(status=error.status, kind=kind, detail=detail[:300])
+    kind, detail = rust.agent_scrub(error.kind, error.detail, key)
+    return ProviderError(status=error.status, kind=kind, detail=detail)
 
 
 def _error(response: httpx.Response, key: str) -> ProviderError:
     if 300 <= response.status_code < 400:
         return ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code)
-    if rust is not None:
-        try:
-            raw = native_body(response.iter_bytes(), _ERROR_BYTES)
-        except OverflowError:
-            return ProviderError(status=response.status_code)
-    else:
-        raw = b""
-        for chunk in response.iter_bytes():
-            if len(raw) + len(chunk) > _ERROR_BYTES:
-                return ProviderError(status=response.status_code)
-            raw += chunk
+    try:
+        raw = native_body(response.iter_bytes(), _ERROR_BYTES)
+    except OverflowError:
+        return ProviderError(status=response.status_code)
     try:
         body = json.loads(raw)
     except ValueError:
@@ -160,22 +131,6 @@ def _error(response: httpx.Response, key: str) -> ProviderError:
     if isinstance(body, dict):
         body = body.get("error") or body
     return _scrub(provider_error(body, response.status_code), key)
-
-
-def _redact_piece(text: str, key: str) -> tuple[str, str]:
-    if rust is not None:
-        return rust.agent_redact_piece(text, key)
-    if not key:
-        return text, ""
-    head, match, tail = text.rpartition(key)
-    visible = head.replace(key, "***") + "***" if match else ""
-    # A key can straddle two deltas. Hold back only a possible prefix at the end.
-    start = tail.find(key[0], max(0, len(tail) - len(key) + 1))
-    while start >= 0:
-        if key.startswith(tail[start:]):
-            return visible + tail[:start], tail[start:]
-        start = tail.find(key[0], start + 1)
-    return visible + tail, ""
 
 
 def _lines(chunks: Iterator[bytes]) -> Iterator[str]:
@@ -253,51 +208,12 @@ def send(
                 if response.status_code >= 300:
                     raise _error(response, key)
                 ended = False
-                pending = ""
                 read_text = responses.TextStream().text if protocol is responses else protocol.text
-                if rust is not None:
-                    ended = yield from _native_answer(_events(_lines(response.iter_bytes())), connection.protocol,
-                                                      read_text, cancel, outcome, key)
-                    if not ended:
-                        raise ProviderError("поток ответа оборвался до конца")
-                    return
-                for event in _events(_lines(response.iter_bytes())):
-                    if cancel is not None and cancel.is_set():
-                        return
-                    if event is DONE and connection.protocol == "responses":
-                        break
-                    if event is DONE or protocol.finished(event):
-                        ended = True
-                    if outcome is not None and event is not DONE:
-                        if protocol is openai and openai.finish_reason(event) == "content_filter":
-                            outcome["incomplete"] = "Ответ ограничен фильтром провайдера"
-                        if event.get("type") == "response.incomplete" and not protocol.stopped_by_length(event):
-                            details = (event.get("response") or {}).get("incomplete_details") or {}
-                            outcome["incomplete"] = ("Ответ ограничен фильтром провайдера" if details.get("reason") == "content_filter"
-                                                     else "Провайдер вернул неполный ответ")
-                        if event.get("type") in ("response.refusal.delta", "response.refusal.done"):
-                            outcome["incomplete"] = "Модель отказалась отвечать"
-                    if outcome is not None and event is not DONE and protocol.stopped_by_length(event):
-                        outcome["truncated"] = True
-                    try:
-                        piece = read_text(event) if event is not DONE else None
-                    except StreamEnd:
-                        if pending:
-                            yield pending
-                        return
-                    except ProviderError as exc:
-                        raise _scrub(exc, key) from None
-                    if piece:
-                        visible, pending = _redact_piece(pending + piece, key)
-                        if visible:
-                            yield visible
-                    if ended and connection.protocol == "responses":
-                        break
+                ended = yield from _native_answer(_events(_lines(response.iter_bytes())), connection.protocol,
+                                                  read_text, cancel, outcome, key)
                 if not ended:
-                    # Соединение закрылось без признака конца: это обрыв, а не весь ответ (раздел 16).
                     raise ProviderError("поток ответа оборвался до конца")
-                if pending:
-                    yield pending
+                return
         except httpx.TimeoutException:
             if cancel is not None and cancel.is_set():
                 return

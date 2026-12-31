@@ -11,7 +11,7 @@ import re
 import threading
 import uuid
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
@@ -172,35 +172,12 @@ class ChatView:
     items: list[InputView | AnswerView]
 
 
-def _held(held: tuple[EntityType, ...]) -> dict:
-    """Типы, политика которых держит фрагмент или вставленную замену (pipeline._held, _pasted): только типы, без значений,
-    — экран чата судит о блокировке по ним и нынешним политикам. Пусто — поля нет, как у элементов, записанных раньше."""
-    return {"held": [type_.value for type_ in held]} if held else {}
-
-
 def _spans(result: SanitizeResult) -> list[dict]:
-    if rust is not None:
-        return rust.record_spans(result.spans, False)
-    # Признак подтверждённого формата — только там, где он есть: spans хранятся открыто и на каждый фрагмент.
-    return [
-        {"start": s.start, "end": s.end, "entity_id": s.entity_id, "surrogate": s.surrogate, "sources": list(s.sources)}
-        | ({"validated": True} if s.validated else {}) | _held(s.held)
-        for s in result.spans
-    ]
+    return rust.record_spans(result.spans, False)
 
 
 def _notices(notices: Iterable[Notice]) -> list[dict]:
-    if rust is not None:
-        return rust.record_spans(notices, True)
-    return [{"code": n.code, "start": n.start, "end": n.end} | _held(n.held) for n in notices]
-
-
-def _blocks(policies: Mapping[EntityType, Policy], types: Iterable[str]) -> bool:
-    return any(policies.get(EntityType(type_)) is Policy.BLOCK for type_ in types)
-
-
-def _stricter(settings: Settings, found: EntityType, wanted: EntityType) -> bool:
-    return STRICTNESS.get(settings.policies.get(found), 0) > STRICTNESS.get(settings.policies.get(wanted), 0)
+    return rust.record_spans(notices, True)
 
 
 _DOTTED_NAME = re.compile(r"[\w-]+(?:\.[\w-]+)+")
@@ -231,12 +208,7 @@ def _labelled(state: ChatState, surrogate: str, type_: EntityType) -> bool:
 
 def _model_spans(result: SanitizeResult) -> list[dict]:
     """Находки слоёв 4–5 — позиции и тип, без значений: хранятся открыто, как spans."""
-    if rust is not None:
-        return rust.record_models(result.model_spans)
-    return [
-        {"start": s.start, "end": s.end, "type": s.type.value, "source": s.source, "score": round(s.score, 4)}
-        for s in result.model_spans
-    ]
+    return rust.record_models(result.model_spans)
 
 
 def _edit_version(version):
@@ -254,30 +226,11 @@ def _patterns(settings):
 
 def _move_splits(splits, old, new):
     # A single edit outside a split preserves both unchanged ends, including repeated names.
-    if rust is not None:
-        moved = rust.move_splits(list(splits.items()), old, new)
-        if moved is None:
-            raise EditRefused("Не удалось однозначно перенести разделение вхождений. "
-                              "Исходник сохранён. Проверьте разделение перед изменением текста.")
-        return dict(moved)
-    prefix = _common_start(old, new)
-    suffix = _common_start(old[::-1], new[::-1])
-    moved = {}
-    for key, owner in splits.items():
-        start, end = map(int, key.split(":"))
-        offsets = set()
-        if end <= prefix:
-            offsets.add(0)
-        if start >= len(old) - suffix:
-            offsets.add(len(new) - len(old))
-        if not offsets and old.count(old[start:end]) == new.count(old[start:end]) == 1:
-            offsets.add(new.index(old[start:end]) - start)
-        if len(offsets) != 1:
-            raise EditRefused("Не удалось однозначно перенести разделение вхождений. "
-                              "Исходник сохранён. Проверьте разделение перед изменением текста.")
-        offset = offsets.pop()
-        moved[f"{start + offset}:{end + offset}"] = owner
-    return moved
+    moved = rust.move_splits(list(splits.items()), old, new)
+    if moved is None:
+        raise EditRefused("Не удалось однозначно перенести разделение вхождений. "
+                          "Исходник сохранён. Проверьте разделение перед изменением текста.")
+    return dict(moved)
 
 
 def _settings_digest(settings, layers):
@@ -285,11 +238,7 @@ def _settings_digest(settings, layers):
 
 
 def last_included(items):
-    if rust is not None:
-        return rust.last_included(items)
-    return next((i for i in reversed(items) if not i.excluded and i.source not in ("instruction", "local")
-                 and not i.meta.get("aborted") and i.status != "failed"
-                 and (i.kind != "answer" or i.status in ("queued", "running") or i.original)), None)
+    return rust.last_included(items)
 
 
 def _in_request(items: list[Item], exclude: frozenset[int] = frozenset(), replacements=None) -> list[int]:
@@ -298,26 +247,12 @@ def _in_request(items: list[Item], exclude: frozenset[int] = frozenset(), replac
     (FR-8.9), границей не считаются: вопрос уходит снова, и в запросе следующего ответа — те же тексты. exclude —
     номера элементов, исключённых пользователем из запроса (раздел 10.1): исключённый текст в счёт не идёт, исключённый
     ответ — не граница (его в запросе нет, и вопросы до и после него уходят одним ходом)."""
-    if rust is not None:
-        return rust.request_counts(items, exclude, replacements)
-    counts, count = [], 0
-    for item in items:
-        counts.append(count)
-        if item.seq in exclude:
-            continue
-        if item.kind == "input" and item.status == "done":
-            count += len(item.spans) if replacements is None else replacements.get(item.seq, 0)
-        elif item.kind == "answer" and item.source != "local" and item.original and not item.meta.get("aborted"):
-            count = 0
-    return [*counts, count]
+    return rust.request_counts(items, exclude, replacements)
 
 
 def manual_turn(items: Iterable[Item]) -> str:
     """Последний ответ отделяет переносы, сделанные до него, от следующего ручного запроса."""
-    if rust is not None:
-        return rust.manual_turn(list(items))
-    return next((item.id for item in reversed(list(items))
-                 if item.kind == "answer" and item.source != "local" and not item.meta.get("aborted")), "")
+    return rust.manual_turn(list(items))
 
 
 LOCAL_PENDING = "Предыдущий ответ локальной модели ещё идёт: дождитесь его"
@@ -325,22 +260,13 @@ LOCAL_PENDING = "Предыдущий ответ локальной модели
 
 def local_pending(items: Iterable[Item]) -> bool:
     """Ответ локальной модели в очереди или в работе: новый вопрос ей не задаётся (кнопка в чате и ask_local)."""
-    if rust is not None:
-        return rust.local_pending(items)
-    return any(i.kind == "answer" and i.source == "local" and i.status in ("queued", "running") for i in items)
+    return rust.local_pending(items)
 
 
 def _cached_layers(item: Item, on: dict[str, bool]) -> tuple[Layers, list[str]]:
     """Для повторной очистки после правки: находки слоёв, которые работали и всё ещё включены, — без моделей."""
-    if rust is not None:
-        cached, ran = rust.cached_layers(item, on, Span, EntityType)
-        return Layers(cached=cached), ran
-    ran = [name for name in item.meta.get("layers", []) if on.get(name)]
-    spans = tuple(
-        Span(s["start"], s["end"], EntityType(s["type"]), s["source"], float(s.get("score", 1.0)))
-        for s in item.model_spans if s["source"] in ran
-    )
-    return Layers(cached=spans), ran
+    cached, ran = rust.cached_layers(item, on, Span, EntityType)
+    return Layers(cached=cached), ran
 
 
 class SendRefused(EditRefused):
@@ -401,77 +327,15 @@ class EditPreview:
     examples: list = field(default_factory=list)
 
 
-def _common_start(a: str, b: str) -> int:
-    """Длина общего начала двух строк — делением пополам: сравнение срезов идёт в C, текст бывает в 500 000 знаков."""
-    low, high = 0, min(len(a), len(b))
-    while low < high:
-        middle = (low + high + 1) // 2
-        if a[:middle] == b[:middle]:
-            low = middle
-        else:
-            high = middle - 1
-    return low
-
-
 def _example(before: str, after: str) -> tuple[str, str]:
     """«Было → станет»: окно вокруг первого различия, общее начало и конец отрезаны, середина — не длиннее
     _EXAMPLE_WIDTH. Пример один на текст: правка меняет одно значение, остальные места выглядят так же."""
-    if rust is not None:
-        return rust.edit_example(before, after, _EXAMPLE_CONTEXT, _EXAMPLE_WIDTH)
-    start = _common_start(before, after)
-    tail = _common_start(before[start:][::-1], after[start:][::-1])
-    lead = ("…" if start > _EXAMPLE_CONTEXT else "") + before[max(0, start - _EXAMPLE_CONTEXT):start]
-
-    def window(text: str) -> str:
-        middle = text[start:len(text) - tail]
-        if len(middle) > _EXAMPLE_WIDTH:
-            middle = middle[:_EXAMPLE_WIDTH - 1] + "…"
-        rest = text[len(text) - tail:]
-        return lead + middle + rest[:_EXAMPLE_CONTEXT] + ("…" if len(rest) > _EXAMPLE_CONTEXT else "")
-
-    return window(before), window(after)
+    return rust.edit_example(before, after, _EXAMPLE_CONTEXT, _EXAMPLE_WIDTH)
 
 
 def _changes(pairs: list[tuple[Item, Item]], items: list[Item]) -> list[TextChange]:
     """Only delivery with a known composition is evidence of a cloud transfer."""
-    if rust is not None:
-        return rust.text_changes(pairs, items, TextChange, _EXAMPLES, _EXAMPLE_CONTEXT, _EXAMPLE_WIDTH)
-    sent = {seq for item in items if item.source == "api" and item.original for seq in item.meta.get("included", ())}
-    uncertain = max((item.seq for item in items if item.kind == "answer" and item.source != "local"
-                     and not item.meta.get("included")), default=0)
-
-    def exposed(source, target):
-        intervals = []
-        for left, right in sorted(target):
-            if intervals and intervals[-1][1] >= left:
-                intervals[-1] = (intervals[-1][0], max(intervals[-1][1], right))
-            else:
-                intervals.append((left, right))
-        count = index = 0
-        for left, right in sorted(source):
-            while index < len(intervals) and intervals[index][1] <= left:
-                index += 1
-            if index == len(intervals) or intervals[index][0] > left or intervals[index][1] < right:
-                count += 1
-        return count
-
-    changes = []
-    for old, fresh in pairs:
-        if fresh.sanitized == old.sanitized:
-            continue                    # изменилась только отметка слоёв
-        was = {(s["start"], s["end"]): s["surrogate"] for s in old.spans}
-        now = {(s["start"], s["end"]): s["surrogate"] for s in fresh.spans}
-        hidden, opened = exposed(now, was), exposed(was, now)
-        relabeled = sum(1 for key in now.keys() & was.keys() if now[key] != was[key])
-        newly_exposed = len(set(fresh.exposed) - set(old.exposed))
-        change = TextChange(
-            old.id, old.seq, hidden, opened, relabeled, newly_exposed, sent=old.seq in sent, source=old.source,
-            uncertain=old.seq not in sent and old.seq < uncertain,
-        )
-        if len(changes) < _EXAMPLES:
-            change.before, change.after = _example(old.sanitized or "", fresh.sanitized or "")
-        changes.append(change)
-    return changes
+    return rust.text_changes(pairs, items, TextChange, _EXAMPLES, _EXAMPLE_CONTEXT, _EXAMPLE_WIDTH)
 
 
 class LiveAnswer:
@@ -627,25 +491,8 @@ class ChatService:
         (expected — версия, которую он показал): её последствия посчитаны для той версии, и она отклоняется.
         after получает версию, которую дала запись.
         """
-        if rust is not None:
-            return rust.apply_chat(self.repo, chat_id, work, _ATTEMPTS, StaleState, lambda: EditRefused(_CHANGED),
-                                   expected, after, validate)
-        for _ in range(_ATTEMPTS):
-            state, version = self.repo.load_state(chat_id)
-            if expected is not None and version != expected:
-                raise EditRefused(_CHANGED)
-            new_items, updated = work(state, self.repo.items(chat_id), self.repo.settings())
-            try:
-                if validate is None:
-                    self.repo.commit_chat(chat_id, state, version, new_items, updated)
-                else:
-                    self.repo.commit_chat(chat_id, state, version, new_items, updated, validate=validate)
-            except StaleState:
-                continue
-            if after is not None:
-                after(version + 1)
-            return new_items
-        raise StaleState(chat_id)
+        return rust.apply_chat(self.repo, chat_id, work, _ATTEMPTS, StaleState, lambda: EditRefused(_CHANGED),
+                               expected, after, validate)
 
     # --- слои 4 и 5 (FR-3.8) ---------------------------------------------------------
 
@@ -847,48 +694,7 @@ class ChatService:
         )
         # До записи: текст, который всё равно не очистить, не хранится, и повторить нечего (файл не хранится).
         self._check_length(extracted.text)
-        if rust is not None:
-            meta = rust.extraction_meta(item, extracted, ocr_all)
-        else:
-            meta: dict[str, object] = {"kind": extracted.kind}
-            if extracted.omissions:
-                meta["omissions"] = extracted.omissions
-            if "batch" in item.meta:
-                meta.update(batch=item.meta["batch"], position=item.meta["position"])
-            if item.strict_config:
-                meta["strict_config"] = True
-            if "estimate" in item.meta:
-                meta["estimate"] = item.meta["estimate"]        # оценка при загрузке (add_file): её видит и программа
-            if extracted.truncated_utf8:
-                meta["truncated_utf8"] = True
-            if extracted.ambiguous_encoding:
-                meta["ambiguous_encoding"] = True
-            if extracted.uncached_formulas:
-                meta["uncached_formulas"] = extracted.uncached_formulas
-            if extracted.formatted_columns:
-                meta["formatted_columns"] = list(extracted.formatted_columns)
-            if extracted.numeric_conflicts:
-                meta["numeric_conflicts"] = list(extracted.numeric_conflicts)
-            if extracted.pages:
-                meta["pages"] = extracted.pages
-            if extracted.page_bounds:
-                meta["page_bounds"] = extracted.page_bounds
-            if extracted.ocr_pages:
-                meta["ocr_pages"] = list(extracted.ocr_pages)
-            if extracted.unread_pages:
-                meta["unread_pages"] = list(extracted.unread_pages)
-            if extracted.failed_pages:
-                meta["failed_pages"] = list(extracted.failed_pages)
-            if extracted.hidden_sheets:
-                meta["hidden_sheets"] = extracted.hidden_sheets      # только число: имена листов — данные пользователя
-            if extracted.doubtful_pages:
-                meta["doubtful_pages"] = list(extracted.doubtful_pages)
-            if extracted.images:
-                meta["images"] = extracted.images
-            if extracted.omitted_attachments:
-                meta["omitted_attachments"] = extracted.omitted_attachments
-            if ocr_all:
-                meta["ocr_all"] = True
+        meta = rust.extraction_meta(item, extracted, ocr_all)
         self.repo.set_item_original(chat_id, item.id, extracted.text, meta)
         return replace(item, original=extracted.text, meta=meta)
 
@@ -905,17 +711,7 @@ class ChatService:
             )
             cache = tuple(result.model_spans)
             report.clear()
-            if rust is not None:
-                report.update(rust.sanitize_report(result, state.entities, item, ran))
-            else:
-                report.update(
-                    replaced=dict(Counter(state.entities[s.entity_id].type.value for s in result.spans)),
-                    notices=len(result.notices), leaks=len(result.leaks),
-                    blocked=len(result.blocked) + len(result.blocked_surrogates),
-                    source=item.source, layers=ran,
-                )
-                if item.meta.get("kind"):
-                    report["kind"] = item.meta["kind"]
+            report.update(rust.sanitize_report(result, state.entities, item, ran))
             done = replace(
                 item, sanitized=result.sanitized, spans=_spans(result), notices=_notices(result.notices), status="done",
                 meta={k: v for k, v in item.meta.items() if k not in ("error", "progress")} | {"layers": ran} | _patterns(settings),
@@ -1253,25 +1049,12 @@ class ChatService:
                 # По сохранённым данным элемента и нынешним политикам: тип сущности фрагмента, типы находок, скрытых в нём
                 # под другой меткой, и сущности вставленных замен (FR-4.2).
                 policies = settings.policies
-                if rust is not None:
-                    def rescan():
-                        hits = surrogates.Finder(state, loose=True).finditer(item.original)
-                        return _notices(pasted_notices(state, settings, hits))
+                def rescan():
+                    hits = surrogates.Finder(state, loose=True).finditer(item.original)
+                    return _notices(pasted_notices(state, settings, hits))
 
-                    denied = {kind for kind, policy in policies.items() if policy is Policy.BLOCK}
-                    blocked = rust.blocked_input(item, state.entities, denied, EntityType, rescan)
-                else:
-                    blocked = [
-                        span for span in item.spans
-                        if span["entity_id"] in state.entities
-                        and _blocks(policies, (state.entities[span["entity_id"]].type, *span.get("held", ())))
-                    ]
-                    if Policy.BLOCK in policies.values() and any(
-                        notice["code"] in ("surrogate_in_input", "surrogate_private_ip") for notice in item.notices
-                    ):
-                        hits = surrogates.Finder(state, loose=True).finditer(item.original)
-                        blocked.extend(notice for notice in _notices(pasted_notices(state, settings, hits))
-                                       if _blocks(policies, notice.get("held", ())))
+                denied = {kind for kind, policy in policies.items() if policy is Policy.BLOCK}
+                blocked = rust.blocked_input(item, state.entities, denied, EntityType, rescan)
                 stale = False
                 if item.meta.get("pattern_digest") != _patterns(settings).get("pattern_digest"):
                     stale = self._stale(item, state, settings, inputs)
@@ -1327,40 +1110,7 @@ class ChatService:
         """Ходы запроса из элементов чата, номера их элементов, то, что в запрос не войдёт, с причиной, и элементы,
         которые пользователь может включить или исключить. exclude — номера исключённых им: в ходы они не входят."""
         on = self._enabled(chat_id)
-        turns, seqs, skipped, candidates = [], [], [], []
-        if rust is not None:
-            return rust.cloud_turns(items, exclude, on, Turn, Span, EntityType, SendRefused)
-        for item in items:
-            if item.kind == "input":
-                if item.status in ("queued", "running") and item.seq not in exclude:
-                    raise SendRefused(f"Текст {item.seq} ещё обрабатывается: дождитесь очистки")
-                if item.status != "done":
-                    skipped.append((item.seq, "текст не очищен"))
-                    continue
-                layers, _ = _cached_layers(item, on)
-                role = "system" if item.source == "instruction" else "user"
-                turns.append(Turn(role, item.original, layers.cached or (), strict_config=item.strict_config,
-                                  item_id=item.id))
-            elif item.source == "local":
-                skipped.append((item.seq, "ответ локальной модели: в нём оригиналы"))
-                continue
-            elif item.meta.get("aborted"):
-                # Ответ, оборванный ошибкой провайдера, — не ход диалога: иначе повторить вопрос нельзя (FR-8.9).
-                skipped.append((item.seq, "ответ оборван ошибкой провайдера"))
-                continue
-            elif item.status in ("done", "partial") and item.original:
-                edited = item.meta.get("restored_edited")
-                turns.append(Turn("assistant", (item.sanitized or "") if edited else item.original,
-                                  user_supplied=bool(edited or item.source in ("pasted_answer", STUDIO_MANUAL))))
-            else:
-                skipped.append((item.seq, "ответа нет"))
-                continue
-            candidates.append((item.seq, turns[-1].role, len(turns[-1].text)))
-            if item.seq in exclude:
-                turns.pop()
-                continue
-            seqs.append(item.seq)
-        return turns, seqs, skipped, candidates
+        return rust.cloud_turns(items, exclude, on, Turn, Span, EntityType, SendRefused)
 
     def _build(
         self, chat_id: str, state: ChatState, items: list[Item], settings: Settings, provider: Provider | None, model: str,
@@ -1418,17 +1168,7 @@ class ChatService:
         if previous is None:
             return None
         current = preview.elements
-        if rust is not None:
-            return rust.request_changes(previous, current)
-        result = []
-        for seq in sorted(previous.keys() | current.keys()):
-            if seq not in previous:
-                result.append((seq, "added", "", current[seq]))
-            elif seq not in current:
-                result.append((seq, "removed", previous[seq], ""))
-            elif previous[seq] != current[seq]:
-                result.append((seq, "changed", previous[seq], current[seq]))
-        return result
+        return rust.request_changes(previous, current)
 
     def _require_active_sender(self, user_id: str) -> None:
         user = self.repo.user(user_id)
@@ -1669,42 +1409,11 @@ class ChatService:
         require_question: bool = True,
     ) -> list[dict[str, str]]:
         """FR-9.4: локальной модели — оригиналы; ответы облака — восстановленными, локальные — как есть."""
-        system, messages = [], []
         restore_answer = restore_answers(state, settings)
-        if rust is not None:
-            prepared = rust.local_messages(items, require_question, restore_answer, seqs)
-            if prepared is None:
-                raise SendRefused("Последним в чате должен быть вопрос: вставьте текст")
-            return prepared
-        for item in items:
-            if item.excluded or item.meta.get("aborted"):
-                continue
-            if item.kind == "input":
-                if not item.original:
-                    continue
-                if item.source == "instruction":
-                    system.append(item.original)
-                    if seqs is not None:
-                        seqs.append(item.seq)
-                    continue
-                role, text = "user", item.original
-            elif messages and item.original and item.status in ("done", "partial"):
-                if item.meta.get("restored_edited") or item.source == STUDIO_MANUAL:
-                    text = item.sanitized or ""
-                else:
-                    text = item.original if item.source == "local" else restore_answer(item.original).text
-                role = "assistant"
-            else:
-                continue
-            if messages and messages[-1]["role"] == role:
-                messages[-1]["content"] += "\n\n" + text
-            else:
-                messages.append({"role": role, "content": text})
-            if seqs is not None:
-                seqs.append(item.seq)
-        if require_question and (not messages or messages[-1]["role"] != "user"):
+        prepared = rust.local_messages(items, require_question, restore_answer, seqs)
+        if prepared is None:
             raise SendRefused("Последним в чате должен быть вопрос: вставьте текст")
-        return ([{"role": "system", "content": "\n\n".join(system)}] if system else []) + messages
+        return prepared
 
     @staticmethod
     def _local_digest(target, messages):
@@ -1823,59 +1532,12 @@ class ChatService:
             def replay_answer(text):
                 sanitize(state, text or "", settings, answer=True)
 
-            if rust is not None:
-                ranks = {kind: STRICTNESS.get(policy, 0) for kind, policy in settings.policies.items()}
-                pairs, leaks["count"], refused = rust.replay_edit(
-                    state, items, added, ranks, lambda value: _name_parts(value, added, ruled),
-                    labels.SHAPE, _patterns(settings), replay_answer, replay_input, replace,
-                )
-                held = EntityType(refused) if refused is not None else None
-            else:
-                pairs = []
-                for item in items:
-                    if item.kind == "answer" and item.source != "local" and item.status in ("done", "partial") and (
-                            item.source in ("pasted_answer", STUDIO_MANUAL) or item.meta.get("restored_edited")):
-                        text = item.sanitized if item.meta.get("restored_edited") else item.original
-                        replay_answer(text)
-                    if item.kind != "input" or item.status != "done":
-                        continue
-                    result, ran = replay_input(item)
-                    leaks["count"] += len(result.leaks)
-                    for span in result.spans if added else ():
-                        value = item.original[span.start:span.end]
-                        wanted = added.get(normalize(value))
-                        if wanted is None:
-                            # Правило на целой части имени с точками (исключение владельца 15.10.2026): легло, если часть
-                            # получила метку его типа; нет — её держит политика HOST или DOMAIN (resolve._manual).
-                            parts = _name_parts(value, added, ruled)
-                            for _, own, wanted in parts:
-                                if _labelled(state, span.surrogate, wanted):
-                                    applied = True
-                                elif _stricter(settings, own, wanted):
-                                    held = own
-                            # Правило внутри фрагмента не на целой части поглощено им (или поглотило его): тип фрагмента —
-                            # записи, если её политика строже (5.7, шаг 4), а задетая правилом часть — с меткой правила.
-                            wanted = None if parts else next((t for v, t in added.items() if v in normalize(value)), None)
-                            if wanted is None:
-                                continue
-                            if _labelled(state, span.surrogate, wanted):
-                                applied = True
-                                continue
-                        found = state.entities[span.entity_id].type
-                        if found is not wanted and _stricter(settings, found, wanted):
-                            held = found
-                        else:
-                            applied = True
-                    # Текст, очищенный до слоёв 4 и 5 (этап 1), отметки о них не получает: выключенными они не были (m-12).
-                    meta = {k: v for k, v in item.meta.items() if k != "pattern_digest"} | _patterns(settings)
-                    if "layers" in meta:
-                        meta["layers"] = ran
-                    spans, notices = _spans(result), _notices(result.notices)
-                    # Тот же текст с другой разметкой — тоже запись: типы, которые держат блокировку (held), у текстов,
-                    # очищенных раньше, появляются при обновлении чата.
-                    if result.sanitized != item.sanitized or meta != item.meta or (spans, notices) != (item.spans, item.notices):
-                        fresh = replace(item, sanitized=result.sanitized, spans=spans, notices=notices, meta=meta)
-                        pairs.append((item, fresh))
+            ranks = {kind: STRICTNESS.get(policy, 0) for kind, policy in settings.policies.items()}
+            pairs, leaks["count"], refused = rust.replay_edit(
+                state, items, added, ranks, lambda value: _name_parts(value, added, ruled),
+                labels.SHAPE, _patterns(settings), replay_answer, replay_input, replace,
+            )
+            held = EntityType(refused) if refused is not None else None
             if held is not None and not applied:
                 raise EditRefused(
                     f"Тип не изменён: значение найдено как {held.value}, и политика этого типа "
@@ -2117,21 +1779,7 @@ class ChatService:
         secret_contexts = contexts | (secret_contexts or {})
         if any(value not in ("", "format_key", "free") for value in secret_contexts.values()):
             raise EditRefused("Неизвестный вид эталонного секрета")
-        if rust is not None:
-            spans = rust.gold_spans(item.spans, state.entities, secret_contexts)
-        else:
-            numbers: dict[str, int] = {}
-            spans = []
-            for span in sorted(item.spans, key=lambda s: s["start"]):
-                entity = state.entities.get(span["entity_id"])
-                if entity is None:
-                    continue
-                spans.append({
-                    "start": span["start"], "end": span["end"], "type": entity.type.value,
-                    "entity": numbers.setdefault(entity.id, len(numbers)), "origin": entity.origin,
-                })
-                if entity.type is EntityType.SECRET:
-                    spans[-1]["secret_context"] = secret_contexts.get(entity.id, "")
+        spans = rust.gold_spans(item.spans, state.entities, secret_contexts)
         try:
             gold_id = self.repo.add_gold(
                 user_id, item.original, spans, reviewed, source_item=(chat_id, item_id, version), shown=revision,

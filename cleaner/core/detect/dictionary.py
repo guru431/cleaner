@@ -9,7 +9,7 @@ from typing import Protocol
 import regex
 
 from cleaner.core.detect.base import DetectContext, DetectorError
-from cleaner.core.match import DIGIT_TYPES, Digits, Forms, digit_keys
+from cleaner.core.match import DIGIT_TYPES, Digits, Forms
 from cleaner.core.types import STRICT_TYPES, DictEntry, EntityType, Span
 from cleaner.native import rust
 
@@ -49,21 +49,9 @@ def _mode(type_: EntityType) -> str:
 _COLUMNS = {kind: (_mode(kind), _PAYLOAD[kind, name], _PAYLOAD[kind, "manual"]) for kind in EntityType}
 
 
-def _digits(forms: tuple[str, ...], payloads: tuple[int, ...]) -> dict[str, tuple[int, ...]]:
-    """Все типы цифрового ключа передаются на слияние. Выделения пользователя по цифрам не
-    ищутся: их ищут как написаны."""
-    keys: dict[str, set[int]] = {}
-    for form, payload in [(form, payload) for form, payload in zip(forms, payloads) if payload in _DIGIT_PAYLOADS]:
-        for key in digit_keys(_PAYLOADS[payload][0], form):
-            keys.setdefault(key, set()).add(payload)
-    return {key: tuple(sorted(values)) for key, values in keys.items()}
-
-
 def _compiled(forms: _Key, lease=None) -> _Tables:
     """Таблицы написаний — прежние, если написания те же, в том же порядке: сборка на тысячах сущностей чата стоила
-    десятки миллисекунд на каждый проход очистки каждой строки. Ключ — сами написания (сравнение, а не хэш). Прежние
-    написания — начало новых (новые сущности чата) — к прежним таблицам добавляются остальные, как при сборке с начала."""
-    count = len(forms[0])
+    десятки миллисекунд на каждый проход очистки каждой строки. Ключ — сами написания (сравнение, а не хэш)."""
     with _cache_lock:
         generation = _generation
         allowed = lease is None or lease.active
@@ -71,21 +59,7 @@ def _compiled(forms: _Key, lease=None) -> _Tables:
             if key == forms:
                 _cache.append(_cache.pop(i))
                 return compiled
-        prefixes = [(key, compiled) for key, compiled in _cache if len(key[0]) < count] if allowed and rust is None else []
-    start = max(
-        (key for key, _ in prefixes if all(now[:len(was)] == was for now, was in zip(forms, key))),
-        key=lambda key: len(key[0]), default=None,
-    )
-    if rust is not None:
-        compiled = rust.Dictionary(*forms, _DIGIT_KINDS)
-    elif start is None:
-        compiled = Forms(zip(*forms)), Digits(_digits(forms[0], forms[2]))
-    else:
-        done = len(start[0])
-        before, numbers = next(compiled for key, compiled in prefixes if key is start)
-        added = {key: tuple(sorted(set(numbers.keys.get(key, ())) | set(payload)))
-                 for key, payload in _digits(forms[0][done:], forms[2][done:]).items()}
-        compiled = before.extended(zip(*(now[done:] for now in forms))), numbers.extended(added)
+    compiled = rust.Dictionary(*forms, _DIGIT_KINDS)
     with _cache_lock:
         if generation != _generation or (lease is not None and not lease.active):
             from cleaner.core.cache import clear_strings
@@ -99,19 +73,7 @@ def _compiled(forms: _Key, lease=None) -> _Tables:
 def detect(text: str, ctx: DetectContext) -> list[Span]:
     # Написания, режимы и нагрузки — тремя кортежами (_Key), а не кортежем на написание: ключи таблиц в памяти не
     # удлиняют каждую полную сборку мусора.
-    if rust is not None:
-        forms = rust.dictionary_key(ctx, _COLUMNS)
-    else:
-        always = [(form, entry.type) for entry in ctx.settings.always for form in (entry.value, *entry.aliases)]
-        # Пользователь выделил фрагмент сам — ищем его везде, без оглядки на границы слов; правило смены типа —
-        # с границами, с которыми искались написания до неё.
-        forms: _Key = (
-            tuple([form for form, _ in always] + [form for form, _ in ctx.known] + [form for form, _, _ in ctx.manual]),
-            tuple([_mode(type_) for _, type_ in always] + [_mode(type_) for _, type_ in ctx.known]
-                  + [bounds for _, _, bounds in ctx.manual]),
-            tuple([_PAYLOAD[type_, name] for _, type_ in always] + [_PAYLOAD[type_, name] for _, type_ in ctx.known]
-                  + [_PAYLOAD[type_, "manual"] for _, type_, _ in ctx.manual]),
-        )
+    forms = rust.dictionary_key(ctx, _COLUMNS)
     table = _compiled(forms, ctx.cache_lease)
     if isinstance(table, tuple):
         written, numbers = table
@@ -192,39 +154,14 @@ def inflected(type_: EntityType, value: str) -> tuple[str, ...]:
         and (type_ is EntityType.PERSON or len(piece) == 1 or not piece.isupper())
     ]
     person = type_ is EntityType.PERSON
-    if rust is not None:
-        analyses = {i: [p for p in _morph().parse(pieces[i]) if "nomn" in p.tag] for i in words}
-        tags = [(i, [(p.tag.POS, "plur" in p.tag, "Name" in p.tag or "Patr" in p.tag, "Surn" in p.tag, p.tag.gender)
-                     for p in choices]) for i, choices in analyses.items()]
+    analyses = {i: [p for p in _morph().parse(pieces[i]) if "nomn" in p.tag] for i in words}
+    tags = [(i, [(p.tag.POS, "plur" in p.tag, "Name" in p.tag or "Patr" in p.tag, "Surn" in p.tag, p.tag.gender)
+                 for p in choices]) for i, choices in analyses.items()]
 
-        def cases(i: int, j: int):
-            return [_form(analyses[i][j], pieces[i], case) for case in _CASES]
+    def cases(i: int, j: int):
+        return [_form(analyses[i][j], pieces[i], case) for case in _CASES]
 
-        return tuple(rust.dictionary_forms(pieces, tags, person, cases))
-    gender = None           # род фразы: у людей — по имени или отчеству, у прочих — по первому существительному
-    for i in words:
-        for p in _morph().parse(pieces[i]):
-            if "nomn" in p.tag and p.tag.POS == "NOUN" and (not person or "Name" in p.tag or "Patr" in p.tag):
-                gender = p.tag.gender
-                break
-        if gender:
-            break
-    parses = {i: _parse(pieces[i], person, gender) for i in words}
-    nouns = [i for i in words if parses[i] is not None and parses[i].tag.POS == "NOUN"]
-    head = [i for i in words if not nouns or i <= nouns[0]]
-    out: dict[str, None] = {}
-    for chosen in (words,) if person else (words, head):        # части имени склоняются все
-        for case in _CASES:
-            changed = list(pieces)
-            for i in chosen:
-                parsed = parses[i]
-                if parsed is None:
-                    continue
-                form = _form(parsed, pieces[i], case)
-                if form is not None:
-                    changed[i] = _cased(pieces[i], form)
-            out.setdefault("".join(changed), None)
-    return tuple(form for form in out if form.lower() != value.lower())
+    return tuple(rust.dictionary_forms(pieces, tags, person, cases))
 
 
 def entry(type_: EntityType, value: str, aliases: tuple[str, ...], inflect: bool) -> DictEntry:

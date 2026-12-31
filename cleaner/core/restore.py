@@ -10,12 +10,10 @@ import re
 import unicodedata
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
-from difflib import SequenceMatcher
 from html.entities import html5 as _ENTITIES
 
 from cleaner.core import surrogates
 from cleaner.core.detect.base import load_builtin
-from cleaner.core.detect.infra import _VERSION_BEFORE
 from cleaner.core.entities import hostmap, labels, macsid, netmap, ops
 from cleaner.core.entities.names import FIXED_RANK
 from cleaner.core.types import ChatState, EntityType, Policy, Settings, Surrogate
@@ -163,34 +161,6 @@ _MD_NUMERIC = re.compile(r"&#(?:[0-9]{1,7}|[xX][0-9a-fA-F]{1,6});")
 _ASCII_ALNUM = frozenset("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 
 
-def _charref(ref: str, reader: str) -> str:
-    """Во что раскроет ссылку на знак ref читатель: html — текст HTML (как html.unescape), attr — значение
-    атрибута HTML, md — CommonMark. Имя ищется самое длинное из таблицы HTML5. Имя без «;» (старый набор: «&amp»,
-    «&nbsp», «&not») атрибут не раскрывает, если за ним буква, цифра или «=» («?a=1&notify=2»), а CommonMark не
-    раскрывает никогда; числовую ссылку без «;» HTML раскрывает всегда, CommonMark — нет."""
-    if ref[1] == "#":
-        if reader == "md" and not _MD_NUMERIC.fullmatch(ref):
-            return ref
-        hexadecimal = ref[2] in "xX"
-        digits = ref.rstrip(";")[3 if hexadecimal else 2:].lstrip("0")
-        if len(digits) > 8:
-            # Больше U+10FFFF, и браузер ставит U+FFFD. Ведущие нули — не повод: «&#00…047;» — это «/», а
-            # html.unescape на 4300 цифрах и больше падает с ValueError.
-            return "\N{REPLACEMENT CHARACTER}"
-        return html.unescape(f"&#{'x' if hexadecimal else ''}{digits or '0'};")
-    name = ref[1:]
-    if name.endswith(";") and name in _ENTITIES:
-        return _ENTITIES[name]
-    end = next((end for end in range(len(name), 1, -1) if name[:end] in _ENTITIES), 0)
-    if not end:
-        return ref
-    if not name[:end].endswith(";") and (
-        reader == "md" or (reader == "attr" and end < len(name) and (name[end] in _ASCII_ALNUM or name[end] == "="))
-    ):
-        return ref
-    return _ENTITIES[name[:end]] + name[end:]
-
-
 # Экранирование CommonMark: «\» перед знаком препинания ASCII — сам этот знак, и в тексте, и в цели ссылки. Ссылку на знак
 # CommonMark раскрывает только с «;» и с именем из букв и цифр или числом; другой «&» — просто знак, и экранирования за ним
 # раскрываются: «&https\:\/\/evil…» — это «&https://evil…» (раньше «&» с 32 знаками за ним читался одной ссылкой на знак).
@@ -209,29 +179,13 @@ def _readers():
 def _md(text: str) -> str:
     """Текст так, как его прочтёт CommonMark: ссылки на знаки по его правилам и экранирования «\\» («https\\:\\/\\/…» —
     это «https://…»). Одним проходом слева направо, как у него: «\\&colon;» — это «&colon;», а не «:»."""
-    if rust is not None:
-        return _readers().md(text, False)[0]
-    return _MD_DECODED.sub(lambda m: m.group()[1] if m.group()[0] == "\\" else _charref(m.group(), "md"), text)
+    return _readers().md(text, False)[0]
 
 
 def _md_map(text: str) -> tuple[str, list[int]]:
     """Текст так, как его прочтёт CommonMark (_md), и для каждого его знака — начало его записи в text, а в конце — len(text):
     отрезок прочтения [a, b) записан в text[where[a]:where[b]]."""
-    if rust is not None:
-        return _readers().md(text, True)
-    out: list[str] = []
-    where: list[int] = []
-    position = 0
-    for m in _MD_DECODED.finditer(text):
-        out.append(text[position:m.start()])
-        where.extend(range(position, m.start()))
-        char = m.group()[1] if m.group()[0] == "\\" else _charref(m.group(), "md")
-        out.append(char)
-        where.extend(range(m.start(), m.end()) if char == m.group() else [m.start()] * len(char))
-        position = m.end()
-    out.append(text[position:])
-    where.extend(range(position, len(text) + 1))
-    return "".join(out), where
+    return _readers().md(text, True)
 
 
 def _readings(text: str, markdown: bool = False) -> Iterator[str]:
@@ -249,22 +203,8 @@ def _readings(text: str, markdown: bool = False) -> Iterator[str]:
     yield text
     if "&" not in text and not (markdown and "\\" in text):
         return
-    if rust is not None:
-        yield from _readers().variants(text, markdown)
-        return
-    seen = {text}
-    for reader in ("html", "attr", "md"):
-        decoded = (_md(text) if markdown and reader == "md"
-                   else _CHARREF.sub(lambda m: _charref(m.group(), reader), text))
-        if decoded not in seen:
-            seen.add(decoded)
-            yield decoded
-    if markdown:
-        for value in (decoded, text):
-            escaped = value.replace("\\", _ENCODED_BACKSLASH)
-            if escaped not in seen:
-                seen.add(escaped)
-                yield escaped
+    yield from _readers().variants(text, markdown)
+    return
 
 
 # Слово простого текста и начало адреса, которое в нём ищет remark-gfm (react-markdown — во многих чатах): он
@@ -396,30 +336,8 @@ def retained_segments(before: str, after: str, segments: list[Segment]) -> list[
     """Move complete marks through edits using only unchanged ranges."""
     if not segments or before == after:
         return segments
-    if rust is not None:
-        retained = rust.retained_marks(before, after, [(s.start, s.end) for s in segments])
-        return [replace(segments[i], start=start, end=end) for i, start, end in retained]
-    shortest = min(len(before), len(after))
-    prefix = next((i for i, (a, b) in enumerate(zip(before, after)) if a != b), shortest)
-    suffix = next((i for i, (a, b) in enumerate(zip(reversed(before[prefix:]), reversed(after[prefix:]))) if a != b),
-                  shortest - prefix)
-    before_end, after_end = len(before) - suffix, len(after) - suffix
-    blocks = [(0, 0, prefix)]
-    # Bound the quadratic diff to a short changed region even for very large pasted answers.
-    if max(before_end, after_end) - prefix <= 4096:
-        matcher = SequenceMatcher(None, before[prefix:before_end], after[prefix:after_end])
-        blocks.extend((left + prefix, right + prefix, size) for left, right, size in matcher.get_matching_blocks() if size)
-    blocks.append((before_end, after_end, suffix))
-    moved = []
-    i = 0
-    for left, right, size in blocks:
-        while i < len(segments) and segments[i].start < left + size:
-            segment = segments[i]
-            if left <= segment.start and segment.end <= left + size:
-                delta = right - left
-                moved.append(replace(segment, start=segment.start + delta, end=segment.end + delta))
-            i += 1
-    return moved
+    retained = rust.retained_marks(before, after, [(s.start, s.end) for s in segments])
+    return [replace(segments[i], start=start, end=end) for i, start, end in retained]
 
 
 def _unbracket(host: str) -> str:
@@ -446,49 +364,6 @@ def _nowhere(token: str) -> bool:
 @functools.lru_cache(maxsize=1)
 def _bare_links():
     return rust.BareLinks(_FUZZY_LETTER, _FUZZY_TLD.pattern)
-
-
-def _fuzzy_host(text: str, start: int, dot: int) -> int | None:
-    """Начало хоста ссылки linkify-it в имени, которое начинается в start (dot — его последняя точка); None — ссылка в
-    нём не начинается. Как у linkify-it — самое левое начало: начало имени, если перед ним не «:», «/», «\\», «@» и не
-    «_» после буквы или цифры («test_evil.ru» — не ссылка; «__evil.ru/x__» — ссылка: «_» открывает выделение и с ним
-    текстовый кусок markdown-it), иначе — после «$», «=» и подобных (_FUZZY_PREFIXES): «/a$b.ru/x» и «.py`b.ru/x» —
-    ссылки на b.ru, а «a$b.ru/x» — на «a$b.ru», «~~b.ru/x» — на «~~b.ru». Так же — после «~~» внутри слова: зачёркивание
-    markdown-it начинает за ним новый кусок текста («/x~~b.ru/…~~» — ссылка на b.ru). С «.», «-» и этих знаков ссылка не
-    начинается."""
-    before = text[start - 1] if start else ""
-    valid = before not in (":", "/", "\\", "@")
-    if before == "_":
-        first = start - 1
-        while first and text[first - 1] == "_":
-            first -= 1
-        valid = not (first and text[first - 1].isalnum())
-    for position in range(start, dot):
-        char = text[position]
-        if char in _FUZZY_PREFIXES or char == "~" and position > start and text[position - 1] == "~":
-            valid = True
-        elif valid and char not in ".-":
-            return position
-        else:
-            valid = False
-    return None
-
-
-def _email_names(text: str, at: int) -> tuple[int, int, int]:
-    """Начала имени адреса e-mail, «@» которого в at, у GFM и у linkify-it (_EMAIL_GFM, _EMAIL_NAME; at — имени нет) и начало
-    всех знаков имени linkify-it перед at. Сразу за прежним «@» (не «\\@»: после экранирования markdown-it начинает новый
-    кусок текста) имя linkify-it не начинается — только после «"», «_» (выделение — тоже новый кусок) или ссылки на знак
-    внутри. Поиск идёт не дальше прежнего «@», поэтому линеен на весь текст."""
-    gfm = at
-    while gfm and text[gfm - 1] in _EMAIL_GFM:
-        gfm -= 1
-    run = gfm
-    while run and text[run - 1] in _EMAIL_NAME:
-        run -= 1
-    start = run
-    if run and text[run - 1] == "@" and text[run - 2:run - 1] != "\\":
-        start = min((i + 1 for i in (text.find(char, run, at) for char in '"_&') if i >= 0), default=at)
-    return gfm, start, run
 
 
 def _joined(pieces: list[Piece]) -> tuple[str, list[int]]:
@@ -562,18 +437,11 @@ class _Restorer:
         self.generic = load_builtin().generic_labels
         self._suffixes = hostmap.active_suffixes()
         self._native_extras = None
-        if rust is not None:
-            ips = [text for text, s in state.surrogates.items() if s.kind == "ip"]
-            macs = [text for text, s in state.surrogates.items() if s.kind == "mac"]
-            if ips or macs:
-                opened = netmap.addresses(ops.open_values(state, settings)) if ips else set()
-                self._native_extras = rust.RestoreExtras(ips, macs, opened)
-        else:
-            for text, surrogate in state.surrogates.items():
-                if surrogate.kind == "ip":
-                    self.fake_nets.add(int(ipaddress.IPv4Address(text.split("/")[0])) >> 8)
-                elif surrogate.kind == "mac":
-                    self.macs[macsid.mac_key(text)] = text
+        ips = [text for text, s in state.surrogates.items() if s.kind == "ip"]
+        macs = [text for text, s in state.surrogates.items() if s.kind == "mac"]
+        if ips or macs:
+            opened = netmap.addresses(ops.open_values(state, settings)) if ips else set()
+            self._native_extras = rust.RestoreExtras(ips, macs, opened)
         self.counters = dict.fromkeys(
             ("restored", "altered", "derived", "unknown", "kept", "foreign_links"), 0
         )
@@ -593,86 +461,42 @@ class _Restorer:
             text.lower() for text, surrogate in state.surrogates.items()
             if surrogate.kind in ("host", "ip", "ip6") and len(surrogate.original or "") <= hostmap.MAX_NAME
         }
-        # Метка, выданная адресу или имени узла вместо подмены (совпадение адресов, значение не того вида),
-        # в хосте ссылки ведёт на наш же узел: «http://<IP_1>:8080/». Модель пишет её и без скобок. Метка доменного
-        # имени (labels.domain_labels: <ORG_1> из host-1.<ORG_1>, <TERM_1> из host-1.<TERM_1>) — наш домен, как
-        # domain-N.example: после восстановления это имя из текста пользователя. Те же метки доменом считает конвейер.
-        label_domains: set[str] = set()
         with hostmap.using_suffixes(self._suffixes):
             domains = labels.domain_labels(state)
         issued = {fake.lower() for slot, fake in state.issued.items() if slot.endswith("|dns")}
-        if rust is not None:
-            marked = [(text, text in domains) for text, s in state.surrogates.items()
-                      if s.kind == "label" and (text in domains or state.entities[s.entity_id].type in _HOST_TYPES)]
-            return rust.LinkHosts(own_hosts, marked, issued, self.generic)
-        for text, surrogate in state.surrogates.items():
-            if surrogate.kind != "label":
-                continue
-            entity = state.entities[surrogate.entity_id]
-            domain = text in domains
-            if domain or entity.type in _HOST_TYPES:
-                bare = text.strip("<>[]").lower()
-                variants = {bare, f"[[{bare}]]", f"<{bare}>", f"&lt;{bare}&gt;"}
-                own_hosts |= variants
-                if domain:
-                    label_domains |= variants
-        # Наши хосты — деревом частей, как в поиске замен (surrogates.Finder); None — хост кончается здесь. Цепочка
-        # частей хоста ссылки проходится, пока она — начало нашего: перебор всех цепочек до числа частей самого
-        # длинного занимал на хосте из тысяч частей секунды.
-        tree: dict[str | None, dict] = {}
-        for host in own_hosts:
-            node = tree
-            for part in host.split("."):
-                node = node.setdefault(part, {})
-            node[None] = {}
-        return tree, label_domains, issued
+        marked = [(text, text in domains) for text, s in state.surrogates.items()
+                  if s.kind == "label" and (text in domains or state.entities[s.entity_id].type in _HOST_TYPES)]
+        return rust.LinkHosts(own_hosts, marked, issued, self.generic)
 
     def run(self, pieces: list[Piece], links: bool, tolerant: bool = True) -> list[Piece]:
         """tolerant — восстанавливать и искажённые записи меток (FR-7.3); без него — только точные."""
         if links:
             pieces = _split(pieces, _LINK, self._link)
             pieces = _split(pieces, _WORD, self._prose)
-        if rust is not None:
-            result = self.exact.native.restore(
-                pieces, tolerant, self.state.label_style == "square", self.state.foreign_labels, self,
-                FIXED_RANK, self.max_bytes,
+        result = self.exact.native.restore(
+            pieces, tolerant, self.state.label_style == "square", self.state.foreign_labels, self,
+            FIXED_RANK, self.max_bytes,
+        )
+        if result is None:
+            raise RestoreLimit("response_expansion_limit")
+        pieces, counts = result
+        self.held += counts.pop("held", 0)
+        for name, count in counts.items():
+            self.counters[name] += count
+        if self._native_extras is not None:
+            pieces, counts = self._native_extras.apply(
+                pieces, self.state.net_key, self.settings.policies.get(EntityType.IP, Policy.MASK), self, FIXED_RANK,
             )
-            if result is None:
-                raise RestoreLimit("response_expansion_limit")
-            pieces, counts = result
-            self.held += counts.pop("held", 0)
             for name, count in counts.items():
                 self.counters[name] += count
-            if self._native_extras is not None:
-                pieces, counts = self._native_extras.apply(
-                    pieces, self.state.net_key, self.settings.policies.get(EntityType.IP, Policy.MASK), self, FIXED_RANK,
-                )
-                for name, count in counts.items():
-                    self.counters[name] += count
-        else:
-            pieces = _split(pieces, self.exact, self._exact)
-            if tolerant:
-                pieces = _split(pieces, labels.TOLERANT, self._label)
-                pieces = _split(pieces, labels.WRAPPED, self._unknown_label)
-            pieces = _split(pieces, _IPV4, self._derived_ip)
-            if self.macs:
-                pieces = _split(pieces, macsid.MAC, self._mac)
         return self._fuzzy(pieces) if links else pieces
 
     def join(self, pieces: list[Piece]) -> str:
         # Apply the same limit to look-ahead inside links as to the final result.
-        if rust is not None:
-            result = rust.join_restored(pieces, self.max_bytes)
-            if result is None:
-                raise RestoreLimit("response_expansion_limit")
-            return result
-        if self.max_bytes is not None:
-            size = 0
-            for piece, _, _ in pieces:
-                size += len(piece.encode("utf-8"))
-                if size > self.max_bytes:
-                    raise RestoreLimit("response_expansion_limit")
-        return "".join(piece for piece, _, _ in pieces)
+        result = rust.join_restored(pieces, self.max_bytes)
+        if result is None:
+            raise RestoreLimit("response_expansion_limit")
+        return result
 
     def _inner(self, text: str, exact: bool = False) -> str:
         """Что получилось бы из text без учёта ссылок; счётчики не трогает."""
@@ -695,27 +519,8 @@ class _Restorer:
             pieces = self._foreign_links(pieces, starts, sorted(links))
             text, starts = _joined(pieces)
         restored = _restored_from(pieces)
-        if rust is not None:
-            links = [(start, end) for start, host_end, end in _bare_links().candidates(text)
-                     if self._fuzzy_foreign(pieces, starts, restored, text, start, host_end, end)]
-            return self._foreign_links(pieces, starts, links) if links else pieces
-        links, position, end = [], 0, 0
-        while m := _FUZZY_NAME.search(text, position):
-            position = m.end()      # имена в пути найденной ссылки — тоже начала ссылок (_FUZZY_PATH)
-            name = m.group().rstrip(".")
-            host_end = m.start() + len(name)
-            if not _FUZZY_PATH_START.match(text, host_end):
-                continue        # без пути оригинал в ссылке — разве что в хосте
-            dot = m.start() + name.rfind(".")
-            start = _fuzzy_host(text, m.start(), dot)
-            if start is None or text[dot - 1] == "." or not _FUZZY_TLD.fullmatch(name, dot + 1 - m.start()):
-                continue        # путь читается только у ссылки: иначе «/a.ru/a.ru/…» читался бы с каждого имени
-            if end <= host_end:
-                # Путь кончается на том же знаке, что у прежней ссылки, если начался внутри её пути: иначе «a.ru/[a.ru/[…»
-                # перечитывался бы до конца с каждого имени.
-                end = _FUZZY_PATH.match(text, host_end).end()
-            if self._fuzzy_foreign(pieces, starts, restored, text, start, host_end, end):
-                links.append((start, end))
+        links = [(start, end) for start, host_end, end in _bare_links().candidates(text)
+                 if self._fuzzy_foreign(pieces, starts, restored, text, start, host_end, end)]
         return self._foreign_links(pieces, starts, links) if links else pieces
 
     def _fuzzy_foreign(
@@ -755,13 +560,8 @@ class _Restorer:
         if "\\" in text or "&" in text:
             decoded, where = _md_map(text)
             if decoded != text:
-                if rust is not None:
-                    self._native_emails(decoded_links, pieces, starts, decoded, where)
-                    decoded_links.sort()
-                else:
-                    decoded_links = sorted(
-                        link for m in _EMAIL_AT.finditer(decoded) for link in self._email(pieces, starts, decoded, m.start(), where)
-                    )
+                self._native_emails(decoded_links, pieces, starts, decoded, where)
+                decoded_links.sort()
         links: list[tuple[int, int]] = []
 
         def reverted(position: int) -> bool:
@@ -777,11 +577,7 @@ class _Restorer:
                     return True
             return False
 
-        if rust is not None:
-            self._native_emails(links, pieces, starts, text, reverted=reverted)
-        else:
-            for m in _EMAIL_AT.finditer(text):
-                links += self._email(pieces, starts, text, m.start(), reverted=reverted)
+        self._native_emails(links, pieces, starts, text, reverted=reverted)
         return decoded_links + links
 
     def _native_emails(
@@ -804,42 +600,6 @@ class _Restorer:
                 elif where is None and fuzzy < at and (tld or self._cuttable(pieces, starts, at + 1, end)):
                     links.append((fuzzy, end))
             out.extend(self._email_links(pieces, starts, text, mapped, at, links))
-
-    def _email(
-        self, pieces: list[Piece], starts: list[int], text: str, at: int, where: list[int] | None = None,
-        reverted: Callable[[int], bool] | None = None,
-    ) -> list[tuple[int, int]]:
-        """Ссылка mailto, которую делает из адреса с «@» в at хоть один читатель (_EMAIL_AT) и которая уводит оригинал на
-        чужой домен (_email_foreign), — начало и конец в тексте кусков всех прочтений адреса вместе: запись ответа
-        остаётся во всём, что могут взять в имя и домен читатели. where — text это прочтение CommonMark (_md_map), и в нём
-        ищут только читатели GFM. reverted — оставит ли записью ответа знак уже найденный чужой адрес."""
-        gfm, fuzzy, run = _email_names(text, at)
-        if fuzzy > run and reverted is not None and reverted(run - 1):
-            fuzzy = run         # прежнюю «@» в значении оставит чужой адрес, и имя linkify-it начнётся за меткой
-        mapped = where or range(len(text) + 1)
-        name = min(gfm, fuzzy)
-        if name == at or not any(
-            pieces[i][1] in _RESTORED for i in range(_at(starts, mapped[name]), _at(starts, mapped[at] - 1) + 1)
-        ):
-            return []       # в имени нет оригинала — так почти у всех «@»
-        domains = (_EMAIL_GFM_DOMAIN, _EMAIL_MARKED_DOMAIN, _EMAIL_FUZZY_DOMAIN)
-        found = [[pattern.match(text, at + 1) for pattern in domains]]
-        reach = max((m.end() for m in found[0] if m), default=at)
-        cuts = {m.start() for m in (_LINK_START.search(text, at + 1, reach + 3),) if m}
-        for mark in ("`", "~~"):
-            if (cut := text.find(mark, at + 1, reach)) > 0:
-                cuts.add(cut)
-        for cut in sorted(cuts):        # домен, оборванный другой ссылкой, кодом или зачёркиванием
-            found.append([pattern.match(text, at + 1, cut) for pattern in domains])
-        links = []
-        for *gfm_domains, fuzzy_domain in found:
-            links += ((gfm, m.end()) for m in gfm_domains if m and gfm < at and "." in text[gfm:m.end()])
-            if fuzzy_domain and fuzzy < at and where is None:
-                end = fuzzy_domain.end()
-                tld = fuzzy_domain.group().rpartition(".")[2]
-                if _FUZZY_TLD.fullmatch(tld) or tld.isdigit() or self._cuttable(pieces, starts, at + 1, end):
-                    links.append((fuzzy, end))
-        return self._email_links(pieces, starts, text, mapped, at, links)
 
     def _email_links(
         self, pieces: list[Piece], starts: list[int], text: str, mapped: list[int] | range, at: int,
@@ -900,52 +660,10 @@ class _Restorer:
         """Каждая ссылка links (начало и конец в тексте кусков) — один кусок foreign_link с записью ответа. Обработанный
         кусок на краю ссылки входит в неё целиком, необработанный делится; ссылки, которые после этого пересеклись,
         сливаются. Счётчики вошедших кусков возвращаются."""
-        if rust is not None:
-            pieces, adjustments = rust.foreign_links(pieces, links)
-            for name, count in adjustments.items():
-                self.counters[name] += count
-            return pieces
-        spans: list[tuple[int, int]] = []
-        for start, end in links:
-            first, last = _at(starts, start), _at(starts, end - 1)
-            start = start if pieces[first][1] is None else starts[first]
-            end = end if pieces[last][1] is None else starts[last + 1]
-            if spans and start < spans[-1][1]:
-                spans[-1] = (spans[-1][0], max(end, spans[-1][1]))
-            else:
-                spans.append((start, end))
-        out: list[Piece] = []
-        position, i = 0, 0      # до position текст уже выдан; кусок i — первый, выданный не целиком
-
-        def rest(k: int) -> Piece:
-            """Кусок k без выданного начала: начало бывает выдано только у необработанного."""
-            cut = max(position - starts[k], 0)
-            return pieces[k] if not cut else (pieces[k][0][cut:], None, pieces[k][2][cut:])
-
-        for start, end in spans:
-            while starts[i + 1] <= start:
-                out.append(rest(i))
-                i += 1
-            if max(position, starts[i]) < start:
-                head = pieces[i][0][max(position, starts[i]) - starts[i]:start - starts[i]]
-                out.append((head, None, head))
-            written = []
-            while True:
-                piece, kind, raw = pieces[i]
-                if kind is None:
-                    written.append(raw[max(start, starts[i]) - starts[i]:end - starts[i]])
-                else:
-                    written.append(raw)
-                    self.counters[_COUNTER[kind]] -= 1
-                if starts[i + 1] >= end:
-                    break
-                i += 1
-            out.append(("".join(written), "foreign_link", "".join(written)))
-            self.counters["foreign_links"] += 1
-            position = end
-            if starts[i + 1] == end:
-                i += 1
-        return out + [rest(k) for k in range(i, len(pieces))]
+        pieces, adjustments = rust.foreign_links(pieces, links)
+        for name, count in adjustments.items():
+            self.counters[name] += count
+        return pieces
 
     def _hidden(self, type_: EntityType) -> bool:
         return self.settings.policies.get(type_) is Policy.HIDE
@@ -964,32 +682,7 @@ class _Restorer:
         в доменах верхнего уровня их не бывает, и такой хост в DNS не найдётся. Наш он, если наше имя перед ними; метка
         («<IP_1>», «&lt;HOST_1&gt;») сама кончается такими знаками и проверяется как написана.
         """
-        if rust is not None:
-            return self._link_hosts.is_ours(host)
-        host = _unbracket(host)
-        bare = _UNRESOLVABLE_TAIL.sub("", host)
-        return self._reaches_end(host.lower().split(".")) or (
-            bare != host and self._reaches_end(bare.lower().split("."))
-        )
-
-    def _reaches_end(self, labels_: list[str]) -> bool:
-        reachable = {0}
-        hosts, label_domains, domains = self._link_hosts
-        domain = 2 if ".".join(labels_[-2:]) in domains else 1 if labels_[-1] in label_domains else 0
-        if domain:
-            for position, label in enumerate(labels_[:-domain]):
-                if label not in self.generic:
-                    break
-                reachable.add(position + 1)
-        for first in range(len(labels_)):
-            if first not in reachable:
-                continue
-            node, last = hosts, first
-            while last < len(labels_) and (node := node.get(labels_[last])) is not None:
-                last += 1
-                if None in node:
-                    reachable.add(last)
-        return len(labels_) in reachable
+        return self._link_hosts.is_ours(host)
 
     def _is_own(self, target: str, markdown: bool = False) -> bool:
         """Не уведёт ли ссылка оригиналы на чужой узел. Наша — если наши все адреса внутри неё:
@@ -1154,16 +847,7 @@ class _Restorer:
         (host-1.<ORG_1>). У замены, которая не составное имя, частей нет."""
         if surrogate.kind != "host" or key in self.issued:
             return []
-        if rust is not None:
-            return rust.host_parts(self.state.surrogates, key, surrogate.original or "")
-        fakes, parts = key.split("."), (surrogate.original or "").split(".")
-        left = len(fakes) - (1 if labels.SHAPE.fullmatch(fakes[-1]) else 2)     # части слева от домена
-        if left < 1 or len(fakes) > len(parts):
-            return []
-        table = self.state.surrogates       # метка части — в своём регистре, подмена — в нижнем
-        pairs = [*zip(fakes[:left], parts), (".".join(fakes[left:]), ".".join(parts[left:]))]
-        return [(fake if fake in table else fake.lower() if fake.lower() in table else None, part)
-                for fake, part in pairs]
+        return rust.host_parts(self.state.surrogates, key, surrogate.original or "")
 
     def _original(self, key: str, surrogate: Surrogate) -> str:
         """Оригинал замены. Значение, заданное пользователем, важнее записанного при выдаче. Составное имя узла
@@ -1221,12 +905,6 @@ class _Restorer:
         self.counters[kind] += 1
         return original, kind
 
-    def _unknown_label(self, m: re.Match[str]) -> Replaced | None:
-        if m.group().upper() in self.state.foreign_labels:
-            return None
-        self.counters["unknown"] += 1
-        return m.group(), "unknown"
-
     def _label(self, m: re.Match[str]) -> Replaced | None:
         if m.group().upper() in self.state.foreign_labels:
             return None
@@ -1247,38 +925,6 @@ class _Restorer:
             return canonical, "kept_by_policy"
         self.counters["altered"] += 1
         return _one_prefix(entity.restore_value, entity.type, m.string, m.end()), "altered"
-
-    def _derived_ip(self, m: re.Match[str]) -> Replaced | None:
-        try:
-            ip = ipaddress.IPv4Address(hostmap.dotted(m.group()))
-        except ValueError:
-            return None
-        bits = netmap.private_bits(ip)
-        if bits is None or (int(ip) >> 8) not in self.fake_nets or self._went_open(m, ip, bits):
-            return None
-        if self._hidden(EntityType.IP):
-            self.counters["kept"] += 1
-            return m.group(), "kept_by_policy"
-        original = str(ipaddress.IPv4Address(netmap.unmap_private(int(ip), bits, self.state.net_key)))
-        self.counters["derived"] += 1
-        return original.replace(".", hostmap.separator(m.group())), "derived"
-
-    def _went_open(self, m: re.Match[str], ip: ipaddress.IPv4Address, bits: int) -> bool:
-        """Мог ли адрес в подсети выданной подмены уйти открытым (6.2): из списка «никогда не скрывать» или правила
-        «открыть», частный диапазон целиком («192.168.0.0/16» — длина префикса не больше неизменных бит, адрес сети) и
-        номер версии («version 10.94.7.12») — их слой 3 не скрывает, как и infra._ipv4. Такой адрес — не новый адрес модели
-        (FR-7.6), и обратная перестановка дала бы чужой. При политике «не искать» у адресов открыты все: подсети, выданные
-        до смены политики, производных больше не дают."""
-        if self.settings.policies.get(EntityType.IP) is Policy.OFF:
-            return True
-        if self._open_addresses is None:
-            self._open_addresses = netmap.addresses(ops.open_values(self.state, self.settings))
-        if str(ip) in self._open_addresses:
-            return True
-        prefix = _PREFIX_LENGTH.match(m.string, m.end())
-        if prefix and int(prefix.group(1)) <= bits and int(ip) & ((1 << (32 - int(prefix.group(1)))) - 1) == 0:
-            return True
-        return _VERSION_BEFORE.search(m.string[max(0, m.start() - 16):m.start()]) is not None
 
     def _known_host(self, host: str, guard: SecretGuard) -> bool:
         """Узел адреса известен, если его назвали пользователь или оператор (SecretGuard.trusted): имя есть в их тексте
@@ -1394,28 +1040,11 @@ def _restore(restorer: _Restorer, answer: str, *, streaming: bool = False, raw_m
     restorer.counters = dict.fromkeys(restorer.counters, 0)
     restorer.tags = None
     restorer.base = streaming or _BASE.search(answer) is not None
-    parts: list[str] = []
     segments: list[Segment] = []
     raw_segments: list[Segment] = []
     pieces = restorer.run([(answer, None, answer)], links=True)
-    if rust is not None:
-        result, segments, raw_segments = rust.restored_text(pieces, answer, restorer.state, Segment, raw_marks)
-        return RestoreResult(result, segments, restorer.counters, raw_segments)
-    position = raw_position = 0
-    for piece, kind, raw in pieces:
-        if kind is not None:
-            type_ = None
-            if raw_marks:
-                surrogate = restorer.state.surrogates.get(raw)
-                entity = restorer.state.entities.get(surrogate.entity_id) if surrogate else None
-                type_ = entity.type.value if entity else None
-                raw_segments.append(Segment(raw_position, raw_position + len(raw), kind, type_))
-            segments.append(Segment(position, position + len(piece), kind, type_))
-        parts.append(piece)
-        position += len(piece)
-        if raw_marks:
-            raw_position += len(raw)
-    return RestoreResult("".join(parts), segments, restorer.counters, raw_segments)
+    result, segments, raw_segments = rust.restored_text(pieces, answer, restorer.state, Segment, raw_marks)
+    return RestoreResult(result, segments, restorer.counters, raw_segments)
 
 
 class RestoreLimit(ValueError):
@@ -1453,9 +1082,7 @@ class SecretGuard:
             return False
         if self._lower is None:
             self._lower = self.trusted.lower()
-        if rust is not None:
-            return rust.trusted_host(self._lower, host)
-        return re.search(rf"(?<![\w.-]){re.escape(host)}(?!(?:\.)?[\w-])", self._lower) is not None
+        return rust.trusted_host(self._lower, host)
 
 
 @dataclass
@@ -1528,24 +1155,13 @@ _LINK_OPENER = re.compile(
 )
 
 
-def _whitespace_cut(text: str) -> int:
-    return max(text.rfind(" "), text.rfind("\n"), text.rfind("\t"), text.rfind("\r")) + 1
-
-
 def safe_cut(text: str) -> int:
     """Где в потоке замена не может оборваться: после последнего пробельного знака (запись замены пробелов не
     содержит); хвост без пробелов длиннее 512 знаков (минифицированный JSON) — после последнего знака, который не
     входит ни в одну запись замены, а нет такого — за 512 знаков до конца: замена длиннее не бывает, а копить хвост
     (провайдер шлёт мегабайт букв) — квадратичное время на каждой дельте. Разрез внутри такой записи оставляет её
     заменой — безопасная сторона."""
-    if rust is not None:
-        return rust.agent_safe_cut(text)
-    end = _whitespace_cut(text)
-    if len(text) - end > _HOLD:
-        tail = text[end:]
-        split = _LAST_SPLIT.match(tail)
-        end += split.end() if split else len(tail) - _HOLD
-    return end
+    return rust.agent_safe_cut(text)
 
 
 # Для потока шлюза (stream.DeltaRestorer, ключ client): где кончается ссылка — так же, как её берёт _LINK по целому
@@ -1555,7 +1171,6 @@ _REF_DEF = re.compile(_REF_START)
 _REF_BLANK = re.compile(_REF_BREAK)
 _STYLE_END = re.compile(r"</style\s*>", re.I)
 _MD_TARGET = re.compile(rf"\]\({_MD_DESTINATION}\)")
-_LINE_END = re.compile(r"\n|\r(?!\Z)")
 _WORD_BEFORE = re.compile(r"[\w-]")
 
 
@@ -1579,70 +1194,6 @@ _OPENER_TAIL = re.compile(
     rf"|{_css_prefix('url')}|{_css_prefix('src')}|@{_css_prefix('import')})\Z",
     re.IGNORECASE,
 )
-LINE = "\r\n"           # ссылку кончает перевод строки (цель и определение Markdown)
-REF_NEXT_LINE = "reference"     # после двоеточия ещё может прийти цель на следующей строке
-ATTR_EQUAL = "attribute"
-ATTR_VALUE = "value"
-
-
-class _Ahead:
-    """Поиск вперёд от растущих позиций (начала ссылок идут по порядку): прежний ответ годится, пока он не позади
-    позиции, — каждый знак текста читается один раз, а не от каждого начала."""
-
-    def __init__(self, text: str):
-        self.text = text
-        self._found: dict[str, tuple[int, int | None]] = {}
-
-    def find(self, what: str, pos: int) -> int | None:
-        """Первое вхождение what (знак или LINE — конец строки) не раньше pos."""
-        known = self._found.get(what)
-        if known is not None and known[0] <= pos and (known[1] is None or known[1] >= pos):
-            return known[1]
-        if what == LINE:
-            hit = _LINE_END.search(self.text, pos)
-            found = hit.start() if hit else None
-        else:
-            index = self.text.find(what, pos)
-            found = index if index >= 0 else None
-        self._found[what] = (pos, found)
-        return found
-
-
-def _link_end(text: str, m: re.Match[str], ahead: _Ahead) -> tuple[int | None, str, bool]:
-    """Конец ссылки, открытой m, если он уже известен (дальнейший текст его не сдвинет), иначе None; что её кончает
-    для «сырого» показа (_end_by); и совпала ли она у _LINK: тогда начала внутри неё — не ссылки, как по целому тексту."""
-    if m.re is _REF_DEF:
-        blank = _REF_BLANK.match(text, m.end())
-        return ahead.find(LINE, blank.end() if blank else m.end()), LINE, False
-    if m.group("stylesheet"):
-        closing = _STYLE_END.search(text, m.end())
-        return closing.end() if closing else None, "", True
-    if m.group("quote"):
-        found = ahead.find(m.group("quote"), m.end())
-        return (None if found is None else found + 1), m.group("quote"), found is not None
-    token = m.group()
-    if token.endswith("]("):
-        target = _MD_TARGET.match(text, m.start())
-        return (target.end(), LINE, True) if target else (ahead.find(LINE, m.end()), LINE, False)
-    if token.endswith("<"):
-        return ahead.find(LINE, m.end()), LINE, False
-    if not m.group("imp") and m.start() and _WORD_BEFORE.match(text, m.start() - 1):
-        return m.end(), "", False                       # «my_url(»: у _LINK это не ссылка
-    link = _LINK.match(text, m.start())
-    if link is None:                                    # «)» внутри экранирования ещё не кончает CSS
-        return None, "", False
-    if m.group("imp") and len(text) - link.end() == 1 and text[-1] in "/\\":
-        return None, "", True                          # начало комментария или незаконченный escape
-    return (link.end() if link.end() < len(text) else None), "", True
-
-
-def _end_by(m: re.Match[str], whitespace_start: int) -> str:
-    """До чего отдавать ссылку без восстановления: до кавычки, конца строки, строки с целью или конца ответа."""
-    if m.re is _REF_DEF:
-        return REF_NEXT_LINE if m.end() >= whitespace_start else LINE
-    if m.group().endswith(("](", "<")):
-        return LINE
-    return m.group("quote") or ""
 
 
 def _openers(text: str, end: int) -> Iterator[re.Match[str]]:
@@ -1650,56 +1201,23 @@ def _openers(text: str, end: int) -> Iterator[re.Match[str]]:
 
 
 def link_spans(text: str, end: int, limit: int) -> list[tuple[int, int | None, str]] | None:
-    """Ссылки, открытые в text[:end], по порядку начала: начало, конец (_link_end — по всему text) и что кончает. Одним
+    """Ссылки, открытые в text[:end], по порядку начала: начало, конец по всему text и что кончает. Одним
     проходом, как разбор целого текста: начала внутри ссылки, совпавшей у _LINK, пропускаются, на первой ссылке с
     неизвестным концом разбор кончается (граница всё равно встанет перед ней). Начал больше limit — None, до поиска их
     концов."""
-    if rust is not None:
-        return rust.link_spans(text, _openers(text, end), limit, _REF_DEF, _STYLE_END, _MD_TARGET, _LINK)
-    ahead, spans, covered = _Ahead(text), [], 0
-    for count, m in enumerate(_openers(text, end), 1):
-        if count > limit:
-            return None
-        if m.start() < covered:
-            continue
-        stop, by, real = _link_end(text, m, ahead)
-        spans.append((m.start(), stop, by))
-        if stop is None:
-            break
-        if real:
-            covered = stop
-    return spans
+    return rust.link_spans(text, _openers(text, end), limit, _REF_DEF, _STYLE_END, _MD_TARGET, _LINK)
 
 
 def open_ends(text: str, spans: list[tuple[int, int | None, str]] | None) -> list[str]:
     """Что должно прийти, чтобы кончились все ссылки, открытые в text и, может быть, ещё не кончившиеся (для «сырого»
     показа сверх предела): каждый вид — один раз, по порядку; "" — только конец ответа. Начал сверх лимита — концы не
     ищутся, в счёт идут все начала."""
-    if rust is not None:
-        return rust.open_ends(text, _openers(text, len(text)), _REF_DEF, spans)
-    pending = 0 if spans is None else next((start for start, stop, _ in spans if stop is None), None)
-    if pending is None:
-        return []
-    ends: list[str] = []
-    whitespace_start = len(text.rstrip(" \t\r"))
-    for m in _openers(text, len(text)):                 # и начала внутри неоконченной: она может не совпасть у _LINK
-        if m.start() >= pending and (by := _end_by(m, whitespace_start)) not in ends:
-            ends.append(by)
-    return [""] if "" in ends else ends
+    return rust.open_ends(text, _openers(text, len(text)), _REF_DEF, spans)
 
 
 def pending_opener(text: str) -> tuple[int, str] | None:
     """Где начинается недописанная ссылка и можно ли следить за ней без хранения всего начала."""
-    if rust is not None:
-        return rust.pending_opener(text, _OPENER_TAIL)
-    tail = _OPENER_TAIL.search(text)
-    if tail is None:
-        return None
-    if tail["equal"]:
-        return tail.start(), ATTR_VALUE
-    if tail["attr"] and text[-1].isspace():    # без пробела имя ещё может продолжиться: src → srcset
-        return tail.start(), ATTR_EQUAL
-    return tail.start(), ""
+    return rust.pending_opener(text, _OPENER_TAIL)
 
 
 def opener_tail(text: str, end: int) -> int | None:
@@ -1732,27 +1250,7 @@ class StreamRestorer:
     def feed(self, chunk: str) -> str:
         self.text += chunk
         limit = 256
-        if rust is not None:
-            cut, raw_end = rust.stream_prefix(self.text, self._cut, limit, link_spans, _OPENER_TAIL)
-        else:
-            cut = prefix = _whitespace_cut(self.text)
-            spans = link_spans(self.text, cut, limit)
-            if spans is None:
-                # Не восстанавливаем значения за пределом разбора ссылок до полной проверки в finish().
-                return self._shown + self.text[self._cut:safe_cut(self.text)]
-            for _ in range(limit + 1):
-                previous = cut
-                opener = opener_tail(self.text, cut)
-                if opener is not None:
-                    cut = opener
-                for start, end, _ in spans:
-                    if start < cut and (end is None or end > cut):
-                        cut = start
-                if previous == cut:
-                    break
-            else:
-                return self._shown
-            raw_end = safe_cut(self.text) if cut == prefix else cut
+        cut, raw_end = rust.stream_prefix(self.text, self._cut, limit, link_spans, _OPENER_TAIL)
         if cut != self._cut:
             self._cut = cut
             if self._restorer is None:

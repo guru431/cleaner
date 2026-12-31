@@ -11,8 +11,7 @@ ROOT = Path(__file__).resolve().parent
 
 def main():
     sys.path.insert(0, str(ROOT.parent))
-    os.environ["CLEANER_CORE"] = "python"
-    from cleaner.native import BINARY, source_id
+    from cleaner._rust_source import BINARY, source_id
 
     stamp = source_id()
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()

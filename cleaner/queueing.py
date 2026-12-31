@@ -19,8 +19,7 @@ class Budget:
         self.max_jobs, self.max_bytes = jobs, bytes_
         self.user_jobs, self.user_bytes = user_jobs, user_bytes
         self._lock = threading.Lock()
-        self._used: dict[str | None, tuple[int, int]] = {}
-        self._native = rust.QueueUsage() if rust is not None else None
+        self._native = rust.QueueUsage()
 
     def reserve(self, user: str | None, size: int = 0, count: int = 1, user_bytes: int | None = None) -> Reservation:
         """user_bytes — свой личный предел объёма вместо общего для пользователей (у адреса клиента он меньше)."""
@@ -30,35 +29,20 @@ class Budget:
     def _acquire(self, user: str | None, size: int, count: int, user_bytes: int | None = None) -> None:
         with self._lock:
             personal = self.user_bytes if user_bytes is None else user_bytes
-            if self._native is not None:
-                refused = self._native.acquire(user, (count, size), (self.user_jobs, personal),
-                                               (self.max_jobs, self.max_bytes))
-                if refused is not None:
-                    raise QueueFull(refused)
-                return
-            jobs, bytes_ = self._used.get(user, (0, 0))
-            if user is not None and (jobs + count > self.user_jobs or bytes_ + size > personal):
-                raise QueueFull(True)
-            if sum(v[0] for v in self._used.values()) + count > self.max_jobs or sum(v[1] for v in self._used.values()) + size > self.max_bytes:
-                raise QueueFull()
-            self._used[user] = jobs + count, bytes_ + size
+            refused = self._native.acquire(user, (count, size), (self.user_jobs, personal),
+                                           (self.max_jobs, self.max_bytes))
+            if refused is not None:
+                raise QueueFull(refused)
+            return
 
     def _release(self, user: str | None, size: int, count: int) -> None:
         with self._lock:
-            if self._native is not None:
-                self._native.give_back(user, (count, size))
-                return
-            jobs, bytes_ = self._used[user]
-            if jobs == count and bytes_ == size:
-                del self._used[user]
-            else:
-                self._used[user] = jobs - count, bytes_ - size
+            self._native.give_back(user, (count, size))
+            return
 
     def usage(self) -> tuple[int, int]:
         with self._lock:
-            if self._native is not None:
-                return self._native.usage()
-            return sum(v[0] for v in self._used.values()), sum(v[1] for v in self._used.values())
+            return self._native.usage()
 
 
 class Reservation:

@@ -15,4 +15,3 @@ tests:
 ```
 
 Перед запуском тестов соберите [ядро Rust](docs/rust.md) командой `.venv/Scripts/python.exe native/build.py`.
-Для сравнительного прогона Python задайте `CLEANER_CORE=python` в отдельной оболочке.

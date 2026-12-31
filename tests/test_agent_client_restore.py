@@ -196,39 +196,28 @@ class _Counting:
 
 
 class Scanned:
-    """Подсчёт прочитанных знаков без реального времени: safe_cut и проход link_spans по удержанному — целиком, поиск
-    конца ссылки (_LINK.match, _MD_TARGET.match, _Ahead.find) — от начала ссылки до найденного или до конца текста.
-    Сумма показывает, линейна ли работа по длине ответа."""
+    """Сколько знаков обработали парсеры ссылок, которые вызывает Rust."""
 
     def __init__(self, monkeypatch):
         self.total = 0
-        safe, spans, find = stream_module.safe_cut, stream_module.link_spans, restore_module._Ahead.find
-
-        def counted_cut(text: str) -> int:
-            self.total += len(text)
-            return safe(text)
+        spans = stream_module.link_spans
 
         def counted_spans(text: str, end: int, limit: int):
             self.total += len(text)
             return spans(text, end, limit)
 
-        def counted_find(ahead, what: str, pos: int):
-            known = ahead._found.get(what)
-            cached = known is not None and known[0] <= pos and (known[1] is None or known[1] >= pos)
-            found = find(ahead, what, pos)
-            if not cached:                                  # ответ из памяти текста не читает
-                self.total += (len(ahead.text) if found is None else found) - pos
-            return found
-
-        monkeypatch.setattr(stream_module, "safe_cut", counted_cut)
         monkeypatch.setattr(stream_module, "link_spans", counted_spans)
-        monkeypatch.setattr(restore_module._Ahead, "find", counted_find)
         for name in ("_LINK", "_MD_TARGET"):
             monkeypatch.setattr(restore_module, name, _Counting(getattr(restore_module, name), self))
 
 
-def feed_all(restorer: DeltaRestorer, text: str, size: int = 11) -> str:
-    return "".join(restorer.feed(text[i:i + size]) for i in range(0, len(text), size)) + restorer.finish()
+def feed_all(restorer: DeltaRestorer, text: str, size: int = 11, *, held_limit: int | None = None) -> str:
+    parts = []
+    for i in range(0, len(text), size):
+        parts.append(restorer.feed(text[i:i + size]))
+        if held_limit is not None:
+            assert len(restorer.text) <= held_limit
+    return "".join(parts) + restorer.finish()
 
 
 def test_long_unclosed_link_is_held_up_to_a_limit_then_passed_as_sent(chat, monkeypatch):
@@ -241,7 +230,7 @@ def test_long_unclosed_link_is_held_up_to_a_limit_then_passed_as_sent(chat, monk
     scanned = Scanned(monkeypatch)
     restorer = DeltaRestorer(*chat, links=True)
     out = feed_all(restorer, body)
-    assert scanned.total < 4 * len(body)
+    assert 0 < scanned.total < 4 * len(body)
     head, _, tail = out.partition("\n")
     assert head == body.partition("\n")[0] and EMAIL not in head                     # строка ссылки — как прислала модель
     assert tail == f"и {EMAIL}"                                                      # после неё — восстановлено
@@ -314,7 +303,7 @@ def test_closed_link_waiting_for_a_space_is_not_reparsed_per_delta(chat, monkeyp
     restorer = DeltaRestorer(*chat, original=lambda text: text, links=True)
     out = restorer.feed(head) + "".join(restorer.feed("y") for _ in range(500)) + restorer.feed(" end") + restorer.finish()
     assert out == head + "y" * 500 + " end"
-    assert scanned.total < 8 * len(head)
+    assert 0 < scanned.total < 8 * len(head)
 
 
 @pytest.mark.parametrize("unit", ["src(/*", "@import/*", "](", "url(", 'href="'])
@@ -330,7 +319,7 @@ def test_link_ends_are_found_in_linear_time(chat, monkeypatch, unit, shape):
     scanned = Scanned(monkeypatch)
     out = feed_all(DeltaRestorer(*chat, original=lambda text: text, links=True), body, size)
     assert out == body
-    assert scanned.total < 8 * len(body)
+    assert 0 < scanned.total < 8 * len(body)
 
 
 def test_unquoted_attribute_value_is_not_cut_from_its_name(chat):
@@ -420,27 +409,22 @@ def test_short_unclosed_link_is_still_decided_whole(chat):
     assert feed_all(DeltaRestorer(*chat, links=True), body) == body.replace(f"и {label}", f"и {EMAIL}")
 
 
-def test_long_tail_of_replacement_characters_is_not_held_whole(chat, monkeypatch):
+def test_long_tail_of_replacement_characters_is_not_held_whole(chat):
     """Ревью I4, второй случай: хвост без пробелов только из знаков записи замены (провайдер шлёт мегабайт букв)
     копился целиком; теперь держатся только последние 512 знаков. Метка в конце восстанавливается."""
     label = fake(chat, EMAIL)
     body = "x" * (64 * 1024) + f" {label}"
-    scanned = Scanned(monkeypatch)
-    out = feed_all(DeltaRestorer(*chat), body)
+    out = feed_all(DeltaRestorer(*chat), body, held_limit=512)
     assert out == "x" * (64 * 1024) + f" {EMAIL}"
-    assert scanned.total < 600 * (len(body) // 11 + 2)                              # по дельте — не больше ~512 знаков
 
 
-def test_label_candidate_with_endless_spaces_is_not_held_whole(chat, monkeypatch):
+def test_label_candidate_with_endless_spaces_is_not_held_whole(chat):
     """Продолжение I4: «<» и затем пробелы без конца держались целиком как начало искажённой метки и разбирались на
-    каждой дельте заново (1 МиБ — минуты). Теперь пробелов в кандидате — не больше stream.LABEL_SPACE_BYTES: дальше хвост
-    отдаётся как есть, удержанное не растёт."""
+    каждой дельте заново (1 МиБ — минуты). Сверх предела пробелов хвост отдаётся как есть, удержанное остаётся ограниченным."""
     label = fake(chat, EMAIL)
     spaces = " " * (256 * 1024)
     body = "Почта <" + spaces + label[1:] + f" и {label}"
-    scanned = Scanned(monkeypatch)
-    out = feed_all(DeltaRestorer(*chat), body, size=1024)
-    assert scanned.total < 2 * len(body)                                          # не квадрат: удержание ограничено
+    out = feed_all(DeltaRestorer(*chat), body, size=1024, held_limit=512)
     assert out.startswith("Почта <" + spaces) and out.endswith(f" и {EMAIL}")
 
 

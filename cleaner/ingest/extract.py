@@ -11,7 +11,6 @@ import posixpath
 import re
 import zipfile
 import zlib
-from collections import Counter
 from collections.abc import Callable, Sequence
 from contextlib import closing, contextmanager
 from copy import copy
@@ -131,62 +130,16 @@ Ocr = Callable[[bytes, str], str]          # изображение, MIME -> Mar
 Progress = Callable[[int, int], None]      # сделано, всего
 
 
-def _pdf_signature(data: bytes, ext: str) -> bool:
-    """«%PDF-» в начале файла. Читатели PDF терпят до 1024 байт мусора перед ним (заголовок MacBinary, ответ
-    HTTP, сохранённый вместе с файлом), но журнал или заметка, где «%PDF-» просто упомянут, — текст: без
-    расширения .pdf сдвинутая сигнатура засчитывается, только если перед ней двоичные байты, а не строки."""
-    at = data.find(b"%PDF-", 0, 1024)
-    if at <= 0:
-        return at == 0
-    return ext == "pdf" or any(byte < 0x20 and byte not in _TEXT_CONTROLS for byte in data[:at])
-
-
 def detect_kind(filename: str, data: bytes) -> str:
     """Вид файла по сигнатуре и расширению. Имя файла используется только здесь и нигде не сохраняется."""
     ext = PurePath(filename).suffix.lower().lstrip(".")
-    if rust is not None:
-        try:
-            return rust.document_kind(ext, data)
-        except ValueError as exc:
-            reasons = {"empty": "Файл пустой", "legacy": _LEGACY_REFUSED, "locked": _LOCKED,
-                       "mismatch": _MISMATCH, "unknown": "Формат файла не поддерживается",
-                       "rtf": "Формат файла не поддерживается: RTF сохраните как .docx или .txt"}
-            raise ExtractError(reasons[str(exc)]) from None
-    if not data:
-        raise ExtractError("Файл пустой")
-    if ext in _LEGACY:
-        raise ExtractError(_LEGACY_REFUSED)
-    if ext == "rtf" or _RTF.match(data):
-        # Русские буквы RTF записывает кодами \'cf\'e5…: как текст его не прочитать ни человеку, ни слоям.
-        raise ExtractError("Формат файла не поддерживается: RTF сохраните как .docx или .txt")
-    pdf = _pdf_signature(data, ext)
-    image = data.startswith((_PNG, _JPEG))
-    if ext in _OFFICE:
-        if data.startswith(_OLE):
-            # Зашифрованный OOXML лежит в контейнере OLE, а не в ZIP; без потока EncryptedPackage это старый .doc.
-            raise ExtractError(_LOCKED if _ENCRYPTED in data else _LEGACY_REFUSED)
-        if not data.startswith(_ZIP):
-            raise ExtractError(_MISMATCH)
-        return ext
-    if ext == "msg":
-        if not data.startswith(_OLE):
-            raise ExtractError(_MISMATCH)
-        return "msg"
-    if ext == "pdf" or pdf:
-        if not pdf:
-            raise ExtractError(_MISMATCH)
-        return "pdf"
-    if ext in ("png", "jpg", "jpeg") or image:
-        if not image:
-            raise ExtractError(_MISMATCH)
-        return "image"
-    if data.startswith((_ZIP, _OLE)):
-        raise ExtractError("Формат файла не поддерживается")
-    if ext in ("html", "htm"):
-        return "html"
-    if ext == "eml":
-        return "eml"
-    return "text"               # журналы, конфигурации, скрипты, CSV — любой текст (FR-2.2)
+    try:
+        return rust.document_kind(ext, data)
+    except ValueError as exc:
+        reasons = {"empty": "Файл пустой", "legacy": _LEGACY_REFUSED, "locked": _LOCKED,
+                   "mismatch": _MISMATCH, "unknown": "Формат файла не поддерживается",
+                   "rtf": "Формат файла не поддерживается: RTF сохраните как .docx или .txt"}
+        raise ExtractError(reasons[str(exc)]) from None
 
 
 class _OtherPart(Exception):
@@ -204,19 +157,6 @@ def _parse(package: zipfile.ZipFile, part: zipfile.ZipInfo, parser, enough: Call
     except (_OtherPart, expat.ExpatError, ValueError, OverflowError, zipfile.BadZipFile, EOFError, NotImplementedError,
             RuntimeError, zlib.error):
         pass
-
-
-def _point(ref: str, end: bool) -> tuple[int, int]:
-    """«B12» -> (12, 2). У ссылки на столбец или строку целиком («A», «5») недостающее — начало или край листа."""
-    match = _COORD.fullmatch(ref)
-    if match is None or not any(match.groups()):
-        raise ExtractError(_MISMATCH)
-    letters, digits = match.groups()
-    column = 0
-    for letter in letters.upper():
-        column = column * 26 + ord(letter) - 64
-    row = int(digits) if digits else (_SHEET_MAX[0] if end else 1)
-    return row, column or (_SHEET_MAX[1] if end else 1)
 
 
 class _NativeOffice:
@@ -253,103 +193,6 @@ class _NativeOffice:
         parser.StartElementHandler, parser.EndElementHandler = self._start, self.scan.on_end
         parser.CharacterDataHandler = self.scan.on_text
         _parse(package, part, parser, self.full)
-
-
-class _Cells:
-    """Ячейки листов XLSX потоком expat (_parse): чтение останавливается, как только предел превышен.
-    Строки и ячейки нумеруются, как у openpyxl (без атрибута r — следующая по счёту);
-    объединения и ссылки диапазоном openpyxl заполняет объектами ячеек, а Docling обходит всю область данных
-    листа — поэтому считается площадь области, а не число элементов <c>."""
-
-    def __init__(self, max_chars: int):
-        self.max_chars = max_chars
-        self.shown = 0          # клетки видимых листов, которые попадут в Markdown
-        self.area = 0                                       # клетки областей прочитанных листов
-        self.box: tuple[int, int, int, int] | None = None   # область текущего листа: верх, лево, низ, право
-        self.hidden = 0         # листы hidden и veryHidden из каталога книги (workbook.xml)
-        self.uncached = 0
-        self.formatted_columns: set[int] = set()
-        self.formatted_styles: set[str] = set()
-
-    def cells(self) -> int:
-        if self.box is None:
-            return self.area
-        top, left, bottom, right = self.box
-        return self.area + (bottom - top + 1) * (right - left + 1)
-
-    def text_too_long(self) -> bool:
-        return self.shown * _CELL_CHARS > self.max_chars
-
-    def full(self) -> bool:
-        return self.text_too_long() or self.cells() > _SHEET_AREA
-
-    def read(self, package: zipfile.ZipFile, part: zipfile.ZipInfo, *, visible: bool) -> None:
-        self.area, self.box = self.cells(), None
-        self.depth = self.row_depth = self.cell_depth = self.row = self.column = 0
-        self.has_value = self.book = False
-        self.visible = visible
-        parser = expat.ParserCreate()
-        parser.StartElementHandler, parser.EndElementHandler = self._start, self._end
-        parser.CharacterDataHandler = self._chars
-        _parse(package, part, parser, self.full)
-
-    def _cover(self, top: int, left: int, bottom: int, right: int) -> None:
-        box = self.box or (top, left, bottom, right)
-        self.box = (min(box[0], top), min(box[1], left), max(box[2], bottom), max(box[3], right))
-
-    def _start(self, name: str, attrs: dict[str, str]) -> None:
-        self.depth += 1
-        local = name.rpartition(":")[2]
-        if self.depth == 1 and local != "worksheet":
-            if local != "workbook":
-                raise _OtherPart
-            self.book = True
-        if self.book:
-            # Состояние листа Docling сравнивает только с «visible»: всё прочее уходит в невидимый слой.
-            if local == "sheet" and attrs.get("state", "visible") != "visible":
-                self.hidden += 1
-            return
-        if self.row_depth and self.depth == self.row_depth + 1:      # openpyxl считает ячейкой любой элемент строки
-            if "r" in attrs:
-                row, self.column = _point(attrs["r"], False)
-            else:
-                row, self.column = self.row, self.column + 1
-            self._cover(row, self.column, row, self.column)
-            self.cell_depth, self.has_value = self.depth, False
-            self.formula, self.cached, self.in_value = False, False, False
-            self.formatted = (attrs.get("t", "n") == "n" and attrs.get("s", "0") in self.formatted_styles)
-        elif self.cell_depth and local == "f":
-            self.formula = True
-        elif self.cell_depth and local in ("v", "is"):
-            self.has_value = True
-            self.in_value = local == "v"
-        elif local == "row":
-            self.row = int(float(attrs["r"])) if "r" in attrs else self.row + 1     # «5.0» openpyxl тоже читает
-            self.column, self.row_depth = 0, self.depth
-        elif local in ("mergeCell", "hyperlink") and "ref" in attrs:
-            first, _, last = attrs["ref"].partition(":")
-            (top, left), (bottom, right) = _point(first, False), _point(last or first, True)
-            self._cover(top, left, bottom, right)
-            if self.visible and local == "mergeCell":    # Docling повторяет текст объединения в каждой клетке
-                self.shown += (bottom - top + 1) * (right - left + 1)
-
-    def _chars(self, text: str) -> None:
-        if self.cell_depth and self.in_value and text.strip():
-            self.cached = True
-
-    def _end(self, name: str) -> None:
-        if self.cell_depth and name.rpartition(":")[2] == "v":
-            self.in_value = False
-        if self.depth == self.cell_depth:
-            self.shown += self.visible and self.has_value
-            if self.visible:
-                self.uncached += self.formula and not self.cached
-                if self.cached and self.formatted:
-                    self.formatted_columns.add(self.column)
-            self.cell_depth = 0
-        elif self.depth == self.row_depth:
-            self.row_depth = 0
-        self.depth -= 1
 
 
 class _Text:
@@ -408,44 +251,6 @@ class _Text:
             self.chars += len("".join(data.split()))
 
 
-def _check_parts(package: zipfile.ZipFile, parts: Sequence[zipfile.ZipInfo]) -> set[str]:
-    """Проверяет каждый ZIP-поток до запуска внешних парсеров; возвращает имена XML-частей."""
-    markup = set()
-    markup_size = 0
-    for part in parts:
-        # В OOXML допустимы Store и Deflate. ZipExtFile обрезает результат по file_size до CRC; разрешаем один
-        # байт сверх каталога, чтобы обнаружить расхождение, не распаковывая весь повреждённый поток.
-        if part.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-            raise ExtractError(_MISMATCH)
-        bounded = copy(part)
-        bounded.file_size += 1
-        size = 0
-        is_markup = None
-        try:
-            with package.open(bounded) as stream:
-                while chunk := stream.read(1 << 20):
-                    if is_markup is None:
-                        head = chunk.lstrip(b"\x00\xef\xbb\xbf\xff\xfe \t\r\n")
-                        if head:
-                            is_markup = head.startswith(b"<")
-                            if is_markup:
-                                markup.add(part.filename)
-                                markup_size += part.file_size
-                                if markup_size > _MARKUP:
-                                    raise ExtractError(
-                                        f"Документ слишком большой для разбора: его разметка без сжатия больше "
-                                        f"{_MARKUP // 2**20} МБ. Разделите его на части"
-                                    )
-                    size += len(chunk)
-                    if size > part.file_size:
-                        raise ExtractError(_MISMATCH)
-        except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError, zlib.error, ValueError):
-            raise ExtractError(_MISMATCH) from None
-        if size != part.file_size:
-            raise ExtractError(_MISMATCH)
-    return markup
-
-
 def _hidden_worksheets(package: zipfile.ZipFile) -> set[str]:
     # Те же типы книги и нормализация связей, которые использует openpyxl.
     from openpyxl.xml.constants import ARC_WORKBOOK, XLSM, XLSX, XLTM, XLTX
@@ -471,14 +276,7 @@ def _hidden_worksheets(package: zipfile.ZipFile) -> set[str]:
         for row in read(posixpath.join(parent, "_rels", name + ".rels"), "Relationship")
         if "Id" in row and (target := row.get("Target")) and row.get("TargetMode") != "External"
     }
-    if rust is not None:
-        return rust.hidden_worksheets(read(book, "sheet"), rels)
-    visible, hidden = set(), set()
-    for row in read(book, "sheet"):
-        relation = next((value for attr, value in row.items() if attr.endswith(" id")), None)
-        if relation in rels:
-            (visible if row.get("state", "visible") == "visible" else hidden).add(rels[relation])
-    return hidden - visible
+    return rust.hidden_worksheets(read(book, "sheet"), rels)
 
 
 def _number_styles(package: zipfile.ZipFile) -> set[str]:
@@ -489,39 +287,11 @@ def _number_styles(package: zipfile.ZipFile) -> set[str]:
     if styles is None:
         return set()
     formats = {str(key): value for key, value in BUILTIN_FORMATS.items()}
-    if rust is not None:
-        scan = rust.NumberStyles(formats)
-        parser = expat.ParserCreate()
-        parser.StartElementHandler, parser.EndElementHandler = scan.start, scan.end
-        _parse(package, styles, parser, lambda: False)
-        return scan.changed()
-    cells = []
-    reading_cells = False
-
-    def start(name, attrs):
-        nonlocal reading_cells
-        local = name.rpartition(":")[2]
-        if local == "numFmt" and "numFmtId" in attrs:
-            formats[attrs["numFmtId"]] = attrs.get("formatCode", "")
-        elif local == "cellXfs":
-            reading_cells = True
-        elif local == "xf" and reading_cells:
-            cells.append(attrs.get("numFmtId", "0"))
-
-    def end(name):
-        nonlocal reading_cells
-        if name.rpartition(":")[2] == "cellXfs":
-            reading_cells = False
-
+    scan = rust.NumberStyles(formats)
     parser = expat.ParserCreate()
-    parser.StartElementHandler, parser.EndElementHandler = start, end
+    parser.StartElementHandler, parser.EndElementHandler = scan.start, scan.end
     _parse(package, styles, parser, lambda: False)
-
-    def changes_display(code: str) -> bool:
-        bare = re.sub(r'"[^"]*"|\\.', "", code)
-        return "%" in bare or bool(re.search(r"(?:^|;|\])0{2,}", bare))
-
-    return {str(index) for index, key in enumerate(cells) if changes_display(formats.get(key, ""))}
+    return scan.changed()
 
 
 def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, int, tuple[int, ...]]:
@@ -529,8 +299,8 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, in
     отклонён: ZIP-бомба, слишком много XML, таблица с заведомо длинным текстом или огромной областью листов,
     документ или презентация с заведомо длинным текстом.
     Ответ — число скрытых листов книги (у DOCX и PPTX — 0) и число рисунков пакета, текст которых не распознаётся."""
-    cells = _NativeOffice(kind, max_chars) if rust is not None else _Cells(max_chars)
-    stats = cells.scan if rust is not None else cells
+    cells = _NativeOffice(kind, max_chars)
+    stats = cells.scan
     try:
         package = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
@@ -539,33 +309,24 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, in
         parts = package.infolist()
         if len(parts) > 10_000:
             raise ExtractError("Документ содержит слишком много частей")
-        if rust is not None:
-            def chunks(part):
-                bounded = copy(part)
-                bounded.file_size += 1
-                with package.open(bounded) as stream:
-                    while chunk := stream.read(1 << 20):
-                        yield chunk
+        def chunks(part):
+            bounded = copy(part)
+            bounded.file_size += 1
+            with package.open(bounded) as stream:
+                while chunk := stream.read(1 << 20):
+                    yield chunk
 
-            try:
-                images, markup, error = rust.check_package(parts, chunks, PurePath, set(_PICTURES), _UNPACKED, _MARKUP)
-            except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError, zlib.error, ValueError):
-                raise ExtractError(_MISMATCH) from None
-            if error == "size":
-                raise ExtractError(f"Документ слишком большой для разбора: без сжатия больше {_UNPACKED // 2**20} МБ")
-            if error == "markup":
-                raise ExtractError(f"Документ слишком большой для разбора: его разметка без сжатия больше "
-                                   f"{_MARKUP // 2**20} МБ. Разделите его на части")
-            if error:
-                raise ExtractError(_MISMATCH)
-        else:
-            images = sum(
-                1 for part in parts
-                if "/media/" in f"/{part.filename}" and PurePath(part.filename).suffix.lower().lstrip(".") in _PICTURES
-            )
-            if sum(part.file_size for part in parts) > _UNPACKED:
-                raise ExtractError(f"Документ слишком большой для разбора: без сжатия больше {_UNPACKED // 2**20} МБ")
-            markup = _check_parts(package, parts)
+        try:
+            images, markup, error = rust.check_package(parts, chunks, PurePath, set(_PICTURES), _UNPACKED, _MARKUP)
+        except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError, zlib.error, ValueError):
+            raise ExtractError(_MISMATCH) from None
+        if error == "size":
+            raise ExtractError(f"Документ слишком большой для разбора: без сжатия больше {_UNPACKED // 2**20} МБ")
+        if error == "markup":
+            raise ExtractError(f"Документ слишком большой для разбора: его разметка без сжатия больше "
+                               f"{_MARKUP // 2**20} МБ. Разделите его на части")
+        if error:
+            raise ExtractError(_MISMATCH)
         if kind == "xlsx":             # таблица — точнее, по ячейкам: причина отказа понятнее пользователю
             hidden = _hidden_worksheets(package)
             stats.formatted_styles = _number_styles(package)
@@ -583,7 +344,7 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, in
                         f"{_SPLIT_TABLE}"
                     )
         if kind in _TEXT_PATHS:        # после предела разметки: дольше всего читается XML без текста
-            text = cells if rust is not None else _Text(kind, max_chars)
+            text = cells
             for part in parts:
                 if part.filename not in markup:
                     continue
@@ -690,28 +451,13 @@ def _page_kinds(data: bytes, pdf=None) -> list[tuple[str, bool, int]]:
                 text = textpage.get_text_range()
                 found, boxes, truncated = _images(page)
                 left, bottom, right, top = _bounds(page)
-                if rust is not None:
-                    chars, covered = rust.pdf_classify(text, (left, bottom, right, top), boxes, found, truncated, _IMAGE_SHARE)
-                    if covered < 0:
-                        kind = "mixed" if chars else "scan"
-                    else:
-                        kind = "text" if not covered or _layer_inside(textpage, boxes) * _LAYER_AREA >= covered else "mixed"
-                    result.append((kind, found or truncated, chars))
-                    continue
-                chars = len("".join(text.replace("\x00", "").split()))
-                area = (right - left) * (top - bottom)
-                # Перекрытия не вычитаются — доля оценивается сверху; но площадь изображений не больше страницы: сжатие
-                # MRC кладёт под слой распознавания два растра на всю страницу (фон и маску букв).
-                covered = min(sum((box[2] - box[0]) * (box[3] - box[1]) for box in boxes), max(area, 0))
-                if truncated:
+                chars, covered = rust.pdf_classify(text, (left, bottom, right, top), boxes, found, truncated, _IMAGE_SHARE)
+                if covered < 0:
                     kind = "mixed" if chars else "scan"
-                elif not chars:
-                    kind = "scan" if found else "text"
-                elif area <= 0 or covered < _IMAGE_SHARE * area:
-                    kind = "text"
                 else:
-                    kind = "text" if _layer_inside(textpage, boxes) * _LAYER_AREA >= covered else "mixed"
+                    kind = "text" if not covered or _layer_inside(textpage, boxes) * _LAYER_AREA >= covered else "mixed"
                 result.append((kind, found or truncated, chars))
+                continue
         return result
 
 
@@ -738,11 +484,8 @@ class PdfEstimate:
 
 
 def _estimate(found: list[tuple[str, bool, int]], ocr_all: bool) -> PdfEstimate:
-    if rust is not None:
-        _, ocr, chars = rust.pdf_plan(found, ocr_all)
-        return PdfEstimate(len(found), len(ocr), chars)
-    ocr = sum(1 for kind, _, _ in found if ocr_all or kind != "text")
-    return PdfEstimate(len(found), ocr, sum(chars for kind, _, chars in found if kind != "scan"))
+    _, ocr, chars = rust.pdf_plan(found, ocr_all)
+    return PdfEstimate(len(found), len(ocr), chars)
 
 
 def estimate_pdf(data: bytes, ocr_all: bool = False) -> PdfEstimate:
@@ -754,10 +497,6 @@ def _key(text: str) -> str:
     return " ".join(_MARKDOWN_INLINE.sub(r"\2", _MARKDOWN_PREFIX.sub("", text)).casefold().split())
 
 
-def _alnum(text: str) -> str:
-    return "".join(_WORDS.findall(text))
-
-
 def _numeric_conflicts(recognised: str, layer: str) -> bool:
     def values(line):
         key = _key(line)
@@ -766,23 +505,10 @@ def _numeric_conflicts(recognised: str, layer: str) -> bool:
         return words, numbers
 
     lines = [line for line in recognised.splitlines() if line.strip()]
-    if rust is not None:
-        return rust.pdf_conflicts(
-            [_key(" ".join(lines[i:j])) for i in range(len(lines)) for j in range(i + 1, min(i + 3, len(lines)) + 1)],
-            [_key(line) for line in layer.splitlines()],
-        )
-    candidates: dict[str, set] = {}
-    for index in range(len(lines)):
-        for end in range(index + 1, min(index + 3, len(lines)) + 1):
-            words, numbers = values(" ".join(lines[index:end]))
-            if len(words) >= 3 and numbers:
-                candidates.setdefault(words, set()).add(numbers)
-    for line in layer.splitlines():
-        words, numbers = values(line)
-        matches = candidates.get(words)
-        if numbers and matches and numbers not in matches:
-            return True
-    return False
+    return rust.pdf_conflicts(
+        [_key(" ".join(lines[i:j])) for i in range(len(lines)) for j in range(i + 1, min(i + 3, len(lines)) + 1)],
+        [_key(line) for line in layer.splitlines()],
+    )
 
 
 def _merge(recognised: str, layer: str) -> str:
@@ -792,54 +518,7 @@ def _merge(recognised: str, layer: str) -> str:
     ocr_lines = recognised.splitlines()
     ocr_keys = [_key(line) for line in ocr_lines]
     layer_lines = [(line, _key(line)) for line in layer.splitlines()]
-    if rust is not None:
-        return rust.pdf_merge(list(zip(ocr_lines, ocr_keys)), layer_lines)
-    ocr_counts = Counter(ocr_keys)
-    available = ocr_counts.copy()
-    digital = Counter(key for _, key in layer_lines)
-    numeric = {key: _alnum(key) for key in digital if any(ch.isdecimal() for ch in key)}
-    variants = Counter(numeric.values())
-    by_alnum: dict[str, list[int]] = {}
-    remaining = list(ocr_keys)
-    reserved = digital.copy()
-    for index, key in enumerate(ocr_keys):
-        if reserved[key]:
-            reserved[key] -= 1
-            remaining[index] = "\0"
-        else:
-            by_alnum.setdefault(_alnum(key), []).append(index)
-    matches = {plain: indexes[::-1] for plain, indexes in by_alnum.items()
-               if variants[plain] == 1 and len({ocr_keys[index] for index in indexes}) == 1}
-    extra = []
-    unmatched = []
-    for line, key in layer_lines:
-        if not _WORDS.search(key):
-            continue
-        if available[key]:
-            available[key] -= 1
-            continue
-        if key in numeric:
-            matching = matches.get(numeric[key], [])
-            if matching:
-                index = matching.pop()
-                remaining[index] = "\0"
-                ocr_lines[index] = line
-                continue
-        unmatched.append((line, key))
-    seen_text = " ".join(filter(None, remaining))
-    consumed = bytearray(len(seen_text))
-    cursors = {}
-    for line, key in unmatched:
-        pattern = re.compile(r"(?<!\w)" + re.escape(key) + r"(?!\w)")
-        for hit in pattern.finditer(seen_text, cursors.get(key, 0)):
-            if not any(consumed[hit.start():hit.end()]):
-                consumed[hit.start():hit.end()] = b"\1" * len(key)
-                cursors[key] = hit.end()
-                break
-        else:
-            cursors[key] = len(seen_text)
-            extra.append(line)
-    return "\n\n".join(part for lines in (ocr_lines, extra) if (part := "\n".join(lines).strip()))
+    return rust.pdf_merge(list(zip(ocr_lines, ocr_keys)), layer_lines)
 
 
 def _scale(width: float, height: float) -> float:
@@ -861,17 +540,6 @@ def _render(pdf, number: int) -> bytes:
         return buffer.getvalue()
 
 
-def _is_email_attachment(part: Message) -> bool:
-    content_type = part.get_content_type()
-    disposition = part.get_content_disposition()
-    return bool(
-        disposition == "attachment" or part.get_filename()
-        or content_type in ("message/rfc822", "text/rtf")
-        or part.get_content_maintype() not in ("text", "multipart")
-        or ((disposition == "inline" or part.get("Content-ID")) and content_type not in ("text/plain", "text/html"))
-    )
-
-
 def _empty_email_body(message: Message) -> None:
     for key in ("Content-Type", "Content-Disposition", "Content-Transfer-Encoding", "Content-ID"):
         del message[key]
@@ -881,47 +549,10 @@ def _empty_email_body(message: Message) -> None:
 def _eml_without_attachments(data: bytes, html_to_text=None) -> tuple[bytes, int]:
     """Считаем и убираем вложения до Docling: mailparser иначе читает и тело вложенного письма."""
     message = message_from_bytes(data)
-    if rust is not None:
-        selected = rust.visible_mail(message, _empty_email_body, html_to_text is not None)
-        if selected is None:
-            raise ExtractError(_MISMATCH)
-        count, body, html = selected
-    else:
-        if _is_email_attachment(message):
-            _empty_email_body(message)
-            return message.as_bytes(), 1
-        count = 0
-        pending = [(message, 0)]
-        while pending:
-            part, depth = pending.pop()
-            if depth > 80:
-                raise ExtractError(_MISMATCH)
-            if not part.is_multipart():
-                continue
-            children = part.get_payload()
-            kept = [child for child in children if not _is_email_attachment(child)]
-            pending.extend((child, depth + 1) for child in kept)
-            if len(kept) == len(children):
-                continue
-            count += len(children) - len(kept)
-            if kept:
-                part.set_payload(kept)
-            else:
-                _empty_email_body(part)
-        if html_to_text is None:
-            return (message.as_bytes() if count else data), count
-
-        def leaves(part):
-            if not part.is_multipart():
-                return [part]
-            groups = [leaves(child) for child in part.get_payload()]
-            if part.get_content_subtype() == "alternative":
-                return next((group for group in groups if any(child.get_content_type() == "text/plain" for child in group)),
-                            groups[-1] if groups else [])
-            return [child for group in groups for child in group]
-
-        body = leaves(message)
-        html = [part for part in body if part.get_content_type() == "text/html"]
+    selected = rust.visible_mail(message, _empty_email_body, html_to_text is not None)
+    if selected is None:
+        raise ExtractError(_MISMATCH)
+    count, body, html = selected
     # Docling выбирает text/plain даже у mixed. Переводим независимые HTML-части в Markdown в порядке вложения.
     if html and (len(body) > 1):
         for part in html:
@@ -1044,94 +675,23 @@ class Extractor:
         except DetectorError:           # ключ шлюза не задан или адрес отклонён (engines.client)
             return None, True
 
-    @staticmethod
-    def _page_text(text: str) -> str:
-        return text.replace("\r\n", "\n").replace("\r", "\n").strip()
-
-    def _too_long(self, texts: dict[int, str]) -> None:
-        """Уже полученный текст страниц длиннее предела: дальше не распознавать — итог всё равно отклонили бы."""
-        lengths = [len(page) for text in texts.values() if (page := self._page_text(text))]
-        if sum(lengths) + 2 * max(0, len(lengths) - 1) > self.max_chars:
-            raise ExtractError(_PDF_TOO_LONG.format(self.max_chars))
-
     def _pdf(self, data: bytes, progress: Progress, ocr_all: bool = False) -> Extracted:
         with _open_pdf(data) as pdf:
             return self._pdf_open(pdf, data, progress, ocr_all)
 
     def _pdf_open(self, pdf, data: bytes, progress: Progress, ocr_all: bool) -> Extracted:
         found = _page_kinds(data, pdf)
-        if rust is not None:
-            def scan(number):
-                try:
-                    text, _ = self._page(_render(pdf, number), "image/png", number)
-                    return text, None
-                except _PageRefused as exc:
-                    return "", str(exc)
+        def scan(number):
+            try:
+                text, _ = self._page(_render(pdf, number), "image/png", number)
+                return text, None
+            except _PageRefused as exc:
+                return "", str(exc)
 
-            return rust.extract_pdf(
-                found, ocr_all, self.max_chars,
-                lambda pages, ocr: self.documents.pdf_pages(data, pages, ocr_pages=ocr),
-                scan, lambda number: self._over_layer(pdf, number),
-                lambda text, layer: (_merge(text, layer), _numeric_conflicts(text, layer)),
-                progress, Extracted, ExtractError, _PDF_TOO_LONG.format(self.max_chars),
-            )
-        kinds = [kind for kind, _, _ in found]
-        _estimate(found, ocr_all).check(self.max_chars)
-        text_pages = [number for number, kind in enumerate(kinds, 1) if kind != "scan"]
-        ocr_pages = [number for number, kind in enumerate(kinds, 1) if ocr_all or kind != "text"]
-        texts = self.documents.pdf_pages(data, text_pages, ocr_pages=ocr_pages) if text_pages else {}
-        self._too_long(texts)
-        unread: list[int] = []
-        doubtful: list[int] = []
-        failed: list[int] = []
-        conflicts: list[int] = []
-        refused: _PageRefused | None = None
-        blank: list[int] = []           # распознавание не дало текста: страница не из распознанных
-
-        down = False            # недоступно целиком — у остальных страниц со слоем его не ждать (тайм-аут на каждой)
-        for done, number in enumerate(ocr_pages):
-            progress(done, len(ocr_pages))
-            if kinds[number - 1] == "scan" and not texts.get(number, "").strip():
-                # Отказ одной страницы (ответ обрезан, изображение не принято) не теряет распознанные: страница — в
-                # failed_pages (решение владельца 25.10.2026). Недоступное целиком распознавание файл по-прежнему отклоняет.
-                try:
-                    texts[number], missed = self._page(_render(pdf, number), "image/png", number)
-                except _PageRefused as exc:
-                    failed.append(number)
-                    blank.append(number)
-                    refused = refused or exc
-                    continue
-                unread += missed
-                blank.extend(missed)
-                self._too_long(texts)
-                continue
-            recognised, down = (None, True) if down else self._over_layer(pdf, number)
-            if recognised is None or not recognised.strip():
-                # Сомнительна только страница с изображением: без него (отметка «на всех страницах») пустой итог —
-                # пустая страница, а отказ оставляет слой, как и без отметки.
-                blank.append(number)
-                if recognised is None or found[number - 1][1]:
-                    doubtful.append(number)
-            else:
-                layer = texts.get(number, "")
-                if _numeric_conflicts(recognised, layer):
-                    conflicts.append(number)
-                texts[number] = _merge(recognised, layer)
-                self._too_long(texts)
-        if ocr_pages:
-            progress(len(ocr_pages), len(ocr_pages))
-        pages = [self._page_text(texts.get(number, "")) for number in range(1, len(kinds) + 1)]
-        text = "\n\n".join(page for page in pages if page)
-        bounds = []
-        offset = 0
-        for number, page in enumerate(pages, 1):
-            if page:
-                bounds.append((number, offset, offset + len(page)))
-                offset += len(page) + 2
-        if refused is not None and not text:
-            raise ExtractError(str(refused))        # причина отказа полезнее, чем «в файле не найден текст»
-        return Extracted(
-            text, "pdf", len(kinds), tuple(number for number in ocr_pages if number not in blank), tuple(unread),
-            doubtful_pages=tuple(doubtful), failed_pages=tuple(failed), page_bounds=tuple(bounds),
-            numeric_conflicts=tuple(conflicts),
+        return rust.extract_pdf(
+            found, ocr_all, self.max_chars,
+            lambda pages, ocr: self.documents.pdf_pages(data, pages, ocr_pages=ocr),
+            scan, lambda number: self._over_layer(pdf, number),
+            lambda text, layer: (_merge(text, layer), _numeric_conflicts(text, layer)),
+            progress, Extracted, ExtractError, _PDF_TOO_LONG.format(self.max_chars),
         )

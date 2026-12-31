@@ -13,8 +13,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from cleaner.core.detect.merge import NAME_WORDS, adjacent_name_parts
-from cleaner.core.detect.ner import ADDRESS_GAP, ADDRESS_GAP_MAX
+from cleaner.core.detect.merge import NAME_WORDS
+from cleaner.core.detect.ner import ADDRESS_GAP_MAX
 from cleaner.native import rust
 
 # Версия преобразования разметки: другой номер — другие сущности, и замер с прежним несопоставим.
@@ -72,21 +72,7 @@ def bio_to_spans(
                 return None
             offsets.append(found.span())
             position = found.end()
-    if rust is not None:
-        return text, rust.bio_spans(offsets, tags)
-    spans: list[list] = []
-    inside = None                   # метка фрагмента, которым кончился предыдущий токен
-    for (start, end), tag in zip(offsets, tags):
-        if tag == "O" or "-" not in tag:
-            inside = None
-            continue
-        prefix, label = tag.split("-", 1)
-        if prefix == "I" and inside == label:
-            spans[-1][1] = end
-        else:
-            spans.append([start, end, label])
-        inside = label
-    return text, [(start, end, label) for start, end, label in spans]
+    return text, rust.bio_spans(offsets, tags)
 
 
 def convert(text: str, spans: Sequence[tuple[int, int, str]], unmapped: Counter) -> dict:
@@ -98,57 +84,7 @@ def convert(text: str, spans: Sequence[tuple[int, int, str]], unmapped: Counter)
     остаются разными сущностями — у открытых наборов нет разметки, что это один человек."""
     unmapped.update(label for _, _, label in spans if label not in LABELS)
     mapped = [(start, end, LABELS[label]) for start, end, label in spans if label in LABELS]
-    if rust is not None:
-        return {"text": text, "spans": rust.convert_dataset(text, mapped, NAME_WORDS, ADDRESS_GAP_MAX)}
-    people: list[tuple[int, int, str]] = []
-    for start, end, _ in sorted(item for item in mapped if item[2] == "person"):
-        if people and start < people[-1][1]:
-            first, last, _ = people[-1]
-            people[-1] = (first, max(last, end), "person")
-        else:
-            people.append((start, end, "person"))
-    items = sorted(people + [item for item in mapped if item[2] != "person"])
-    groups: list[list] = []                          # [начало, конец, вид, есть ли улица или дом]
-    run: list[tuple[int, int]] = []                  # части ряда имени, которым кончается groups
-    words, listed = 0, False                         # слов в ряду; ряд длиннее имени — его части в groups по отдельности
-    for start, end, kind in items:
-        last = groups[-1] if groups else None
-        gap = text[last[1]:start] if last else ""
-        count = max(1, len(text[start:end].split()))
-        if (
-            kind == "person" and last is not None and last[2] == "person"
-            and adjacent_name_parts(text, last[0], last[1], start)
-        ):
-            run.append((start, end))
-            words += count
-            if listed:
-                groups.append([start, end, kind, False])
-            elif words <= NAME_WORDS:
-                last[1] = max(last[1], end)
-            else:
-                listed = True
-                groups[-1:] = [[s, e, kind, False] for s, e in run]
-            continue
-        if kind == "person":
-            run, words, listed = [(start, end)], count, False
-        joinable = (
-            last is not None and kind in ("street", "place") and last[2] in ("street", "place")
-            and len(gap) <= ADDRESS_GAP_MAX and ADDRESS_GAP.fullmatch(gap)
-        )
-        if joinable:
-            last[1] = max(last[1], end)
-            last[3] = last[3] or kind == "street"
-        else:
-            groups.append([start, end, kind, kind == "street"])
-    out: list[dict] = []
-    entities: dict[tuple[str, str], int] = {}
-    for start, end, kind, has_street in groups:
-        if kind in ("street", "place") and not has_street:
-            continue                                  # город или страна сами по себе адресом не считаются
-        type_ = "PERSON" if kind == "person" else "ADDRESS" if kind in ("street", "place") else kind
-        entity = entities.setdefault((type_, " ".join(text[start:end].split()).casefold()), len(entities))
-        out.append({"start": start, "end": end, "type": type_, "entity": entity})
-    return {"text": text, "spans": out}
+    return {"text": text, "spans": rust.convert_dataset(text, mapped, NAME_WORDS, ADDRESS_GAP_MAX)}
 
 
 def manifest_path(path: Path) -> Path:

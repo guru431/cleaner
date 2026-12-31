@@ -7,12 +7,11 @@ import pytest
 
 from cleaner import agent_service, local_llm
 from cleaner.core import pipeline
-from cleaner.core.agent import chat, coverage, ledger, responses, stream, walk
+from cleaner.core.agent import coverage, ledger, stream, walk
 from cleaner.core.agent.protocol import PROTOCOLS
 from cleaner.egress import cloud, streaming
 
 RUST = agent_service.rust
-pytestmark = pytest.mark.skipif(RUST is None, reason="CLEANER_CORE=rust")
 
 
 @pytest.mark.parametrize("name", PROTOCOLS)
@@ -35,7 +34,6 @@ def test_wire_rechecks_body_and_transport_separately(name, state, settings):
 
 
 def test_client_outline_preserves_receipt_positions_across_directions(state, settings):
-    proto = PROTOCOLS["chat"]
     body = {"messages": [
         {"role": "system", "content": "подсказка"}, {"role": "user", "content": "проверить"},
         {"role": "assistant", "reasoning_content": "заметка", "content": "готово",
@@ -44,8 +42,11 @@ def test_client_outline_preserves_receipt_positions_across_directions(state, set
     ], "tools": [{"type": "function", "function": {"name": "lookup"}}]}
     prepared = agent_service._Prepared(bytes(range(32)), settings, state, {"in": [], "out": []})
     history = RUST.AgentHistory("chat", body, prepared, [], lambda *args: {}, walk.Unit)
-    order = sorted(proto.units(body), key=proto.is_model_block)
-    assert history.outline(body, "правило") == agent_service._outline(proto, body, order, "правило")
+    outline = history.outline(body, "правило")
+    assert outline["tools"] == 1
+    assert [row["role"] for row in outline["messages"]][-3:] == ["user", "assistant", "tool"]
+    assistant = outline["messages"][-2]
+    assert assistant["blocks"] and assistant["calls"] and isinstance(assistant["reasoning"], int)
     assert RUST.agent_chat_options(body) == (1, ["lookup"])
 
 
@@ -61,7 +62,7 @@ def test_session_and_permitted_tool_names_follow_the_protocol():
 
 
 @pytest.mark.parametrize("name", PROTOCOLS)
-def test_exchange_replays_old_and_fresh_parts_identically(name, state, settings, clock, monkeypatch):
+def test_exchange_replays_old_and_fresh_parts_identically(name, state, settings, clock):
     proto = PROTOCOLS[name]
     secret = bytes(range(32))
     key = SimpleNamespace(hold_secrets=True, layers={})
@@ -93,19 +94,12 @@ def test_exchange_replays_old_and_fresh_parts_identically(name, state, settings,
         return (entries, result.out, result.repeated, result.trusted, result.unfamiliar, result.model_blocks,
                 result.model_fresh, result.blocks, result.replaced, result.withheld)
 
-    def compare():
-        native = run()
-        with monkeypatch.context() as patch:
-            for module in (agent_service, walk, chat, responses, coverage, ledger):
-                patch.setattr(module, "rust", None)
-            assert native == run()
-        return native
-
-    entries, *_ = compare()
+    entries, *_ = run()
+    assert entries
     wires.update({(row.direction, row.digest): row.wire for row in entries})
-    assert compare()[0] == []
+    assert run()[0] == []
     key.layers["ner"] = True
-    assert len(compare()[0]) == 2  # Group hashes include the enabled checks.
+    assert len(run()[0]) == 2  # Group hashes include the enabled checks.
 
 
 @pytest.mark.parametrize(("name", "events"), [
@@ -116,7 +110,7 @@ def test_exchange_replays_old_and_fresh_parts_identically(name, state, settings,
                    {"type": "error", "error": {"type": "api_error"}}]),
     ("responses", [{"type": "response.output_text.delta", "output_index": 0, "delta": "ответ"}]),
 ])
-def test_stream_terminal_status_and_partial_delivery(name, events, state, settings, monkeypatch):
+def test_stream_terminal_status_and_partial_delivery(name, events, state, settings):
     proto = PROTOCOLS[name]
     lines = [line for event in events for line in
              ("data: " + (event if isinstance(event, str) else json.dumps(event)), "")]
@@ -135,13 +129,14 @@ def test_stream_terminal_status_and_partial_delivery(name, events, state, settin
         assert len(final) == 1
         return chunks, final, reader.pairs
 
-    native = [run(i) for i in range(len(events) + 2)]
-    for module in (agent_service, stream, chat, responses):
-        monkeypatch.setattr(module, "rust", None)
-    assert native == [run(i) for i in range(len(events) + 2)]
+    complete = run(0)
+    assert complete[1][0][0] is (name == "chat")
+    for cut in range(1, len(complete[0])):
+        interrupted = run(cut)
+        assert interrupted[0] == complete[0][:cut]
 
 
-def test_multibyte_delta_overflow_and_partial_links_match_python(state, settings, monkeypatch):
+def test_multibyte_delta_overflow_and_partial_links(state, settings, monkeypatch):
     monkeypatch.setattr(stream, "LINK_BYTES", 55)
 
     def run():
@@ -149,9 +144,9 @@ def test_multibyte_delta_overflow_and_partial_links_match_python(state, settings
         chunks = ["яблоко 🚀 ", '<img src="', "ю" * 24, "а" * 40, '"> ещё ', "ссылка [тут](", "x" * 65, ")\n", "я"]
         return [*(d.feed(chunk) for chunk in chunks), d.finish()]
 
-    native = run()
-    monkeypatch.setattr(stream, "rust", None)
-    assert native == run()
+    output = "".join(run())
+    assert output.startswith("ЯБЛОКО 🚀 ") and output.endswith("\nЯ")
+    assert "ю" * 24 in output and "x" * 65 in output
 
 
 def test_bounded_chunks_preserve_redaction_and_reject_before_next_chunk():
@@ -170,9 +165,7 @@ def test_bounded_chunks_preserve_redaction_and_reject_before_next_chunk():
                                      ["токен".encode()]) == "строка ***".encode()
 
 
-def test_streamed_redaction_and_filter_outcome_match_python(monkeypatch):
-    from cleaner.egress.protocols import openai
-
+def test_streamed_redaction_and_filter_outcome():
     def run():
         events = [
             {"choices": [{"delta": {"content": "начало dem"}}]},
@@ -189,13 +182,10 @@ def test_streamed_redaction_and_filter_outcome_match_python(monkeypatch):
         assert result == {"incomplete": "Ответ ограничен фильтром провайдера"}
         return pieces, result
 
-    native = run()
-    monkeypatch.setattr(cloud, "rust", None)
-    monkeypatch.setattr(openai, "rust", None)
-    assert native == run()
+    run()
 
 
-def test_local_ocr_retry_and_strict_completion_match_python(monkeypatch):
+def test_local_ocr_retry_and_strict_completion():
     def run():
         waits, sent, errors = [], [], []
         replies = iter([
@@ -219,6 +209,5 @@ def test_local_ocr_retry_and_strict_completion_match_python(monkeypatch):
         errors.append((caught.value.code, str(caught.value)))
         return sent, errors, waits
 
-    native = run()
-    monkeypatch.setattr(local_llm, "rust", None)
-    assert native == run()
+    sent, errors, _ = run()
+    assert len(sent) == 5 and len(errors) == 1

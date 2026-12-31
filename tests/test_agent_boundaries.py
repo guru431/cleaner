@@ -14,7 +14,7 @@ import pytest
 from cleaner import agent_service
 from cleaner.agent_service import AgentCall, AgentRefused, AgentService
 from cleaner.core.agent.protocol import PROTOCOLS
-from cleaner.core.agent.stream import LABEL_SPACE_BYTES, DeltaRestorer
+from cleaner.core.agent.stream import DeltaRestorer
 from cleaner.core.agent import stream as streams
 from cleaner.core.agent import ledger
 from cleaner.core.pipeline import sanitize
@@ -370,7 +370,7 @@ def test_receipts_are_compressed_and_old_ones_still_read(gateway, repo):
 @pytest.mark.parametrize("spaces", [100, 254, 300, 1024])
 @pytest.mark.parametrize("size", [1, 17, 4096])
 def test_stream_restoration_keeps_long_unfinished_label(state, settings, spaces, size):
-    """Искажённая метка с пробелами держится до stream.LABEL_SPACE_BYTES пробелов в кандидате (здесь их spaces + 2) и
+    """Искажённая метка держится до 256 пробелов в кандидате (здесь их spaces + 2) и
     восстанавливается, как целиком. Сверх предела (продолжение ревью I4: «<» и мегабайт пробелов) кандидат при мелких
     дельтах отдаётся как есть — метка остаётся меткой, оригинал не появляется."""
     sanitize(state, EMAIL, settings)
@@ -378,7 +378,7 @@ def test_stream_restoration_keeps_long_unfinished_label(state, settings, spaces,
     restorer = DeltaRestorer(state, settings)
     restored = "".join(restorer.feed(text[i:i + size]) for i in range(0, len(text), size)) + restorer.finish()
     whole = originals(state, settings)(text)
-    if spaces + 2 <= LABEL_SPACE_BYTES:
+    if spaces + 2 <= 256:
         assert restored == whole
     else:
         assert restored in (whole, text)

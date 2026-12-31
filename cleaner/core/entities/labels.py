@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 from functools import lru_cache
 
 from cleaner.core.detect.base import load_builtin
@@ -35,12 +34,7 @@ def format_label(style: str, type_: EntityType, number: int | str) -> str:
 
 def bare_label(match: re.Match[str]) -> str:
     digits = match.group("num")
-    if rust is not None:
-        return rust.bare_label(match.group("type"), digits)
-    if not digits.isascii():
-        digits = "".join(str(unicodedata.decimal(c)) for c in digits)
-    kind = match.group("type").replace("\\", "").upper()
-    return f"{kind}_{digits.lstrip('0') or '0'}"
+    return rust.bare_label(match.group("type"), digits)
 
 
 @lru_cache(maxsize=65536)
@@ -59,16 +53,5 @@ def domain_labels(state: ChatState) -> set[str]:
     .sh и .py тоже домены верхнего уровня), или метка кончает записанное имя (домен с неизвестным суффиксом из адреса
     ссылки). Доменом их считают и конвейер — имя рядом с меткой и адрес e-mail (5.4, 5.10), — и восстановление — хост
     ссылки (7)."""
-    domains = set()
     suffixes = hostmap.active_suffixes()
-    if rust is not None:
-        return rust.domain_labels(state, suffixes, _domain_name, SHAPE)
-    for fake, surrogate in state.surrogates.items():
-        if surrogate.kind == "label":
-            if _domain_name(state.entities[surrogate.entity_id].restore_value, suffixes):
-                domains.add(fake)
-        elif surrogate.kind == "host":
-            last = fake.rsplit(".", 1)[-1]
-            if last != fake and SHAPE.fullmatch(last):
-                domains.add(last)
-    return domains
+    return rust.domain_labels(state, suffixes, _domain_name, SHAPE)

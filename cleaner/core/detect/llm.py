@@ -13,7 +13,6 @@ from typing import Protocol
 from cleaner.core import surrogates
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.entities import labels
-from cleaner.core.match import find_forms
 from cleaner.core.types import ChatState, EntityType, Span
 from cleaner.native import rust
 
@@ -69,17 +68,7 @@ class Completer(Protocol):
 
 def chunks(text: str, size: int = CHUNK, overlap: int = OVERLAP) -> list[tuple[int, int]]:
     """Части по size знаков с перекрытием overlap: строка на стыке целиком попадает хотя бы в одну."""
-    if rust is not None:
-        return rust.model_chunks(len(text), size, overlap)
-    if not text:
-        return []
-    out, start = [], 0
-    while True:
-        end = min(start + size, len(text))
-        out.append((start, end))
-        if end == len(text):
-            return out
-        start = end - overlap
+    return rust.model_chunks(len(text), size, overlap)
 
 
 def load_json(raw: str) -> object:
@@ -95,19 +84,7 @@ def load_json(raw: str) -> object:
 
 
 def parse_items(raw: str) -> list[tuple[str, str]]:
-    if rust is not None:
-        return rust.model_items(raw)
-    data = load_json(raw)
-    items = data.get("items") if isinstance(data, dict) else None
-    if not isinstance(items, list):
-        raise ValueError("в ответе нет списка items")
-    pairs = []
-    for item in items:
-        if not isinstance(item, dict) or not isinstance(item.get("text"), str) or not isinstance(item.get("type"), str):
-            # Невалидная структура — сбой ответа, а не отсутствие чувствительных строк.
-            raise ValueError("элемент items должен содержать строки text и type")
-        pairs.append((item["text"], item["type"]))
-    return pairs
+    return rust.model_items(raw)
 
 
 def _acceptable(value: str, chunk: str, finder: surrogates.Finder) -> bool:
@@ -134,27 +111,20 @@ class LlmLayer:
         # Поиск замен — один на проход: собранный для каждой строки модели, он проходил бы всю таблицу чата (4 с
         # на 120 000 знаков при 12 000 заменах).
         finder = surrogates.Finder(state, loose=True)
-        if rust is not None:
-            def ask(chunk, retry):
-                try:
-                    return self._complete(chunk)
-                except CompletionError as exc:
-                    if retry and exc.code in ("length", "empty"):
-                        return None
-                    raise DetectorError(f"Слой 5: {exc}") from None
-                except ValueError:
+        def ask(chunk, retry):
+            try:
+                return self._complete(chunk)
+            except CompletionError as exc:
+                if retry and exc.code in ("length", "empty"):
                     return None
+                raise DetectorError(f"Слой 5: {exc}") from None
+            except ValueError:
+                return None
 
-            hits = rust.second_model(text, sanitized, finder.native, set(TYPES), (CHUNK, OVERLAP, _MAX_VALUE), ask)
-            if hits is None:
-                raise DetectorError("Слой 5: ответ локальной модели не разбирается")
-            return [Span(start, end, EntityType(kind), name) for start, end, kind in hits]
-        accepted: set[tuple[str, EntityType]] = set()
-        for start, end in chunks(sanitized):
-            for value, type_ in self._ask(sanitized[start:end], finder, retry=True):
-                accepted.add((value, type_))
-        forms = [(value, "letters", type_) for value, type_ in sorted(accepted)]
-        return [Span(start, end, type_, name) for start, end, type_ in find_forms(text, forms)]
+        hits = rust.second_model(text, sanitized, finder.native, set(TYPES), (CHUNK, OVERLAP, _MAX_VALUE), ask)
+        if hits is None:
+            raise DetectorError("Слой 5: ответ локальной модели не разбирается")
+        return [Span(start, end, EntityType(kind), name) for start, end, kind in hits]
 
     def _complete(self, chunk: str) -> str:
         messages = [{"role": "system", "content": PROMPT}, {"role": "user", "content": chunk}]

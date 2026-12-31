@@ -121,14 +121,8 @@ def _files(directory: Path) -> dict[str, str]:
         if path.is_symlink() or path.is_junction():
             raise ValueError("Ссылки в каталоге модели запрещены")
         if path.is_file() and path.name != MANIFEST:
-            if rust is not None:
-                result[path.relative_to(directory).as_posix()] = rust.hash_model_file(path)
-                continue
-            digest = hashlib.sha256()
-            with path.open("rb") as handle:
-                for block in iter(lambda: handle.read(1 << 20), b""):
-                    digest.update(block)
-            result[path.relative_to(directory).as_posix()] = digest.hexdigest()
+            result[path.relative_to(directory).as_posix()] = rust.hash_model_file(path)
+            continue
     return result
 
 

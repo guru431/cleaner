@@ -269,23 +269,7 @@ def composition(rows, key: bytes, purpose: str) -> dict:
 
 
 def composition_changes(previous, current) -> list:
-    if rust is not None:
-        return rust.composition_changes(previous, current)
-    counts = {}
-    for identity in previous.keys() | current.keys():
-        was, now = previous.get(identity), current.get(identity)
-        if was == now:
-            continue
-        if was is None:
-            counts.setdefault(tuple(now[:2]), [0, 0, 0])[0] += 1
-        elif now is None:
-            counts.setdefault(tuple(was[:2]), [0, 0, 0])[1] += 1
-        elif now[:2] == was[:2]:
-            counts.setdefault(tuple(now[:2]), [0, 0, 0])[2] += 1
-        else:
-            counts.setdefault(tuple(was[:2]), [0, 0, 0])[1] += 1
-            counts.setdefault(tuple(now[:2]), [0, 0, 0])[0] += 1
-    return [(*group, *numbers) for group, numbers in sorted(counts.items())]
+    return rust.composition_changes(previous, current)
 
 
 def file_label(path: Path, key: bytes) -> str:
@@ -315,8 +299,7 @@ def code_fingerprint() -> str:
         if path.is_file() and "__pycache__" not in path.parts
     )
     digest = hashlib.sha256()
-    if rust is not None:
-        digest.update(b"rust\0" + rust.SOURCE_ID.encode("ascii") + b"\0")
+    digest.update(b"rust\0" + rust.SOURCE_ID.encode("ascii") + b"\0")
     for name, path in files:
         digest.update(name.encode("utf-8") + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return digest.hexdigest()
@@ -461,17 +444,9 @@ def compare(results: dict[str, Report], baseline: dict[str, dict], fp: str, exam
             result.unchecked.append(f"слои {name}: нет размеченных сущностей для проверки полноты")
         for title, actual in report.outcomes.items():
             previous = before.get("outcomes", {}).get(title, {})
-            if rust is not None:
-                counts = rust.outcome_changes(previous, actual)
-                if counts is not None:
-                    result.changes.setdefault(name, {})[title] = {"gained": counts[0], "lost": counts[1]}
-            elif previous.keys() == actual.keys() and all(len(previous[k]) == len(actual[k]) for k in actual):
-                gained = lost = 0
-                for key, bits in actual.items():
-                    for was, now in zip(previous[key], bits):
-                        gained += was < now
-                        lost += was > now
-                result.changes.setdefault(name, {})[title] = {"gained": gained, "lost": lost}
+            counts = rust.outcome_changes(previous, actual)
+            if counts is not None:
+                result.changes.setdefault(name, {})[title] = {"gained": counts[0], "lost": counts[1]}
         if "chars" in before and "types" in before:
             previous = before["chars"][0]
             if report.chars_outside > previous:

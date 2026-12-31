@@ -99,7 +99,7 @@ Run the commands for your platform from the repository root. The web app and man
 
 ### Local installation
 
-Cleaner uses the [Rust core](docs/rust.md) by default. From a source checkout, build the core with Rust stable and a system linker before launching the Python service.
+Cleaner uses the [Rust core](docs/rust.md). From a source checkout, build the core with Rust stable and a system linker before launching the Python service.
 
 Run `init` once. It asks for the administrator password and writes the master key to a new file in your home directory. Keep this file outside the repository and separate from the database. The model download needs internet access.
 

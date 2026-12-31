@@ -26,16 +26,12 @@ _ESCAPED_DOT = re.compile(r"(?<!\\)\\{1,2}\.")
 
 def dotted(value: str) -> str:
     """Имя или адрес IPv4 через точку: «\\.» и «\\\\.» — точка."""
-    if rust is not None:
-        return rust.dotted(value)
-    return _ESCAPED_DOT.sub(".", value) if "\\." in value else value
+    return rust.dotted(value)
 
 
 def separator(value: str) -> str:
     """Разделитель частей, которым записано имя или адрес: «\\\\.», «\\.» или точка. Подмену пишут им же."""
-    if rust is not None:
-        return rust.separator(value)
-    return "\\\\." if "\\\\." in value else "\\." if "\\." in value else "."
+    return rust.separator(value)
 
 extra_suffixes: tuple[str, ...] = ()
 _suffix_snapshot: ContextVar[tuple[str, ...] | None] = ContextVar("suffix_snapshot", default=None)
@@ -88,12 +84,7 @@ def split_name(name: str) -> tuple[list[str], str]:
     """Части слева от регистрируемого домена и сам домен. Для неизвестного суффикса домен — ''."""
     lookup = _known_suffix if len(name) <= MAX_NAME else _domain_size
     tail = lookup(name, active_suffixes())
-    if rust is not None:
-        return rust.split_name(name, tail, False)
-    labels = name.strip(".").split(".")
-    if not tail:
-        return labels, ""
-    return labels[:-tail], ".".join(labels[-tail:])
+    return rust.split_name(name, tail, False)
 
 
 def private_suffix(name: str) -> tuple[str, str]:
@@ -105,13 +96,8 @@ def private_suffix(name: str) -> tuple[str, str]:
 def parts(name: str) -> tuple[list[str], str]:
     """Части, которые подменяются по отдельности: слева от домена и сам домен. Для неизвестного
     суффикса домен — две последние части."""
-    if rust is not None:
-        lookup = _known_suffix if len(name) <= MAX_NAME else _domain_size
-        return rust.split_name(name, lookup(name, active_suffixes()), True)
-    left, registrable = split_name(name)
-    if not registrable:
-        left, registrable = left[:-2], ".".join(left[-2:])
-    return left, registrable
+    lookup = _known_suffix if len(name) <= MAX_NAME else _domain_size
+    return rust.split_name(name, lookup(name, active_suffixes()), True)
 
 
 def has_known_suffix(name: str) -> bool:
@@ -134,16 +120,7 @@ def code_like(name: str, ambiguous: frozenset[str]) -> bool:
     """Имя с точками похоже на файл или код, а не на узел (5.4): часть в смешанном регистре (System.Net), все части,
     кроме последней, — числа (1.2.3.dev), последняя — расширение файла или слово кода (ambiguous — встроенный список:
     README.md, setup.py). Так судят слой 3 об имени в тексте и labels.domain_labels о значении метки."""
-    if rust is not None:
-        return rust.code_like(name, ambiguous)
-    if "." not in name:
-        return False
-    labels = name.split(".")
-    return (
-        any(label != label.lower() and label != label.upper() for label in labels)
-        or all(label.isdigit() for label in labels[:-1])
-        or labels[-1].lower() in ambiguous
-    )
+    return rust.code_like(name, ambiguous)
 
 
 def mirror_case(original: str, fake: str) -> str:

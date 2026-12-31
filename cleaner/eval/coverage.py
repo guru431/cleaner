@@ -35,34 +35,11 @@ def metadata(scenario: str = "", checks: Sequence[str] = (), purpose: str = "", 
 
 def matrix(examples: Sequence) -> dict:
     scenarios = (*SCENARIOS, ("", "Не указан"))
-    if rust is not None:
-        cells, checked, repeated = rust.coverage_matrix(examples, class_table(), list(dict(SCENARIOS)), list(dict(CHECKS)))
-        return {
-            "scenarios": scenarios,
-            "rows": [{"title": title, "cells": row} for (title, _, _), row in zip(CLASSES, cells, strict=True)],
-            "checks": [(label, n) for (_, label), n in zip(CHECKS, checked, strict=True)],
-            "repeated": repeated,
-        }
-    counts: Counter = Counter()
-    checked: Counter = Counter()
-    repeated = 0
-    for row in examples:
-        scenario = row.metadata.get("scenario", "")
-        scenario = scenario if scenario in dict(SCENARIOS) else ""
-        checked.update(set(row.metadata.get("checks", ())) & dict(CHECKS).keys())
-        entities: dict[int, list[dict]] = {}
-        for span in row.spans:
-            entities.setdefault(span["entity"], []).append(span)
-        repeated += sum(len(mentions) > 1 for mentions in entities.values())
-        present = {
-            title for mentions in entities.values()
-            for title in entity_classes((EntityType(s["type"]), s.get("origin", ""), s.get("secret_context", "")) for s in mentions)
-        }
-        counts.update((title, scenario) for title in present)
+    cells, checked, repeated = rust.coverage_matrix(examples, class_table(), list(dict(SCENARIOS)), list(dict(CHECKS)))
     return {
         "scenarios": scenarios,
-        "rows": [{"title": title, "cells": [counts[title, scenario] for scenario, _ in scenarios]} for title, _, _ in CLASSES],
-        "checks": [(label, checked[key]) for key, label in CHECKS],
+        "rows": [{"title": title, "cells": row} for (title, _, _), row in zip(CLASSES, cells, strict=True)],
+        "checks": [(label, n) for (_, label), n in zip(CHECKS, checked, strict=True)],
         "repeated": repeated,
     }
 

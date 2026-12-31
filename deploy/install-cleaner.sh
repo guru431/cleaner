@@ -74,7 +74,6 @@ require_safe_src "$SRC"
 [[ -d "$SRC/cleaner" && -f "$SRC/requirements-linux.txt" && -f "$SRC/native/Cargo.toml" ]] \
     || fail "$SRC — не дерево репозитория Cleaner"
 command -v python3.12 >/dev/null || fail "нет python3.12"
-export CLEANER_CORE=rust
 python3.12 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); from cleaner.native import rust' "$SRC" \
     || fail "ядро Rust отсутствует, устарело или не подходит этому серверу"
 

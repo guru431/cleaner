@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import ipaddress
 import re
 import threading
 from collections import OrderedDict
@@ -67,28 +66,10 @@ class _Tables:
 
     def __init__(self, table: dict[str, Surrogate]):
         self.table = table
-        if rust is not None:
-            self.native = rust.Surrogates([
-                (key, s.kind, len(s.original or "") <= hostmap.MAX_NAME) for key, s in table.items()
-            ])
-            return
-        # Имена узлов — деревом частей в нижнем регистре; None — замена, которой кончается цепочка. Имя длиннее 253
-        # знаков чаты, сохранённые до 15.10.2026, хранят целиком: оно находится по своим частям (6.4), а в дереве
-        # было бы глубиной в тысячи частей, и проход с каждой части текста шёл бы на всю эту глубину.
-        self.hosts: dict[str | None, dict | str] = {}
-        self.macs: dict[str, str] = {}
-        self.macs_by_digits: dict[str, str] = {}
-        self.kinds = set()
-        for key, surrogate in table.items():
-            self.kinds.add(surrogate.kind)
-            if surrogate.kind == "host" and len(surrogate.original or "") <= hostmap.MAX_NAME:
-                node = self.hosts
-                for part in key.lower().split("."):
-                    node = node.setdefault(part, {})
-                node[None] = key
-            elif surrogate.kind == "mac":
-                self.macs[key.lower()] = key
-                self.macs_by_digits.setdefault(macsid.mac_key(key), key)
+        self.native = rust.Surrogates([
+            (key, s.kind, len(s.original or "") <= hostmap.MAX_NAME) for key, s in table.items()
+        ])
+        return
 
 
 # Таблицы последней таблицы замен каждого чата (не больше _TABLES чатов): на 20 000 сущностях сборка стоила 10–20 мс, а
@@ -138,35 +119,13 @@ class Finder:
         tables = _tables_of(state)
         self.table = tables.table
         self.loose = loose
-        if rust is not None:
-            self.native = tables.native
-            return
-        self.kinds = tables.kinds
-        self.hosts = tables.hosts
-        self.macs = tables.macs
-        self.macs_by_digits = tables.macs_by_digits
+        self.native = tables.native
+        return
 
     def finditer(self, text: str) -> list[Hit]:
         if not self.table:
             return []
-        if rust is not None:
-            return [Hit(start, end, key, text) for start, end, key in self.native.find(text, self.loose)]
-        hits = self._labels(text) if "_" in text else []
-        if "ip" in self.kinds and "." in text:
-            hits.extend(self._ipv4(text))
-        if "ip6" in self.kinds and ":" in text:
-            hits.extend(self._ipv6(text))
-        if self.macs:
-            hits.extend(self._macs(text))
-        if "sid" in self.kinds:
-            hits.extend(self._sids(text))
-        hits.extend(self._names(text))
-        hits.sort(key=lambda hit: (hit.start(), hit.start() - hit.end()))
-        kept: list[Hit] = []
-        for hit in hits:
-            if not kept or hit.start() >= kept[-1].end():
-                kept.append(hit)
-        return kept
+        return [Hit(start, end, key, text) for start, end, key in self.native.find(text, self.loose)]
 
     def _of_kind(self, key: str, *kinds: str) -> bool:
         surrogate = self.table.get(key)
@@ -174,40 +133,6 @@ class Finder:
 
     def _labels(self, text: str) -> list[Hit]:
         return [Hit(m.start(), m.end(), m.group(), text) for m in _LABEL.finditer(text) if m.group() in self.table]
-
-    def _ipv4(self, text: str) -> list[Hit]:
-        hits = []
-        for m in _IPV4.finditer(text):
-            written = m.group().split("/")[0]
-            token, address = hostmap.dotted(m.group()), hostmap.dotted(written)
-            if self._of_kind(token, "ip"):
-                hits.append(Hit(m.start(), m.end(), token, text))
-            elif self._of_kind(address, "ip"):
-                hits.append(Hit(m.start(), m.start() + len(written), address, text))
-        return hits
-
-    def _ipv6(self, text: str) -> list[Hit]:
-        hits = []
-        previous = key = None
-        for m in _IPV6.finditer(text):
-            token = m.group("addr")
-            if token.endswith(":") and not token.endswith("::"):
-                token = token[:-1]
-            if token != previous:
-                previous = token
-                try:
-                    key = str(ipaddress.IPv6Address(token))
-                except ValueError:
-                    key = None
-            if key is None:
-                continue
-            prefix = m.group("prefix")
-            network = f"{key}{prefix}" if prefix else key
-            if prefix and self._of_kind(network, "ip6"):
-                hits.append(Hit(m.start("addr"), m.end(), network, text))
-            elif self._of_kind(key, "ip6"):
-                hits.append(Hit(m.start("addr"), m.start("addr") + len(token), key, text))
-        return hits
 
     def _macs(self, text: str) -> list[Hit]:
         hits = []
@@ -228,48 +153,6 @@ class Finder:
                 hits.append(Hit(m.start(), end, prefix, text))
         return hits
 
-    def _names(self, text: str) -> list[Hit]:
-        """Имена узлов: самые длинные цепочки частей через точку (или через «\\.»), которые есть в таблице. Цепочка
-        проходится по дереву частей, пока она — начало какой-нибудь замены: перебор всех цепочек до длины самой длинной
-        замены был бы кубическим на длинной цепочке («a.a.a…»), если в таблице есть имя из тысяч частей."""
-        if not self.hosts:
-            return []
-        hits = []
-        patterns = [(_NAME, ".")]
-        if "\\." in text:
-            patterns.append((_ESCAPED_NAME, "\\."))
-            if "\\\\." in text:
-                patterns.append((_DOUBLE_NAME, "\\\\."))
-        if "\\b" in text:
-            patterns.append((_BOUNDED_NAME, "\\."))
-            if "\\\\b" in text:
-                patterns.append((_DOUBLE_BOUNDED_NAME, "\\\\."))
-        for pattern, separator in patterns:
-            for m in pattern.finditer(text):
-                parts = m.group().split(separator)
-                if len(parts) == 1:
-                    node = self.hosts.get(parts[0].lower())
-                    if node and None in node:
-                        hits.append(Hit(m.start(), m.end(), node[None], text))
-                    continue
-                offsets = [m.start()]
-                for part in parts:
-                    offsets.append(offsets[-1] + len(part) + len(separator))
-                lowered = [part.lower() for part in parts]      # «İ» в нижнем регистре длиннее: позиции — по тексту
-                first = 0
-                while first < len(parts):
-                    node, last, found = self.hosts, first, None
-                    while last < len(parts) and (node := node.get(lowered[last])) is not None:
-                        last += 1
-                        if None in node:
-                            found = last, node[None]
-                    if found:
-                        hits.append(Hit(offsets[first], offsets[found[0]] - len(separator), found[1], text))
-                        first = found[0]
-                    else:
-                        first += 1
-        return hits
-
 
 def owners(state: ChatState, key: str) -> list[str]:
     """Сущности замены: у имени узла, составленного из замен частей, — и сущности частей (как их разбирает
@@ -278,15 +161,8 @@ def owners(state: ChatState, key: str) -> list[str]:
     surrogate = table[key]
     ids = [surrogate.entity_id]
     if surrogate.kind == "host" and "." in key:
-        if rust is not None:
-            ids.extend(table[part].entity_id for part, _ in rust.host_parts(table, key, None) if part is not None)
-            return list(dict.fromkeys(ids))
-        fakes = key.split(".")
-        left = max(0, len(fakes) - (1 if _LABEL.fullmatch(fakes[-1]) else 2))      # части слева от домена
-        for fake in [*fakes[:left], ".".join(fakes[left:])]:
-            part = table.get(fake) or table.get(fake.lower())      # метка части — в своём регистре, подмена — в нижнем
-            if part is not None:
-                ids.append(part.entity_id)
+        ids.extend(table[part].entity_id for part, _ in rust.host_parts(table, key, None) if part is not None)
+        return list(dict.fromkeys(ids))
     return list(dict.fromkeys(ids))
 
 

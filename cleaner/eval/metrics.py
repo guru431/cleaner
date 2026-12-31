@@ -122,32 +122,6 @@ def covered(start: int, end: int, ranges: Sequence[tuple[int, int]]) -> bool:
     return position >= end
 
 
-def _overlaps(start: int, end: int, ranges: Sequence[tuple[int, int]]) -> bool:
-    return any(s < end and start < e for s, e in ranges)
-
-
-def _union(ranges: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
-    merged: list[list[int]] = []
-    for s, e in sorted(ranges):
-        if merged and s <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], e)
-        elif s < e:
-            merged.append([s, e])
-    return [(s, e) for s, e in merged]
-
-
-def _common(a: Sequence[tuple[int, int]], b: Sequence[tuple[int, int]]) -> int:
-    """Знаков в пересечении двух объединений (отрезки упорядочены и не пересекаются)."""
-    total = i = j = 0
-    while i < len(a) and j < len(b):
-        total += max(0, min(a[i][1], b[j][1]) - max(a[i][0], b[j][0]))
-        if a[i][1] < b[j][1]:
-            i += 1
-        else:
-            j += 1
-    return total
-
-
 def _candidates(text: str) -> list[tuple[int, int]]:
     """Версии, коды ошибок и общеизвестные имена — по тому же правилу, что слой 3 (infra.well_known): ресурс арендатора
     под общеизвестным доменом («romashka-sql.database.windows.net») кандидатом лишней замены не считается."""
@@ -162,66 +136,17 @@ def evaluate(
     *, strict_predict: Predict | None = None, identifiers=(),
 ) -> Report:
     report = Report()
-    if rust is not None:
-        def rows():
-            for index, example in enumerate(examples):
-                fn = strict_predict if example.strict_config and strict_predict else predict
-                gold = [(s.start, s.end, s.type, str(s.entity),
-                         s.origin if s.origin == "dictionary" else "",
-                         s.secret_context if s.secret_context in ("free", "format_key") else "")
-                        for s in example.spans]
-                yield (len(example.text), fn(example.text), gold, _candidates(example.text), example.source or "",
-                       example.scenario, identifiers[index] if identifiers and gold else None)
+    def rows():
+        for index, example in enumerate(examples):
+            fn = strict_predict if example.strict_config and strict_predict else predict
+            gold = [(s.start, s.end, s.type, str(s.entity),
+                     s.origin if s.origin == "dictionary" else "",
+                     s.secret_context if s.secret_context in ("free", "format_key") else "")
+                    for s in example.spans]
+            yield (len(example.text), fn(example.text), gold, _candidates(example.text), example.source or "",
+                   example.scenario, identifiers[index] if identifiers and gold else None)
 
-        rust.evaluate(rows(), class_table(), report, EntityType, observe)
-        return report
-    for index, example in enumerate(examples):
-        if example.source:
-            report.sources.add(example.source)
-        predicted = (strict_predict if example.strict_config and strict_predict else predict)(example.text)
-        ranges = [(start, end) for start, end, _ in predicted]
-        gold = [(span.start, span.end) for span in example.spans]
-        closed_spans = [covered(s.start, s.end, ranges) for s in example.spans]
-        by_entity: dict[int, list[GoldSpan]] = {}
-        covered_mentions: dict[int, list[bool]] = {}
-        for span, closed in zip(example.spans, closed_spans, strict=True):
-            by_entity.setdefault(span.entity, []).append(span)
-            covered_mentions.setdefault(span.entity, []).append(closed)
-        for mentions in by_entity.values():
-            first = mentions[0]
-            closed = covered_mentions[first.entity]
-            hidden = all(closed)
-            report.entities[first.type] += 1
-            report.protected[first.type] += hidden
-            report.mentions[first.type] += len(mentions)
-            report.mentions_hidden[first.type] += sum(closed)
-            classes = entity_classes((m.type, m.origin, m.secret_context) for m in mentions)
-            for title in classes:
-                if identifiers:
-                    outcomes = report.outcomes.setdefault(title, {})
-                    key = identifiers[index]
-                    outcomes[key] = outcomes.get(key, "") + ("1" if hidden else "0")
-                counts = report.classes.setdefault(title, [0, 0])
-                counts[0] += hidden
-                counts[1] += 1
-                counts = report.scenarios.setdefault(example.scenario, {}).setdefault(title, [0, 0])
-                counts[0] += hidden
-                counts[1] += 1
-            if observe is not None:
-                observe(classes, hidden)
-        for start, end, type_ in predicted:
-            report.found[type_] += 1
-            report.correct[type_] += _overlaps(start, end, gold)
-            report.typed[type_] += _overlaps(start, end, [(s.start, s.end) for s in example.spans if s.type is type_])
-        masked, marked = _union(ranges), _union(gold)
-        length = sum(e - s for s, e in masked)
-        report.chars_masked += length
-        report.chars_outside += length - _common(masked, marked)
-        report.chars_free += len(example.text) - sum(e - s for s, e in marked)
-        for start, end in _candidates(example.text):
-            if not _overlaps(start, end, gold):
-                report.candidates += 1
-                report.overmasked += _overlaps(start, end, ranges)
+    rust.evaluate(rows(), class_table(), report, EntityType, observe)
     return report
 
 

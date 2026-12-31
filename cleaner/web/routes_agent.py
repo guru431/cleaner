@@ -12,7 +12,6 @@ import re
 import zlib
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import Executor, Future
-from itertools import chain
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -66,24 +65,12 @@ def _inflate(raw: bytes, encoding: str) -> bytes:
 
 def _validate_json(value: object) -> None:
     """Проверить глубину и кодируемость строк. В стеке по одному итератору на уровень, даже для широкого массива."""
-    if rust is not None:
-        try:
-            if not rust.valid_request_strings(value, MAX_DEPTH):
-                raise _refused(400, f"тело запроса вложено глубже {MAX_DEPTH} уровней")
-        except UnicodeError:
-            raise _refused(400, "тело запроса — не JSON в UTF-8") from None
-        return
-    stack = [iter((value,))]
-    while stack:
-        node = next(stack[-1], _END)
-        if node is _END:
-            stack.pop()
-        elif isinstance(node, (dict, list)):
-            if len(stack) > MAX_DEPTH:
-                raise _refused(400, f"тело запроса вложено глубже {MAX_DEPTH} уровней")
-            stack.append(chain(node, node.values()) if isinstance(node, dict) else iter(node))
-        elif isinstance(node, str) and not node.isascii() and _SURROGATE.search(node):
-            raise _refused(400, "тело запроса — не JSON в UTF-8")
+    try:
+        if not rust.valid_request_strings(value, MAX_DEPTH):
+            raise _refused(400, f"тело запроса вложено глубже {MAX_DEPTH} уровней")
+    except UnicodeError:
+        raise _refused(400, "тело запроса — не JSON в UTF-8") from None
+    return
 
 
 def _decode_body(raw: bytes, encoding: str) -> dict:
@@ -258,12 +245,7 @@ def _model_names(request: Request, caller: ApiCaller) -> list[str]:
 @router.get("/v1/models")
 def models(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     names = _model_names(request, caller)
-    if rust is not None:
-        return JSONResponse(rust.model_list(names, True))
-    data = [{"type": "model", "id": name, "display_name": name, "created_at": "1970-01-01T00:00:00Z"} for name in names]
-    return JSONResponse({
-        "data": data, "has_more": False, "first_id": names[0] if names else None, "last_id": names[-1] if names else None,
-    })
+    return JSONResponse(rust.model_list(names, True))
 
 
 def _check(request: Request, caller: ApiCaller, family: str) -> Response:
@@ -319,17 +301,10 @@ def _text(content: object) -> str:
     return ""
 
 
-def _node_text(node: object) -> str:
-    """Текст блока журнала: сообщение tool — его content, часть или текст content — поле text."""
-    if isinstance(node, dict) and "role" in node:
-        return _text(node.get("content"))
-    return node["text"] if isinstance(node, dict) and isinstance(node.get("text"), str) else ""
-
-
 @openai_router.get("/v1/cleaner/chats/{chat_id}/requests/{request_id}")
 def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     """«Что ушло модели» (контракт Studio, спецификация Studio 6.2 п. 11): сообщения запроса со стороны провайдера —
-    из квитанции (sent: роли и номера блоков, agent_service._outline) и журнала отправленного (вид блока у провайдера),
+    из квитанции (sent: роли и номера блоков) и журнала отправленного (вид блока у провайдера),
     число описаний инструментов, замены по типам — сумма журнала in этого запроса. Запрос, не ушедший провайдеру, —
     пустой список. Только ключу client и только в его контексте; квитанции или блока в журнале нет (журнал удалён за
     давностью) — 404 journal_gone."""
@@ -358,18 +333,11 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
             raise _client_refused(503, "journal_unavailable", "квитанция содержит неверную ссылку на блок")
         return blocks[number]
 
-    if rust is not None:
-        try:
-            incoming, outgoing = rust.receipt_references(blocks, outline["messages"])
-        except (ValueError, TypeError):
-            raise _client_refused(503, "journal_unavailable", "квитанция содержит неверную ссылку на блок") from None
-        wanted = {"in": incoming, "out": outgoing}
-    else:
-        wanted = {"in": [block["digest"] for block in blocks if block["direction"] == "in"], "out": []}
-        for message in outline["messages"]:
-            for number in (*message.get("blocks", ()), *message.get("calls", ()), message.get("reasoning")):
-                if number is not None and (block := referenced(number))["direction"] == "out":
-                    wanted["out"].append(block["digest"])
+    try:
+        incoming, outgoing = rust.receipt_references(blocks, outline["messages"])
+    except (ValueError, TypeError):
+        raise _client_refused(503, "journal_unavailable", "квитанция содержит неверную ссылку на блок") from None
+    wanted = {"in": incoming, "out": outgoing}
     entries = {direction: repo.ledger_get(chat_id, receipt["conversation"], direction, digests)
                for direction, digests in wanted.items()}
 
@@ -381,35 +349,13 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
         return json.loads(entry.wire)
 
     messages = _receipt_messages(outline["messages"], wire)
-    if rust is not None:
-        counts = rust.receipt_counts(wanted["in"], entries["in"])
-    else:
-        counts = {}
-        for digest in wanted["in"]:
-            for type_, count in entries["in"][digest].counts.items() if digest in entries["in"] else ():
-                counts[type_] = counts.get(type_, 0) + count
+    counts = rust.receipt_counts(wanted["in"], entries["in"])
     return JSONResponse({"messages": messages, "tools": outline.get("tools", 0), "counts": counts, "delivery": delivery},
                         headers={"cache-control": "no-store"})
 
 
 def _receipt_messages(rows, wire):
-    if rust is not None:
-        return rust.receipt_messages(rows, wire)
-    messages = []
-    for message in rows:
-        if "content" in message:                        # системное сообщение Cleaner о заменах
-            messages.append({"role": message["role"], "content": message["content"]})
-            continue
-        nodes = [wire(number) for number in message["blocks"]]
-        shown: dict[str, object] = {"role": message["role"], "content": "".join(map(_node_text, nodes))}
-        if message.get("calls"):
-            shown["tool_calls"] = [wire(number) for number in message["calls"]]
-        if "reasoning" in message:
-            shown["reasoning_content"] = wire(message["reasoning"])
-        if message["role"] == "tool" and nodes and isinstance(nodes[0], dict):
-            shown.update({key: nodes[0][key] for key in ("tool_call_id", "name") if isinstance(nodes[0].get(key), str)})
-        messages.append(shown)
-    return messages
+    return rust.receipt_messages(rows, wire)
 
 
 @openai_router.get("/v1/models")
@@ -419,7 +365,4 @@ def openai_models(request: Request, caller: ApiCaller = Depends(get_api_caller))
         reply = _agent(request).client_models(call)
         return Response(reply.body or b"", status_code=reply.status, headers=reply.headers)
     names = _model_names(request, caller)
-    if rust is not None:
-        return JSONResponse(rust.model_list(names, False))
-    data = [{"id": name, "object": "model", "created": 0, "owned_by": "cleaner"} for name in names]
-    return JSONResponse({"object": "list", "data": data})
+    return JSONResponse(rust.model_list(names, False))

@@ -26,7 +26,7 @@ Environment="CLEANER_STARTUP_GATE=/etc/cleaner/.startup-check"
 # Без таблицы nftables cleaner_egress выход наружу не ограничен — тогда служба не стартует.
 # «+» — проверка от root: правила nftables учётной записи cleaner не видны.
 ExecStartPre=+/usr/local/sbin/cleaner-egress.sh check
-ExecStart=/usr/bin/env CLEANER_CORE=rust /opt/cleaner/.venv/bin/python -m cleaner serve
+ExecStart=/opt/cleaner/.venv/bin/python -m cleaner serve
 MemoryMax=8G
 Nice=10
 CPUWeight=20

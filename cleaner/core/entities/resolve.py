@@ -7,10 +7,10 @@ from dataclasses import dataclass, replace
 from functools import partial
 from uuid import uuid4
 
-from cleaner.core.detect import infra, orgs
+from cleaner.core.detect import infra
 from cleaner.core.detect.merge import NAME_WORDS, MergedSpan
 from cleaner.core.entities import hostmap, labels, macsid, names, netmap, ops
-from cleaner.core.match import has_invisible, normalize
+from cleaner.core.match import normalize
 from cleaner.core.types import STRICTNESS, ChatState, Entity, EntityType, Settings, Surrogate
 from cleaner.native import rust
 
@@ -50,39 +50,7 @@ class ResolvedSpan:
 
 def canonical_key(type_: EntityType, value: str) -> str:
     """Ключ, по которому разные написания одного значения сводятся к одной сущности."""
-    if rust is not None:
-        return rust.org_key(value) if type_ is T.ORG else rust.canonical(type_, value)
-    if type_ is T.EMAIL:
-        # «%40» и «%2B» в ссылке и журнале веб-сервера — «@» и «+» (слой 1): «ivanov%40contoso.ru» — тот же ящик.
-        return _ENCODED_MAIL.sub(lambda m: "@" if m.group() == "%40" else "+", value.lower())
-    if type_ is T.PHONE:
-        # «8 …» и десять цифр без кода страны («903 111-22-33») — российский номер, как «+7 …» (у поиска по цифрам —
-        # последние десять, match.digit_keys). Номер с «+» и другим кодом страны остаётся своими цифрами.
-        digits = re.sub(r"\D", "", value)
-        if len(digits) == 11 and digits[0] == "8" and not value.lstrip().startswith("+"):
-            return "7" + digits[1:]
-        return "7" + digits if len(digits) == 10 and not value.lstrip().startswith("+") else digits
-    if type_ is T.PASSPORT:
-        return re.sub(r"[^\w]|_|серия|номер", "", value, flags=re.IGNORECASE).upper().translate(str.maketrans("ABEKMHOPCTXY", "АВЕКМНОРСТХУ"))
-    if type_ in _DIGIT_TYPES:
-        return re.sub(r"\D", "", value)
-    if type_ is T.BANK_ACCOUNT:
-        return re.sub(r"[^0-9A-Za-z]", "", value).upper()
-    if type_ is T.ACCOUNT:
-        return value.rsplit("\\", 1)[-1].lower()
-    if type_ in (T.SECRET, T.DN):
-        return value
-    if type_ is T.MAC:
-        return macsid.mac_key(value)
-    if type_ is T.ORG:
-        prefix = orgs.LEGAL_PREFIX.match(value)
-        if prefix:
-            return normalize(value[prefix.end():].strip("\"'«»“”„\\")).strip()
-        words = re.sub(r"[\"'«»“”„.]", " ", normalize(value)).split()
-        return " ".join(w for w in words if w not in _LEGAL_FORMS) or " ".join(words)
-    if type_ is T.ADDRESS:
-        return " ".join(re.sub(r"[^\w\s]", " ", normalize(value)).split())
-    return normalize(value)
+    return rust.org_key(value) if type_ is T.ORG else rust.canonical(type_, value)
 
 
 def _legacy(type_: EntityType, key: str) -> str | None:
@@ -92,37 +60,17 @@ def _legacy(type_: EntityType, key: str) -> str | None:
 
 
 def _ip_text(value: str) -> str:
-    if rust is not None:
-        address = rust.ip_text(value, True, netmap.MAPPED_DOTTED)
-        if address is None:
-            raise ValueError("invalid IP address")
-        return address
-    ip, prefix = netmap.parse(value)
-    if prefix is None:
-        return str(ip)
-    if not 0 <= prefix <= ip.max_prefixlen:
-        raise ValueError(value)         # «10.0.0.0/40» — не сеть: перестановка споткнулась бы о длину
-    return f"{ip}/{prefix}"
+    address = rust.ip_text(value, True, netmap.MAPPED_DOTTED)
+    if address is None:
+        raise ValueError("invalid IP address")
+    return address
 
 
 def validate_structured_aliases(type_: EntityType | None, value: str, aliases: tuple[str, ...]) -> None:
     if not aliases:
         return
     forms = (value, *aliases)
-    if rust is not None:
-        valid = rust.valid_aliases(type_ or "", forms)
-    elif type_ is T.IP:
-        try:
-            addresses = [netmap.parse(_ip_text(form)) for form in forms]
-            valid = len({(ip.version, prefix) for ip, prefix in addresses}) == 1
-        except ValueError:
-            valid = False
-    elif type_ is T.MAC:
-        valid = all(macsid.MAC.fullmatch(form) for form in forms)
-    elif type_ is T.SID:
-        valid = all((match := macsid.SID.fullmatch(form.upper())) and not match.group(2) for form in forms)
-    else:
-        return
+    valid = rust.valid_aliases(type_ or "", forms)
     if not valid:
         raise ValueError("Варианты должны иметь тот же формат. Для IP нужна та же версия и длина префикса, для SID — префикс без RID.")
 
@@ -155,24 +103,7 @@ def _fake_forms(fake: str) -> set[str]:
 
 
 def entity_key(type_: EntityType, value: str, *, written: bool = False) -> str:
-    if rust is not None:
-        return rust.entity_key(type_, value, written, netmap.MAPPED_DOTTED)
-    if type_ in (T.HOST, T.DOMAIN) and _NAME.fullmatch(hostmap.dotted(value)):
-        name = hostmap.dotted(value)
-        return name if written else name.lower()
-    if written and type_ is T.MAC and len(macsid.mac_key(value)) == 12:
-        return f"written:{value}"
-    if written and type_ not in (T.IP, T.SID):
-        return value
-    if type_ is T.SID and (match := macsid.SID.fullmatch(value.upper())):
-        return match.group(1)
-    if type_ is T.IP:
-        try:
-            address = _ip_text(value)
-            return value if written and hostmap.dotted(value) != address else address
-        except ValueError:
-            pass
-    return value if written else canonical_key(type_, value)
+    return rust.entity_key(type_, value, written, netmap.MAPPED_DOTTED)
 
 
 class Resolver:
@@ -183,27 +114,13 @@ class Resolver:
         self.state = state
         self.settings = settings
         self.text = text
-        self.text_lower = text.lower() if rust is None else ""
+        self.text_lower = ""
         self.generic = generic_labels
         self.index = {kind: {} for kind in T}
-        for entity in state.entities.values() if rust is None else ():
-            self.index[entity.type][entity.key] = entity
         self._detached = set()
         # Режим написаний (чат шлюза, спецификация 2026-10-28, раздел 11): ключ сущности — точное написание, без сведения
         # регистра, формата и вариантов словаря; восстановление каждой замены возвращает строку, как она была в тексте.
         self.written = state.written
-        # До 15.10.2026 нормализация оставляла невидимые знаки (мягкий перенос, пробел нулевой ширины, ударение), и
-        # ключ сущности из такого значения хранится с ними, а у адреса — с пробелом на их месте. Сегодняшний ключ того
-        # же значения другой, и сущность получила бы новую метку. Поэтому её написание с невидимыми знаками ведёт к
-        # ней и по сегодняшнему ключу: так находится и сущность, в которую значение влито объединением, — написания
-        # влитой переходят к ней. Ключ, уже занятый другой сущностью, остаётся за той.
-        # Так же — адрес с «%40» (до 09.11.2026 его ключ был с «%40», canonical_key): ключи сохранённых чатов не
-        # переписываются, сравнение идёт по сегодняшнему ключу написаний. Телефон находит _legacy.
-        for entity in () if self.written or rust is not None else state.entities.values():
-            encoded = entity.type is T.EMAIL
-            for form in entity.forms:
-                if has_invisible(form) or (encoded and "%" in form):
-                    self.index[entity.type].setdefault(canonical_key(entity.type, form), entity)
         self.alias: dict[tuple[EntityType, str], str] = {}
         for entry in () if self.written else settings.always:
             try:
@@ -243,17 +160,7 @@ class Resolver:
     _dictionary_key = staticmethod(entity_key)
 
     def run(self, text: str, spans: list[MergedSpan], people: dict[str, str] | None = None) -> list[ResolvedSpan]:
-        if rust is not None:
-            return self._run_native(text, spans, people)
-        for span in spans:
-            if span.type is T.IP:
-                try:
-                    self.real_ips.add(_ip_text(text[span.start:span.end]))
-                except ValueError:
-                    pass
-        return [
-            self._resolve(span, text[span.start:span.end] if span.value is None else span.value, people) for span in spans
-        ]
+        return self._run_native(text, spans, people)
 
     @staticmethod
     def _row(e: Entity):
@@ -420,10 +327,8 @@ class Resolver:
 
     @staticmethod
     def reserve_names(state: ChatState, text: str) -> None:
-        if rust is not None:
-            state.reserved_names.update(rust.reserve_names([text.lower()], False))
-            return
-        state.reserved_names.update(m.group() for m in _ISSUED_NAME.finditer(text.lower()))
+        state.reserved_names.update(rust.reserve_names([text.lower()], False))
+        return
 
     def _taken(self, candidate: str) -> bool:
         if self._text_names is None:

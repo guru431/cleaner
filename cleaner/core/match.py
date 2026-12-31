@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable, Iterable, Sequence
-from typing import Any, Generic, TypeVar
+from collections.abc import Iterable, Sequence
+from typing import Generic, TypeVar
 
 import regex
 
@@ -33,11 +33,6 @@ _FORMAT_OR_STRESS = regex.compile(r"[\p{Cf}" + _STRESS + "]+")
 # регистре): группа encoded, знак накрывает все три.
 _ESCAPED = re.compile(r"(?<!\\)(?:\\{1,2}(?=\.)|\\(?=@))|(?P<encoded>%40|%2b)")
 _DECODED = {"%40": "@", "%2b": "+"}
-
-
-def _unescape(needle: str) -> str:
-    """Написание в виде для сравнения без экранирований _ESCAPED."""
-    return _ESCAPED.sub(lambda m: _DECODED.get(m.group("encoded"), ""), needle)
 
 
 def _lower(text: str) -> str:
@@ -142,16 +137,7 @@ def _normalize(text: str) -> tuple[str, list[int], list[int]]:
 
 def normalize(text: str) -> str:
     """Та же нормализация, что при поиске, — для ключей сопоставления написаний."""
-    if rust is not None:
-        return rust.normalize(text)
-    if text.isascii():
-        return " ".join(text.lower().split())
-    return _normalize(text)[0].strip()
-
-
-def has_invisible(text: str) -> bool:
-    """Есть ли в тексте невидимые знаки или ударение, которые нормализация выбрасывает (с 15.10.2026)."""
-    return _FORMAT_OR_STRESS.search(text) is not None
+    return rust.normalize(text)
 
 
 def _unescaped(lowered: str, starts: Sequence[int], ends: Sequence[int]) -> tuple[str, list[int], list[int]]:
@@ -202,30 +188,6 @@ _NEEDLES: dict[str, str] = {}
 _NEEDLES_MAX = 1 << 17
 
 
-def _needle(form: str) -> str:
-    """Написание в виде для сравнения. Чистая функция строки: ответы запоминаются (не больше _NEEDLES_MAX, затем память
-    очищается), и сборка таблицы на тысячах сущностей чата не нормализует их написания заново. Словарь строк сборщик
-    мусора не обходит."""
-    try:
-        return _NEEDLES[form]
-    except KeyError:
-        pass
-    # ASCII has no combining marks. Dictionary keys don't need a character-position map.
-    needle = _SPACE_RUN.sub(" ", form.lower()) if form.isascii() else _normalize(form)[0]
-    if "\\" in needle or "%" in needle:
-        needle = _unescape(needle)
-    if len(_NEEDLES) >= _NEEDLES_MAX:
-        _NEEDLES.clear()
-    _NEEDLES[form] = needle
-    return needle
-
-
-def _put(table: dict[str, tuple[tuple[str, T], ...]], needle: str, entry: tuple[str, T]) -> None:
-    """Ещё одно написание needle. Кортеж, а не список: таблица из строк, чисел и кортежей не меняется после сборки, и
-    сборщик мусора её не обходит."""
-    table[needle] = (*table.get(needle, ()), entry)
-
-
 class Forms(Generic[T]):
     """Таблица написаний для find_forms, собранная один раз: её можно искать во многих текстах. После сборки не
     меняется — общая для потоков."""
@@ -233,86 +195,18 @@ class Forms(Generic[T]):
     __slots__ = ("index", "long", "loose", "_native", "_forms")
 
     def __init__(self, forms: Iterable[tuple[str, str, T]]):
-        if rust is not None:
-            self._forms = tuple(forms)
-            self._native = rust.Forms([(form, mode) for form, mode, _ in self._forms])
-            return
-        # первое слово написания -> длина написания -> написание -> ((режим, нагрузка), …).
-        # Группировка по длине нужна, чтобы тысячи логинов с общим началом («user00001», «i.ivanov»)
-        # проверялись одним обращением к словарю, а не перебором. Написание длиннее _PREFIX — деревом кусков по _PREFIX
-        # знаков (_Node): срез длиной в написание с каждого вхождения первого слова был бы квадратичным («a@bbb…b.ru» и
-        # тысячи «a» в тексте), а сверка с каждым написанием общего начала — тоже (тысячи токенов JWT одного издателя).
-        index: dict[str, dict[int, dict[str, tuple[tuple[str, T], ...]]]] = {}
-        long: dict[str, dict[str, _Node[T]]] = {}
-        loose: list[tuple[str, str, T]] = []
-        for form, mode, payload in forms:
-            needle = _needle(form)
-            if not needle.strip():
-                continue
-            head = _TOKEN.match(needle)
-            if head and mode != "none" and len(needle) > _PREFIX:
-                node = long.setdefault(head.group(), {}).setdefault(needle[:_PREFIX], ({}, {}))
-                position = _PREFIX
-                while len(needle) - position > _PREFIX:
-                    node = node[0].setdefault(needle[position:position + _PREFIX], ({}, {}))
-                    position += _PREFIX
-                _put(node[1].setdefault(len(needle) - position, {}), needle[position:], (mode, payload))
-            elif head and mode != "none":
-                _put(index.setdefault(head.group(), {}).setdefault(len(needle), {}), needle, (mode, payload))
-            else:
-                loose.append((needle, mode, payload))
-        self.index, self.long, self.loose = index, long, loose
+        self._forms = tuple(forms)
+        self._native = rust.Forms([(form, mode) for form, mode, _ in self._forms])
+        return
 
     def extended(self, forms: Iterable[tuple[str, str, T]]) -> Forms[T]:
         """Таблица этих написаний и forms после них — та же, что Forms(прежние + forms), без разбора прежних заново. Эта
         таблица не меняется: узлы, в которые добавляется написание, копируются (другие потоки ищут по ней)."""
-        if rust is not None:
-            return Forms((*self._forms, *forms))
-        out: Forms[T] = Forms(())
-        out.index, out.long, out.loose = dict(self.index), dict(self.long), list(self.loose)
-        owned: set[int] = set()
-
-        def own(parent: dict, key: object, make: Callable[[], Any]) -> Any:
-            """Узел parent[key] этой таблицы: новый, уже скопированный или копия прежнего."""
-            child = parent.get(key)
-            if child is not None and id(child) in owned:
-                return child
-            if child is None:
-                child = make()
-            elif isinstance(child, tuple):
-                child = (dict(child[0]), dict(child[1]))
-            else:
-                child = child.copy()
-            parent[key] = child
-            owned.add(id(child))
-            return child
-
-        def node() -> _Node[T]:
-            return {}, {}
-
-        for form, mode, payload in forms:
-            needle = _needle(form)
-            if not needle.strip():
-                continue
-            head = _TOKEN.match(needle)
-            if head and mode != "none" and len(needle) > _PREFIX:
-                at = own(own(out.long, head.group(), dict), needle[:_PREFIX], node)
-                position = _PREFIX
-                while len(needle) - position > _PREFIX:
-                    at = own(at[0], needle[position:position + _PREFIX], node)
-                    position += _PREFIX
-                _put(own(at[1], len(needle) - position, dict), needle[position:], (mode, payload))
-            elif head and mode != "none":
-                _put(own(own(out.index, head.group(), dict), len(needle), dict), needle, (mode, payload))
-            else:
-                out.loose.append((needle, mode, payload))
-        return out
+        return Forms((*self._forms, *forms))
 
     def find(self, text: str) -> list[tuple[int, int, T]]:
         """То же, что find_forms(text, forms)."""
-        if rust is not None:
-            return [(start, end, self._forms[i][2]) for start, end, i in self._native.find(text)]
-        return _find(text, self.index, self.long, self.loose)
+        return [(start, end, self._forms[i][2]) for start, end, i in self._native.find(text)]
 
 
 # Цифровые значения в другой записи (FR-3.4, FR-5.3): «+7 (903) 111-22-33» — это и «9031112233», и «903 111-22-33»;
@@ -339,26 +233,7 @@ _DIGIT_RUN = re.compile(r"[0-9]+")
 
 def digit_keys(type_: EntityType, form: str) -> tuple[str, ...]:
     """Цифры, по которым написание form значения типа type_ ищется в любой записи (Digits); () — не ищется по цифрам."""
-    if rust is not None:
-        return tuple(rust.digit_keys(type_, form))
-    if type_ is EntityType.PHONE:
-        digits = _NOT_DIGIT.sub("", form)
-        if len(digits) < _PHONE_TAIL:
-            return (digits,) if len(digits) >= _DIGITS_MIN else ()
-        tail = digits[-_PHONE_TAIL:]
-        keys = {digits}
-        international = form.lstrip().startswith("+")
-        domestic = not international and len(digits) == _PHONE_TAIL
-        with_prefix = len(digits) == _PHONE_TAIL + 1 and (digits[0] == "7" or (digits[0] == "8" and not international))
-        if domestic or with_prefix:
-            keys |= {tail, "7" + tail, "8" + tail}        # «+7 903…» и «8 903…» — один номер
-        return tuple(sorted(keys))
-    if type_ not in _DIGIT_KEY_TYPES or (
-        type_ in (EntityType.BANK_ACCOUNT, EntityType.PASSPORT) and any(ch.isalpha() for ch in form)
-    ):
-        return ()           # IBAN с буквами ищется по написанию
-    digits = _NOT_DIGIT.sub("", form)
-    return (digits,) if len(digits) >= _DIGITS_MIN else ()
+    return tuple(rust.digit_keys(type_, form))
 
 
 class Digits(Generic[T]):
@@ -369,24 +244,15 @@ class Digits(Generic[T]):
 
     def __init__(self, keys: dict[str, T]):
         self.keys = keys
-        if rust is not None:
-            self._payloads = tuple(keys.values())
-            self._native = rust.Digits(list(keys))
-            return
-        self.heads = frozenset(key[:_HEAD] for key in keys)
-        self.longest = max(map(len, keys), default=0)
+        self._payloads = tuple(keys.values())
+        self._native = rust.Digits(list(keys))
+        return
 
     def extended(self, keys: dict[str, T]) -> Digits[T]:
         """Таблица с ключами keys поверх этих: нагрузка ключа из keys заменяет прежнюю."""
         if not keys:
             return self
-        if rust is not None:
-            return Digits(self.keys | keys)
-        out: Digits[T] = Digits({})
-        out.keys = self.keys | keys
-        out.heads = self.heads | {key[:_HEAD] for key in keys}
-        out.longest = max(self.longest, max(map(len, keys), default=0))
-        return out
+        return Digits(self.keys | keys)
 
     def find(self, text: str, found: Iterable[tuple[int, int]] = ()) -> list[tuple[int, int, T]]:
         """Вхождения ключей: несколько соседних чисел цепочки, цифры которых — ключ, самые длинные слева направо.
@@ -394,44 +260,9 @@ class Digits(Generic[T]):
         не номер. «+» перед номером и скобка вокруг кода входят во вхождение."""
         if not self.keys:
             return []
-        if rust is not None:
-            existing = set(found)
-            return [(start, end, self._payloads[i]) for start, end, i in self._native.find(text)
-                    if (start, end) not in existing]
-        keys, heads, longest = self.keys, self.heads, self.longest
-        hits: list[tuple[int, int, T]] = []
-        for chain in _DIGIT_CHAIN.finditer(text):
-            base, written = chain.start(), chain.group()
-            groups = [m.span() for m in _DIGIT_RUN.finditer(written)]
-            digits = "".join(written[a:b] for a, b in groups)
-            offsets = [0]                   # начало цифр каждого числа цепочки в digits и их конец
-            for a, b in groups:
-                offsets.append(offsets[-1] + b - a)
-            i = 0
-            while i < len(groups):
-                first, best = offsets[i], -1
-                if digits[first:first + _HEAD] in heads:
-                    for j in range(i, len(groups)):
-                        if offsets[j + 1] - first > longest:
-                            break
-                        if digits[first:offsets[j + 1]] in keys:
-                            best = j
-                if best < 0:
-                    i += 1
-                    continue
-                payload = keys[digits[first:offsets[best + 1]]]
-                start, end = base + groups[i][0], base + groups[best][1]
-                if start and text[start - 1] == "(" and text.count(")", start, end) > text.count("(", start, end):
-                    start -= 1
-                if start and text[start - 1] == "+":
-                    start -= 1
-                before = text[start - 1] if start else ""
-                after = text[end] if end < len(text) else ""
-                if not (before.isalpha() or before == "_" or after.isalpha() or after == "_"):
-                    hits.append((start, end, payload))
-                i = best + 1
         existing = set(found)
-        return [hit for hit in hits if hit[:2] not in existing] if existing else hits
+        return [(start, end, self._payloads[i]) for start, end, i in self._native.find(text)
+                if (start, end) not in existing]
 
 
 def find_forms(text: str, forms: Iterable[tuple[str, str, T]]) -> list[tuple[int, int, T]]:

@@ -6,13 +6,12 @@ Windows («Account Name:» рядом с «Account Domain:») и в строке
 пароль. Имя входа — латиницей; адрес e-mail, «ДОМЕН\\логин» и путь профиля находят слои 1 и 3."""
 from __future__ import annotations
 
-import bisect
 import re
 
 from cleaner.core.detect.base import DetectContext
 from cleaner.core.detect.rules import _URL_SERVICE_LOGINS
 from cleaner.core.detect.secrets import (
-    _CURL, _NET_USER, _NOT_SECRET, _PROSE_WORDS, _TRAILING, _capture, _looks_like_password, _net_user_password,
+    _CURL, _NET_USER, _NOT_SECRET, _PROSE_WORDS, _TRAILING, _capture, _net_user_password,
     _value as _secret_value,
 )
 from cleaner.core.types import EntityType, Span
@@ -180,61 +179,6 @@ def _keyed(text: str, ctx: DetectContext) -> list[Span]:
     return spans
 
 
-def _after_login_word(text: str, ctx: DetectContext) -> list[Span]:
-    spans = []
-    for m in _LOGIN_WORD.finditer(text):
-        bounds = _value(text, m.end())
-        if bounds and _login(text[bounds[0]:bounds[1]], ctx, english=True):
-            spans.append(_account(bounds[0], bounds[1], text))
-    return spans
-
-
-def _windows_event(text: str, ctx: DetectContext) -> list[Span]:
-    """Имя и домен учётной записи в событии журнала Windows: только при втором поле в _EVENT_DISTANCE знаков."""
-    labels = [(m.start(), m.end(), (m.group("en") or m.group("ru")) in ("Name", "Имя")) for m in _EVENT_LABEL.finditer(text)]
-    names = [start for start, _, is_name in labels if is_name]
-    domains = [start for start, _, is_name in labels if not is_name]
-    spans = []
-    for start, end, is_name in labels:
-        partners = domains if is_name else names
-        i = bisect.bisect_left(partners, start - _EVENT_DISTANCE)
-        value = _EVENT_VALUE.match(text, end)
-        if i == len(partners) or partners[i] > start + _EVENT_DISTANCE or not value:
-            continue
-        found = value.group("value")
-        if _EVENT_SERVICE.fullmatch(found) or found.lower() in ctx.builtin.builtin_accounts:
-            continue
-        if is_name and _login(found, ctx, english=False):
-            spans.append(_account(*value.span("value"), text))
-        elif not is_name and "." not in found and _LOGIN.fullmatch(found):    # имя DNS находит слой 3
-            spans.append(Span(*value.span("value"), EntityType.DOMAIN, name))
-    return spans
-
-
-def _sshd(text: str, ctx: DetectContext) -> list[Span]:
-    spans = []
-    for m in _SSHD.finditer(text):
-        group = "login" if m.group("login") is not None else "session"
-        if _login(m.group(group), ctx, english=False):
-            spans.append(_account(*m.span(group), text))
-    return spans
-
-
-def _pairs(text: str, ctx: DetectContext) -> list[Span]:
-    """«доступ ivanov / Qwerty123!»: пароль — от шести знаков двух видов, с буквой и цифрой или знаком; не путь и не
-    адрес (знаки «/» и «\\» в него не входят)."""
-    spans = []
-    for m in _PAIR.finditer(text):
-        password = m.group("password").rstrip(".,;:…")      # конец фразы; «!» и «?» — знаки пароля
-        if not (_looks_like_password(password) and any(c.isalpha() for c in password)):
-            continue
-        if _login(m.group("login"), ctx, english=False):
-            spans.append(_account(*m.span("login"), text))
-        start = m.start("password")
-        spans.append(Span(start, start + len(password), EntityType.SECRET, name))
-    return spans
-
-
 def _commands(text: str, ctx: DetectContext) -> list[Span]:
     """Имя пары в «curl -u имя:пароль» и «net user имя пароль» — там, где слой секретов скрыл пароль. Служебные входы
     адреса («git», «x-access-token», rules._URL_SERVICE_LOGINS) человека не выдают, как и в «https://git@…»."""
@@ -276,9 +220,4 @@ def _native_credentials(text: str, ctx: DetectContext) -> list[Span]:
 
 
 def detect(text: str, ctx: DetectContext) -> list[Span]:
-    if rust is not None:
-        return _native_credentials(text, ctx)
-    return (
-        _keyed(text, ctx) + _after_login_word(text, ctx) + _windows_event(text, ctx) + _sshd(text, ctx)
-        + _pairs(text, ctx) + _commands(text, ctx)
-    )
+    return _native_credentials(text, ctx)

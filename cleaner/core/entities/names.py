@@ -69,7 +69,7 @@ def _word(token: str) -> Word:
 
 
 def parse(mention: str) -> tuple[Word, ...]:
-    tokens = rust.name_tokens(mention) if rust is not None else _TOKEN.findall(mention)
+    tokens = rust.name_tokens(mention)
     return tuple(_word(token) for token in tokens)
 
 
@@ -112,36 +112,11 @@ def common_nouns(value: str) -> bool:
     return "noun" in kinds and "other" not in kinds
 
 
-def _outcome(word: Word, entity: Entity) -> str:
-    """match — часть совпала с сущностью; new — добавит ей недостающую часть; conflict — противоречит."""
-    if word.initial:
-        known = [entity.parts[role][0] for role in ("first", "middle") if entity.parts.get(role)]
-        if not known:
-            return "new"
-        return "match" if word.initial in known else "conflict"
-    values = set(entity.parts.values())
-    for role, value in word.options:
-        if value in entity.words or (role != "word" and entity.parts.get(role) == value) or (role == "word" and value in values):
-            return "match"
-    if any(role != "word" and role not in entity.parts for role, _ in word.options):
-        return "new"
-    return "conflict"
-
-
 def _add(entity: Entity, mention: tuple[Word, ...]) -> None:
-    if rust is not None:
-        parts, words = rust.person_add(list(entity.parts.items()), entity.words, analyses(mention))
-        entity.parts.update(parts)
-        entity.words[:] = words
-        return
-    for word in mention:
-        if word.initial or not word.options or _outcome(word, entity) == "match":
-            continue
-        role, value = next(((r, v) for r, v in word.options if r != "word" and r not in entity.parts), word.options[0])
-        if role != "word" and role not in entity.parts:
-            entity.parts[role] = value
-        elif value not in entity.words:
-            entity.words.append(value)
+    parts, words = rust.person_add(list(entity.parts.items()), entity.words, analyses(mention))
+    entity.parts.update(parts)
+    entity.words[:] = words
+    return
 
 
 def _ensure(entity: Entity) -> None:
@@ -151,44 +126,10 @@ def _ensure(entity: Entity) -> None:
             _add(entity, parse(form))
 
 
-def _initials(mention: tuple[Word, ...]) -> dict[str, str]:
-    full_roles = {word.options[0][0] for word in mention if word.options}
-    roles = (role for role in ("first", "middle") if role not in full_roles)
-    return dict(zip(roles, (word.initial for word in mention if word.initial)))
-
-
 def compatible(mention: tuple[Word, ...], entity: Entity) -> bool:
     _ensure(entity)
-    if rust is not None:
-        earlier = [analyses(parse(form)) for form in entity.forms if "." in form]
-        return rust.person_compatible(list(entity.parts.items()), entity.words, analyses(mention), earlier)
-    outcomes = [_outcome(word, entity) for word in mention if not word.initial]
-    if entity.words and "first" in entity.parts and "last" not in entity.parts and len(outcomes) >= 2:
-        if any(result == "new" and any(role == "last" for role, _ in word.options)
-               for word, result in zip((w for w in mention if not w.initial), outcomes)):
-            return False
-    if "conflict" in outcomes:
-        return False
-
-    incoming = _initials(mention)
-    stored: dict[str, set[str]] = {}
-    for form in entity.forms:
-        if "." in form:
-            for role, initial in _initials(parse(form)).items():
-                stored.setdefault(role, set()).add(initial)
-    known = {role: value[0] for role, value in entity.parts.items() if role in ("first", "middle") and value}
-    for role, initial in incoming.items():
-        if role in known and known[role] != initial or role in stored and initial not in stored[role]:
-            return False
-    for word in mention:
-        if word.options:
-            role = word.options[0][0]
-            if role in stored and role not in known and all(
-                value[0] not in stored[role] for candidate, value in word.options if candidate == role
-            ):
-                return False
-    return "match" in outcomes or any(known.get(role) == initial or initial in stored.get(role, ())
-                                      for role, initial in incoming.items())
+    earlier = [analyses(parse(form)) for form in entity.forms if "." in form]
+    return rust.person_compatible(list(entity.parts.items()), entity.words, analyses(mention), earlier)
 
 
 def entity_keys(entity: Entity) -> set[str]:
@@ -214,11 +155,7 @@ def word_keys(word: Word) -> set[str]:
 
 def rank(mention: tuple[Word, ...]) -> int:
     """Полнота написания; именительный падеж важнее полноты (раздел 5.9)."""
-    if rust is not None:
-        return rust.person_rank(analyses(mention))
-    full = [word for word in mention if not word.initial]
-    nominative = bool(full) and all(word.nominative for word in full)
-    return 1000 * nominative + 10 * len(full) + (len(mention) - len(full))
+    return rust.person_rank(analyses(mention))
 
 
 def absorb(entity: Entity, mention: tuple[Word, ...], value: str) -> None:

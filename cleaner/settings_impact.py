@@ -12,14 +12,13 @@ from dataclasses import asdict, replace
 
 from cleaner.core.pipeline import sanitize
 from cleaner.core.restore import restore
-from cleaner.core.match import normalize, digit_keys
 from cleaner.core.detect import dictionary
 from cleaner.core.detect.base import StrictConfigError
 from cleaner.core.entities import hostmap
 from cleaner.core.types import ChatState, EntityType, Policy
 from cleaner.eval import runner
 from cleaner.native import rust
-from cleaner.service import STUDIO_MANUAL, _cached_layers
+from cleaner.service import _cached_layers
 from cleaner.storage import crypto, db
 from cleaner.storage.db import transaction
 from cleaner.storage.repo import Repository
@@ -51,22 +50,13 @@ def _fields(row):
 def listed(before, config):
     """Изменения конфигурации по спискам: удаляемые и добавляемые записи, изменяемые записи (было, станет) и
     изменяемые политики (тип, было, станет). Значения словаря — для страницы оценки администратора, не для журнала."""
-    if rust is not None:
-        old, new = before["dictionary"], config["dictionary"]
-        removed, added, edited, policies = rust.settings_diff(
-            [(r["id"], *_fields(r)) for r in old], [(r["id"], *_fields(r)) for r in new],
-            before["policies"], config["policies"],
-        )
-        return {"removed": [old[i] for i in removed], "added": [new[i] for i in added],
-                "edited": [(old[i], new[j]) for i, j in edited], "policies": policies}
-    was = {r["id"]: r for r in before["dictionary"]}
-    will = {r["id"] for r in config["dictionary"]}
-    return {"removed": [r for r in before["dictionary"] if r["id"] not in will],
-            "added": [r for r in config["dictionary"] if r["id"] not in was],
-            "edited": [(was[r["id"]], r) for r in config["dictionary"]
-                       if r["id"] in was and _fields(r) != _fields(was[r["id"]])],
-            "policies": [(t, before["policies"].get(t), p) for t, p in sorted(config["policies"].items())
-                         if before["policies"].get(t) != p]}
+    old, new = before["dictionary"], config["dictionary"]
+    removed, added, edited, policies = rust.settings_diff(
+        [(r["id"], *_fields(r)) for r in old], [(r["id"], *_fields(r)) for r in new],
+        before["policies"], config["policies"],
+    )
+    return {"removed": [old[i] for i in removed], "added": [new[i] for i in added],
+            "edited": [(old[i], new[j]) for i, j in edited], "policies": policies}
 
 
 def settings_for(settings, config):
@@ -125,21 +115,11 @@ def changed(repo, operation, before):
     if operation["kind"] == "policies":
         config["policies"].update(operation["policies"])
     elif operation["kind"] == "add":
-        if rust is not None:
-            rows = [*config["dictionary"], *operation["rows"]]
-            indices = rust.dictionary_add(_entries(rows), len(config["dictionary"]), bool(operation.get("import")))
-            if indices is None:
-                raise ValueError("Такое значение уже есть в этом списке")
-            return config | {"dictionary": [rows[i] for i in indices]}
-        present = {(r["list"], r["value"].lower()) for r in config["dictionary"]}
-        for row in operation["rows"]:
-            key = row["list"], row["value"].lower()
-            if key in present:
-                if operation.get("import"):
-                    continue
-                raise ValueError("Такое значение уже есть в этом списке")
-            config["dictionary"].append(row)
-            present.add(key)
+        rows = [*config["dictionary"], *operation["rows"]]
+        indices = rust.dictionary_add(_entries(rows), len(config["dictionary"]), bool(operation.get("import")))
+        if indices is None:
+            raise ValueError("Такое значение уже есть в этом списке")
+        return config | {"dictionary": [rows[i] for i in indices]}
     elif operation["kind"] == "delete":
         config["dictionary"] = [r for r in config["dictionary"] if r["id"] != operation["id"]]
     elif operation["kind"] == "edit":
@@ -155,17 +135,9 @@ def changed(repo, operation, before):
         # добавление, импорт), и политики, изменённые потом, остаются. Возвращённая запись, значение которой уже снова
         # есть в том же списке, не дублируется.
         added = set(undo["added"])
-        if rust is not None:
-            rows = [*config["dictionary"], *undo["removed"], *undo.get("edited", ())]
-            indices = rust.dictionary_undo(_entries(rows), len(config["dictionary"]), len(undo["removed"]), added)
-            config["dictionary"] = [rows[i] for i in indices]
-        else:
-            config["dictionary"] = [r for r in config["dictionary"] if r["id"] not in added]
-            present = {(r["list"], r["value"].lower()) for r in config["dictionary"]}
-            config["dictionary"].extend(r for r in undo["removed"] if (r["list"], r["value"].lower()) not in present)
-            former = {r["id"]: r for r in undo.get("edited", ())}
-            config["dictionary"] = [former.get(r["id"], r) for r in config["dictionary"]]
-            config["dictionary"].sort(key=lambda row: (not row.get("created_at"), row.get("created_at", ""), row["id"]))
+        rows = [*config["dictionary"], *undo["removed"], *undo.get("edited", ())]
+        indices = rust.dictionary_undo(_entries(rows), len(config["dictionary"]), len(undo["removed"]), added)
+        config["dictionary"] = [rows[i] for i in indices]
         for type_, (was, applied) in undo["policies"].items():
             if config["policies"].get(type_) == applied:
                 config["policies"][type_] = was
@@ -198,30 +170,11 @@ def _changes(before, config, imported=False):
     """События журнала по каждому изменению — с теми же полями, что пишут прямые правки (FR-11.1), без значений.
     imported — правка из импорта CSV (признак import операции): добавленные — как импорт, при любом их числе;
     иначе — как добавление. Несколько добавленных, удалённых или изменённых (возврат) — одним событием с числом."""
-    if rust is not None:
-        return rust.settings_events(listed(before, config), bool(imported))
-    events = [("policy_changed", {"type": type_, "policy": policy}) for type_, policy in sorted(config["policies"].items())
-              if before["policies"].get(type_) != policy]
-    kept, known = {r["id"] for r in config["dictionary"]}, {r["id"] for r in before["dictionary"]}
-    changed_rows = listed(before, config)["edited"]
-    for list_ in ("always", "never"):
-        removed = sum(1 for r in before["dictionary"] if r["list"] == list_ and r["id"] not in kept)
-        added = sum(1 for r in config["dictionary"] if r["list"] == list_ and r["id"] not in known)
-        edited = sum(1 for was, _ in changed_rows if was["list"] == list_)
-        if edited:
-            events.append(("dictionary_changed", {"action": "edit", "list": list_} | ({"count": edited} if edited > 1 else {})))
-        if removed:
-            events.append(("dictionary_changed", {"action": "delete", "list": list_} | ({"count": removed} if removed > 1 else {})))
-        if added and imported:
-            events.append(("dictionary_import", {"list": list_, "count": added}))
-        elif added:
-            events.append(("dictionary_changed", {"action": "add", "list": list_} | ({"count": added} if added > 1 else {})))
-    return events
+    return rust.settings_events(listed(before, config), bool(imported))
 
 
 def _intersection(config):
     """Пересечения фактически проверяемых форм и цифровых ключей."""
-    index, result = {}, {}
     rows = config["dictionary"]
     forms = []
     for number, row in enumerate(rows):
@@ -229,57 +182,15 @@ def _intersection(config):
         aliases = tuple(row["aliases"])
         if kind:
             aliases = dictionary.entry(kind, row["value"], aliases, row.get("inflect", False)).aliases
-        if rust is not None:
-            forms.append((row["id"] or row["list"] + ":" + row["value"], kind, [row["value"], *aliases]))
-            continue
-        for value in (row["value"], *aliases):
-            keys = [("Написание", normalize(value))]
-            if kind:
-                keys.extend(("Цифровой ключ", n) for n in digit_keys(kind, value))
-            for reason, key in keys:
-                matches = index.setdefault((reason, key), {})
-                for other, (first, original) in matches.items():
-                    if other == number:
-                        continue
-                    signature = tuple(sorted(
-                        (r["id"] or r["list"] + ":" + r["value"], spelling.lower())
-                        for r, spelling in ((first, original), (row, value))
-                    ))
-                    if signature in result:
-                        continue
-                    rank = ("off", "mask", "hide", "block")
-                    policies = [config["policies"].get(r["type"], "mask") if r["type"] else "off"
-                                for r in (first, row)]
-                    if first["type"] and kind:
-                        policy = max(policies, key=rank.index)
-                        decisions = [(original, policy)]
-                    elif not (first["type"] or kind) or original.lower() == value.lower():
-                        decisions = [(original, "off")]
-                    else:
-                        decisions = [(original, policies[0]), (value, policies[1])]
-                    result[signature] = (first, row, reason, decisions)
-                matches[number] = row, value
-    if rust is not None:
-        return {key: (rows[i], rows[j], reason, decisions)
-                for key, i, j, reason, decisions in rust.settings_conflicts(forms, config["policies"])}
-    return result
+        forms.append((row["id"] or row["list"] + ":" + row["value"], kind, [row["value"], *aliases]))
+        continue
+    return {key: (rows[i], rows[j], reason, decisions)
+            for key, i, j, reason, decisions in rust.settings_conflicts(forms, config["policies"])}
 
 
 def conflict_changes(before, after):
     previous, current = _intersection(before), _intersection(after)
-    if rust is not None:
-        return rust.conflict_changes(previous, current, 100)
-    groups = (("Новые пересечения", [current[key] for key in current if key not in previous]),
-              ("Устранённые пересечения", [previous[key] for key in previous if key not in current]),
-              ("Сохранившиеся пересечения", [current[key] for key in current if key in previous]))
-    remaining = 100
-    shown = []
-    for title, rows in groups:
-        if rows:
-            displayed = rows[:remaining]
-            shown.append((title, displayed, len(rows) - len(displayed)))
-            remaining -= len(displayed)
-    return shown
+    return rust.conflict_changes(previous, current, 100)
 
 
 def _trial(state, text, settings, layers=None, **options):
@@ -320,57 +231,19 @@ def preview(repo, user_id, operation):
                 new = copy.deepcopy(old)
                 touched = False
                 on = snap.layer_defaults() | snap.chat_layers(chat.id)
-                if rust is not None:
-                    def trial(item, state, settings):
-                        layers, _ = _cached_layers(item, on)
-                        return _trial(state, item.original, settings, layers,
-                                      strict_config=item.strict_config, item_id=item.id)
-
-                    touched, waiting = rust.preview_chat(
-                        snap.items(chat.id), old, new, before, after, trial, restore, counts,
-                        own if user.id == user_id else None,
-                    )
-                    pending += waiting
-                    if touched and user.id != user_id:
-                        owners.add(user.id)
-                    continue
-                for item in snap.items(chat.id):
-                    if item.kind != "input":
-                        if item.source == STUDIO_MANUAL or item.meta.get("restored_edited"):
-                            counts["snapshots"] += 1
-                        elif item.source != "local" and item.original and (
-                                restore(old, item.original, before).text != restore(new, item.original, after).text):
-                            counts["answers"] += 1
-                            touched = True
-                        continue
-                    if item.status != "done":
-                        pending += 1
-                        continue
+                def trial(item, state, settings):
                     layers, _ = _cached_layers(item, on)
-                    options = {"strict_config": item.strict_config, "item_id": item.id}
-                    a, was_refused, old_trial = _trial(old, item.original, before, layers, **options)
-                    b, is_refused, new_trial = _trial(new, item.original, after, layers, **options)
-                    if was_refused or is_refused:
-                        for index, reason in enumerate((was_refused, is_refused)):
-                            if reason:
-                                counts["unavailable"][index] += 1
-                                counts["reasons"][index][reason] += 1
-                        if was_refused != is_refused:
-                            counts["items"] += 1
-                            touched = True
-                        continue
-                    # Строгий текст меняет историю обеих проб только при успехе обеих.
-                    old, new = old_trial, new_trial
-                    if (a.sanitized, bool(a.blocked), bool(a.blocked_surrogates)) != (b.sanitized, bool(b.blocked), bool(b.blocked_surrogates)):
-                        touched = True
-                        counts["items"] += 1
-                        counts["blocked"] += bool(b.blocked or b.blocked_surrogates) and not bool(a.blocked or a.blocked_surrogates)
-                        counts["replacements"] += len(b.spans) - len(a.spans)
-                        if user.id == user_id and len(own) < 10:
-                            own.append({"before": a.sanitized, "after": b.sanitized})
-                counts["chats"] += touched
+                    return _trial(state, item.original, settings, layers,
+                                  strict_config=item.strict_config, item_id=item.id)
+
+                touched, waiting = rust.preview_chat(
+                    snap.items(chat.id), old, new, before, after, trial, restore, counts,
+                    own if user.id == user_id else None,
+                )
+                pending += waiting
                 if touched and user.id != user_id:
                     owners.add(user.id)
+                continue
         examples = runner.gold_examples(snap, "tuning")
         comparable = [
             e for e in examples if not e.strict_config or all(

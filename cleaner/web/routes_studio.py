@@ -121,17 +121,7 @@ def _unpack(request: Request, oidc: studio_oidc.StudioOIDC, now: datetime) -> tu
     try:
         encrypted = base64.b64decode(cookie, altchars=b"-_", validate=True)
         flow = crypto.unseal(repo_of(request).global_key, encrypted, _aad(oidc))
-        if rust is not None:
-            state, nonce, verifier, expiry = rust.studio_flow(flow, codes[0])
-        else:
-            fields = json.loads(flow)
-            if not isinstance(fields, list) or not all(isinstance(value, str) for value in fields):
-                raise studio_oidc.Refused()
-            state, nonce, verifier, expiry, *legacy = fields
-            # Прежняя cookie входа содержала пустое пятое поле. Продолжения старой привязки прекращаются.
-            if (legacy not in ([], [""]) or not studio_oidc.TOKEN.fullmatch(codes[0])
-                    or not all(studio_oidc.TOKEN.fullmatch(value) for value in (state, nonce, verifier))):
-                raise studio_oidc.Refused()
+        state, nonce, verifier, expiry = rust.studio_flow(flow, codes[0])
         if datetime.fromisoformat(expiry) <= now:
             raise studio_oidc.Refused()
     except (crypto.CryptoError, ValueError, TypeError):

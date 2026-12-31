@@ -104,14 +104,6 @@ def _agent_busy(scope: Scope, limit: int) -> Response:
     return _agent_error(429, message, headers)
 
 
-def _declared_length(scope: Scope) -> int | None:
-    """Заголовок Content-Length, если он есть и это число; у тела частями (chunked) его нет."""
-    for name, value in scope.get("headers", ()):
-        if name == b"content-length":
-            return int(value) if value.isdigit() else None
-    return None
-
-
 class BodyLimit:
     """Предел тела запроса для всех маршрутов, вход тоже. Считаются принятые байты, а не заголовок
     Content-Length: у тела, присланного частями (chunked), этого заголовка нет.
@@ -142,18 +134,11 @@ class BodyLimit:
             await self.app(scope, receive, send)
             return
         received = 0
-        if rust is not None:
-            files = getattr(scope["app"].state, "max_file_bytes", 0) + _UPLOAD_HEADROOM
-            limit, reserve, agent = rust.body_admission(
-                scope.get("method", ""), scope["path"], scope.get("headers", ()),
-                (self.limit, AGENT_BODY_BYTES, LOGIN_BODY_BYTES, files),
-            )
-        else:
-            limit = self._limit(scope)
-            writing = scope.get("method") in ("POST", "PUT", "PATCH")
-            network_get = scope.get("method") == "GET" and scope["path"].endswith(("/models", "/cleaner/check"))
-            agent = (writing or network_get) and scope["path"].startswith("/agent/")
-            reserve = writing and not _UPLOAD_PATH.fullmatch(scope["path"]) and scope["path"] != "/login"
+        files = getattr(scope["app"].state, "max_file_bytes", 0) + _UPLOAD_HEADROOM
+        limit, reserve, agent = rust.body_admission(
+            scope.get("method", ""), scope["path"], scope.get("headers", ()),
+            (self.limit, AGENT_BODY_BYTES, LOGIN_BODY_BYTES, files),
+        )
         reservation = None
         complete = False
 
@@ -181,12 +166,6 @@ class BodyLimit:
             return
         try:
             if reserve:
-                # FastAPI читает JSON до проверки dependency ключа. Общий входной бюджет нужен уже здесь:
-                # число и объём синхронных API-запросов ограничены и до их разбора, не только у service.add_*.
-                # Тело сверх заявленного (заголовок вместе с chunked) — тоже отказ 413: резерв меньше принятого не бывает.
-                if rust is None:
-                    declared = _declared_length(scope)
-                    limit = limit if declared is None else min(declared, limit)
                 client = scope.get("client")
                 address = f"адрес {client[0] if client else ''}"
                 try:
@@ -282,32 +261,15 @@ def _back(request: Request, viewer: Viewer | None) -> tuple[str, str] | None:
     if viewer is None:
         return None
     path = request.url.path
-    if rust is not None:
-        navigation = rust.error_navigation(request.method, path, viewer.is_admin, routes_settings.PAGES)
-        if navigation is None:
-            return None
-        target, label, chat_id = navigation
-        if chat_id is not None:
-            chat = request.app.state.repo.chat(chat_id)
-            if chat is None or chat.user_id != viewer.user.id:
-                return None
-        return target, label
-    parts = path.strip("/").split("/")
-    if parts[0] == "chats" and len(parts) > 1:
-        chat = request.app.state.repo.chat(parts[1])
+    navigation = rust.error_navigation(request.method, path, viewer.is_admin, routes_settings.PAGES)
+    if navigation is None:
+        return None
+    target, label, chat_id = navigation
+    if chat_id is not None:
+        chat = request.app.state.repo.chat(chat_id)
         if chat is None or chat.user_id != viewer.user.id:
             return None
-        target, label = f"/chats/{parts[1]}", "Вернуться в чат"
-    elif parts[0] == "settings" and viewer.is_admin:
-        section = parts[1] if len(parts) > 1 else ""
-        target, label = routes_settings.PAGES.get(section, "/settings"), "Вернуться в настройки"
-    elif parts[0] == "keys":
-        target, label = "/keys", "Вернуться к ключам"
-    elif parts[0] == "account" and len(parts) > 1:
-        target, label = f"/account/{parts[1]}", "Вернуться"
-    else:
-        return None
-    return None if request.method == "GET" and path == target else (target, label)
+    return target, label
 
 
 def _error_page(request: Request, status: int, message: str) -> Response:
@@ -476,7 +438,7 @@ def create_app(
     app.state.service = service
     app.state.agent = agent
     app.state.agent_pool = agent_pool
-    app.state.agent_slots = (rust.AgentSlots if rust is not None else AgentSlots)(AGENT_WORKERS)
+    app.state.agent_slots = (rust.AgentSlots)(AGENT_WORKERS)
     app.state.throttle = auth.Throttle(clock)
     app.state.workspace_throttle = auth.Throttle(clock)
     app.state.key_throttle = auth.Throttle(clock)            # неверные ключи доступа — по адресу клиента

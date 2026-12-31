@@ -5,7 +5,6 @@ import json
 import re
 from collections.abc import Callable
 from pathlib import Path
-from urllib.parse import urlencode
 
 from jinja2 import pass_context
 from jinja2.runtime import Context
@@ -86,8 +85,7 @@ _ERROR_PREFIXES = {
     "Проверка остаточного риска: ": "Residual risk check",
     "Слой 5: ": "Layer 5",
 }
-_NATIVE_ERRORS = (rust.ErrorMessages([(pattern.pattern, text) for pattern, text in _ERROR_DETAILS], _ERROR_PREFIXES)
-                  if rust is not None else None)
+_NATIVE_ERRORS = (rust.ErrorMessages([(pattern.pattern, text) for pattern, text in _ERROR_DETAILS], _ERROR_PREFIXES))
 
 
 def identity(message: str, /, **values: object) -> str:
@@ -101,18 +99,7 @@ def english(message: str, /, **values: object) -> str:
 def error_text(translate: Translation, message: str) -> str:
     if translate is not english:
         return message
-    if rust is not None:
-        return _NATIVE_ERRORS.translate(message, _ENGLISH)
-    translated = english(message)
-    if translated != message:
-        return translated
-    for pattern, text in _ERROR_DETAILS:
-        if match := pattern.fullmatch(message):
-            return text.format(**{name: english(value) for name, value in match.groupdict().items()})
-    for prefix, label in _ERROR_PREFIXES.items():
-        if message.startswith(prefix):
-            return f"{label}: {error_text(translate, message.removeprefix(prefix))}"
-    return message
+    return _NATIVE_ERRORS.translate(message, _ENGLISH)
 
 
 def progress_text(translate: Translation, meta: dict) -> str:
@@ -166,35 +153,13 @@ def template_error_text(context: Context, message: str) -> str:
 @pass_context
 def plural(context: Context, count: int, one: str, few: str, many: str) -> str:
     tr = context["translate"]
-    if rust is not None:
-        form = (one, few, many)[rust.plural_form(count, tr is english)]
-        return tr(form) if tr is english else form
-    if tr is english:
-        return tr(one if count == 1 else many)
-    if 11 <= count % 100 <= 14:
-        return many
-    tail = count % 10
-    return one if tail == 1 else few if 2 <= tail <= 4 else many
+    form = (one, few, many)[rust.plural_form(count, tr is english)]
+    return tr(form) if tr is english else form
 
 
 def switch_url(request: Request, template: str, language: str, back: object) -> str:
-    if rust is not None:
-        return rust.language_link(request.method, request.url.path, template, language, request.query_params.multi_items(),
-                                  str(back[0]) if isinstance(back, tuple) and back else None)
-    target = "en" if language == "ru" else "ru"
-    if template == "login.html":
-        # A failed Studio login can render this page at the callback URL with one-time parameters.
-        return f"/login?lang={target}"
-    if template in {"studio_workspace.html", "studio_redirect.html"}:
-        return ""
-    if request.url.path == "/chats/search":
-        filters = [(key, value) for key, value in request.query_params.multi_items() if key in ("kind", "need")]
-        return "/chats?" + urlencode([*filters, ("lang", target)])
-    if request.method != "GET":
-        return f"{back[0]}?lang={target}" if template == "error.html" and isinstance(back, tuple) else ""
-    query = [(key, value) for key, value in request.query_params.multi_items()
-             if key != "lang" and not (key == "q" and request.url.path.startswith("/chats"))]
-    return "?" + urlencode([*query, ("lang", target)])
+    return rust.language_link(request.method, request.url.path, template, language, request.query_params.multi_items(),
+                              str(back[0]) if isinstance(back, tuple) and back else None)
 
 
 def remember_language(request: Request, response: Response, language: str, workspace: bool) -> None:

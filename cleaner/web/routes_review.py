@@ -8,7 +8,6 @@ from urllib.parse import parse_qs, urlencode
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 
-from cleaner.core.detect import orgs
 from cleaner.core.detect.dictionary import INFLECTED_TYPES
 from cleaner.core.entities import ops
 from cleaner.core.match import find_forms
@@ -104,57 +103,17 @@ def _advice(type_name: str, policy: Policy, sources: list[str], *, tr=identity) 
 def _why(item: Item, state: ChatState, policies: Mapping[EntityType, Policy], *, tr=identity) -> dict[str, dict]:
     """Карточка «Почему скрыто» по каждому вхождению (FR-6.1): тип, источник, подтверждение формата, политика.
     Только коды и слова интерфейса — значений и оригиналов в ней нет (сущность — по замене)."""
-    if rust is not None:
-        types = {}
-        for kind, label in render.TYPE_NAMES.items():
-            policy = policies.get(kind, Policy.MASK)
-            types[kind] = tr(label), policy, tr(POLICY_NAMES[policy])
-        sources = {key: (tr(SOURCE_SHORT.get(key, label)), tr(label)) for key, label in render.SOURCE_NAMES.items()}
-        return rust.review_reasons(item, state.entities, types, sources, tr(_SENIORITY), _advice, tr)
-    why = {}
-    for span in item.spans:
-        entity = state.entities.get(span["entity_id"])
-        if entity is None:
-            continue
-        key = f"{span['start']}:{span['end']}"
-        entry = {"surrogate": span["surrogate"], "type": entity.type, "codes": span.get("sources", ()),
-                 "validated": bool(span.get("validated")), "held": tuple(map(EntityType, span.get("held", ())))}
-        codes = [code for code in render.SOURCE_NAMES if code in entry["codes"]]
-        policy = policies.get(entry["type"], Policy.MASK)
-        name = tr(render.TYPE_NAMES[entry["type"]])
-        advice = _advice(name, policy, codes, tr=tr)
-        # Находка «блокировать», скрытая во фрагменте под этой меткой (pipeline._held), держит выдачу и при другой
-        # политике метки — карточка говорит, чья политика.
-        held = sorted(tr(render.TYPE_NAMES[t]) for t in entry["held"] if policies.get(t) is Policy.BLOCK)
-        if held and policy is not Policy.BLOCK:
-            advice = tr(
-                "Внутри фрагмента найдено значение типа «{types}», который администратор велел блокировать: "
-                "текст не выдаётся, пока фрагмент в нём; политику меняет администратор.",
-                types=tr("», «").join(held),
-            )
-        short: dict[str, list[str]] = {}            # слой 3 — два источника под одной меткой: подсказка называет оба
-        for code in codes:
-            short.setdefault(tr(SOURCE_SHORT.get(code, render.SOURCE_NAMES[code])), []).append(tr(render.SOURCE_NAMES[code]))
-        why[key] = {
-            "surrogate": entry["surrogate"], "type": name, "code": entry["type"].value, "sources": codes,
-            "names": [tr(render.SOURCE_NAMES[code]) for code in codes], "validated": entry["validated"],
-            "short": [(label, "; ".join(names)) for label, names in short.items()],
-            "policy": tr(POLICY_NAMES[policy]), "advice": advice, "seniority": tr(_SENIORITY) if len(codes) > 1 else "",
-        }
-    return why
+    types = {}
+    for kind, label in render.TYPE_NAMES.items():
+        policy = policies.get(kind, Policy.MASK)
+        types[kind] = tr(label), policy, tr(POLICY_NAMES[policy])
+    sources = {key: (tr(SOURCE_SHORT.get(key, label)), tr(label)) for key, label in render.SOURCE_NAMES.items()}
+    return rust.review_reasons(item, state.entities, types, sources, tr(_SENIORITY), _advice, tr)
 
 
 def _pages(numbers: list[int]) -> str:
     """«1–4, 7, 9»: у PDF на сотни страниц список номеров подряд иначе занял бы экран."""
-    if rust is not None:
-        return rust.page_runs(numbers)
-    runs: list[list[int]] = []
-    for number in numbers:
-        if runs and number == runs[-1][-1] + 1:
-            runs[-1].append(number)
-        else:
-            runs.append([number])
-    return ", ".join(f"{run[0]}–{run[-1]}" if len(run) > 2 else ", ".join(map(str, run)) for run in runs)
+    return rust.page_runs(numbers)
 
 
 def _extraction(item: Item, *, tr=identity) -> str:
@@ -163,12 +122,7 @@ def _extraction(item: Item, *, tr=identity) -> str:
     meta = item.meta
     if meta.get("kind") != "pdf" or not meta.get("pages"):
         return ""
-    if rust is not None:
-        ocr, layer, failed = rust.pdf_layers(meta)
-    else:
-        ocr = extraction_ocr_pages(meta)
-        failed = sorted(set(meta.get("failed_pages", ())) | set(meta.get("unread_pages", ())))
-        layer = [number for number in range(1, meta["pages"] + 1) if number not in ocr and number not in failed]
+    ocr, layer, failed = rust.pdf_layers(meta)
     parts = [tr("распознаванием — {pages}", pages=_pages(ocr))] if ocr else []
     if layer:
         parts.append(tr("из слоя текста файла — {pages}", pages=_pages(layer)))
@@ -340,23 +294,7 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
                     progress=progress_text(tr, item.meta), error=error_text(tr, item.meta.get("error", "")))
     names = render.surrogates_by_entity(state)
     why = _why(item, state, view.settings.policies, tr=tr)
-    if rust is not None:
-        fragments = rust.review_fragments(item, why)
-    else:
-        fragments, seen = [], set()
-        for span in sorted(item.spans, key=lambda s: s["start"]):
-            value = item.original[span["start"]:span["end"]]
-            entity = state.entities.get(span["entity_id"])
-            if entity is None:
-                continue
-            detail = why[f"{span['start']}:{span['end']}"]
-            occurrence = (value, span["surrogate"], tuple(detail["sources"]), detail["validated"])
-            if occurrence in seen:
-                continue
-            seen.add(occurrence)
-            fragments.append({
-                "value": value, "surrogate": span["surrogate"], "type": tr(render.TYPE_NAMES[entity.type]), "why": detail,
-            })
+    fragments = rust.review_fragments(item, why)
     blocked = render.blocked_at(entry.blocked)
     notices = Counter(notice["code"] for notice in item.notices)
     sanitized = item.sanitized or ""
@@ -380,45 +318,14 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
     repo = repo_of(request)
     items = repo.items(chat_id)
     last = last_included(items)
-    if rust is not None:
-        unchecked = rust.unchecked_items(items, item_id, item.seq)
-        hints, splits, secrets = rust.review_suggestions(item, state, names, (
-            tr("Номер рядом с валютой или единицей измерения. Проверьте сумму."),
-            tr("Разные правовые формы под одной меткой"), tr("Секрет"),
-        ))
-    else:
-        unchecked = [i for i in items if i.kind == "input" and i.status == "done" and not i.excluded
-                     and not i.reviewed_at and i.id != item_id]
-        # «К следующему непроверенному» идёт по порядку чата и после последнего возвращается к первому.
-        unchecked.sort(key=lambda i: i.seq < item.seq)
-        hints = []
-        grouped = {}
-        for span in item.spans:
-            entity = state.entities.get(span["entity_id"])
-            if entity is None:
-                continue
-            if entity.type is EntityType.ORG:
-                grouped.setdefault(entity.id, []).append(item.original[span["start"]:span["end"]])
-            elif entity.type in (EntityType.INN, EntityType.OGRN, EntityType.CARD) and re.match(
-                    r"\s*(?:₽|€|\$|руб|долл|евро|кг\b|шт\b|км\b|м²|тонн)", item.original[span["end"]:span["end"] + 20], re.I):
-                hints.append((span["surrogate"] + " · " + tr("Номер рядом с валютой или единицей измерения. Проверьте сумму."),
-                              f"#occurrence-{span['start']}:{span['end']}"))
-        for forms in grouped.values():
-            if orgs.legal_forms_differ(forms):
-                hints.append((tr("Разные правовые формы под одной меткой") + " · " + " / ".join(dict.fromkeys(forms)), "#split"))
-        splits = [
-            (f"{span['start']}:{span['end']}", span["surrogate"], item.original[span["start"]:span["end"]], span["start"] + 1)
-            for span in item.spans if not state.written and span["entity_id"] in state.entities
-            and (state.entities[span["entity_id"]].type is EntityType.PERSON or (
-                state.entities[span["entity_id"]].type is EntityType.ORG
-                and orgs.legal_forms_differ(state.entities[span["entity_id"]].forms)
-            ))
-        ]
-        secrets = [(entity.id, names.get(entity.id, [tr("Секрет")])[0]) for entity in state.entities.values()
-                   if entity.type is EntityType.SECRET and any(s["entity_id"] == entity.id for s in item.spans)]
+    unchecked = rust.unchecked_items(items, item_id, item.seq)
+    hints, splits, secrets = rust.review_suggestions(item, state, names, (
+        tr("Номер рядом с валютой или единицей измерения. Проверьте сумму."),
+        tr("Разные правовые формы под одной меткой"), tr("Секрет"),
+    ))
     risk = repo.item_risk(chat_id, item_id) if item.risk_status == "done" else None
     clues = {}
-    if risk and rust is not None:
+    if risk:
         clues = rust.risk_clues(item.original, sanitized, [(s["start"], s["end"], len(s["surrogate"])) for s in item.spans],
                                 [g["clue"] for g in risk["guesses"] if g.get("clue")])
     elif risk:
@@ -443,7 +350,7 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
     unavailable = _unavailable(request, provider_id, model)
     bounds = item.meta.get("page_bounds", ())
     pdf_pages, gaps = [], []
-    if bounds and rust is not None:
+    if bounds:
         pdf_pages, gaps = rust.pdf_navigation(item.original, item.meta)
     elif bounds:
         offsets = {}
@@ -585,61 +492,7 @@ def search_entities(request: Request, chat_id: str, form: dict[str, str] = Depen
 
 
 def _entity_page(state, items, shown_type, search, raw):
-    if rust is not None:
-        return rust.entity_page(state, items, render.TYPE_NAMES, shown_type or "", search, raw, ENTITIES_PAGE)
-    names = render.surrogates_by_entity(state)
-    counts = Counter(span["entity_id"] for item in items if item.kind == "input" for span in item.spans)
-    split_forms: dict[str, list[str]] = {}
-    for item in items:
-        selected = state.person_splits.get(item.id)
-        if selected:
-            for span in item.spans:
-                if f"{span['start']}:{span['end']}" in selected:
-                    value = item.original[span["start"]:span["end"]]
-                    variants = split_forms.setdefault(span["entity_id"], [])
-                    if value not in variants:
-                        variants.append(value)
-    ordered = sorted(state.entities.values(), key=lambda e: (e.type.value, e.number))
-    by_type = Counter(e.type for e in ordered)
-    chosen = [e for e in ordered if shown_type is None or e.type is shown_type]
-    if search:
-        needle = search.casefold()
-        chosen = [e for e in chosen if any(needle in value.casefold()
-                                           for value in (e.restore_value, *e.forms, *split_forms.get(e.id, ()),
-                                                         *names.get(e.id, ())))]
-    pages = max(1, -(-len(chosen) // ENTITIES_PAGE))
-    number = min(pages, max(1, int(raw))) if raw.isascii() and raw.isdigit() and len(raw) < 7 else 1
-    shown = chosen[(number - 1) * ENTITIES_PAGE:number * ENTITIES_PAGE]
-    uses = {e.id: [] for e in shown}
-    for item in items:
-        if item.kind != "input":
-            continue
-        seen = set()
-        for index, span in enumerate(item.spans):
-            owner = span["entity_id"]
-            if owner in uses and owner not in seen:
-                seen.add(owner)
-                left = item.spans[index - 1]["end"] if index else 0
-                right = item.spans[index + 1]["start"] if index + 1 < len(item.spans) else len(item.original)
-                fragment = item.original[max(left, span["start"] - 30):min(right, span["end"] + 30, span["start"] + 120)]
-                uses[owner].append((item.id, item.seq, f"{span['start']}:{span['end']}", fragment))
-    rows = [
-        {
-            "id": e.id, "type": e.type, "type_name": render.TYPE_NAMES[e.type], "surrogates": names.get(e.id, []),
-            "restore_value": e.restore_value, "forms": [*e.forms, *split_forms.get(e.id, ())],
-            "uses": uses[e.id],
-            "count": counts[e.id], "peers": by_type[e.type] > 1, "separated": e.key.startswith("occurrence:"),
-        }
-        for e in shown
-    ]
-    # Кандидаты на объединение — один список на тип для всей страницы (O(n), а не список в каждой строке): замены
-    # каждой сущности типа, подписанные её значением при восстановлении, — оно и так видно в этой таблице.
-    peers = {
-        type_: [(text, e.restore_value) for e in ordered if e.type is type_ for text in names.get(e.id, [])]
-        for type_ in dict.fromkeys(row["type"] for row in rows if row["peers"])
-    }
-    return dict(rows=rows, peers=peers, present=[(t, render.TYPE_NAMES[t], by_type[t]) for t in by_type],
-                total=len(ordered), chosen=len(chosen), first=(number - 1) * ENTITIES_PAGE + 1, number=number, pages=pages)
+    return rust.entity_page(state, items, render.TYPE_NAMES, shown_type or "", search, raw, ENTITIES_PAGE)
 
 
 @router.get("/chats/{chat_id}/entities")

@@ -27,7 +27,7 @@ stage() {
 stage "$PREVIOUS" "$WORK/old"
 stage HEAD "$WORK/new"
 stage HEAD "$WORK/fail"
-if grep -q '^ExecStart=.*CLEANER_CORE=rust' "$WORK/old/deploy/cleaner.service"; then
+if [[ -f "$WORK/old/native/build.py" ]]; then
     python3.12 "$WORK/old/native/build.py"
 fi
 python3.12 "$WORK/new/native/build.py"

@@ -182,18 +182,9 @@ def _cards(request: Request, gold: dict) -> dict[str, tuple[str, str, str]]:
     rows = repo.dictionary()
     patterns = repo.patterns()
     users = repo.users()
-    if rust is not None:
-        enabled, off, changed, always, active_patterns, disabled, admins = rust.settings_totals(
-            providers, policies, defaults, rows, patterns, users,
-        )
-    else:
-        enabled = sum(provider.enabled for provider in providers)
-        off = sum(policy is Policy.OFF for policy in policies.values())
-        changed = sum(policy is not defaults[type_] for type_, policy in policies.items())
-        always = sum(row.list == "always" for row in rows)
-        active_patterns = sum(p.enabled for p in patterns)
-        disabled = sum(user.disabled for user in users)
-        admins = sum(u.role == "admin" and not u.disabled for u in users)
+    enabled, off, changed, always, active_patterns, disabled, admins = rust.settings_totals(
+        providers, policies, defaults, rows, patterns, users,
+    )
     since = (request.app.state.clock.now() - timedelta(days=1)).isoformat(timespec="seconds")
     events = repo.audit_count(since=since)
     errors = repo.audit_count("error", since=since)
@@ -405,10 +396,6 @@ def _dictionary_query(list_: str, type_: str, number: int) -> str:
     return f"?{query}" if query else ""
 
 
-def _folded(value: str) -> str:
-    return value.casefold().replace("ё", "е")
-
-
 def _dictionary_page(request: Request, viewer: Viewer, list_: str, type_: str, raw_page: str, wanted: str = "",
                      *, focus: str = "") -> Response:
     """Словарь страницами по DICTIONARY_PAGE строк (выгрузка AD — тысячи строк): отбор по списку, типу и поиск по значению
@@ -417,29 +404,11 @@ def _dictionary_page(request: Request, viewer: Viewer, list_: str, type_: str, r
         _list(list_)
     shown_type = _type(type_) if type_ else None
     rows = repo_of(request).dictionary()
-    if rust is not None:
-        shown, by_list, by_type, selected, number, pages = rust.dictionary_page(
-            rows, list_, type_, wanted, focus, raw_page, DICTIONARY_PAGE,
-        )
-        by_list = Counter(by_list)
-        by_type = Counter(by_type)
-    else:
-        rows.sort(key=lambda r: r.list != "always")             # «всегда скрывать» первым, внутри — в порядке добавления
-        by_list = Counter(r.list for r in rows)
-        by_type = Counter(r.type for r in rows if r.type is not None)
-        needle = _folded(wanted.strip())
-        chosen = [
-            r for r in rows
-            if (not list_ or r.list == list_) and (shown_type is None or r.type is shown_type)
-            and (not needle or any(needle in _folded(value) for value in (r.value, *r.aliases)))
-        ]
-        pages = max(1, -(-len(chosen) // DICTIONARY_PAGE))
-        number = min(pages, max(1, int(raw_page))) if raw_page.isascii() and raw_page.isdigit() and len(raw_page) < 7 else 1
-        focus_index = next((index for index, row in enumerate(chosen) if row.id == focus), None) if focus else None
-        if focus_index is not None:
-            number = focus_index // DICTIONARY_PAGE + 1
-        selected = len(chosen)
-        shown = chosen[(number - 1) * DICTIONARY_PAGE:number * DICTIONARY_PAGE]
+    shown, by_list, by_type, selected, number, pages = rust.dictionary_page(
+        rows, list_, type_, wanted, focus, raw_page, DICTIONARY_PAGE,
+    )
+    by_list = Counter(by_list)
+    by_type = Counter(by_type)
     return page(
         request, "dictionary.html", viewer, types=render.TYPE_NAMES, lists=LIST_NAMES,
         rows=shown, total=len(rows), chosen=selected,
@@ -532,45 +501,6 @@ def edit_entry(request: Request, entry_id: str, form: dict[str, str] = Depends(g
     return _impact(request, viewer, {"kind": "edit", "row": edited, "return": _dictionary_return(form, entry_id)}, inflected_forms=forms)
 
 
-def _csv_column(text: str, delimiter: str, selection: str, legacy_name: str, known: set[str]):
-    """Номер колонки задаётся формой. Старое имя принимается, если оно однозначно."""
-    rows = csv.reader(io.StringIO(text.lstrip("\ufeff"), newline=""), delimiter=delimiter, strict=True)
-    records, seen, skipped = [], set(), []
-    index = None
-    count = 0
-    try:
-        headers = [header.strip() for header in next(rows, [])]
-        if selection.isascii() and selection.isdecimal() and len(selection) < 7:
-            chosen = int(selection)
-            if chosen < len(headers):
-                index = chosen
-        elif legacy_name and headers.count(legacy_name) == 1:
-            index = headers.index(legacy_name)
-        for row in rows:
-            count += 1
-            if index is None:
-                continue
-            line = rows.line_num
-            if index >= len(row):
-                skipped.append((line, "Поле отсутствует"))
-                continue
-            value = row[index].strip()
-            key = value.lower()
-            if not key:
-                skipped.append((line, "Пустая ячейка"))
-            elif key in seen:
-                skipped.append((line, "Повтор в файле"))
-            else:
-                seen.add(key)
-                if key in known:
-                    skipped.append((line, "Уже в словаре"))
-                else:
-                    records.append(value)
-    except csv.Error:
-        raise ValueError(f"Файл CSV не разбирается, строка {rows.line_num}") from None
-    return headers, index, records, seen, skipped, count
-
-
 @router.post("/dictionary/import")
 def import_csv(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     list_ = _list(form.get("list", ""))
@@ -590,35 +520,12 @@ def import_csv(request: Request, form: dict[str, str] = Depends(get_form), viewe
     with_alias = alias_index is not None and list_ == "always"
     existing = {v.casefold() for row in records for v in (row.value, *row.aliases)} if with_alias else set()
     try:
-        if rust is not None:
-            data, aliases, conflicts = rust.dictionary_csv(
-                text, delimiter, choice, known, csv.field_size_limit(), (alias_index, existing) if with_alias else None,
-            )
-        else:
-            data, aliases, conflicts = _csv_column(text, delimiter, *choice, known), {}, []
+        data, aliases, conflicts = rust.dictionary_csv(
+            text, delimiter, choice, known, csv.field_size_limit(), (alias_index, existing) if with_alias else None,
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     headers, column, new, values, skipped, count = data
-    if rust is None and with_alias and column is not None:
-        if alias_index >= len(headers) or alias_index == column:
-            raise HTTPException(400, "Выберите другую колонку вариантов")
-        owners = {}
-        existing.update(value.casefold() for value in new)
-        by_name = {value.casefold(): value for value in new}
-        rows = csv.reader(io.StringIO(text.lstrip("\ufeff"), newline=""), delimiter=delimiter, strict=True)
-        next(rows, None)
-        for row in rows:
-            if len(row) <= max(column, alias_index):
-                continue
-            value, alias = row[column].strip(), row[alias_index].strip()
-            if value and alias and value.casefold() != alias.casefold():
-                owners.setdefault(alias.casefold(), {})[value.casefold()] = (value, alias)
-        for key, choices in owners.items():
-            value, alias = next(iter(choices.values()))
-            if len(choices) > 1 or key in existing:
-                conflicts.append((alias, [owner for owner, _ in choices.values()]))
-            elif value.casefold() in by_name:
-                aliases.setdefault(by_name[value.casefold()], []).append(alias)
     if conflicts and form.get("action") in ("save", "impact") and form.get("skip_conflicts") != "yes":
         raise HTTPException(400, "Исправьте спорные варианты или подтвердите их пропуск в предпросмотре")
     if form.get("action") in ("save", "impact"):
@@ -741,12 +648,7 @@ def builtin(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
 @router.post("/builtin/suffixes")
 def add_suffix(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     raw = form.get("value", "")
-    if rust is not None:
-        value = rust.internal_suffix(raw)
-    else:
-        value = raw.strip().lower().lstrip("*.")
-        if not _SUFFIX.fullmatch(value):
-            value = None
+    value = rust.internal_suffix(raw)
     if value is None:
         raise HTTPException(400, "Суффикс — части из латинских букв, цифр и дефиса через точку: «loc», «corp.example»")
     repo = repo_of(request)
@@ -848,25 +750,13 @@ def _providers_page(request: Request, viewer: Viewer, result: str = "", failed: 
 
 def _provider_form(request: Request, form: dict[str, str], provider_id: str = "") -> tuple[Provider, str | None]:
     """Подключение из формы и новый ключ (None — прежний). HTTPException 400 с причиной."""
-    if rust is not None:
-        try:
-            name, url, protocol, auth_style, models, key = rust.provider_fields(
-                form, set(PROTOCOL_NAMES), set(AUTH_NAMES), bool(provider_id),
-            )
-            models = tuple(models)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
-    else:
-        name, url = form.get("name", "").strip(), form.get("base_url", "").strip()
-        protocol, auth_style = form.get("protocol", ""), form.get("auth_style", "")
-        models = tuple(dict.fromkeys(line.strip() for line in form.get("models", "").splitlines() if line.strip()))
-        key = form.get("api_key", "").strip() or None
-        if not name or not url or not models:
-            raise HTTPException(400, "Укажите название, адрес и хотя бы одну модель")
-        if protocol not in PROTOCOL_NAMES or auth_style not in AUTH_NAMES:
-            raise HTTPException(400, "Неизвестный протокол или способ передачи ключа")
-        if key is None and not provider_id:
-            raise HTTPException(400, "Укажите ключ")
+    try:
+        name, url, protocol, auth_style, models, key = rust.provider_fields(
+            form, set(PROTOCOL_NAMES), set(AUTH_NAMES), bool(provider_id),
+        )
+        models = tuple(models)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     try:
         cloud.check_url(url)
         max_tokens = int(form.get("max_tokens", "") or 4096)
@@ -1116,14 +1006,7 @@ def audit(
     total = repo.audit_count(*selection)
     filters = {key: value for key, value in (("event", event), ("user", user), ("since", since), ("until", until)) if value}
 
-    if rust is not None:
-        newer, older = rust.audit_links(filters, offset, AUDIT_PAGE, len(rows), total)
-    else:
-        def link(start: int) -> str:
-            return "/settings/audit?" + urlencode(filters | ({"offset": start} if start else {}))
-
-        newer = link(max(offset - AUDIT_PAGE, 0)) if offset else ""
-        older = link(offset + AUDIT_PAGE) if offset + len(rows) < total else ""
+    newer, older = rust.audit_links(filters, offset, AUDIT_PAGE, len(rows), total)
 
     accounts = repo.users()
     return page(
@@ -1134,12 +1017,6 @@ def audit(
 
 
 _FORMULA = ("=", "+", "-", "@", "\t", "\r")
-
-
-def _cell(value: object) -> str:
-    """Ячейка CSV, которую Excel и LibreOffice не примут за формулу (CSV-инъекция: логин «=HYPERLINK(…)»)."""
-    text = "" if value is None else str(value)
-    return "'" + text if text.startswith(_FORMULA) else text
 
 
 class _AuditExportResponse(StreamingResponse):
@@ -1172,14 +1049,7 @@ def export_audit(
         for rows in batches:
             values = [(row.ts, logins.get(row.user_id, ""), row.user_id, row.chat_id, row.event,
                        json.dumps(row.details, ensure_ascii=False)) for row in rows]
-            if rust is not None:
-                yield rust.audit_csv(values)
-            else:
-                out.seek(0)
-                out.truncate()
-                for fields in values:
-                    writer.writerow([_cell(value) for value in fields])
-                yield out.getvalue()
+            yield rust.audit_csv(values)
 
     def prepare(resources):
         count, batches = resources.enter_context(repo.audit_export(
@@ -1216,33 +1086,8 @@ def _label_report(repo, since: str | None, before: str | None, source: str = "",
     names = {provider.id: provider.name for provider in repo.providers()}
     names.update({provider: translate(label) for provider, label in SUBSCRIPTION_NAMES.items()})
     rows = repo.audit_sums("restore", ("source", "provider", "model", "label_style"), _LABEL_COUNTERS, since, before)
-    if rust is not None:
-        return rust.label_report(rows, source, names, {k: translate(v) for k, v in LABEL_STYLES.items()},
-                                 {k: translate(v) for k, v in LABEL_SOURCES.items()}, LABEL_MIN_LABELS, LABEL_DISTORTION_SHARE)
-    groups: dict[tuple, dict] = {}
-    for sums in rows:
-        origin = sums["source"] or "chat"
-        if source and origin != source:
-            continue
-        provider, model = sums["provider"] or "", sums["model"] or ""
-        style = sums["label_style"] or ""
-        group = groups.setdefault((provider, model, style), {
-            "provider_id": provider, "connection": names.get(provider, provider) if provider else "",
-            "model": model, "style": translate(LABEL_STYLES[style]) if style in LABEL_STYLES else style,
-            "answers": 0, "sources": set(),
-        } | dict.fromkeys(_LABEL_COUNTERS, 0))
-        group["answers"] += sums["events"]
-        group["sources"].add(origin)
-        for counter in _LABEL_COUNTERS:
-            group[counter] += int(sums[counter] or 0)
-    for group in groups.values():
-        group["sources"] = ", ".join(translate(label) for name, label in LABEL_SOURCES.items() if name in group["sources"])
-        group["labels"] = group["restored"] + group["altered"] + group["derived"] + group["unknown"]
-        known = group["labels"] - group["unknown"]
-        group["share"] = group["altered"] / known if known else 0.0
-        group["flagged"] = bool(group["provider_id"] and group["model"] and known >= LABEL_MIN_LABELS
-                                and group["share"] > LABEL_DISTORTION_SHARE)
-    return sorted(groups.values(), key=lambda group: (not group["flagged"], -group["labels"]))
+    return rust.label_report(rows, source, names, {k: translate(v) for k, v in LABEL_STYLES.items()},
+                             {k: translate(v) for k, v in LABEL_SOURCES.items()}, LABEL_MIN_LABELS, LABEL_DISTORTION_SHARE)
 
 
 def _label_dates(request):
@@ -1344,37 +1189,9 @@ _QUALITY_LABELS = (
 
 
 def _quality_tables(layers, translate):
-    if rust is not None:
-        columns, by_type = rust.quality_tables(
-            list(layers.values()), translate("{entities}; по упоминаниям {mentions}; точность {precision}"),
-        )
-        return list(zip(_QUALITY_LABELS, columns, strict=True)), by_type
-    names = list(layers)
-
-    def total(name: str, key: str) -> int:
-        return sum(counts[key] for counts in layers[name]["types"].values())
-
-    columns = [
-        [runner.share(total(n, "correct"), total(n, "found")) for n in names],
-        [runner.share(total(n, "typed"), total(n, "correct")) for n in names],
-        [runner.share(layers[n]["chars"][0], layers[n]["chars"][1]) for n in names],
-        [runner.share(layers[n]["chars"][0], layers[n]["chars"][2]) for n in names],
-        [runner.share(*layers[n]["overmasked"]) for n in names],
-        [str(total(n, "found") - total(n, "correct")) for n in names],
-    ]
-    types = sorted({type_ for name in names for type_ in layers[name]["types"]})
-    empty = {"entities": [0, 0], "mentions": [0, 0], "found": 0, "correct": 0, "typed": 0}
-    by_type = []
-    for type_ in types:
-        cells = []
-        for name in names:
-            counts = layers[name]["types"].get(type_, empty)
-            cells.append(
-                translate("{entities}; по упоминаниям {mentions}; точность {precision}",
-                          entities=runner.share(*counts["entities"]), mentions=runner.share(*counts["mentions"]),
-                          precision=runner.share(counts["correct"], counts["found"]))
-            )
-        by_type.append((type_, cells))
+    columns, by_type = rust.quality_tables(
+        list(layers.values()), translate("{entities}; по упоминаниям {mentions}; точность {precision}"),
+    )
     return list(zip(_QUALITY_LABELS, columns, strict=True)), by_type
 
 

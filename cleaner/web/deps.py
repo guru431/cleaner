@@ -196,26 +196,14 @@ class ApiCaller:
 
 def bearer_token(request: Request) -> str:
     values = request.headers.getlist("authorization")
-    if rust is not None:
-        return rust.bearer_token(values)
-    scheme, _, value = values[0].partition(" ") if len(values) == 1 else ("", "", "")
-    return value if scheme.lower() == "bearer" else ""
+    return rust.bearer_token(values)
 
 
 def _presented_key(request: Request) -> str:
     """X-Cleaner-Key, иначе Authorization: Bearer, иначе x-api-key (так ключ передаёт Claude Code и SDK Anthropic, 6.1).
     Из нескольких — первый вида ck_…: у агента с подпиской в Authorization — его собственный токен."""
-    if rust is not None:
-        return rust.presented_key(auth.API_KEY_PREFIX, request.headers.get("authorization", ""),
-                                  request.headers.get("x-cleaner-key"), request.headers.get("x-api-key"))
-    scheme, _, bearer = request.headers.get("authorization", "").strip().partition(" ")
-    presented = [
-        value.strip() for value in (
-            request.headers.get("x-cleaner-key"), bearer if scheme.lower() == "bearer" else None,
-            request.headers.get("x-api-key"),
-        ) if value is not None
-    ]
-    return next((value for value in presented if value.startswith(auth.API_KEY_PREFIX)), presented[0] if presented else "")
+    return rust.presented_key(auth.API_KEY_PREFIX, request.headers.get("authorization", ""),
+                              request.headers.get("x-cleaner-key"), request.headers.get("x-api-key"))
 
 
 def _client_refused(request: Request, status: int, code: str, message: str) -> Exception:
@@ -348,20 +336,13 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
     text_memory = request.app.state.service.max_text_chars * 8
     budget = request.app.state.jobs.budget
     capacity = min(budget.user_bytes, budget.max_bytes)
-    if rust is not None:
-        try:
-            plan = rust.UploadBudget(length, limit, _UPLOAD_OVERHEAD, text_memory, capacity)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
-    elif not length.isascii() or not length.isdigit():
-        raise HTTPException(400, "Неверный размер запроса")
+    try:
+        plan = rust.UploadBudget(length, limit, _UPLOAD_OVERHEAD, text_memory, capacity)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
 
     def cost(received, parts):
-        if rust is not None:
-            exceeded, size = plan.cost(received, parts)
-        else:
-            exceeded = len(length) > 12 or max(received, int(length)) > limit + _UPLOAD_OVERHEAD
-            size = None if exceeded else max(received, int(length)) * 2 + parts * text_memory
+        exceeded, size = plan.cost(received, parts)
         if exceeded:
             raise HTTPException(413, too_large)
         if size is None or size > capacity:
@@ -398,24 +379,17 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
             raise HTTPException(400, "Выберите файл")
         if any(isinstance(value, UploadFile) and key != "file" for key, value in form.multi_items()):
             raise HTTPException(400, "Неверное поле файла")
-        if rust is not None:
-            options = rust.upload_options({k: v for k, v in form.items() if isinstance(v, str)}, len(files))
+        options = rust.upload_options({k: v for k, v in form.items() if isinstance(v, str)}, len(files))
         total = 0
         for number, upload in enumerate(files):
             data = await upload.read(limit + 1)
             total += len(data)
             if total > limit:
                 raise HTTPException(413, too_large)
-            if rust is not None:
-                ocr, strict, encoding, raw = options[number]
-            else:
-                ocr = form.get(f"ocr-{number}", form.get("ocr")) == "all"
-                strict = form.get(f"strict-{number}", form.get("strict_config")) == "yes"
-                encoding = str(form.get(f"encoding-{number}", ""))
-                raw = form.get(f"csv-raw-{number}") == "yes"
+            ocr, strict, encoding, raw = options[number]
             uploads.append(Upload(upload.filename, data, ocr, strict_config=strict, encoding=encoding, csv_raw=raw))
         sizes = [len(upload.data) for upload in uploads]
-        reservations = reserve.split(plan.allocations(sizes) if rust is not None else [size * 2 + text_memory for size in sizes])
+        reservations = reserve.split(plan.allocations(sizes))
         return [Upload(upload.filename, upload.data, upload.ocr_all, ticket, upload.strict_config, upload.encoding, upload.csv_raw)
                 for upload, ticket in zip(uploads, reservations)]
     except MultiPartException:

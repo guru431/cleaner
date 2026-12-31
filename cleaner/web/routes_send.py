@@ -3,9 +3,7 @@
 import asyncio
 import json
 import threading
-from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterable
-from datetime import timedelta
 from time import monotonic
 
 import anyio
@@ -30,31 +28,16 @@ class ManualCopies:
     def __init__(self, clock):
         self.clock = clock
         self.lock = threading.Lock()
-        self.copies = rust.ManualCopies() if rust is not None else OrderedDict()
+        self.copies = rust.ManualCopies()
 
     def remember(self, session: str, chat_id: str, receipt: str) -> None:
-        key = session, chat_id
         with self.lock:
-            if rust is not None:
-                self.copies.remember(self.clock.now().timestamp(), session, chat_id, receipt)
-                return
-            self.copies[key] = (self.clock.now() + timedelta(hours=24), receipt)
-            self.copies.move_to_end(key)
-            if len(self.copies) > 1024:
-                self.copies.popitem(last=False)
+            self.copies.remember(self.clock.now().timestamp(), session, chat_id, receipt)
+            return
 
     def receipt(self, session: str, chat_id: str) -> str:
-        key = session, chat_id
         with self.lock:
-            if rust is not None:
-                return self.copies.receipt(self.clock.now().timestamp(), session, chat_id)
-            entry = self.copies.get(key)
-            if entry is None:
-                return ""
-            if entry[0] <= self.clock.now():
-                del self.copies[key]
-                return ""
-            return entry[1]
+            return self.copies.receipt(self.clock.now().timestamp(), session, chat_id)
 
 
 @router.post("/chats/{chat_id}/provider")
@@ -70,9 +53,7 @@ def choose(request: Request, chat_id: str, form: dict[str, str] = Depends(get_fo
 
 
 def _numbers(values: Iterable[str]) -> set[int]:
-    if rust is not None:
-        return rust.request_numbers(list(values))
-    return {int(value) for value in values if value.isascii() and value.isdigit() and len(value) < 10}
+    return rust.request_numbers(list(values))
 
 
 def _exclude(request: Request, chat_id: str) -> frozenset[int]:
@@ -81,39 +62,10 @@ def _exclude(request: Request, chat_id: str) -> frozenset[int]:
     return repo_of(request).excluded_seqs(chat_id)
 
 
-def _glued(preview: Preview) -> list[int]:
-    """Исключённые ответы модели, вокруг которых остались два вопроса: они склеятся в одно сообщение (раздел 10.1)."""
-    dialogue = [(seq, role) for seq, role, _ in preview.candidates if role != "system"]
-    glued = []
-    for index, (seq, role) in enumerate(dialogue):
-        if role != "assistant" or seq not in preview.excluded:
-            continue
-        before = [r for s, r in dialogue[:index] if s not in preview.excluded]
-        after = [r for s, r in dialogue[index + 1:] if s not in preview.excluded]
-        if before[-1:] == ["user"] and after[:1] == ["user"]:
-            glued.append(seq)
-    return glued
-
-
 def _request(preview: Preview, items, *, tr=identity) -> dict[str, object]:
     """Общее экранам отправки и переноса вручную: выбор состава, исключённое, итоговый объём и сам запрос."""
     from cleaner.web.routes_chats import partial_extraction
-    if rust is not None:
-        choices = rust.request_choices(preview, items, render.ROLE_NAMES, partial_extraction, tr)
-    else:
-        by_seq = {i.seq: i for i in items}
-        ready = preview.outgoing and preview.outgoing.sendable and not preview.stale
-        picks = [
-            {"seq": seq, "role": tr(render.ROLE_NAMES[role]), "chars": chars, "clean": len(preview.elements[seq]) if seq in preview.elements else None,
-             "on": seq not in preview.excluded, "item": by_seq.get(seq),
-             "fragment": preview.elements.get(seq, "")[:240] if ready else "",
-             "partial": partial_extraction(by_seq[seq].meta, tr=tr) if seq in by_seq and seq not in preview.excluded else ""}
-            for seq, role, chars in sorted(preview.candidates, key=lambda row: row[1] != "system")
-        ]
-        choices = {
-            "picks": picks, "excluded": [p for p in picks if not p["on"]], "glued": _glued(preview),
-            "shown": ",".join(str(p["seq"]) for p in picks), "exclude": ",".join(map(str, preview.excluded)),
-        }
+    choices = rust.request_choices(preview, items, render.ROLE_NAMES, partial_extraction, tr)
     common = choices | {
         "change_example": _example,
         "skipped": [(seq, tr(reason)) for seq, reason in preview.skipped],

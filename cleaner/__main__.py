@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import getpass
 import json
 import logging
@@ -374,25 +373,8 @@ def cmd_apikey(args: argparse.Namespace) -> int:
     return 0
 
 
-def _database_keys(conn: sqlite3.Connection, master: bytes) -> tuple[bytes, Iterator[tuple[str, bytes]]]:
-    row = conn.execute("SELECT value FROM settings WHERE key = 'global_dek'").fetchone()
-    if row is None:
-        raise ValueError("в базе нет обёртки общего ключа")
-    global_key = crypto.unseal(master, base64.b64decode(row[0], validate=True), "global-dek")
-
-    def chats() -> Iterator[tuple[str, bytes]]:
-        for chat_id, wrapped in conn.execute("SELECT id, dek_wrapped FROM chats"):
-            if not isinstance(wrapped, bytes):
-                raise crypto.CryptoError("повреждена обёртка ключа чата")
-            yield chat_id, crypto.unseal(master, wrapped, f"chat-dek:{chat_id}")
-
-    return global_key, chats()
-
-
 def _check_database_key(conn: sqlite3.Connection, master: bytes) -> int:
-    if rust is not None:
-        return rust.storage.check_database_key(conn, master)
-    return sum(1 for _ in _database_keys(conn, master)[1])
+    return rust.storage.check_database_key(conn, master)
 
 
 def _check_live_database_key(path: Path, master: bytes) -> int:
@@ -534,35 +516,11 @@ def cmd_backup_verify(args: argparse.Namespace) -> int:
     args.checks["key_file"] = True
     checked = None
     with _open_backup(target) as conn:
-        if rust is not None:
-            from collections import Counter
+        from collections import Counter
 
-            version, count, fields = rust.storage.verify_backup(conn, key, db.SCHEMA_VERSION, args.checks, args.full)
-            if fields is not None:
-                checked = Counter(fields)
-        else:
-            if (conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
-                    or conn.execute("PRAGMA foreign_key_check").fetchone()):
-                raise ValueError("проверка целостности копии не пройдена")
-            args.checks["integrity"] = True
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if not 1 <= version <= db.SCHEMA_VERSION:
-                raise ValueError(f"неподдерживаемая версия схемы копии: {version}")
-            args.checks["schema"] = True
-            if args.full:
-                db.verify_structure(conn, version)
-                args.checks["structure"] = True
-            global_key, chat_keys = _database_keys(conn, key)
-            if args.full:
-                from cleaner.storage.backup import verify_content
-
-                chats = dict(chat_keys)
-                args.checks["keys"] = True
-                checked = verify_content(conn, version, global_key, chats)
-                count = len(chats)
-            else:
-                count = sum(1 for _ in chat_keys)
-                args.checks["keys"] = True
+        version, count, fields = rust.storage.verify_backup(conn, key, db.SCHEMA_VERSION, args.checks, args.full)
+        if fields is not None:
+            checked = Counter(fields)
     if getattr(args, "json", False):
         print(json.dumps({"version": 1, "ok": True, "schema": version, "chats": count, "restore_rehearsal": False,
                           "checks": args.checks | {"content": True if args.full else None},

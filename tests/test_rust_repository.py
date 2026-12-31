@@ -1,5 +1,5 @@
 """SQLite records must remain interchangeable across application engines."""
-from contextlib import closing, contextmanager
+from contextlib import closing
 import hashlib
 import sqlite3
 
@@ -11,51 +11,37 @@ from cleaner.storage import backup, codec, crypto, db, repo as repository
 from cleaner.storage.repo import Item, LedgerEntry, Provider, StaleState
 
 
-requires_rust = pytest.mark.skipif(native.rust is None, reason="CLEANER_CORE=rust")
-
-
-@contextmanager
-def _engine(monkeypatch, use_rust):
-    with monkeypatch.context() as patch:
-        for module in (repository, codec, crypto, db, backup):
-            patch.setattr(module, "rust", native.rust if use_rust else None)
-        yield
-
-
-@requires_rust
-@pytest.mark.parametrize("writer", [False, True])
-def test_chat_settings_and_history_cross_engines(repo, monkeypatch, writer):
-    with _engine(monkeypatch, writer):
-        user = repo.create_local_user("sample", "hash", "user")
-        assert repo.create_session("login", user, "csrf", "hash")
-        chat = repo.create_chat(user, "Лист 🌿")
-        repo.set_chat_layer(chat, "ner", False)
-        state, version = repo.load_state(chat)
-        item = Item("i", 0, "input", "Текст 🌿", "Метка", meta={"score": 0.125, "position": 2**80})
-        repo.commit_chat(chat, state, version, [item])
-        assert repo.save_undo(chat, codec.state_to_json(state), version + 1, "mask")
-        assert repo.mark_reviewed(chat, "i", hashlib.sha256("Метка".encode()).hexdigest())
-        job = repo.queue_risk(chat, "i", ("",))
-        assert repo.set_item_risk_status(chat, "i", job, "running", ("queued",))
-        assert repo.set_item_risk(chat, "i", job, "Метка", {"guesses": ["🌿"]})
-        repo.save_manual_transfer(chat, "transfer", "abcdef", 1, state)
-        repo.remember_request(chat, {7: "a", 3: "два 🌿"})
-        assert repo.add_dictionary_many("always", ["Лист", "лист", "ООО"], EntityType.ORG,
-                                        aliases={"Лист": ["Листик"]}) == 2
-        repo.add_dictionary("never", "Слово ", aliases=("Другое",))
-        repo.add_pattern("Второй", r"TEST-\d+", EntityType.TERM)
-        repo.add_pattern("А", r"XYZ-\d+", EntityType.ORG)
-        repo.set_policy(EntityType.TERM, Policy.BLOCK)
-        provider = repo.add_provider(Provider("", "Модель", "openai", "https://example.test", "bearer",
-                                              "test-token🌿", ("A", "B"), extra_body={"seed": 17}))
-        repo.set_chat_provider(chat, provider, "A")
-        key = repo.add_api_key(user, "Проверка", "opaque", "tail", "provider:" + provider, ("B",),
-                               layers={"ner": True})
-        repo.add_conversation("conversation", chat, key, "session")
-        repo.add_ledger(chat, [LedgerEntry("conversation", "in", "d", "Текст", "Метка", counts={"TERM": 1})])
-        receipt = repo.add_agent_receipt(chat, "conversation", {"blocks": ["d"], "id": "ignored"})
-        repo.audit("restore", user, chat, source="chat", restored=3)
-        example = repo.add_gold(user, "Текст 🌿", [], {"purpose": "tuning"}, source_item=(chat, "i", version + 1))
+def test_chat_settings_and_history_round_trip(repo):
+    user = repo.create_local_user("sample", "hash", "user")
+    assert repo.create_session("login", user, "csrf", "hash")
+    chat = repo.create_chat(user, "Лист 🌿")
+    repo.set_chat_layer(chat, "ner", False)
+    state, version = repo.load_state(chat)
+    item = Item("i", 0, "input", "Текст 🌿", "Метка", meta={"score": 0.125, "position": 2**80})
+    repo.commit_chat(chat, state, version, [item])
+    assert repo.save_undo(chat, codec.state_to_json(state), version + 1, "mask")
+    assert repo.mark_reviewed(chat, "i", hashlib.sha256("Метка".encode()).hexdigest())
+    job = repo.queue_risk(chat, "i", ("",))
+    assert repo.set_item_risk_status(chat, "i", job, "running", ("queued",))
+    assert repo.set_item_risk(chat, "i", job, "Метка", {"guesses": ["🌿"]})
+    repo.save_manual_transfer(chat, "transfer", "abcdef", 1, state)
+    repo.remember_request(chat, {7: "a", 3: "два 🌿"})
+    assert repo.add_dictionary_many("always", ["Лист", "лист", "ООО"], EntityType.ORG,
+                                    aliases={"Лист": ["Листик"]}) == 2
+    repo.add_dictionary("never", "Слово ", aliases=("Другое",))
+    repo.add_pattern("Второй", r"TEST-\d+", EntityType.TERM)
+    repo.add_pattern("А", r"XYZ-\d+", EntityType.ORG)
+    repo.set_policy(EntityType.TERM, Policy.BLOCK)
+    provider = repo.add_provider(Provider("", "Модель", "openai", "https://example.test", "bearer",
+                                          "test-token🌿", ("A", "B"), extra_body={"seed": 17}))
+    repo.set_chat_provider(chat, provider, "A")
+    key = repo.add_api_key(user, "Проверка", "opaque", "tail", "provider:" + provider, ("B",),
+                           layers={"ner": True})
+    repo.add_conversation("conversation", chat, key, "session")
+    repo.add_ledger(chat, [LedgerEntry("conversation", "in", "d", "Текст", "Метка", counts={"TERM": 1})])
+    receipt = repo.add_agent_receipt(chat, "conversation", {"blocks": ["d"], "id": "ignored"})
+    repo.audit("restore", user, chat, source="chat", restored=3)
+    example = repo.add_gold(user, "Текст 🌿", [], {"purpose": "tuning"}, source_item=(chat, "i", version + 1))
 
     def snapshot():
         transfer = repo.manual_transfer(chat)
@@ -76,11 +62,8 @@ def test_chat_settings_and_history_cross_engines(repo, monkeypatch, writer):
             repo.gold_item_revision(chat, "i", "Текст 🌿"),
             backup.verify_content(repo.conn, db.SCHEMA_VERSION, repo.global_key, {chat: repo._dek(chat)}),
         )
-
-    with _engine(monkeypatch, False):
-        reference = snapshot()
-    with _engine(monkeypatch, True):
-        assert snapshot() == reference
+    reference = snapshot()
+    assert snapshot() == reference
 
 
 def test_identity_and_rotation_failures_are_atomic(repo):
@@ -144,7 +127,6 @@ def test_gold_offsets_and_snapshot_refresh(repo, tmp_path, clock):
         repo.add_gold(user, text, [], source_item=(chat, "i", origin[2] + 1))
 
 
-@requires_rust
 def test_backup_stages_reflect_the_last_verified_boundary(repo, tmp_path):
     user = repo.create_user("test", "hash", "user")
     chat = repo.create_chat(user, "Пример")

@@ -1,8 +1,7 @@
-"""Parity of server-side web projections, admission and temporary state."""
+"""Rust-backed web projections, admission and temporary state."""
 import csv
 import io
 import json
-import random
 from urllib.parse import urlencode
 
 import pytest
@@ -13,30 +12,16 @@ from cleaner.core import pipeline
 from cleaner.core.restore import RestoreResult, Segment
 from cleaner.core.types import Entity, EntityType, Policy, Surrogate
 from cleaner.storage.repo import DictionaryRow, Item
-from cleaner.web import deps, i18n, render, routes_chats, routes_keys, routes_manual, routes_review, routes_send, routes_settings
-
-pytestmark = pytest.mark.skipif(native.rust is None, reason="CLEANER_CORE=rust")
+from cleaner.web import deps, i18n, render, routes_keys, routes_manual, routes_review, routes_send, routes_settings
 
 
 def test_csv_dialect_and_physical_line_numbers():
-    rng = random.Random(812)
     for delimiter in (",", ";", "\t"):
-        alphabet = 'аБ"\n\r🌟 ' + delimiter
-        docs = [
-            '\ufeff\ufeffx\r\n"Север\r\n""Два"""\rВИД\nвид\n\n',
-            'x\n"\nне закрыта\r\n', 'x\n"кавычки" вне поля\n', 'x\r\n""\r\n\n',
-        ]
-        docs.extend("x\r\n" + "".join(rng.choices(alphabet, k=54)) for _ in range(120))
-        for text in docs:
-            try:
-                expected = routes_settings._csv_column(text, delimiter, "", "x", {"вид"})
-            except ValueError as exc:
-                with pytest.raises(ValueError) as failure:
-                    native.rust.dictionary_csv(text, delimiter, ("", "x"), {"вид"}, csv.field_size_limit())
-                assert str(failure.value) == str(exc)
-            else:
-                result, _, _ = native.rust.dictionary_csv(text, delimiter, ("", "x"), {"вид"}, csv.field_size_limit())
-                assert result == expected
+        text = '\ufeff\ufeffx\r\n"Север\r\n""Два"""\rВИД\nвид\n\n'
+        result, _, _ = native.rust.dictionary_csv(text, delimiter, ("", "x"), {"вид"}, csv.field_size_limit())
+        assert result[2] == ['Север\r\n"Два"']
+        with pytest.raises(ValueError, match="3"):
+            native.rust.dictionary_csv('x\n"\nне закрыта\r\n', delimiter, ("", "x"), set(), csv.field_size_limit())
 
 
 def test_csv_owner_conflicts_and_audit_injection():
@@ -46,9 +31,9 @@ def test_csv_owner_conflicts_and_audit_injection():
     assert aliases == {"Один": ["test"]}
     assert conflicts == [("abc", ["Один", "Два"]), ("один", ["три"]), ("Straße", ["ТРИ"])]
     rows = [('=1+1', None, '@x,"q"', '\rnew\nline', '🌟'), ('no', '\t42', '', '+7', '-8')]
-    out = io.StringIO()
-    csv.writer(out).writerows([routes_settings._cell(v) for v in row] for row in rows)
-    assert native.rust.audit_csv(rows) == out.getvalue()
+    parsed = list(csv.reader(io.StringIO(native.rust.audit_csv(rows))))
+    assert parsed[0][0] == "'=1+1" and parsed[0][1] == "" and parsed[0][2].startswith("'@")
+    assert parsed[0][4] == "🌟" and parsed[1][0] == "no"
 
 
 def test_dictionary_page_includes_aliases_and_focus_overrides_page():
@@ -61,31 +46,7 @@ def test_dictionary_page_includes_aliases_and_focus_overrides_page():
     )
 
 
-def test_stages_match_when_answers_are_skipped_or_pending(state, settings, monkeypatch):
-    rng = random.Random(203)
-    snapshots = []
-    for _ in range(80):
-        entries = []
-        states = []
-        for n in range(rng.randrange(9)):
-            kind = rng.choice(("input", "answer"))
-            status = rng.choice(("done", "partial", "failed", "queued", "running"))
-            item = Item(str(n), n, kind, rng.choice(("", "пример")), "", excluded=rng.choice((False, True)),
-                        source=rng.choice(("paste", "instruction", "local")), status=status, meta={"aborted": n == 4})
-            states.append((kind, status, n % 2 == 0))
-            entries.append(service.InputView(item, [], [], stale=n == 2) if kind == "input"
-                           else service.AnswerView(item, RestoreResult("ответ", [], {})))
-        snapshots.append((service.ChatView(state, settings, entries), states))
-
-    def run():
-        return [(routes_chats.route(view, "demo", True), routes_chats.list_state(rows)) for view, rows in snapshots]
-
-    actual = run()
-    monkeypatch.setattr(routes_chats, "rust", None)
-    assert actual == run()
-
-
-def test_review_table_and_unicode_offsets(state, monkeypatch):
+def test_review_table_and_unicode_offsets(state):
     state.entities = {
         str(i): Entity(str(i), EntityType.PERSON, i, f"occurrence:{i}", name, "manual", [name])
         for i, name in enumerate(("Аня", "Коля"))
@@ -106,10 +67,9 @@ def test_review_table_and_unicode_offsets(state, monkeypatch):
                 render.restored_marks([Segment(0, 3, "altered", "PERSON"), Segment(5, 6, "unknown")]),
                 render.summary(item, state))
 
-    actual = run()
-    monkeypatch.setattr(routes_review, "rust", None)
-    monkeypatch.setattr(render, "rust", None)
-    assert actual == run()
+    page, original, sanitized, restored, summary = run()
+    assert page["total"] == 2 and page["chosen"] == 1
+    assert original and sanitized and len(restored) == 2 and summary
 
 
 def test_pdf_and_clues_distinguish_utf16_from_normalized_scalars():
@@ -124,7 +84,7 @@ def test_pdf_and_clues_distinguish_utf16_from_normalized_scalars():
     }
 
 
-def test_confirmation_fragments_blocked_and_excluded(monkeypatch):
+def test_confirmation_fragments_blocked_and_excluded():
     candidates = [(1, "user", 1), (2, "assistant", 5), (3, "system", 3), (4, "assistant", 4), (5, "user", 1)]
     outgoing = pipeline.Outgoing(pipeline.OutgoingContext("c", "p", "m", "s", ()), [], 0, [])
     preview = service.Preview(outgoing, None, [], candidates, [2, 4], elements={1: "🌿" * 250})
@@ -139,10 +99,6 @@ def test_confirmation_fragments_blocked_and_excluded(monkeypatch):
     outgoing.blocked = 1
     blocked = run()
     assert all(not pick["fragment"] for pick in blocked["picks"])
-    monkeypatch.setattr(routes_send, "rust", None)
-    assert blocked == run()
-    outgoing.blocked = 0
-    assert accepted == run()
 
 
 def test_tickets_and_copy_receipts_are_bound_and_expire(clock):
@@ -162,7 +118,7 @@ def test_tickets_and_copy_receipts_are_bound_and_expire(clock):
     assert copies.receipt("A", "chat") == ""
 
 
-def test_review_reasons_preserve_order_and_blocked_inner_types(state, monkeypatch):
+def test_review_reasons_preserve_order_and_blocked_inner_types(state):
     state.entities = {"e": Entity("e", EntityType.ORG, 1, "demo", "Пример", "manual")}
     item = Item("i", 1, "input", "Один Два", "<ORG_1> <ORG_1>", [
         {"start": 0, "end": 4, "entity_id": "e", "surrogate": "<ORG_1>", "sources": ["dict", "infra", "rules"],
@@ -176,11 +132,9 @@ def test_review_reasons_preserve_order_and_blocked_inner_types(state, monkeypatc
 
     actual = run()
     assert actual[1]["0:4"]["sources"] == ["rules", "infra", "dict"]
-    monkeypatch.setattr(routes_review, "rust", None)
-    assert actual == run()
 
 
-def test_manual_api_omits_blocked_text_and_local_raw_output(state, monkeypatch):
+def test_manual_api_omits_blocked_text_and_local_raw_output(state):
     state.entities = {"e": Entity("e", EntityType.ORG, 1, "demo", "Пример", "manual")}
     prompt = Item("i", 1, "input", "Пример", "<ORG_1>",
                   [{"start": 0, "end": 6, "entity_id": "e", "surrogate": "<ORG_1>"}], source="instruction")
@@ -200,12 +154,9 @@ def test_manual_api_omits_blocked_text_and_local_raw_output(state, monkeypatch):
     actual = run()
     assert actual[1]["blocked"] and "sanitized" not in actual[1]
     assert "raw_marks" in actual[2] and "raw" not in actual[3] and "raw_marks" not in actual[3]
-    monkeypatch.setattr(routes_manual, "rust", None)
-    monkeypatch.setattr(render, "rust", None)
-    assert actual == run()
 
 
-def test_header_priority_and_duplicate_bearer_are_distinct(monkeypatch):
+def test_header_priority_and_duplicate_bearer_are_distinct():
     examples = [
         [(b"authorization", b"Bearer demo"), (b"x-api-key", b"ck_synthetic")],
         [(b"authorization", b"BEARER ck_demo"), (b"x-cleaner-key", b" ck_local ")],
@@ -220,8 +171,6 @@ def test_header_priority_and_duplicate_bearer_are_distinct(monkeypatch):
 
     actual = run()
     assert actual[:3] == [("demo", "ck_synthetic"), ("ck_demo", "ck_local"), ("", "first")]
-    monkeypatch.setattr(deps, "rust", None)
-    assert run() == actual
 
 
 def test_upload_plan_checks_declared_and_received_sizes_before_allocation():
@@ -249,7 +198,7 @@ def test_studio_cookie_field_compatibility_and_legacy_refusal():
         native.rust.studio_flow(json.dumps(fields).encode(), code + "\n")
 
 
-def test_language_links_and_stored_error_details_match_python(monkeypatch):
+def test_language_links_and_stored_error_details():
     examples = [
         ("/login/studio/callback", "GET", "login.html", [("code", "one-time")]),
         ("/chats/search", "POST", "chats.html", [("kind", "agent"), ("need", "1"), ("q", "private")]),
@@ -273,11 +222,10 @@ def test_language_links_and_stored_error_details_match_python(monkeypatch):
     actual = run()
     assert actual[0][0] == "/login?lang=en"
     assert "private" not in "".join(actual[0])
-    monkeypatch.setattr(i18n, "rust", None)
-    assert actual == run()
+    assert actual[1] and any("502" in error for error in actual[2])
 
 
-def test_quality_report_missing_types_and_zero_denominators(monkeypatch):
+def test_quality_report_missing_types_and_zero_denominators():
     person = {"entities": [1, 2], "mentions": [2, 3], "found": 2, "correct": 1, "typed": 1}
     email = {"entities": [12, 13], "mentions": [15, 16], "found": 16, "correct": 15, "typed": 14}
     layers = {
@@ -288,6 +236,5 @@ def test_quality_report_missing_types_and_zero_denominators(monkeypatch):
     def run():
         return [routes_settings._quality_tables(layers, tr) for tr in (i18n.identity, i18n.english)]
 
-    actual = run()
-    monkeypatch.setattr(routes_settings, "rust", None)
-    assert actual == run()
+    tables = run()
+    assert len(tables) == 2 and all("EMAIL" in repr(table) for table in tables)

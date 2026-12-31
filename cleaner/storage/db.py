@@ -17,18 +17,7 @@ _NUMBERED = re.compile(r"(\d{4})_[a-z0-9_]+\.sql")
 def migrations(directory: Path | None = None) -> list[tuple[int, Path]]:
     """Файлы миграций по возрастанию номера. Номера идут подряд с 2: пропуск — ошибка сборки, а не тихий сбой."""
     paths = (directory or _MIGRATIONS).glob("*.sql")
-    if rust is not None:
-        return rust.storage.migrations(paths)
-    found = []
-    for path in paths:
-        m = _NUMBERED.fullmatch(path.name)
-        if m:
-            found.append((int(m.group(1)), path))
-    found.sort()
-    numbers = [number for number, _ in found]
-    if numbers != list(range(2, 2 + len(numbers))):
-        raise RuntimeError(f"миграции должны идти подряд с 0002: {numbers}")
-    return found
+    return rust.storage.migrations(paths)
 
 
 SCHEMA_VERSION = max((number for number, _ in migrations()), default=1)
@@ -39,27 +28,14 @@ class SchemaError(RuntimeError):
 
 
 def schema_version(conn: sqlite3.Connection, latest: int = SCHEMA_VERSION) -> int:
-    if rust is not None:
-        return rust.storage.schema_version(conn, latest)
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version > latest:
-        raise SchemaError(f"база версии {version}, программа знает версию {latest}")
-    return version
+    return rust.storage.schema_version(conn, latest)
 
 
 def connect(path: Path | str, *, read_only: bool = False) -> sqlite3.Connection:
     """Соединение без неявных транзакций: границы задаёт transaction()."""
     target = Path(path).absolute().as_uri() + "?mode=ro" if read_only else str(path)
     conn = sqlite3.connect(target, uri=read_only, isolation_level=None, check_same_thread=False)
-    if rust is not None:
-        rust.storage.configure(conn, read_only)
-        return conn
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    if not read_only:
-        conn.execute("PRAGMA secure_delete = ON")     # удалённое перезаписывается на диске
-        conn.execute("PRAGMA journal_mode = WAL")
+    rust.storage.configure(conn, read_only)
     return conn
 
 
@@ -68,31 +44,11 @@ def backup(source: sqlite3.Connection, target: Path) -> None:
         source.backup(copy)
 
 
-def _statements(script: str) -> Iterator[str]:
-    """Скрипт по одному оператору: executescript сам фиксирует открытую транзакцию."""
-    statement = ""
-    pieces = script.split(";")
-    for piece in pieces[:-1]:
-        statement += piece + ";"
-        if sqlite3.complete_statement(statement):
-            yield statement
-            statement = ""
-    statement += pieces[-1]
-    if statement.strip():
-        yield statement
-
-
 def _apply(conn: sqlite3.Connection, script: str, version: int) -> None:
     """Скрипт и номер версии — одной транзакцией: сбой посередине не оставляет половину схемы.
     Версия перечитывается под замком: другой процесс мог применить этот номер, пока мы ждали."""
     with transaction(conn):
-        if rust is not None:
-            return rust.storage.apply_migration(conn, script, version)
-        if conn.execute("PRAGMA user_version").fetchone()[0] >= version:
-            return
-        for statement in _statements(script):
-            conn.execute(statement)
-        conn.execute(f"PRAGMA user_version = {version}")
+        return rust.storage.apply_migration(conn, script, version)
 
 
 def migrate(
@@ -101,13 +57,7 @@ def migrate(
 ) -> None:
     """Пустая база получает схему версии 1, затем все миграции по порядку, каждую — своей транзакцией."""
     steps = migrations(directory)
-    if rust is not None:
-        pending = rust.storage.pending_migrations(conn, steps, target, _SCHEMA)
-    else:
-        latest = target if target is not None else max((number for number, _ in steps), default=1)
-        version = schema_version(conn, latest)
-        pending = [(1, _SCHEMA)] if version == 0 else []
-        pending.extend((number, path) for number, path in steps if version < number <= latest)
+    pending = rust.storage.pending_migrations(conn, steps, target, _SCHEMA)
     for number, path in pending:
         script = path.read_text(encoding="utf-8")
         if number != 22:
@@ -134,19 +84,9 @@ def migrate(
 
 def verify_structure(conn: sqlite3.Connection, version: int) -> None:
     """Сверить обязательные столбцы с настоящими миграциями указанной версии."""
-    sql = """
-        SELECT schema.name, columns.name
-        FROM sqlite_schema AS schema, pragma_table_xinfo(schema.name) AS columns
-        WHERE schema.type = 'table' AND schema.name NOT LIKE 'sqlite_%'
-    """
     with closing(sqlite3.connect(":memory:", isolation_level=None)) as expected:
         migrate(expected, target=version)
-        if rust is not None:
-            return rust.storage.verify_structure(expected, conn)
-        missing = set(expected.execute(sql)) - set(map(tuple, conn.execute(sql)))
-    if missing:
-        detail = ", ".join(f"{table}.{column}" for table, column in sorted(missing))
-        raise SchemaError(f"в схеме копии отсутствуют столбцы: {detail}")
+        return rust.storage.verify_structure(expected, conn)
 
 
 @contextmanager

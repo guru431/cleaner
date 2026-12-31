@@ -10,7 +10,6 @@ import hashlib
 import json
 import uuid
 from datetime import datetime, timezone
-from collections import Counter
 from dataclasses import asdict
 
 from cleaner.core.detect.base import DetectorError
@@ -18,7 +17,7 @@ from cleaner.core.entities import ops
 from cleaner.core.pipeline import Layers, Turn, build_outgoing, local_context, sanitize
 from cleaner.core.types import STRICTNESS, EntityType, Span
 from cleaner.native import rust
-from cleaner.service import LAYERS, ChatService, EditRefused, SendRefused, TextTooLong, _stricter, admitted, link
+from cleaner.service import LAYERS, ChatService, EditRefused, SendRefused, TextTooLong, admitted, link
 from cleaner.storage import crypto
 from cleaner.storage.repo import Item, StaleState
 
@@ -30,8 +29,7 @@ def _expires_at(payload: dict) -> str:
 
 
 def _receipt(secret: bytes, chat_id: str, payload: dict) -> str:
-    raw = (rust.agent_json(payload) if rust is not None
-           else json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+    raw = (rust.agent_json(payload))
     return crypto.seal_receipt(secret, raw, f"request:{chat_id}")
 
 
@@ -159,41 +157,13 @@ class IntegrationService(ChatService):
         return item
 
     def _build_request(self, state, settings, messages, provider, model, layers, cached=None):
-        if rust is not None:
-            def clean(text, hits):
-                return sanitize(state, text, settings, layers if hits is None else Layers(cached=hits))
+        def clean(text, hits):
+            return sanitize(state, text, settings, layers if hits is None else Layers(cached=hits))
 
-            turns, models, replacements, blocked = rust.studio_turns(messages, state, clean, Turn, Span, EntityType, cached)
-        else:
-            turns, models, replacements, blocked = self._request_turns(state, settings, messages, layers, cached)
-            models = [[asdict(span) for span in found] for found in models]
+        turns, models, replacements, blocked = rust.studio_turns(messages, state, clean, Turn, Span, EntityType, cached)
         outgoing = build_outgoing(state, turns, settings, provider.id, model)
         outgoing.blocked = max(outgoing.blocked, blocked)
         return outgoing, models, replacements
-
-    @staticmethod
-    def _request_turns(state, settings, messages, layers, cached):
-        models = []
-        for number, message in enumerate(messages):
-            found = None if cached is None else tuple(
-                Span(**(span | {"type": EntityType(span["type"])})) for span in cached[number]
-            )
-            result = sanitize(state, message["content"], settings, layers if found is None else Layers(cached=found))
-            models.append(tuple(result.model_spans))
-        # Later messages can teach the dictionary shorter forms that also occur in earlier messages.
-        turns, replacements = [], []
-        blocked = 0
-        for number, (message, found) in enumerate(zip(messages, models)):
-            result = sanitize(state, message["content"], settings, Layers(cached=found))
-            blocked += len(result.blocked) + len(result.blocked_surrogates)
-            replacements.extend({
-                "message": number, "start": span.start, "end": span.end,
-                "type": state.entities[span.entity_id].type.value, "replacement": span.surrogate,
-            } for span in result.spans)
-            turns.append(Turn(message["role"],
-                              result.sanitized if message["role"] == "assistant" else message["content"],
-                              found))
-        return turns, models, replacements, blocked
 
     @admitted("text")
     def prepare_request(self, chat_id: str, user_id: str, key, model: str, messages: list[dict], rules=(), *,
@@ -210,30 +180,22 @@ class IntegrationService(ChatService):
             if rules:
                 # Discover strict policies before accepting a manual enclosing replacement.
                 _, cache, _ = self._build_request(state, settings, messages, provider, model, layers)
-                if rust is not None:
-                    def level(kind):
-                        return STRICTNESS.get(settings.policies.get(kind), 0)
+                def level(kind):
+                    return STRICTNESS.get(settings.policies.get(kind), 0)
 
-                    reason = rust.studio_rule_check(
-                        [m["content"] for m in messages],
-                        [(r["value"], level(EntityType(r["type"] or "TERM")) if r["action"] == "mask" else None)
-                         for r in rules],
-                        [(level(e.type), e.forms) for e in state.entities.values()],
-                    )
-                    if reason == "missing":
-                        raise SendRefused("Фрагмента для правки нет в текущем запросе")
-                    if reason:
-                        raise SendRefused("Правка ослабляет политику найденного типа: выберите более строгий тип")
-            for rule in rules:
-                if rust is None and not any(rule["value"] in message["content"] for message in messages):
+                reason = rust.studio_rule_check(
+                    [m["content"] for m in messages],
+                    [(r["value"], level(EntityType(r["type"] or "TERM")) if r["action"] == "mask" else None)
+                     for r in rules],
+                    [(level(e.type), e.forms) for e in state.entities.values()],
+                )
+                if reason == "missing":
                     raise SendRefused("Фрагмента для правки нет в текущем запросе")
+                if reason:
+                    raise SendRefused("Правка ослабляет политику найденного типа: выберите более строгий тип")
+            for rule in rules:
                 if rule["action"] == "mask":
                     wanted = EntityType(rule["type"] or "TERM")
-                    if rust is None and any(_stricter(settings, entity.type, wanted) and any(
-                        form.lower() in rule["value"].lower() or rule["value"].lower() in form.lower()
-                        for form in entity.forms
-                    ) for entity in state.entities.values()):
-                        raise SendRefused("Правка ослабляет политику найденного типа: выберите более строгий тип")
                     ops.mask(state, rule["value"], wanted)
                 else:
                     ops.unmask(state, rule["value"])
@@ -259,17 +221,7 @@ class IntegrationService(ChatService):
         self._apply(chat_id, work, validate=validate)
         outgoing = prepared["outgoing"]
         self.repo.audit("request_prepared", user_id, chat_id, messages=len(messages), layers=ran)
-        if rust is not None:
-            return rust.studio_preview(outgoing, prepared["replacements"], receipt, _expires_at(payload))
-        return {
-            "receipt": receipt, "expires_at": _expires_at(payload), "deliverable": outgoing.sendable, "digest": outgoing.context.digest(),
-            "messages": ([{"role": "system", "content": outgoing.context.system}] + [
-                {"role": message.role, "content": message.text} for message in outgoing.context.messages
-            ]) if outgoing.sendable else [],
-            "replacements": prepared["replacements"],
-            "counts": dict(Counter(row["type"] for row in prepared["replacements"])),
-            "leaks": len(outgoing.leaks), "blocked": outgoing.blocked,
-        }
+        return rust.studio_preview(outgoing, prepared["replacements"], receipt, _expires_at(payload))
 
     def send_request(self, chat_id: str, user_id: str, key, receipt: str) -> tuple[str, str]:
         try:

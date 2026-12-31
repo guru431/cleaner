@@ -162,19 +162,7 @@ def sessions(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response
     """Свои действующие сессии: начало, последнее действие и когда истечёт. Адресов и браузеров сессия не хранит."""
     _drop_expired(request)
     active = repo_of(request).sessions(viewer.user.id)
-    if rust is not None:
-        rows = rust.session_rows(active, viewer.session.token_hash, datetime.fromisoformat, MAX_AGE, IDLE)
-    else:
-        rows = [
-            {
-                "current": session.token_hash == viewer.session.token_hash, "created_at": session.created_at,
-                "last_seen_at": session.last_seen_at,
-                "expires_at": min(
-                    datetime.fromisoformat(session.created_at) + MAX_AGE, datetime.fromisoformat(session.last_seen_at) + IDLE,
-                ).isoformat(timespec="seconds"),
-            }
-            for session in active
-        ]
+    rows = rust.session_rows(active, viewer.session.token_hash, datetime.fromisoformat, MAX_AGE, IDLE)
     return page(request, "account_sessions.html", viewer, rows=rows, idle_hours=IDLE // timedelta(hours=1),
                 max_age_hours=MAX_AGE // timedelta(hours=1), active_keys=_active_keys(request, viewer))
 
