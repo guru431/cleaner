@@ -260,17 +260,6 @@ def sanitize(
     split_spans = rust.split_detections(state, people or {}, len(text), Span)
     if strict_config:
         hits, config_spans = rust.split_config(state, text, config_spans, surrogates.Hit)
-    elif strict_config:
-        hits = []
-        pending = []
-        for span in config_spans:
-            value = text[span.start:span.end]
-            surrogate = state.surrogates.get(value)
-            if surrogate and surrogate.kind == "label" and state.entities[surrogate.entity_id].type is EntityType.SECRET:
-                hits.append(surrogates.Hit(span.start, span.end, value, text))
-            else:
-                pending.append(span)
-        config_spans = pending
     else:
         hits = surrogates.Finder(state, loose=True).finditer(text)
     protected = [hit.span() for hit in hits]

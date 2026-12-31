@@ -5,37 +5,12 @@
 """
 from __future__ import annotations
 
-import re
 import threading
 from collections import OrderedDict
 
-from cleaner.core.entities import hostmap, macsid
+from cleaner.core.entities import hostmap
 from cleaner.core.types import ChatState, EntityType, Surrogate
 from cleaner.native import rust
-
-_LABEL = re.compile(r"<[A-Z]+(?:_[A-Z]+)*_\d+>|\[\[[A-Z]+(?:_[A-Z]+)*_\d+\]\]")
-# Адрес через «\.» или «\\.» (регулярное выражение, в том числе в строке JSON) — та же подмена: восстановление пишет
-# оригинал с тем же разделителем.
-_IPV4 = re.compile(r"(?<![\w.])\d{1,3}(\\{0,2}\.)\d{1,3}\1\d{1,3}\1\d{1,3}(?:/\d{1,2})?(?!\w|\\{0,2}\.\d)")
-# Как в слое 3: адрес может стоять сразу за подписью («Source:2001:db8:1::1»), подпись в замену не входит.
-_IPV6 = re.compile(
-    r"(?<![\w:.])(?:(?=\w*[^\W\dA-Fa-f])\w+:|\w{5,}:)?"
-    r"(?P<addr>(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?P<prefix>/[0-9]{1,3})?(?![\w:])"
-)
-_SID = re.compile(r"(?<![\w-])(?P<prefix>S-1-5-21-\d+-\d+-\d+)(?:-\d+)?(?![\w-])")
-# Часть имени бывает меткой: части, которой пользователь дал другой тип, выдана метка (<TERM_1>.domain-1.example).
-# Имя начинается и после «%40» — «@» адреса в ссылке и журнале веб-сервера («?email=ivanov%40domain-1.example»), но не
-# внутри «%XX»: «40domain-1» — не часть имени.
-_PART = rf"(?:[\w-]+|{_LABEL.pattern})"
-_NAME = re.compile(rf"(?:(?<![\w%-])|(?<=%40)){_PART}(?:\.{_PART})*(?![\w-])")
-# Имя в регулярном выражении, шаблоне grep, настройке nginx — части через «\.» («^host-1\.domain-1\.example$»). Ищется
-# отдельно, только с этим разделителем: восстановление пишет оригинал с ним же, а цепочки через точку — как раньше.
-_ESCAPED_NAME = re.compile(rf"(?<![\w-]){_PART}(?:\\\.{_PART})+(?![\w-])")
-# Перед ней бывает граница слова выражения («\bhost-1\.domain-1\.example\b»): «b» — не часть имени (слой 3, _BOUNDED).
-_BOUNDED_NAME = re.compile(rf"(?<=\\b)(?<!\\\\b){_PART}(?:\\\.{_PART})+(?![\w-])")
-# То же выражение внутри строки JSON, Java, C#: «\\.» и «\\b» («"^host-1\\.domain-1\\.example$"», hostmap.dotted).
-_DOUBLE_NAME = re.compile(rf"(?<![\w-]){_PART}(?:\\\\\.{_PART})+(?![\w-])")
-_DOUBLE_BOUNDED_NAME = re.compile(rf"(?<=\\\\b)(?<!\\\\\\b){_PART}(?:\\\\\.{_PART})+(?![\w-])")
 
 
 class Hit:
@@ -62,7 +37,7 @@ class Hit:
 class _Tables:
     """Таблицы поиска замен одной таблицы чата; table — её копия. После сборки не меняются — общие для потоков."""
 
-    __slots__ = ("table", "hosts", "macs", "macs_by_digits", "kinds", "native")
+    __slots__ = ("table", "native")
 
     def __init__(self, table: dict[str, Surrogate]):
         self.table = table
@@ -126,32 +101,6 @@ class Finder:
         if not self.table:
             return []
         return [Hit(start, end, key, text) for start, end, key in self.native.find(text, self.loose)]
-
-    def _of_kind(self, key: str, *kinds: str) -> bool:
-        surrogate = self.table.get(key)
-        return surrogate is not None and surrogate.kind in kinds
-
-    def _labels(self, text: str) -> list[Hit]:
-        return [Hit(m.start(), m.end(), m.group(), text) for m in _LABEL.finditer(text) if m.group() in self.table]
-
-    def _macs(self, text: str) -> list[Hit]:
-        hits = []
-        for m in macsid.MAC.finditer(text):
-            key = self.macs.get(m.group().lower())
-            if key is None and self.loose:
-                key = self.macs_by_digits.get(macsid.mac_key(m.group()))
-            if key is not None:
-                hits.append(Hit(m.start(), m.end(), key, text))
-        return hits
-
-    def _sids(self, text: str) -> list[Hit]:
-        hits = []
-        for m in _SID.finditer(text):
-            prefix = m.group("prefix")
-            if self._of_kind(prefix, "sid"):
-                end = m.end() if self.loose else m.end("prefix")      # при восстановлении RID остаётся
-                hits.append(Hit(m.start(), end, prefix, text))
-        return hits
 
 
 def owners(state: ChatState, key: str) -> list[str]:

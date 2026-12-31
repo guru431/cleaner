@@ -2,6 +2,7 @@
 import io
 import re
 import zipfile
+from pathlib import PurePath
 from types import SimpleNamespace
 
 import pytest
@@ -38,14 +39,18 @@ def test_hidden_style_without_id_is_still_hidden():
     assert not remaining
 
 
-def test_office_picture_extensions_follow_host_path_rules():
+@pytest.mark.parametrize(("filename", "expected"), [
+    ("..png", int(PurePath("..png").suffix == ".png")),
+    (".jpg", 0),
+    ("file.PNG", 1),
+    ("photo.jpeg", 1),
+])
+def test_office_picture_extensions_follow_host_path_rules(filename, expected):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        for path in ["word/media/..png", "word/media/.jpg", "word/media/file.PNG", "word/media/photo.jpeg"]:
-            archive.writestr(path, b"example")
-    data = buffer.getvalue()
-    _, pictures, _, _ = extract._check_package(data, "docx", 100)
-    assert pictures == 3
+        archive.writestr(f"word/media/{filename}", b"example")
+    _, pictures, _, _ = extract._check_package(buffer.getvalue(), "docx", 100)
+    assert pictures == expected
 
 
 def test_excluded_input_with_invalid_cached_type_is_refused():
