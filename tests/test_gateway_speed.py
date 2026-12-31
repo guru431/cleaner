@@ -10,13 +10,14 @@
 Абсолютный порог не видит, как тает запас: каждая добавка сравнивается и с прошлым замером того же ядра на этой машине
 (`data/gateway-speed.json`, вне Git; кэш pytest не годится — его отключают через PYTEST_ADDOPTS). Рост больше чем в
 полтора раза и больше чем на 50 мс — отказ с обоими числами, а выросшее значение точкой отсчёта не становится; после
-осознанного изменения файл удаляют (аудит 09.11.2026: добавка выросла на 54 % за пять дней).
+осознанного изменения можно удалить соответствующую запись (аудит 09.11.2026: добавка выросла на 54 % за пять дней).
 
 Запуск с -n 0 и -rP — см. docs/development.md#замеры. Строки «gateway-speed …» видны в выводе прошедших тестов.
 """
 import gc
 import json
 import math
+import socket
 import statistics
 import time
 from pathlib import Path
@@ -112,7 +113,8 @@ def direct(stub: StubProvider) -> float:
 def check_and_record(request, times: list[float], base: float, limit: float, by_median: bool = False) -> None:
     """Добавка: p95 (или медиана) времени через шлюз минус прямое время; строка «gateway-speed …» — в вывод теста.
     Сравнение с прошлым замером того же ядра идёт после проверки абсолютного порога."""
-    name = f"rust:{request.node.name}"
+    # The history is synced between hosts. Legacy keys carry no host provenance.
+    name = f"rust:{socket.gethostname().casefold()}:{request.node.name}"
     p50, p95 = statistics.median(times), sorted(times)[math.ceil(0.95 * len(times)) - 1]
     added = (p50 if by_median else p95) - base
     history = json.loads(HISTORY.read_text(encoding="utf-8")) if HISTORY.exists() else {}

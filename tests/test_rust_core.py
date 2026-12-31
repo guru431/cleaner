@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -21,20 +22,24 @@ ROOT = Path(__file__).resolve().parents[1]
 RUST = native.rust
 
 
-def test_gateway_comparison_keeps_last_measurable_result(tmp_path, monkeypatch):
+def test_gateway_comparison_keeps_last_measurable_result_for_this_host(tmp_path, monkeypatch):
     from tests import test_gateway_speed as speed
 
     history = tmp_path / "history.json"
     monkeypatch.setattr(speed, "HISTORY", history)
+    monkeypatch.setattr(socket, "gethostname", lambda: "BENCH-A")
     request = SimpleNamespace(node=SimpleNamespace(name="sample"))
-    history.write_text('{"sample": 0.015, "rust:sample": -0.008}', encoding="utf-8")
-    speed.check_and_record(request, [0.03], 0.02, 0.3)
-    for measurement in (0.01, 0.02, 0.26, 0.4):
+    local_key = "rust:bench-a:sample"
+    prior = {"sample": 0.015, "rust:sample": 0.1233, "rust:bench-b:sample": 0.1233, local_key: -0.008}
+    history.write_text(json.dumps(prior), encoding="utf-8")
+    speed.check_and_record(request, [0.21], 0.02, speed.ADDED)
+    expected = prior | {local_key: 0.19}
+    assert json.loads(history.read_text(encoding="utf-8")) == expected
+
+    for measurement in (0.01, 0.02, 0.31, 0.4):
         with pytest.raises(AssertionError):
-            speed.check_and_record(request, [measurement], 0.02, 0.3)
-        assert json.loads(history.read_text(encoding="utf-8")) == {
-            "sample": 0.015, "rust:sample": 0.01,
-        }
+            speed.check_and_record(request, [measurement], 0.02, speed.ADDED)
+        assert json.loads(history.read_text(encoding="utf-8")) == expected
 
 
 def test_docling_pin_matches_both_python_locks():
