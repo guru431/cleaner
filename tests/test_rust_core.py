@@ -2,6 +2,7 @@
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -72,10 +73,12 @@ def test_standalone_verifier_rejects_rewritten_manifest_and_uses_config_priority
 
 
 def test_native_mode_fails_closed(monkeypatch, tmp_path):
-    monkeypatch.setenv("CLEANER_CORE", "rust")
+    monkeypatch.delenv("CLEANER_CORE", raising=False)
     monkeypatch.setattr(native, "BINARY", tmp_path / native.BINARY.name)
     with pytest.raises(RuntimeError, match="native/build.py"):
         native._load()
+    monkeypatch.setenv("CLEANER_CORE", "python")
+    assert native._load() is None
     monkeypatch.setenv("CLEANER_CORE", "typo")
     with pytest.raises(RuntimeError, match="CLEANER_CORE"):
         native._load()
@@ -88,6 +91,23 @@ def test_rust_build_matches_sources_and_all_entity_types(monkeypatch):
     monkeypatch.setattr(native, "source_id", lambda: "outdated")
     with pytest.raises(RuntimeError, match="Устаревшее"):
         native._load()
+
+
+@pytest.mark.integration
+@requires_rust
+def test_installed_package_runs_with_its_native_extension(tmp_path):
+    package = tmp_path / "cleaner"
+    shutil.copytree(native.PACKAGE, package, ignore=shutil.ignore_patterns("__pycache__"))
+    env = {key: value for key, value in os.environ.items() if key != "CLEANER_CORE"}
+    env["PYTHONUTF8"] = "1"
+    command = [sys.executable, "-B", "-c", "import sys; from cleaner.native import rust; "
+               "assert rust.SOURCE_ID == sys.argv[1]; from cleaner.__main__ import main; "
+               "sys.exit(main(['verify']))", RUST.SOURCE_ID]
+    subprocess.run(command, cwd=tmp_path, env=env, check=True, capture_output=True, timeout=20)
+    (package / "_native" / native.BINARY.name).unlink()
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, timeout=20)
+    assert result.returncode != 0
+    assert "Ядро Rust не собрано" in result.stderr.decode("utf-8")
 
 
 @requires_rust

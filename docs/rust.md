@@ -1,8 +1,8 @@
 # Перенос Cleaner на Rust
 
-[Библиотека](../native/src/lib.rs) собирается отдельно от CPython. У приложения пока два режима.
-По умолчанию используется Python. При `CLEANER_CORE=rust` Cleaner подключает локальное
-[расширение PyO3](../native/src/python.rs). В обоих случаях работают прежние CLI, сервер и API.
+[Библиотека](../native/src/lib.rs) собирается отдельно от CPython. Основная сборка Cleaner использует
+ядро Rust через [расширение PyO3](../native/src/python.rs). CPython нужен для CLI, сервера и моделей.
+Режим `CLEANER_CORE=python` служит сравнительным тестам реализации на Python.
 
 ## Проверка моделей без Python
 
@@ -33,32 +33,30 @@ cargo build --release --locked --manifest-path native/Cargo.toml --bin cleaner
 ## Запуск приложения с Rust
 
 Сначала установите [окружение Python](../README.ru.md#локальная-установка).
-Сборка не меняет базу, ключи или каталог site-packages. Для проверки включайте режим в отдельной оболочке.
+Сборка сохраняет базу, ключи и каталог site-packages.
 
 ```powershell
 .\.venv\Scripts\python.exe native\build.py
-$env:CLEANER_CORE = "rust"
 .\.venv\Scripts\python.exe -m cleaner verify
 .\.venv\Scripts\python.exe -m pytest --durations=10
 ```
 
 ```sh
 .venv/bin/python native/build.py
-export CLEANER_CORE=rust
 .venv/bin/python -m cleaner verify
 .venv/bin/python -m pytest --durations=10
 ```
 
 Для запуска веб-интерфейса с уже настроенным окружением используйте обычную команду
-`python -m cleaner serve` из виртуального окружения. Для возврата к Python задайте
-`CLEANER_CORE=python` перед следующим запуском. Рабочий профиль установки и systemd не изменены.
+`python -m cleaner serve` из виртуального окружения. systemd запускает ядро Rust.
+Для сравнительного прогона задайте `CLEANER_CORE=python` в отдельной оболочке.
 
-[Сборщик](../native/build.py) помещает расширение в `native/target/` текущего рабочего дерева.
+[Сборщик](../native/build.py) помещает расширение со встроенным отпечатком исходников в `cleaner/_native/`.
 Нужна новая сборка после изменений в `native/src/`, Cargo.toml, Cargo.lock или model-specs.json.
 Отсутствующее или устаревшее расширение прерывает запуск в режиме Rust. Отпечаток версии и отчёт
 `eval` учитывают режим и исходники Rust. Отпечаток помогает обнаружить устаревшую сборку.
 Загружайте расширение только из доверенной локальной сборки. Файлы в каталоге проекта
-и `native/target/` должны быть защищены от записи посторонними.
+и `cleaner/_native/` должны быть защищены от записи посторонними.
 
 ## Границы переноса
 

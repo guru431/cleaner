@@ -28,10 +28,11 @@ class Build:
 
 
 def fingerprint(root: Path = PACKAGE) -> Build:
-    """Все файлы пакета, кроме __pycache__, по относительному пути: на Windows и Linux отпечаток тот же."""
+    """Отпечаток исходников и версии ядра не зависит от платформы сборки."""
     files = sorted(
         (path.relative_to(root).as_posix(), path)
-        for path in root.rglob("*") if path.is_file() and "__pycache__" not in path.parts
+        for path in root.rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts and path.relative_to(root).parts[0] != "_native"
     )
     digest, newest = hashlib.sha256(), 0.0
     if root == PACKAGE and rust is not None:

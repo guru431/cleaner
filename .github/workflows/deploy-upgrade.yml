@@ -29,4 +29,5 @@ jobs:
           PREVIOUS_REVISION: ${{ inputs.previous_revision }}
         run: |
           sudo git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          sudo CLEANER_DEPLOY_TEST_VM=1 bash tests/deploy_upgrade_vm.sh "$PREVIOUS_REVISION"
+          sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            CLEANER_DEPLOY_TEST_VM=1 bash tests/deploy_upgrade_vm.sh "$PREVIOUS_REVISION"

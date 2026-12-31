@@ -31,7 +31,10 @@
 её командой `sudo systemctl stop cleaner.service` перед запуском установщика.
 
 1. Распакуйте `git archive HEAD` в принадлежащий root каталог с правами 0700.
-2. Отдельно добавьте туда рабочий `deploy/hosts/<hostname -s>.conf`: Git его не включает.
+2. Соберите ядро командой `python3.12 native/build.py` на доверенной машине Linux x86-64 с совместимой системой.
+   Скопируйте из дерева той же ревизии каталог `cleaner/_native/` в пакет `cleaner/` в каталоге доставки.
+   Установщик сверит расширение и отпечаток с исходниками перед изменением службы.
+   Добавьте рабочий `deploy/hosts/<hostname -s>.conf`. Git исключает и профиль, и собранное расширение.
 3. Запустите `sudo bash <каталог доставки>/deploy/install-cleaner.sh <каталог доставки> <первый администратор>`.
    Логин требуется при первой установке; пароль вводится интерактивно и не передаётся аргументом.
    Если установщик добавил правила ufw, сразу проверьте новое SSH-подключение и доступ из разрешённой сети.
@@ -95,7 +98,8 @@ python -m cleaner backup-verify /secure/cleaner-backup.db --key-file /secure/cle
 
 Для проверки установки, обновления и отката вручную запустите [Linux deployment integration](../.github/workflows/deploy-upgrade.yml)
 в GitHub Actions. Для локального запуска на чистой одноразовой Ubuntu 24.04 установите `nftables`,
-`ufw` и `python3.12-venv`, затем выполните `sudo CLEANER_DEPLOY_TEST_VM=1 bash tests/deploy_upgrade_vm.sh HEAD^`.
+`ufw`, `python3.12-venv`, компоновщик и Rust stable. Запустите `sudo CLEANER_DEPLOY_TEST_VM=1 bash tests/deploy_upgrade_vm.sh HEAD^`
+из окружения root, в котором доступен `cargo`.
 Для удалённой ВМ обеспечьте доступ к консоли. Если sudo не передаёт `SSH_CONNECTION`, укажите
 нестандартный порт в `CLEANER_DEPLOY_SSH_PORT` после sudo. По умолчанию тест разрешает TCP 22 до включения ufw.
 Тест проверяет доступность после запуска с фильтром системных вызовов, сохранение штатного обработчика

@@ -99,7 +99,7 @@ Run the commands for your platform from the repository root. The web app and man
 
 ### Local installation
 
-The [Rust migration guide](docs/rust.md) covers standalone model verification and the optional native core. The following installation still works without Rust.
+Cleaner uses the [Rust core](docs/rust.md) by default. From a source checkout, build the core with Rust stable and a system linker before launching the Python service.
 
 Run `init` once. It asks for the administrator password and writes the master key to a new file in your home directory. Keep this file outside the repository and separate from the database. The model download needs internet access.
 
@@ -109,6 +109,7 @@ Run `init` once. It asks for the administrator password and writes the master ke
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt -r requirements-dev.txt
+.\.venv\Scripts\python.exe native/build.py
 .\.venv\Scripts\python.exe -m cleaner init --admin dev --env-file "$HOME\cleaner-dev.env"
 .\.venv\Scripts\python.exe -m cleaner models download
 ```
@@ -130,6 +131,7 @@ When GLiNER first loads on Python 3.14, PyTorch may issue a `FutureWarning` abou
 ```bash
 python3.12 -m venv .venv
 .venv/bin/python -m pip install --require-hashes -r requirements-linux.txt -r requirements-dev-linux.txt
+.venv/bin/python native/build.py
 .venv/bin/python -m cleaner init --admin dev --env-file "$HOME/cleaner-dev.env"
 .venv/bin/python -m cleaner models download
 ```

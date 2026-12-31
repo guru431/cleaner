@@ -101,7 +101,7 @@
 
 ### Локальная установка
 
-Для [автономной проверки моделей и запуска с ядром Rust](docs/rust.md) есть отдельные команды. Обычная установка ниже работает без Rust.
+Cleaner по умолчанию использует [ядро Rust](docs/rust.md). При установке из исходников соберите ядро с Rust stable и системным компоновщиком перед запуском службы Python.
 
 Команду `init` выполните один раз. Она запросит пароль администратора и запишет главный ключ в новый файл в домашнем каталоге. Храните его вне репозитория и отдельно от базы. Для загрузки моделей нужен интернет.
 
@@ -111,6 +111,7 @@
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt -r requirements-dev.txt
+.\.venv\Scripts\python.exe native/build.py
 .\.venv\Scripts\python.exe -m cleaner init --admin dev --env-file "$HOME\cleaner-dev.env"
 .\.venv\Scripts\python.exe -m cleaner models download
 ```
@@ -132,6 +133,7 @@ $env:CLEANER_MASTER_KEY = ([IO.File]::ReadAllText("$HOME\cleaner-dev.env").Trim(
 ```bash
 python3.12 -m venv .venv
 .venv/bin/python -m pip install --require-hashes -r requirements-linux.txt -r requirements-dev-linux.txt
+.venv/bin/python native/build.py
 .venv/bin/python -m cleaner init --admin dev --env-file "$HOME/cleaner-dev.env"
 .venv/bin/python -m cleaner models download
 ```

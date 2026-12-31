@@ -13,8 +13,10 @@ set -euo pipefail
 
 ROOT=$(git rev-parse --show-toplevel)
 PREVIOUS=$(git rev-parse --verify --end-of-options "${1:?укажите предыдущую ревизию}^{commit}")
-WORK=$(mktemp -d)
-trap 'rc=$?; if (( rc )); then journalctl -u cleaner.service -u cleaner-egress.service -u cleaner-egress-watch.service -n 60 --no-pager; fi' EXIT
+mkdir -p "$ROOT/.tmp"
+WORK=$(mktemp -d "$ROOT/.tmp/deploy-upgrade.XXXXXX")
+trap 'rc=$?; if (( rc )); then journalctl -u cleaner.service -u cleaner-egress.service -u cleaner-egress-watch.service -n 60 --no-pager || true; fi; rm -rf -- "$WORK"' EXIT
+export CARGO_HOME="$WORK/cargo" CARGO_TARGET_DIR="$WORK/target" TMPDIR="$WORK"
 stage() {
     mkdir "$2"
     git -C "$ROOT" archive "$1" | tar -xf - -C "$2"
@@ -25,6 +27,10 @@ stage() {
 stage "$PREVIOUS" "$WORK/old"
 stage HEAD "$WORK/new"
 stage HEAD "$WORK/fail"
+if grep -q '^ExecStart=.*CLEANER_CORE=rust' "$WORK/old/deploy/cleaner.service"; then
+    python3.12 "$WORK/old/native/build.py"
+fi
+python3.12 "$WORK/new/native/build.py"
 sed -i 's|^CLIENTS=.*|CLIENTS="192.0.2.0/25"|' "$WORK/fail/deploy/hosts/upgrade-test.conf"
 export CLEANER_HOST=upgrade-test
 export NO_PROXY=127.0.0.1
@@ -83,9 +89,23 @@ check_chat() {
         python3.12 -c 'import json, sys; assert any(row["id"] == sys.argv[1] for row in json.load(sys.stdin))' "$chat"
 }
 
+# Отсутствие ядра должно остановить обновление до остановки старой службы.
+old_pid=$(systemctl show cleaner.service --property=MainPID --value)
+if bash "$WORK/fail/deploy/install-cleaner.sh" "$WORK/fail" > "$WORK/no-core.log" 2>&1; then
+    echo "Установка без ядра Rust ошибочно продолжилась" >&2
+    exit 1
+fi
+grep -q 'ядро Rust отсутствует, устарело или не подходит' "$WORK/no-core.log"
+[[ "$(systemctl show cleaner.service --property=MainPID --value)" == "$old_pid" ]]
+check_chat
+cp -a "$WORK/new/cleaner/_native" "$WORK/fail/cleaner/"
+
 chmod 0700 "$WORK/new"
 ( cd "$WORK/new" && bash deploy/install-cleaner.sh "$WORK/new" )
 installed "$WORK/new"
+cmp "$WORK/new/cleaner/_native/_cleaner_core.abi3.so" /opt/cleaner/cleaner/_native/_cleaner_core.abi3.so
+pid=$(systemctl show cleaner.service --property=MainPID --value)
+grep -qF '/opt/cleaner/cleaner/_native/_cleaner_core.abi3.so' "/proc/$pid/maps"
 check_chat
 reload=$(systemctl show nftables.service --property=ExecReload --value)
 [[ "$reload" == *'nft -f /etc/nftables.conf'*'/usr/local/sbin/cleaner-egress.sh'* ]]

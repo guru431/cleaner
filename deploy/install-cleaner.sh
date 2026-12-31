@@ -8,7 +8,7 @@
 # sudo CLEANER_HOST=<имя> bash install-cleaner.sh …: переменная — после sudo, sudo сбрасывает окружение);
 # профиля нет — установка не начинается.
 #
-# Каталог доставки — распакованный `git archive` репозитория Cleaner в каталоге под root
+# Каталог доставки — распакованный `git archive` с собранным ядром Rust в каталоге под root
 # (`/root/stage-cleaner` с правами 0700 или `sudo mktemp -d`). git отдаёт файлы с LF по .gitattributes,
 # поэтому CRLF, как установщикам vLLM, снимать не нужно. Логин нужен только при первой
 # установке: тогда создаются база и главный ключ, а пароль администратора спрашивается
@@ -71,8 +71,12 @@ require_safe_src() {
 
 [[ $(id -u) -eq 0 ]] || fail "нужны права root"
 require_safe_src "$SRC"
-[[ -d "$SRC/cleaner" && -f "$SRC/requirements-linux.txt" ]] || fail "$SRC — не дерево репозитория Cleaner"
+[[ -d "$SRC/cleaner" && -f "$SRC/requirements-linux.txt" && -f "$SRC/native/Cargo.toml" ]] \
+    || fail "$SRC — не дерево репозитория Cleaner"
 command -v python3.12 >/dev/null || fail "нет python3.12"
+export CLEANER_CORE=rust
+python3.12 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); from cleaner.native import rust' "$SRC" \
+    || fail "ядро Rust отсутствует, устарело или не подходит этому серверу"
 
 # --- профиль хоста: HOST_IP, CLIENTS, INTERNAL, GATEWAY, CERT_NAME, SERVER_GUARD, GATEWAY_KEY_HINT ----
 # Читается после проверки каталога доставки: он принадлежит root и закрыт на запись остальным.

@@ -14,5 +14,5 @@ tests:
   rust: cargo test --release --locked --manifest-path native/Cargo.toml
 ```
 
-Для [режима Rust](docs/rust.md) сначала выполните `.venv/Scripts/python.exe native/build.py`,
-затем задайте `CLEANER_CORE=rust` для тех же команд targeted, fast, full и замеров.
+Перед запуском тестов соберите [ядро Rust](docs/rust.md) командой `.venv/Scripts/python.exe native/build.py`.
+Для сравнительного прогона Python задайте `CLEANER_CORE=python` в отдельной оболочке.

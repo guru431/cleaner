@@ -25,6 +25,7 @@ SERVER_GUARD=0
 HOST_ENV=$ETC/host.env
 # shellcheck source=/dev/null
 if [[ -f "$HOST_ENV" ]]; then . "$HOST_ENV"; fi
+export CLEANER_CORE=rust
 EXTERNAL="${CLEANER_PROBE_HOST:-1.1.1.1}"
 EXTERNAL6="${CLEANER_PROBE_HOST6:-2606:4700:4700::1111}"
 PROBE_NAME="${CLEANER_PROBE_NAME:-api.deepseek.com}"

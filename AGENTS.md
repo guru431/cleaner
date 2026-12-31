@@ -4,11 +4,12 @@
 
 ## Запуск из корня в PowerShell с CPython 3.14
 
-Первые четыре команды нужны только при установке. Загрузка моделей требует сети. На [Linux x86-64](README.ru.md#локальная-установка) используйте CPython 3.12, оба Linux-файла зависимостей и `.venv/bin/python`.
+Первые пять команд нужны при установке. Для сборки ядра нужны Rust stable и компоновщик. Загрузка моделей требует сети. На [Linux x86-64](README.ru.md#локальная-установка) используйте CPython 3.12, оба Linux-файла зависимостей и `.venv/bin/python`.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt -r requirements-dev.txt
+.\.venv\Scripts\python.exe native/build.py
 .\.venv\Scripts\python.exe -m cleaner init --admin dev --env-file "$HOME\cleaner-dev.env"
 .\.venv\Scripts\python.exe -m cleaner models download
 $env:CLEANER_MASTER_KEY = ([IO.File]::ReadAllText("$HOME\cleaner-dev.env").Trim() -split '=', 2)[1]
@@ -16,7 +17,7 @@ $env:CLEANER_MASTER_KEY = ([IO.File]::ReadAllText("$HOME\cleaner-dev.env").Trim(
 ```
 
 По умолчанию служба слушает `127.0.0.1:5464`. В [CLI](cleaner/__main__.py) флаг `--config` ставится перед подкомандой и имеет приоритет над `CLEANER_CONFIG`.
-Отдельной сборки и линтера нет. При изменении зависимостей [пересоберите файлы с хешами](docs/development.md#зависимости).
+При изменении зависимостей [пересоберите файлы с хешами](docs/development.md#зависимости). Проверки сборки перечислены в [руководстве по Rust](docs/rust.md#проверки).
 
 ## Готовность изменений
 
