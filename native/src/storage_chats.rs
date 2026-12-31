@@ -115,7 +115,7 @@ fn create_chat(
 }
 
 #[pyfunction]
-fn chat<'py>(master: &[u8], row: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn chat<'py>(master: &[u8], row: &Obj<'py>) -> PyResult<Obj<'py>> {
     let id: String = row.get_item("id")?.extract()?;
     let key = dek(master, row, &id)?;
     let title = open_text(
@@ -134,7 +134,7 @@ fn chat<'py>(master: &[u8], row: &Obj<'py>) -> PyResult<Obj<'py>> {
 }
 
 #[pyfunction]
-fn chats<'py>(
+pub(super) fn chats<'py>(
     repo: &Obj<'py>,
     owner: &str,
     skip: &str,

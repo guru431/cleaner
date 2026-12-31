@@ -380,7 +380,280 @@ fn risk_clues(
     Ok(result)
 }
 
+#[pyfunction]
+fn search_token(raw: &str) -> bool {
+    (1..=1200).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'=' | b'-'))
+}
+
+/// Only accept an item id, the manual view, or known entity-list filters.
+/// The returned redirect never uses a supplied scheme, path or fragment.
+#[pyfunction]
+fn review_return(chat: &str, item: &str, back: &str, types: &Obj<'_>) -> PyResult<String> {
+    if item.len() == 32
+        && item
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Ok(format!("/chats/{chat}/items/{item}"));
+    }
+    if back == "manual" {
+        return Ok(format!("/chats/{chat}/manual"));
+    }
+    let fields = types
+        .py()
+        .import("urllib.parse")?
+        .call_method1("parse_qs", (back,))?
+        .cast_into::<PyDict>()?;
+    let first = |key: &str| {
+        fields
+            .get_item(key)?
+            .map(|v| v.get_item(0)?.extract::<String>())
+            .transpose()
+            .map(Option::unwrap_or_default)
+    };
+    let kind = first("type")?;
+    let page = super::index(&first("page")?).unwrap_or(1);
+    let search = first("search")?;
+    let mut url = format!("/chats/{chat}/entities?");
+    if types.contains(&kind)? {
+        super::http::parameter(&mut url, "type", &kind);
+    }
+    if page > 1 {
+        super::http::parameter(&mut url, "page", &page.to_string());
+    }
+    if search_token(&search) {
+        super::http::parameter(&mut url, "search", &search);
+    }
+    if url.ends_with('?') {
+        url.pop();
+    }
+    Ok(url)
+}
+
+#[pyfunction]
+fn edit_version<'py>(raw: &str, pattern: &Obj<'py>) -> PyResult<Option<Obj<'py>>> {
+    let py = pattern.py();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if pattern.call_method1("fullmatch", (raw,))?.is_truthy()? {
+        return Ok(Some(raw.into_pyobject(py)?.into_any()));
+    }
+    if raw.len() > 18 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(super::admin::http_error(py, 400, "Неверная версия чата")?);
+    }
+    Ok(Some(
+        raw.parse::<u64>()
+            .expect("at most 18 digits")
+            .into_pyobject(py)?
+            .into_any(),
+    ))
+}
+
+#[pyfunction]
+fn edit_details<'py>(form: &Dict<'py>, texts: &Obj<'py>, target: &str) -> PyResult<Dict<'py>> {
+    let details = PyDict::new(form.py());
+    let fields = PyList::empty(form.py());
+    for (key, value) in form.iter() {
+        if !matches!(key.extract::<&str>()?, "csrf" | "version") {
+            fields.append((key, value))?;
+        }
+    }
+    let mut totals = IndexMap::from([
+        ("hidden", 0_i64),
+        ("opened", 0),
+        ("relabeled", 0),
+        ("exposed", 0),
+    ]);
+    let sent = PyList::empty(form.py());
+    for text in texts.try_iter()? {
+        let text = text?;
+        for (attr, value) in &mut totals {
+            *value += text.getattr(*attr)?.extract::<i64>()?;
+        }
+        if text.getattr("sent")?.is_truthy()? {
+            sent.append(text.getattr("seq")?)?;
+        }
+    }
+    details.set_item("fields", fields)?;
+    details.set_item("totals", totals)?;
+    details.set_item("sent", sent)?;
+    details.set_item("undoable", !target.ends_with("/undo"))?;
+    Ok(details)
+}
+
+/// Short summary for the chat and the exact outgoing preview. Keep page
+/// references distinct and only expose aggregate counts for omissions.
+#[pyfunction]
+fn extraction_summary(meta: &Dict<'_>, tr: &Obj<'_>, max_pages: usize) -> PyResult<String> {
+    let py = meta.py();
+    let translate = |label: &str| tr.call1((label,))?.extract::<String>();
+    let count = |label: &str, n: usize| -> PyResult<String> {
+        let kw = PyDict::new(py);
+        kw.set_item("count", n)?;
+        tr.call((label,), Some(&kw))?.extract()
+    };
+    let mut incomplete = failed(meta)?;
+    incomplete.extend(pages(meta, "doubtful_pages")?);
+    let mut parts = vec![];
+    if incomplete.len() > max_pages {
+        parts.push(count("страниц — {count}", incomplete.len())?);
+    } else if !incomplete.is_empty() {
+        let kw = PyDict::new(py);
+        kw.set_item(
+            "pages",
+            incomplete
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        )?;
+        let label = if incomplete.len() == 1 {
+            "страница {pages}"
+        } else {
+            "страницы {pages}"
+        };
+        parts.push(tr.call((label,), Some(&kw))?.extract()?);
+    }
+    if let Some(missing) = meta.get_item("omissions")? {
+        let missing = missing.cast::<PyDict>()?;
+        for (key, label) in [
+            ("rows", "скрытых строк"),
+            ("columns", "скрытых столбцов"),
+            ("runs", "скрытых фрагментов Word"),
+            ("shapes", "скрытых фигур PowerPoint"),
+        ] {
+            if let Some(n) = missing.get_item(key)? {
+                parts.push(format!("{} — {n}", translate(label)?));
+            }
+        }
+        if let Some(slides) = missing.get_item("slides")? {
+            let numbers = slides
+                .try_iter()?
+                .map(|n| Ok(n?.to_string()))
+                .collect::<PyResult<Vec<_>>>()?;
+            parts.push(format!(
+                "{} {}",
+                translate("скрытые слайды")?,
+                numbers.join(", ")
+            ));
+        }
+        if missing.contains("bcc")? {
+            parts.push(translate("скрытая копия письма")?);
+        }
+    }
+    for (field, label) in [
+        ("hidden_sheets", "скрытых листов — {count}"),
+        ("numeric_conflicts", "расхождения чисел в PDF"),
+        (
+            "uncached_formulas",
+            "формул без сохранённого результата — {count}",
+        ),
+        ("formatted_columns", "форматы чисел Excel"),
+        ("ambiguous_encoding", "неоднозначная кодировка"),
+        ("truncated_utf8", "Неполный символ UTF-8"),
+        ("omitted_attachments", "вложений — {count}"),
+        ("images", "рисунков без распознавания — {count}"),
+    ] {
+        if let Some(value) = meta.get_item(field)?
+            && value.is_truthy()?
+        {
+            parts.push(if label.contains("{count}") {
+                count(label, value.extract()?)?
+            } else {
+                translate(label)?
+            });
+        }
+    }
+    Ok(parts.join("; "))
+}
+
+#[pyfunction]
+fn review_legend<'py>(
+    why: &Dict<'py>,
+    item: &Obj<'py>,
+    names: &Dict<'py>,
+    summary: Vec<(String, usize)>,
+    tr: &Obj<'py>,
+    flags: (bool, bool, bool),
+    labels: (Dict<'py>, Dict<'py>, String),
+) -> PyResult<Dict<'py>> {
+    let (blocked, leaks, opened) = flags;
+    let (notices, source_names, opened_title) = labels;
+    let translate = |label: &str| tr.call1((label,))?.extract::<String>();
+    let counts = summary
+        .into_iter()
+        .map(|(key, n)| Ok((translate(&key)?, n)))
+        .collect::<PyResult<HashMap<_, _>>>()?;
+    let mut codes = HashSet::<String>::new();
+    let mut legend = BTreeSet::<(String, String, usize)>::new();
+    for (_, reason) in why.iter() {
+        let code = reason.get_item("code")?.extract::<String>()?;
+        let label = reason.get_item("type")?.extract::<String>()?;
+        let n = counts.get(&label).copied().unwrap_or_default();
+        legend.insert((format!("t-{code}"), label, n));
+        codes.extend(reason.get_item("sources")?.extract::<Vec<String>>()?);
+    }
+    let mut legend = legend.into_iter().collect::<Vec<_>>();
+    if blocked {
+        legend.push(("blocked".into(), translate("блокировка по политике")?, 0));
+    }
+    if leaks {
+        legend.push(("leak".into(), translate("оригинал в очищенном")?, 0));
+    }
+    if opened {
+        legend.push(("opened".into(), translate(&opened_title)?.to_lowercase(), 0));
+    }
+    let mut sources = vec![];
+    for (code, label) in source_names.iter() {
+        if codes.contains(code.extract::<&str>()?) {
+            sources.push((code, tr.call1((label,))?));
+        }
+    }
+    let mut tally = IndexMap::<String, usize>::new();
+    for notice in item.getattr("notices")?.try_iter()? {
+        *tally
+            .entry(notice?.get_item("code")?.extract()?)
+            .or_default() += 1;
+    }
+    let mut messages = vec![];
+    for (code, n) in tally {
+        let label = match notices.get_item(&code)? {
+            Some(template) => tr.call1((template,))?.extract::<String>()?,
+            None => code,
+        };
+        messages.push((label, n));
+    }
+    let panel = PyDict::new(why.py());
+    panel.set_item("legend", legend)?;
+    panel.set_item("sources", sources)?;
+    panel.set_item("notices", messages)?;
+    panel.set_item("exposed", exposed_names(names, item)?)?;
+    Ok(panel)
+}
+
+pub(super) fn exposed_names(names: &Dict<'_>, item: &Obj<'_>) -> PyResult<Vec<String>> {
+    let mut exposed = vec![];
+    for id in item.getattr("exposed")?.try_iter()? {
+        let name = match names.get_item(id?)? {
+            Some(labels) => labels.extract::<Vec<String>>()?.join(", "),
+            None => "?".to_owned(),
+        };
+        exposed.push(name);
+    }
+    Ok(exposed)
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(extraction_summary, m)?)?;
+    m.add_function(wrap_pyfunction!(review_legend, m)?)?;
+    m.add_function(wrap_pyfunction!(search_token, m)?)?;
+    m.add_function(wrap_pyfunction!(review_return, m)?)?;
+    m.add_function(wrap_pyfunction!(edit_version, m)?)?;
+    m.add_function(wrap_pyfunction!(edit_details, m)?)?;
     m.add_function(wrap_pyfunction!(surrogate_names, m)?)?;
     m.add_function(wrap_pyfunction!(review_marks, m)?)?;
     m.add_function(wrap_pyfunction!(restored_marks, m)?)?;

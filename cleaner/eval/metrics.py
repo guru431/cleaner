@@ -5,8 +5,6 @@
 захвата: одна замена на весь текст дала бы 1,0. Поэтому рядом — точность типа и доля скрытых знаков вне эталона."""
 from __future__ import annotations
 
-import re
-import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -75,19 +73,7 @@ def class_table():
 
 
 def entity_classes(mentions: Iterable[tuple[EntityType, str, str]]) -> tuple[str, ...]:
-    evidence = tuple(mentions)
-    from_dictionary = any(origin == "dictionary" for _, origin, _ in evidence)
-    return tuple(
-        title for title, belongs, _ in CLASSES
-        if (title not in _EXCLUDE_DICTIONARY or not from_dictionary) and any(belongs(*mention) for mention in evidence)
-    )
-
-
-_VERSION = re.compile(r"(?<![\w.])v?\d+\.\d+(?:\.\d+)?(?![\w.])")          # 2.4, 10.0.19045 — но не IPv4
-_ERROR = re.compile(
-    r"(?<![\w-])(?:0[xX][0-9A-Fa-f]{4,8}|[A-Z]{2,10}-\d{3,6}|(?i:HTTP|код|code|error|ошибка)\s+\d{3,5})(?![\w-])",
-)
-_DOTTED = re.compile(r"(?<![\w.-])[\w-]+(?:\.[\w-]+)+(?![\w-])")
+    return tuple(rust.eval_entity_classes(list(mentions), class_table()))
 
 
 @dataclass
@@ -112,42 +98,20 @@ class Report:
 
 def covered(start: int, end: int, ranges: Sequence[tuple[int, int]]) -> bool:
     """Фрагмент [start, end) целиком закрыт объединением найденных."""
-    position = start
-    for s, e in sorted(ranges):
-        if s > position:
-            break
-        position = max(position, e)
-        if position >= end:
-            return True
-    return position >= end
+    return rust.eval_covered(start, end, ranges)
 
 
 def _candidates(text: str) -> list[tuple[int, int]]:
     """Версии, коды ошибок и общеизвестные имена — по тому же правилу, что слой 3 (infra.well_known): ресурс арендатора
     под общеизвестным доменом («romashka-sql.database.windows.net») кандидатом лишней замены не считается."""
-    ctx = DetectContext(Settings())
-    found = [m.span() for m in _VERSION.finditer(text)] + [m.span() for m in _ERROR.finditer(text)]
-    found += [m.span() for m in _DOTTED.finditer(text) if well_known(m.group(), ctx)]
-    return found
+    return rust.eval_candidates(text, well_known, DetectContext(Settings()))
 
 
 def evaluate(
     examples: Sequence[Example], predict: Predict, observe: Callable[[tuple[str, ...], bool], None] | None = None,
     *, strict_predict: Predict | None = None, identifiers=(),
 ) -> Report:
-    report = Report()
-    def rows():
-        for index, example in enumerate(examples):
-            fn = strict_predict if example.strict_config and strict_predict else predict
-            gold = [(s.start, s.end, s.type, str(s.entity),
-                     s.origin if s.origin == "dictionary" else "",
-                     s.secret_context if s.secret_context in ("free", "format_key") else "")
-                    for s in example.spans]
-            yield (len(example.text), fn(example.text), gold, _candidates(example.text), example.source or "",
-                   example.scenario, identifiers[index] if identifiers and gold else None)
-
-    rust.evaluate(rows(), class_table(), report, EntityType, observe)
-    return report
+    return rust.eval_rows(examples, class_table(), predict, observe, strict_predict, identifiers)
 
 
 def recall_by_class(report: Report) -> dict[str, float]:
@@ -156,10 +120,4 @@ def recall_by_class(report: Report) -> dict[str, float]:
 
 def interval(hidden: int, total: int) -> tuple[float, float] | None:
     """Descriptive 95% Wilson interval; entity dependence limits generalization."""
-    if not total:
-        return None
-    z = 1.959963984540054
-    p, denom = hidden / total, 1 + z * z / total
-    center = (p + z * z / (2 * total)) / denom
-    width = z * math.sqrt(p * (1 - p) / total + z * z / (4 * total * total)) / denom
-    return max(0.0, center - width), min(1.0, center + width)
+    return rust.eval_interval(hidden, total)

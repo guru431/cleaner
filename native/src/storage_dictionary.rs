@@ -4,7 +4,7 @@ use pyo3::types::PyFrozenSet;
 use std::collections::HashSet;
 
 #[pyfunction]
-fn dictionary<'py>(key: &[u8], rows: &Bound<'py, PyList>) -> PyResult<Vec<Obj<'py>>> {
+pub(super) fn dictionary<'py>(key: &[u8], rows: &Bound<'py, PyList>) -> PyResult<Vec<Obj<'py>>> {
     let py = rows.py();
     let factory = class(py, "DictionaryRow")?;
     let entity = class(py, "EntityType")?;
@@ -47,7 +47,7 @@ fn dictionary<'py>(key: &[u8], rows: &Bound<'py, PyList>) -> PyResult<Vec<Obj<'p
 }
 
 #[pyfunction]
-fn in_dictionary(repo: &Obj<'_>, list: &str, value: &Obj<'_>) -> PyResult<bool> {
+pub(super) fn in_dictionary(repo: &Obj<'_>, list: &str, value: &Obj<'_>) -> PyResult<bool> {
     let wanted = value.call_method0("lower")?;
     let key = repo.getattr("global_key")?;
     let rows = repo.call_method1(
@@ -211,7 +211,7 @@ fn add_pattern(
 }
 
 #[pyfunction]
-fn patterns<'py>(key: &[u8], rows: &Bound<'py, PyList>) -> PyResult<Vec<Obj<'py>>> {
+pub(super) fn patterns<'py>(key: &[u8], rows: &Bound<'py, PyList>) -> PyResult<Vec<Obj<'py>>> {
     let factory = class(rows.py(), "PatternRow")?;
     let kind = class(rows.py(), "EntityType")?;
     let mut result = Vec::with_capacity(rows.len());
@@ -241,7 +241,7 @@ fn patterns<'py>(key: &[u8], rows: &Bound<'py, PyList>) -> PyResult<Vec<Obj<'py>
 }
 
 #[pyfunction]
-fn policies<'py>(rows: &Bound<'py, PyList>) -> PyResult<Obj<'py>> {
+pub(super) fn policies<'py>(rows: &Bound<'py, PyList>) -> PyResult<Obj<'py>> {
     let py = rows.py();
     let defaults = class(py, "default_policies")?.call0()?;
     let kind = class(py, "EntityType")?;

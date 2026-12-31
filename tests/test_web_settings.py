@@ -557,13 +557,16 @@ def test_label_report_merges_agent_replies_into_the_model_row_and_filters_by_sou
 
 def test_audit_filter_lists_every_event_the_service_writes():
     """Ревью 2026-10-21: событие «reviewed» в фильтр журнала не попало. Сверка с исходниками: каждое имя события в
-    repo.audit("…") есть в списке фильтра."""
+    repo.audit("…") и вызовах репозитория из Rust есть в списке фильтра."""
     root = Path(__file__).resolve().parents[1] / "cleaner"
     written = {
         name for path in root.rglob("*.py")
         for name in re.findall(r'\.audit\(\s*"(\w+)"(?:\s+if\s+\w+\s+else\s+"(\w+)")?', path.read_text(encoding="utf-8"))
         for name in name if name
     }
+    calls = re.compile(r'(?:\.call_method1?\(\s*"audit",\s*\(|\.audit\(\s*py,\s*)\s*"(\w+)"')
+    for path in (root.parent / "native" / "src").rglob("*.rs"):
+        written.update(calls.findall(path.read_text(encoding="utf-8")))
     assert "reviewed" in written and written <= set(EVENTS)
 
 

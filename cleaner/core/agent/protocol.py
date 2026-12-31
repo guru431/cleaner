@@ -10,6 +10,7 @@ from typing import Protocol
 from cleaner.core.agent import chat, responses, stream, walk
 from cleaner.core.agent.walk import Unit
 from cleaner.core.types import ChatState, Settings
+from cleaner.native import rust
 
 
 class ProtocolStream(Protocol):
@@ -68,7 +69,7 @@ ANTHROPIC = GatewayProtocol(
     session_header="x-claude-code-session-id",
     units=walk.anthropic_units, first_user=walk.first_user, structural=walk.structural, sanitize_unit=walk.sanitize_unit,
     contains_media=walk.contains_media, is_model_block=walk.is_model_block,
-    model_kind=lambda node: "opaque" if node["type"] in walk.OPAQUE else node["type"],
+    model_kind=lambda node: rust.agent_model_kind("anthropic", node),
     rebuild=walk.rebuild, add_instruction=walk.add_instruction, placeholder=walk.placeholder,
     stream=stream.AnthropicStream, sse=stream.named_sse, end=lambda: b"", error_event=stream.anthropic_error,
     usage=stream.anthropic_usage,

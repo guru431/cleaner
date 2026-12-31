@@ -66,7 +66,7 @@ fn after_part(text: &str) -> bool {
     })
 }
 
-fn render(
+pub(crate) fn render(
     value: &Value,
     raw: &str,
     left: &str,

@@ -111,15 +111,35 @@ struct Part {
     repeated: bool,
 }
 
+fn trusted_text(unit: &Unit<'_>, lines: &mut Vec<String>) -> PyResult<()> {
+    if unit.kind == "text"
+        && matches!(unit.role.as_str(), "user" | "system" | "developer")
+        && let Some(t) = member(&unit.node, "text")?
+        && t.is_instance_of::<PyString>()
+    {
+        lines.push(t.extract()?);
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn agent_trusted_text(protocol: &str, body: &Dict<'_>) -> PyResult<String> {
+    let mut lines = vec![];
+    for unit in units(Protocol::parse(protocol)?, body)? {
+        trusted_text(&unit, &mut lines)?;
+    }
+    Ok(lines.join("\n"))
+}
+
 #[pyclass]
-struct AgentHistory {
+pub(super) struct AgentHistory {
     protocol: String,
     parts: Vec<Part>,
     order: Vec<usize>,
     adjacent: Vec<Range<usize>>,
     repeated: Py<PyDict>,
     #[pyo3(get)]
-    fresh: usize,
+    pub(super) fresh: usize,
 }
 
 type Pass<'py> = (Dict<'py>, Bound<'py, PyList>, Bound<'py, PyList>);
@@ -127,7 +147,7 @@ type Pass<'py> = (Dict<'py>, Bound<'py, PyList>, Bound<'py, PyList>);
 #[pymethods]
 impl AgentHistory {
     #[new]
-    fn new<'py>(
+    pub(super) fn new<'py>(
         protocol: String,
         body: &Dict<'py>,
         prepared: &Obj<'py>,
@@ -248,7 +268,11 @@ impl AgentHistory {
 
     // The Studio receipt stores only role and ledger positions, never the
     // original request. Receipt order groups directions, message order does not.
-    fn outline<'py>(&self, body: &Dict<'py>, instruction: &Obj<'py>) -> PyResult<Obj<'py>> {
+    pub(super) fn outline<'py>(
+        &self,
+        body: &Dict<'py>,
+        instruction: &Obj<'py>,
+    ) -> PyResult<Obj<'py>> {
         let py = body.py();
         let input = field(body, "messages")?;
         let n = input.cast::<PyList>().map_or(0, |v| v.len());
@@ -294,7 +318,7 @@ impl AgentHistory {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn rewrite<'py>(
+    pub(super) fn rewrite<'py>(
         &self,
         prepared: &Obj<'py>,
         conv_id: &str,
@@ -435,7 +459,7 @@ impl AgentHistory {
 
     // Before the instruction is inserted only the original role-bearing text
     // may contribute trusted hosts. The instruction is identified by identity.
-    fn envelope<'py>(
+    pub(super) fn envelope<'py>(
         &self,
         body: &Dict<'py>,
         instruction: &Obj<'py>,
@@ -447,13 +471,8 @@ impl AgentHistory {
         let mut frozen = vec![];
         let mut trusted = vec![];
         for u in units(proto, body)? {
-            if trust
-                && u.kind == "text"
-                && matches!(u.role.as_str(), "user" | "system" | "developer")
-                && let Some(t) = member(&u.node, "text")?
-                && t.is_instance_of::<PyString>()
-            {
-                trusted.push(t.extract::<String>()?);
+            if trust {
+                trusted_text(&u, &mut trusted)?;
             }
             if repeated.contains(path(py, &u.path)?)? {
                 frozen.push(coverage::identity(&u.node, &u.role, u.kind, u.keyed())?);
@@ -531,6 +550,25 @@ fn change_node<'py>(unit: &Obj<'py>, node: &Dict<'py>) -> PyResult<Obj<'py>> {
 }
 
 #[pyfunction]
+fn agent_model_kind(protocol: &str, local: &Obj<'_>) -> PyResult<String> {
+    let tag = tag(local)?;
+    let kind = match Protocol::parse(protocol)? {
+        Protocol::Chat if local.contains("function")? => "tool_use",
+        Protocol::Chat => "text",
+        Protocol::Responses if walk::opaque(label(&tag)?) => "opaque",
+        Protocol::Responses if tag.eq("output_text")? => "text",
+        Protocol::Responses => "tool_use",
+        Protocol::Anthropic => match tag.extract::<&str>()? {
+            "thinking" | "redacted_thinking" | "server_tool_use" | "web_search_tool_result" => {
+                "opaque"
+            }
+            other => other,
+        },
+    };
+    Ok(kind.to_owned())
+}
+
+#[pyfunction]
 fn agent_record<'py>(
     proto: &Obj<'py>,
     pairs: &Bound<'py, PyList>,
@@ -543,26 +581,13 @@ fn agent_record<'py>(
     let entries = PyList::empty(proto.py());
     for pair in pairs.iter() {
         let (local, wire): (Obj<'_>, Obj<'_>) = pair.extract()?;
-        let tag = tag(&local)?;
-        let kind = match protocol {
-            "chat" if local.contains("function")? => "tool_use",
-            "chat" => "text",
-            "responses" if walk::opaque(label(&tag)?) => "opaque",
-            "responses" if tag.eq("output_text")? => "text",
-            "responses" => "tool_use",
-            _ => match tag.extract::<&str>()? {
-                "thinking" | "redacted_thinking" | "server_tool_use" | "web_search_tool_result" => {
-                    "opaque"
-                }
-                other => other,
-            },
-        };
+        let kind = agent_model_kind(protocol, &local)?;
         let node = if protocol == "responses" {
-            agent_ledger_node("assistant", kind, &local)?
+            agent_ledger_node("assistant", &kind, &local)?
         } else {
             local.clone()
         };
-        let id = digest(secret, protocol, "assistant", kind, &node)?;
+        let id = digest(secret, protocol, "assistant", &kind, &node)?;
         entries.append(entry.call1((conv, "out", id, json(&local)?, json(&wire)?))?)?;
     }
     Ok(entries)
@@ -757,7 +782,7 @@ fn agent_new<'py>(
 /// Concurrent requests can produce two wire variants for the same local
 /// node. Retain the winning ledger row and bind this receipt to its own bytes.
 #[pyfunction]
-fn agent_versions<'py>(
+pub(super) fn agent_versions<'py>(
     secret: &[u8],
     ignored: &Obj<'py>,
     replace: &Obj<'py>,
@@ -778,7 +803,7 @@ fn agent_versions<'py>(
 }
 
 #[pyfunction]
-fn agent_bind_versions(versions: &Dict<'_>, blocks: &Bound<'_, PyList>) -> PyResult<()> {
+pub(super) fn agent_bind_versions(versions: &Dict<'_>, blocks: &Bound<'_, PyList>) -> PyResult<()> {
     for block in blocks.iter() {
         if !block.get_item("status")?.eq("повторён")?
             && let Some(version) =
@@ -795,7 +820,9 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(
         m,
         agent_ledger_node,
+        agent_trusted_text,
         agent_record,
+        agent_model_kind,
         agent_new,
         agent_versions,
         agent_bind_versions

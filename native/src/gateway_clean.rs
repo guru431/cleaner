@@ -2,6 +2,7 @@
 //! run in wire order because it allocates persistent labels in that order.
 use super::super::{hold_string, numeric_text};
 use super::*;
+use std::collections::HashSet;
 
 fn hold<'py>(
     node: &Obj<'py>,
@@ -86,21 +87,23 @@ fn agent_contains_media(protocol: &str, kind: &str, node: &Obj<'_>) -> PyResult<
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Skip {
+enum Skip<'a> {
     Other,
     Schema,
     Item,
     None,
     Restore,
+    Custom(&'a HashSet<String>),
 }
 
-impl Skip {
+impl Skip<'_> {
     fn keep(self, key: &str) -> bool {
         match self {
             Self::Other => matches!(key, "type" | "id" | "cache_control"),
             Self::Schema => matches!(key, "type" | "format" | "$ref" | "required" | "$schema"),
             Self::Item => matches!(key, "type" | "id" | "call_id" | "status"),
             Self::None | Self::Restore => false,
+            Self::Custom(skip) => skip.contains(key),
         }
     }
 }
@@ -108,7 +111,7 @@ impl Skip {
 fn strings<'py>(
     value: &Obj<'py>,
     clean: &Obj<'py>,
-    skip: Skip,
+    skip: Skip<'_>,
     key: &str,
     depth: usize,
 ) -> PyResult<Obj<'py>> {
@@ -161,6 +164,16 @@ fn strings<'py>(
 #[pyfunction]
 fn agent_map<'py>(value: &Obj<'py>, callback: &Obj<'py>) -> PyResult<Obj<'py>> {
     strings(value, callback, Skip::Restore, "", 0)
+}
+
+#[pyfunction]
+fn agent_clean_strings<'py>(
+    node: &Obj<'py>,
+    callback: &Obj<'py>,
+    skip: HashSet<String>,
+    field: &str,
+) -> PyResult<Obj<'py>> {
+    strings(node, callback, Skip::Custom(&skip), field, 0)
 }
 
 fn fields(proto: Protocol, kind: &str, node: &Obj<'_>) -> PyResult<&'static [&'static str]> {
@@ -548,6 +561,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m,
         agent_sanitize,
         agent_map,
+        agent_clean_strings,
         agent_placeholder,
         agent_extra_paths,
         agent_hold_media,

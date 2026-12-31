@@ -1,5 +1,4 @@
 """Studio's manual-text workspace, with no completion or provider route."""
-import uuid
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -81,12 +80,7 @@ def history_view(request: Request, chat_id: str, caller: ManualCaller = Depends(
             raise HTTPException(404, "Чат не найден")
     try:
         with service_of(request).current_view(chat_id) as dialogue:
-            entries = []
-            for entry in dialogue.items:
-                if isinstance(entry, InputView):
-                    entries.append(_input_output(entry, dialogue.state))
-                    continue
-                entries.append(_answer_output(entry.item, entry))
+            entries = rust.manual_entries(dialogue, render, identity)
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     except EditRefused as exc:
@@ -125,23 +119,10 @@ class Restore(StudioBody):
 
 @router.put("/chats", status_code=204)
 def create(request: Request, body: NewChat, caller: ManualCaller = Depends(_personal)) -> Response:
-    legacy = body.title is None
-    if (legacy and caller.studio != (body.cleanup_digest is not None)) or (not legacy and body.cleanup_digest is not None):
-        raise HTTPException(422, "Неверные параметры удаления ручного диалога")
     repo = repo_of(request)
-    kind = STUDIO_MANUAL if legacy else "chat"
-    now = request.app.state.clock.now().astimezone(request.app.state.tz)
-    title = "Studio" if legacy else body.title.strip() or f"Чат от {now:%d.%m.%Y %H:%M}"
     with repo.lock, transaction(repo.conn):
-        chat = repo.chat(body.id)
-        if chat is None:
-            repo.create_chat(caller.user_id, title, kind=kind, chat_id=body.id)
-            if body.cleanup_digest is not None:
-                repo.save_studio_manual_cleanup(body.id, body.cleanup_digest)
-        elif (chat.kind != kind or chat.user_id != caller.user_id
-              or (legacy and caller.studio and repo.studio_manual_cleanup(body.id) != body.cleanup_digest)):
-            raise HTTPException(404, "Чат не найден")
-    if chat is None:
+        created = rust.create_manual_chat(request.app.state, body, caller)
+    if created:
         repo.audit("chat_created", caller.user_id, body.id, via="api")
     return Response(status_code=204)
 
@@ -171,15 +152,7 @@ def _preview(request: Request, chat_id: str, items) -> dict:
         preview = service.manual(chat_id, repo.excluded_seqs(chat_id))
     except (EditRefused, SendRefused) as exc:
         return {"error": str(exc)}
-    outgoing = preview.outgoing
-    if outgoing is None:
-        return {"error": preview.refused}
-    result = {"stale": preview.stale, "leaks": len(outgoing.leaks), "blocked": outgoing.blocked}
-    if not preview.manual_receipt:
-        return result
-    context = outgoing.context
-    version = repo.chat_version(chat_id)
-    return result | rust.manual_preview(context, version, render.ROLE_NAMES) | {"receipt": preview.manual_receipt}
+    return rust.manual_candidate(repo, chat_id, preview, render.ROLE_NAMES)
 
 
 @router.get("/chats/{chat_id}")
@@ -189,17 +162,11 @@ def view(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner))
         with service_of(request).current_view(chat_id) as dialogue:
             transfer = repo.manual_transfer(chat_id)
             preview = _preview(request, chat_id, [entry.item for entry in dialogue.items])
-            preview.pop("receipt", None)
-            digest = preview.get("digest")
-            if transfer is not None and (not digest or transfer["digest"] != repo.manual_digest(chat_id, digest)):
-                preview.pop("text", None)
-                preview.pop("body", None)
-                preview.pop("digest", None)
-            entries = [_input_output(entry, dialogue.state) if isinstance(entry, InputView) else _answer_output(entry.item, entry)
-                       for entry in dialogue.items]
+            transfer_id = rust.manual_view(repo, chat_id, preview, transfer)
+            entries = rust.manual_entries(dialogue, render, identity)
             chat = display_chat(request, repo.chat(chat_id))
             return {"title": chat.title, "items": entries, "preview": preview,
-                    "transfer": transfer["id"] if transfer else None}
+                    "transfer": transfer_id}
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     except EditRefused as exc:
@@ -233,23 +200,15 @@ def add_text(request: Request, chat_id: str, body: Prompt, caller: ManualCaller 
     repo = repo_of(request)
     with repo.lock:
         try:
-            items = repo.items(chat_id)
-            active = repo.manual_transfer(chat_id)
-            if (active["id"] if active is not None else None) != body.transfer:
-                raise HTTPException(409, _PENDING)
-            last = items[-1] if items else None
-            if (last.id if last else None) != body.previous:
-                raise HTTPException(409, _CHANGE)
+            active = rust.check_prompt(request.app.state, chat_id, body, _PENDING, _CHANGE)
             service = service_of(request)
-            if sum(len(item.original) for item in items) + len(body.text) > service.max_text_chars:
-                raise HTTPException(413, "Достигнут предел длины диалога: начните новый")
 
             def consume() -> None:
                 if body.transfer is not None and not repo.consume_manual_transfer(chat_id, body.transfer):
                     raise EditRefused(_CHANGE)
 
             item = service.add_input(chat_id, caller.user_id, body.text, "program",
-                                     validate=consume if active is not None else None)
+                                     validate=consume if active else None)
         except EditRefused as exc:
             raise HTTPException(409, str(exc)) from None
         except TextTooLong as exc:
@@ -320,12 +279,9 @@ def copy(request: Request, chat_id: str, body: ConfirmCopy, caller: ManualCaller
 def _start_transfer(request: Request, chat_id: str, preview: dict, previous: str | None = None) -> str:
     repo = repo_of(request)
     active = repo.manual_transfer(chat_id)
-    if active is not None:
-        if active["digest"] == repo.manual_digest(chat_id, preview["digest"]):
-            return active["id"]
-        if active["id"] != previous:
-            raise HTTPException(409, _PENDING)
-    transfer = uuid.uuid4().hex
+    transfer, reused = rust.manual_transfer_id(repo, chat_id, active, preview["digest"], previous, _PENDING)
+    if reused:
+        return transfer
     service = service_of(request)
     _, count = service.manual_snapshot(chat_id, preview["receipt"])
     state, _ = repo.load_state(chat_id)

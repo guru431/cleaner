@@ -67,7 +67,7 @@ fn quote(value: &str, result: &mut String) {
     }
 }
 
-fn parameter(url: &mut String, key: &str, value: &str) {
+pub(super) fn parameter(url: &mut String, key: &str, value: &str) {
     if !url.ends_with('?') {
         url.push('&');
     }

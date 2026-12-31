@@ -13,10 +13,9 @@ from contextlib import closing, contextmanager, suppress
 from datetime import timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
 
 from cleaner import config, version
-from cleaner.agent_service import CLIENT, gateway_access
+from cleaner.agent_service import gateway_access
 from cleaner.clock import SystemClock
 from cleaner.config import Config
 from cleaner.core.detect.base import DetectorError
@@ -238,20 +237,7 @@ def _egress_targets(repo: Repository) -> list[tuple[str, int]]:
     from cleaner.engines import local_settings
     from cleaner.egress.studio_oidc import ISSUER_ENV
 
-    urls = [local_settings(repo).url, *(provider.base_url for provider in repo.providers())]
-    used = {key.upstream for key in repo.api_keys() if not key.disabled}
-    urls += [url for access, (_, url) in SUBSCRIPTIONS.items() if access in used]
-    if issuer := os.environ.get(ISSUER_ENV):
-        urls.append(issuer)
-    targets = []
-    for url in urls:
-        try:
-            parts = urlsplit(url)
-            if parts.hostname:
-                targets.append((parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)))
-        except ValueError:
-            continue
-    return targets
+    return rust.server_targets(repo, local_settings(repo).url, SUBSCRIPTIONS, os.environ.get(ISSUER_ENV))
 
 
 def _guard_network(repo: Repository) -> None:
@@ -308,33 +294,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 def cmd_user(args: argparse.Namespace) -> int:
     with _repository(_config(args)) as repo:
-        if args.action == "add":
-            login = auth.local_login(args.login)
-            password_hash = auth.hash_password(_secret(args.password_file, f"Пароль {login}: "))
-            role = args.role or "user"
-            user_id = repo.create_local_user(login, password_hash, role)
-            repo.audit("user_created", target=user_id, role=role, by="cli")
-            return 0
-        user = repo.user_by_login(args.login)
-        if user is None:
-            raise ValueError(f"нет пользователя {args.login}")
-        if args.action == "role":
-            if args.role is None:
-                raise ValueError("укажите роль: --role admin|user")
-            if not repo.set_role(user.id, args.role):
-                raise ValueError(f"{args.login} — последний активный администратор: сначала назначьте другого")
-            repo.audit("user_role_changed", target=user.id, role=args.role, by="cli")
-        elif args.action == "disable":
-            if not repo.set_disabled(user.id, True):
-                raise ValueError(f"{args.login} — последний активный администратор: сначала назначьте другого")
-            repo.audit("user_disabled", target=user.id, by="cli")
-        else:
-            if user.auth_source == "studio":
-                raise ValueError("Пароль этой учётной записи меняется в Студии")
-            password_hash = auth.hash_password(_secret(args.password_file, f"Новый пароль {args.login}: "))
-            if not repo.set_password(user.id, password_hash):
-                raise ValueError(f"нет пользователя {args.login}")
-            repo.audit("password_changed", target=user.id, by="cli")
+        rust.user_command(repo, args, auth, _secret)
     return 0
 
 
@@ -345,31 +305,8 @@ def cmd_apikey(args: argparse.Namespace) -> int:
     проверками, что у страницы «Ключи». list — строка на ключ: id, логин, имя, последние четыре знака,
     active | disabled, доступ (provider:<id>, claude-subscription, chatgpt-subscription, client или -)."""
     with _repository(_config(args)) as repo:
-        if args.action == "add":
-            user = repo.user_by_login(args.target)
-            if user is None:
-                raise ValueError(f"нет пользователя {args.target}")
-            name = auth.api_key_name(args.name or "")
-            if sum(map(bool, (args.provider, args.subscription, args.client))) > 1:
-                raise ValueError("--provider, --subscription и --client вместе не задаются: у ключа один доступ к модели")
-            access = CLIENT if args.client else f"{args.subscription}-subscription" if args.subscription else args.provider
-            upstream, models = (
-                gateway_access(repo, access, tuple(args.model), admin=user.role == "admin") if access else (None, ())
-            )
-            key = auth.new_api_key()
-            key_id = repo.add_api_key(user.id, name, auth.token_hash(key), key[-4:], upstream, models)
-            repo.audit("key_created", id=key_id, owner=user.id, by="cli")
-            print(key)
-        elif args.action == "list":
-            logins = {user.id: user.login for user in repo.users()}
-            for key in repo.api_keys():
-                state = "disabled" if key.disabled else "active"
-                print("\t".join((key.id, logins.get(key.user_id, "?"), key.name, f"…{key.tail}", state, key.upstream or "-")))
-        else:
-            key = repo.api_key(args.target)
-            if key is None or not repo.disable_api_key(key.id):
-                raise ValueError(f"нет ключа {args.target}")
-            repo.audit("key_disabled", id=key.id, owner=key.user_id, by="cli")
+        for line in rust.key_command(repo, args, auth, gateway_access):
+            print(line)
     return 0
 
 

@@ -104,7 +104,7 @@ def new_api_key() -> str:
 
 def token_hash(token: str) -> str:
     """В базе хранится только хэш токена: копия базы не даёт войти."""
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return rust.token_hash(token)
 
 
 def throttle_key(login: str) -> bytes:

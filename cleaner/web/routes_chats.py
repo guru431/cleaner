@@ -1,5 +1,4 @@
 """Чаты: список с поиском, лента, ввод текста и ответа модели, состояние обработки, скачивание."""
-import bisect
 import hashlib
 import json
 import uuid
@@ -19,14 +18,14 @@ from cleaner.core.types import ChatState, EntityType, Settings
 from cleaner.engines import local_settings
 from cleaner.local_llm import is_loopback
 from cleaner.native import rust
-from cleaner.service import LOCAL_PENDING, AnswerView, ChatView, ConfirmRevision, EditRefused, InputView, TextTooLong, last_included, local_pending
+from cleaner.service import LOCAL_PENDING, ChatView, ConfirmRevision, EditRefused, InputView, TextTooLong, last_included, local_pending
 from cleaner.storage.repo import Chat, Item, StaleState
 from cleaner.web import auth, render
 from cleaner.web.deps import (
     Upload, Viewer, display_chat, get_form, get_upload, get_viewer, is_workspace, own_chat, page, repo_of, service_of, templates,
     writable_chat,
 )
-from cleaner.web.i18n import error_text, for_request, identity, progress_text
+from cleaner.web.i18n import for_request, identity, progress_text
 
 router = APIRouter()
 _TITLE = 200
@@ -41,40 +40,7 @@ _LISTED_PAGES = 5           # больше — в заголовке ленты 
 def partial_extraction(meta: dict[str, object], *, tr=identity) -> str:
     """Что из файла не попало в текст или могло не попасть — для «извлечено частично» в ленте. Только номера
     страниц и счётчики из meta (FR-11.2)."""
-    pages = sorted(set(meta.get("unread_pages", [])) | set(meta.get("doubtful_pages", [])) | set(meta.get("failed_pages", [])))
-    parts = []
-    if pages:
-        if len(pages) > _LISTED_PAGES:
-            parts.append(tr("страниц — {count}", count=len(pages)))
-        else:
-            listed = ", ".join(map(str, pages))
-            parts.append(tr("страница {pages}" if len(pages) == 1 else "страницы {pages}", pages=listed))
-    missing = meta.get("omissions", {})
-    for key, label in (("rows", "скрытых строк"), ("columns", "скрытых столбцов"), ("runs", "скрытых фрагментов Word"),
-                       ("shapes", "скрытых фигур PowerPoint")):
-        if key in missing:
-            parts.append(f"{tr(label)} — {missing[key]}")
-    if "slides" in missing:
-        parts.append(tr("скрытые слайды") + " " + ", ".join(map(str, missing["slides"])))
-    if "bcc" in missing:
-        parts.append(tr("скрытая копия письма"))
-    if meta.get("hidden_sheets"):
-        parts.append(tr("скрытых листов — {count}", count=meta["hidden_sheets"]))
-    if meta.get("numeric_conflicts"):
-        parts.append(tr("расхождения чисел в PDF"))
-    if meta.get("uncached_formulas"):
-        parts.append(tr("формул без сохранённого результата — {count}", count=meta["uncached_formulas"]))
-    if meta.get("formatted_columns"):
-        parts.append(tr("форматы чисел Excel"))
-    if meta.get("ambiguous_encoding"):
-        parts.append(tr("неоднозначная кодировка"))
-    if meta.get("truncated_utf8"):
-        parts.append(tr("Неполный символ UTF-8"))
-    if meta.get("omitted_attachments"):
-        parts.append(tr("вложений — {count}", count=meta["omitted_attachments"]))
-    if meta.get("images"):
-        parts.append(tr("рисунков без распознавания — {count}", count=meta["images"]))
-    return "; ".join(parts)
+    return rust.extraction_summary(meta, tr, _LISTED_PAGES)
 
 
 def extraction_ocr_pages(meta: dict) -> list[int]:
@@ -153,21 +119,14 @@ def input_view(view: ChatView, item_id: str) -> InputView:
     return entry
 
 
-def can_retry(item: Item) -> bool:
-    """Заново очищается сохранённый текст: вставленный или уже извлечённый из файла (сам файл не хранится)."""
-    return item.kind == "input" and item.status in ("done", "failed") and bool(item.original)
-
-
-def layers_ran(item: Item) -> str:
-    """Слои, выполненные для текста. Без отметки — текст очищен до слоёв 4 и 5 (этап 1), их не было (m-12)."""
-    ran = item.meta.get("layers") or []
-    return ", ".join(["1–3"] + [number for layer, number in (("ner", "4"), ("llm", "5")) if layer in ran])
+can_retry = rust.can_retry
+layers_ran = rust.layers_ran
 
 
 def shown_digest(item: Item) -> str:
     """Отпечаток очищенного текста, показанного пользователю: форма «Отметить проверенным» несёт его, и отметка
     ложится только на этот текст (repo.mark_reviewed). Текст и так на странице — отпечаток ничего не добавляет."""
-    return hashlib.sha256((item.sanitized or "").encode("utf-8")).hexdigest()
+    return rust.token_hash(item.sanitized or "")
 
 
 STAGES = ("Исходник", "Проверка", "Передача", "Восстановленный ответ")
@@ -211,58 +170,7 @@ def _unavailable(request: Request, provider_id: str | None, model: str) -> str:
 
 
 def _entries(view: ChatView, *, tr=identity, editing: bool = False) -> list[dict[str, object]]:
-    names = render.surrogates_by_entity(view.state)
-    entries: list[dict[str, object]] = []
-    for entry in view.items:
-        item = entry.item
-        if isinstance(entry, InputView):
-            common = {
-                "kind": "input", "id": item.id, "seq": item.seq, "source": item.source, "status": item.status,
-                "excluded": item.excluded, "stale": entry.stale,
-                "clean_digest": shown_digest(item) if entry.deliverable else "",
-                "readiness": entry.readiness, "original": item.original,
-                "batch": item.meta.get("batch"), "position": item.meta.get("position"),
-            }
-            if editing and item.original and item.status in ("done", "failed"):
-                common["edit_digest"] = hashlib.sha256(item.original.encode()).hexdigest()
-            if item.status != "done":
-                entries.append(common | {
-                    "error": error_text(tr, item.meta.get("error", "")), "progress": progress_text(tr, item.meta),
-                    "retry": can_retry(item),
-                })
-                continue
-            blocked = render.blocked_at(entry.blocked)
-            entries.append(common | {
-                "deliverable": entry.deliverable, "leaks": len(entry.leaks), "blocked": len(entry.blocked),
-                "partial": partial_extraction(item.meta, tr=tr), "layers": layers_ran(item),
-                "ocr": len(item.meta.get("ocr_pages", [])),
-                "exposed": [", ".join(names.get(entity_id, ["?"])) for entity_id in item.exposed],
-                "html": render.highlight(
-                    item.sanitized or "", render.sanitized_marks(item, view.state, entry.leaks, blocked, tr=tr),
-                ),
-                "pickable": True, "excluded": item.excluded,
-            })
-        else:
-            answer = {
-                "kind": "answer", "id": item.id, "seq": item.seq, "raw": item.original, "source": item.source,
-                "status": item.status, "error": error_text(tr, item.meta.get("error", "")), "model": item.meta.get("model", ""),
-                "provider": item.meta.get("provider", ""), "counters": entry.result.counters,
-                "edited": item.meta.get("restored_edited", False), "received_counts": item.meta.get("received_counts"),
-                "edited_labels": item.meta.get("edited_labels"),
-                "raw_edited": "revised_counts" in item.meta,
-                "suspect": list(dict.fromkeys(labels.DAMAGED.findall(item.original)))[:20],
-                "html": render.highlight(entry.result.text, render.restored_marks(entry.result.segments, tr=tr)),
-                "raw_html": render.highlight(item.original, render.restored_marks(entry.result.raw_segments, tr=tr)),
-                # Переключатель «не входит в запросы» — у ответа, который может стать ходом запроса (ChatService._turns).
-                "pickable": item.source != "local" and item.status in ("done", "partial") and bool(item.original)
-                and not item.meta.get("aborted"), "excluded": item.excluded,
-            }
-            if editing and item.status in ("done", "partial"):
-                answer["edit_digest"] = hashlib.sha256(entry.result.text.encode()).hexdigest()
-                if item.source != "local" and item.original:
-                    answer["raw_digest"] = hashlib.sha256(item.original.encode()).hexdigest()
-            entries.append(answer)
-    return entries
+    return rust.chat_timeline(view, editing, tr, partial_extraction, labels.DAMAGED)
 
 
 def _local_hint(request: Request, target) -> str:
@@ -362,16 +270,7 @@ def _type_name(value: str, *, tr=identity) -> str:
 def _opened(nodes: list[object], state: ChatState, settings: Settings) -> list[bool]:
     """В каких блоках известное значение открыто (FR-6.8, спецификация 2026-10-28, 7.3): одна проверка утечек на все
     строки страницы — таблица чата собирается один раз, — находки разносятся по блокам по позиции."""
-    texts, starts, position = [], [], 0
-    for node in nodes:
-        text = "\n\n".join(walk.strings_of(node))
-        starts.append(position)
-        texts.append(text)
-        position += len(text) + 2
-    found = [False] * len(nodes)
-    for leak in leakcheck.check("\n\n".join(texts), state, settings) if texts else ():
-        found[bisect.bisect_right(starts, leak.start) - 1] = True
-    return found
+    return rust.ledger_opened(nodes, state, settings, walk.strings_of, leakcheck.check)
 
 
 def _agent_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
@@ -382,56 +281,16 @@ def _agent_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
     а журнал хранит все разговоры за 30 дней."""
     repo = repo_of(request)
     tr = for_request(request)
-    raw = request.query_params.get("offset", "0")
-    offset = int(raw) if raw.isascii() and raw.isdigit() and len(raw) < 9 else 0
-    every = request.query_params.get("open") == "1" and not request.query_params.get("request")
-    shown = repo.ledger_page(chat.id, 0, -1) if every else repo.ledger_page(chat.id, offset, LEDGER_PAGE + 1)
-    more = not every and len(shown) > LEDGER_PAGE
-    if more:
-        shown = shown[:LEDGER_PAGE]
-    raw = request.query_params.get("receipts", "0")
-    start = int(raw) if raw.isascii() and raw.isdigit() and len(raw) < 9 else 0
-    reason = request.query_params.get("reason", "")
-    if reason in ("held", "broken", "refused"):
-        receipts, offset_scan = [], 0
-        while len(receipts) <= start + LEDGER_PAGE:
-            batch = repo.agent_receipts(chat.id, offset_scan, LEDGER_PAGE)
-            for record in batch:
-                if ((reason == "held" and any(record["withheld"].values())) or
-                        (reason == "broken" and record["status"] >= 300 and record.get("delivery") != "not_sent") or
-                        (reason == "refused" and record["status"] >= 300 and record.get("delivery") == "not_sent")):
-                    receipts.append(record)
-            if len(batch) < LEDGER_PAGE:
-                break
-            offset_scan += LEDGER_PAGE
-        receipts = receipts[start:]
-    else:
-        reason = ""
-        receipts = repo.agent_receipts(chat.id, start, LEDGER_PAGE + 1)
-    selected = repo.agent_receipt(chat.id, request.query_params.get("request", ""))
-    compare = repo.agent_receipt(chat.id, request.query_params.get("compare", ""))
-    if (request.query_params.get("request") and not selected) or (request.query_params.get("compare") and not compare):
-        raise HTTPException(404, "Квитанция не найдена")
-    changes = None
-    if selected and compare:
-        previous = {(b["direction"], b["digest"]) for b in compare["blocks"]}
-        changes = [i + 1 for i, b in enumerate(selected["blocks"]) if (b["direction"], b["digest"]) not in previous]
-    if selected:
-        shown = []
-        for direction in ("in", "out"):
-            digests = [block["digest"] for block in selected["blocks"] if block["direction"] == direction]
-            entries = repo.ledger_get(chat.id, selected["conversation"], direction, digests)
-            shown += [(entries[digest], selected["time"]) for digest in digests if digest in entries]
+    history, shown = rust.ledger_view(repo, chat.id, request.query_params, LEDGER_PAGE)
     conversations = {c.id: c for c in repo.chat_conversations(chat.id)}
     key_ids = {c.key_id for c in conversations.values()}
     keys = [key for key in repo.api_keys(chat.user_id) if key.id in key_ids]
     state, _ = repo.load_state(chat.id)
     nodes = [(_ledger_node(entry.local), _ledger_node(entry.wire)) for entry, _ in shown]
     opened = _opened([wire if not entry.withheld else {} for (entry, _), (_, wire) in zip(shown, nodes)], state, repo.settings())
-    if every:
+    if history["every"]:
         kept = [number for number, open_here in enumerate(opened) if open_here]
         shown, nodes, opened = [shown[n] for n in kept], [nodes[n] for n in kept], [True] * len(kept)
-        offset = 0
     rows = []
     for (entry, first_seen), (local, wire), open_here in zip(shown, nodes, opened):
         conversation = conversations.get(entry.conversation)
@@ -446,10 +305,7 @@ def _agent_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
     return page(
         request, "agent_chat.html", viewer, chat=chat, chats=chat_list(request, viewer), rows=rows,
         opened=sum(opened), keys=", ".join(key.name for key in keys if key), conversations=len(conversations),
-        reason=reason,
-        receipts=receipts[:LEDGER_PAGE], selected_request=selected, receipt_offset=start,
-        next_receipts=len(receipts) > LEDGER_PAGE, compare=compare, changes=changes,
-        offset=offset, more=more and not selected, step=LEDGER_PAGE, every=every,
+        **history,
     )
 
 
@@ -663,12 +519,7 @@ def my_jobs(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
 
 @router.post("/jobs/batch/{batch}/cancel")
 def cancel_batch(request: Request, batch: str, form=Depends(get_form), viewer: Viewer = Depends(get_viewer)):
-    rows = repo_of(request).recent_batches(viewer.user.id, batch)
-    ids = {row["id"] for row in rows if row["status"] == "queued"}
-    for pool in request.app.state.job_pools:
-        for job in pool.owned(viewer.user.id):
-            if job["kind"] in ("file", "text") and job["item_id"] in ids:
-                pool.cancel(job["id"], viewer.user.id)
+    rust.cancel_batch(request.app.state, viewer.user.id, batch)
     return RedirectResponse(f"/jobs#batch-{batch}", status_code=303)
 
 

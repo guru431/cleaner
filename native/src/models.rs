@@ -67,6 +67,9 @@ pub fn hash_file(path: &Path) -> Result<String, &'static str> {
 }
 
 fn files(root: &Path) -> Result<BTreeMap<String, String>, &'static str> {
+    if !metadata(root)?.is_dir() {
+        return Err(IO);
+    }
     let mut result = BTreeMap::new();
     let mut todo = vec![root.to_owned()];
     while let Some(dir) = todo.pop() {
@@ -94,40 +97,75 @@ fn files(root: &Path) -> Result<BTreeMap<String, String>, &'static str> {
     Ok(result)
 }
 
-pub fn verify(models: &Path, spec: &Spec) -> Result<(), String> {
+const DOWNLOAD: &str = "удалите каталог и выполните models download";
+const NOT_PINNED: &str = "контрольные суммы не совпадают с закреплёнными";
+
+fn approved(expected: &BTreeMap<String, String>, hashes: &[String]) -> Result<(), &'static str> {
+    use std::fmt::Write as _;
+    // Preserve the sorted, compact, ASCII-escaped JSON used by installed
+    // manifests, including UTF-16 surrogate pairs in file names.
+    let encoded = serde_json::to_string(expected).map_err(|_| DAMAGED)?;
+    let mut canonical = String::with_capacity(encoded.len());
+    for unit in encoded.encode_utf16() {
+        if unit < 127 {
+            canonical.push(unit as u8 as char);
+        } else {
+            write!(canonical, "\\u{unit:04x}").expect("write to string");
+        }
+    }
+    let digest = format!("{:x}", Sha256::digest(canonical.as_bytes()));
+    hashes.contains(&digest).then_some(()).ok_or(NOT_PINNED)
+}
+
+fn report(models: &Path, spec: &Spec) -> Result<Vec<String>, &'static str> {
     let root = models.join(&spec.directory);
     match metadata(&root) {
-        Err(LINK) => return Err(LINK.into()),
+        Err(LINK) => return Err(LINK),
         Ok(stat) if stat.is_dir() => (),
-        _ => return Err("нет каталога: выполните models download".into()),
+        _ => return Err("нет каталога: выполните models download"),
     }
     let path = root.join(MANIFEST);
     let meta = metadata(&path).map_err(|err| if err == LINK { LINK } else { DAMAGED })?;
     if !meta.is_file() || meta.len() > 1 << 20 {
-        return Err(DAMAGED.into());
+        return Err(DAMAGED);
     }
     let manifest: Manifest =
         serde_json::from_reader(File::open(&path).map_err(|_| DAMAGED)?).map_err(|_| DAMAGED)?;
     let expected = manifest.files;
-    if expected.is_empty() || manifest.source != spec.source || manifest.revision != spec.revision {
-        return Err("неверный источник, ревизия или состав модели".into());
+    if expected.values().any(|digest| {
+        digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    }) {
+        return Err(DAMAGED);
     }
-    if spec
-        .required
-        .iter()
-        .any(|name| !expected.contains_key(name))
-    {
-        return Err("в манифесте нет обязательного файла".into());
-    }
-    // Approved distributions have ASCII filenames. Never open a path taken
-    // from a manifest, even one whose entries look like valid digests.
-    let encoded = serde_json::to_vec(&expected).map_err(|_| DAMAGED)?;
-    let digest = format!("{:x}", Sha256::digest(&encoded));
-    if !spec.hashes.contains(&digest) {
-        return Err("контрольные суммы не совпадают с закреплёнными".into());
-    }
-    let actual = files(&root)?;
     let mut errors = Vec::new();
+    if expected.is_empty() {
+        errors.push(format!("в манифесте нет файлов: {DOWNLOAD}"));
+    }
+    if manifest.source != spec.source {
+        errors.push(format!(
+            "источник {} вместо {}: {DOWNLOAD}",
+            manifest.source, spec.source
+        ));
+    }
+    if manifest.revision != spec.revision {
+        errors.push(format!(
+            "ревизия {} вместо закреплённой {}: {DOWNLOAD}",
+            manifest.revision, spec.revision
+        ));
+    }
+    for name in &spec.required {
+        if !expected.contains_key(name) {
+            errors.push(format!("в манифесте нет обязательного файла {name}"));
+        }
+    }
+    if !spec.hashes.is_empty() {
+        approved(&expected, &spec.hashes)?;
+    }
+    // Never open a path taken from a manifest.
+    let actual = files(&root)?;
     for (key, value) in &expected {
         if actual.get(key).is_some_and(|v| v != value) {
             errors.push(format!("изменён файл {key}"));
@@ -136,12 +174,81 @@ pub fn verify(models: &Path, spec: &Spec) -> Result<(), String> {
     for key in expected.keys().filter(|k| !actual.contains_key(*k)) {
         errors.push(format!("нет файла {key}"));
     }
-    if actual.keys().any(|k| !expected.contains_key(k)) {
-        errors.push("лишние файлы модели".into());
+    for key in actual.keys().filter(|k| !expected.contains_key(*k)) {
+        errors.push(format!("лишний файл {key}"));
     }
+    Ok(errors)
+}
+
+pub fn verify(models: &Path, spec: &Spec) -> Result<(), String> {
+    if spec.hashes.is_empty() {
+        return Err(NOT_PINNED.into());
+    }
+    let errors = report(models, spec)?;
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors.join("; "))
     }
 }
+
+#[cfg(feature = "python")]
+mod python {
+    use super::*;
+    use pyo3::{exceptions::PyValueError, prelude::*};
+    use std::path::PathBuf;
+
+    #[pyfunction]
+    fn model_installation(
+        py: Python<'_>,
+        root: PathBuf,
+        directory: String,
+        required: Vec<String>,
+        hashes: Vec<String>,
+    ) -> PyResult<BTreeMap<String, String>> {
+        py.detach(|| {
+            let inventory = files(&root).map_err(PyValueError::new_err)?;
+            if !hashes.is_empty() {
+                approved(&inventory, &hashes)
+                    .map_err(|err| PyValueError::new_err(format!("{directory}: {err}")))?;
+            }
+            if inventory.is_empty() || required.iter().any(|f| !inventory.contains_key(f)) {
+                return Err(PyValueError::new_err(format!(
+                    "{directory}: загрузчик не подготовил все обязательные файлы"
+                )));
+            }
+            Ok(inventory)
+        })
+    }
+
+    #[pyfunction]
+    fn model_issues(
+        py: Python<'_>,
+        models: PathBuf,
+        directory: String,
+        source: String,
+        revision: String,
+        required: Vec<String>,
+        hashes: Vec<String>,
+    ) -> Vec<String> {
+        let spec = Spec {
+            directory,
+            source,
+            revision,
+            required,
+            hashes,
+        };
+        py.detach(|| match report(&models, &spec) {
+            Ok(issues) => issues,
+            Err(NOT_PINNED) => vec![format!("{}: {NOT_PINNED}", spec.directory)],
+            Err(error) => vec![error.to_string()],
+        })
+    }
+    pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(model_installation, m)?)?;
+        m.add_function(wrap_pyfunction!(model_issues, m)?)
+    }
+}
+
+#[cfg(feature = "python")]
+pub use python::register;

@@ -1,8 +1,6 @@
 """JSON-API для программ (FR-13; спецификация 2026-10-28, раздел 15): тонкий вход в ту же ChatService, что у
 веб-интерфейса. Открывается только ключом доступа; чаты API — обычные чаты владельца ключа, видимые в интерфейсе."""
 import asyncio
-import json
-import re
 import time
 from typing import Literal
 
@@ -16,7 +14,7 @@ from cleaner.native import rust
 from cleaner.core.types import ChatState, EntityType
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError
-from cleaner.service import STUDIO_MANUAL, EditRefused, InputView, SendRefused, TextTooLong
+from cleaner.service import EditRefused, InputView, SendRefused, TextTooLong
 from cleaner.integration import IntegrationService, provider_for
 from cleaner.core.restore import StreamRestorer, restore as restore_text
 from cleaner.storage.crypto import CryptoError
@@ -48,7 +46,6 @@ def _client_scope(request: Request, caller: ApiCaller = Depends(get_api_caller))
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(_client_scope)])
 deletion_router = APIRouter(prefix="/api/v1")
-_STUDIO_DELETE = re.compile(r"sd1_[A-Za-z0-9_-]{43}")
 _TITLE = 200
 _WORKING = ("queued", "running")
 _POLL = 0.2                 # как часто маршрут texts смотрит, готов ли текст, пока ждёт wait секунд
@@ -178,20 +175,13 @@ def answer_events(request: Request, chat_id: str, item_id: str,
     api_chat(request, chat_id, caller)
     repo, service = repo_of(request), service_of(request)
     item = repo.item(chat_id, item_id)
-    if item is None or item.kind != "answer" or item.source not in ("api", "local"):
-        raise HTTPException(404, "Ответ не найден")
+    stream = rust.AnswerEvents(item, True, time.monotonic(), MAX_WAIT)
     try:
         state, _ = repo.load_state(chat_id)
     except KeyError:
         raise HTTPException(404, "Ответ не найден") from None
     settings = repo.settings()
     restorer = StreamRestorer(state, settings)
-
-    def event(kind, data):
-        return f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-    def failed(message):
-        return event("done", {"status": "failed", "text": "", "raw": "", "counters": {}, "error": message})
 
     def final_result(text):
         with repo.lock:
@@ -200,46 +190,36 @@ def answer_events(request: Request, chat_id: str, item_id: str,
         return restore_text(current, text, rules)
 
     async def events():
-        seen = 0
         live = None
-        deadline = time.monotonic() + MAX_WAIT if item.status == "queued" else None
         while True:
             if await request.is_disconnected():
                 return
             if live is None:
                 live = service.live.get(item_id)
-            if deadline is not None and time.monotonic() >= deadline:
-                if await run_in_threadpool(repo.item_status, chat_id, item_id) == "queued":
-                    yield failed("Истекло время ожидания ответа в очереди. Проверьте состояние запроса.")
+            if stream.should_poll(time.monotonic()):
+                status = await run_in_threadpool(repo.item_status, chat_id, item_id)
+                frame = stream.queued(status, False, time.monotonic())
+                if frame:
+                    yield frame[1]
                     return
-                deadline = None
             if live is not None:
                 text = live.text()
-                if len(text) > seen:
-                    # Весь префикс, а не прирост (контракт docs/studio-api.md): клиент заменяет показанный текст.
+                if len(text) > stream.seen:
                     try:
-                        shown = text if item.source == "local" else await run_in_threadpool(restorer.feed, text[seen:])
+                        yield await run_in_threadpool(stream.push, text, restorer)
                     except ValueError:
-                        yield failed("Не удалось восстановить ответ")
+                        yield stream.failed("Не удалось восстановить ответ")
                         return
-                    seen = len(text)
-                    yield event("text", {"text": shown})
             if live is None or live.finished:
                 final = await run_in_threadpool(repo.item, chat_id, item_id)
-                if final is None:
-                    yield failed("Ответ удалён")
-                    return
-                if final.status not in _WORKING:
-                    try:
-                        result = None if item.source == "local" else await run_in_threadpool(final_result, final.original)
-                    except KeyError:
-                        yield failed("Ответ удалён")
-                        return
-                    except (ValueError, CryptoError):
-                        yield failed("Не удалось восстановить ответ")
-                        return
-                    yield event("done", {"status": final.status, "text": result.text if result else final.original, "raw": final.original,
-                                         "counters": result.counters if result else {}, "error": final.meta.get("error", "")})
+                try:
+                    frame = await run_in_threadpool(stream.finish, final, final_result)
+                except KeyError:
+                    frame = stream.failed("Ответ удалён")
+                except (ValueError, CryptoError):
+                    frame = stream.failed("Не удалось восстановить ответ")
+                if frame is not None:
+                    yield frame
                     return
             yield ": keepalive\n\n"
             await asyncio.sleep(0.25)
@@ -320,36 +300,20 @@ def _status(request: Request, chat_id: str, item_id: str) -> str | None:
 
 @router.post("/chats")
 def create_chat(request: Request, body: ChatIn, caller: ApiCaller = Depends(get_api_caller)) -> Response:
-    now = request.app.state.clock.now().astimezone(request.app.state.tz)
-    title = body.title.strip()[:_TITLE] or f"API {now:%d.%m.%Y %H:%M}"
-    repo = repo_of(request)
-    kind = CLIENT if caller.key.upstream == CLIENT else "chat"
-    layers = body.layers
-    if caller.key.upstream == "isolated":
-        if layers.get("llm"):
-            raise HTTPException(403, "Изолированный ключ не разрешает вызов модели")
-        kind = f"isolated:{caller.key.id}"
-        layers = layers | {"llm": False}
-    chat_id = repo.create_chat(caller.user.id, title, body.label_style, kind)
-    for layer, enabled in layers.items():
-        service_of(request).set_layer(chat_id, caller.user.id, layer, enabled)
-    repo.audit("chat_created", caller.user.id, chat_id, via="api")
+    chat_id = rust.new_api_chat(request.app.state, body, caller, _TITLE)
     return JSONResponse({"id": chat_id}, status_code=201)
 
 
 @router.get("/chats")
 def chats(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Response:
-    return JSONResponse([
-        {"id": chat.id, "title": chat.title, "updated_at": chat.updated_at} for chat in repo_of(request).chats(caller.user.id)
-        if chat.kind not in (CLIENT, STUDIO_MANUAL) and not chat.kind.startswith("isolated:")
-    ])
+    return JSONResponse(rust.api_chat_list(repo_of(request).chats(caller.user.id)))
 
 
 @deletion_router.delete("/chats/{chat_id}")
 def delete_chat(request: Request, chat_id: str) -> Response:
     """FR-1.4 без подтверждения: вызов и есть подтверждение."""
     token = bearer_token(request)
-    if not _STUDIO_DELETE.fullmatch(token):
+    if not rust.deletion_token(token):
         caller = get_api_caller(request)
         chat = api_chat(request, chat_id, caller,
                         allow_manual=not caller.key.upstream or caller.key.upstream.startswith("provider:"))
@@ -465,22 +429,10 @@ def rules(request: Request, chat_id: str, body: RuleIn, caller: ApiCaller = Depe
 
 
 def edit_rule(request: Request, chat_id: str, user_id: str, body: RuleIn) -> dict:
-    service = service_of(request)
-    if body.action == "mask":
-        try:
-            type_ = EntityType(body.type)
-        except ValueError:
-            raise HTTPException(422, "Неизвестный тип") from None
-
-        def edit(**options):
-            return service.mask_value(chat_id, user_id, body.item_id, body.value, type_, **options)
-    else:
-        def edit(**options):
-            return service.unmask(chat_id, user_id, [body.value], **options)
     try:
-        preview = edit(summary=True)
+        changed = rust.api_rule(service_of(request), chat_id, user_id, body, EntityType)
     except EditRefused as exc:
         raise HTTPException(422, str(exc)) from None
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
-    return {"changed": len(preview.texts)}
+    return {"changed": changed}

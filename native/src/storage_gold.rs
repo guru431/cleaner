@@ -31,7 +31,7 @@ fn metadata<'py>(key: &[u8], row: &Obj<'py>, id: &str) -> PyResult<Dict<'py>> {
 }
 
 #[pyfunction]
-fn gold_annotation<'py>(
+pub(super) fn gold_annotation<'py>(
     key: &[u8],
     id: &str,
     row: &Obj<'py>,
@@ -47,7 +47,7 @@ fn gold_annotation<'py>(
 }
 
 #[pyfunction]
-fn gold_rows<'py>(
+pub(super) fn gold_rows<'py>(
     key: &[u8],
     rows: &Bound<'py, PyList>,
     overview: bool,
@@ -80,7 +80,11 @@ fn gold_rows<'py>(
 }
 
 #[pyfunction]
-fn gold_links<'py>(key: &[u8], chat: &str, rows: &Bound<'py, PyList>) -> PyResult<Dict<'py>> {
+pub(super) fn gold_links<'py>(
+    key: &[u8],
+    chat: &str,
+    rows: &Bound<'py, PyList>,
+) -> PyResult<Dict<'py>> {
     let result = PyDict::new(rows.py());
     for row in rows.iter() {
         let id: String = row.get_item("id")?.extract()?;

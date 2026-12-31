@@ -1,15 +1,12 @@
 """Слой 2: пароли, ключи и токены — по виду значения и по контексту."""
 from __future__ import annotations
 
-import base64
-import binascii
 import re
 from functools import lru_cache
 
 import regex
 
 from cleaner.core.detect.base import DetectContext, DetectorError
-from cleaner.core.entities import labels
 from cleaner.core.entities.names import part_of_speech
 from cleaner.core.types import EntityType, Span
 from cleaner.native import rust
@@ -20,130 +17,19 @@ name = "secrets"
 # за первым знаком: «B(?<!\wB)EGIN», «[пp](?<!\w[пp])(?:(?<=п)ароль|(?<=p)assword)». Только так re находит возможные
 # начала быстрым поиском; с проверки назад первым шагом выражение пробовалось с каждой позиции (6 мс на 290 КБ против
 # 0,1 мс), а слой 2 проходит текст двумя десятками выражений.
-
-# Блок приватного ключа. Заголовок «BEGIN … PRIVATE KEY» между рядами дефисов или тире (от двух с каждой стороны:
-# при пересылке «-----» становится «—–» или теряет дефисы) — блок до END или до конца текста, как настоящий PEM.
-# Заголовок без рядов или с рядом с одной стороны — блок, только если со следующей строки идёт тело base64, и до
-# строки END или пустой строки: «Файл начинается со строки BEGIN RSA PRIVATE KEY» в прозе — не секрет. Ряд перед
-# заголовком досчитывается назад кодом (_private_keys): выражение, начатое с ряда, перебирало бы «-----…» от каждого
-# дефиса. Слов перед PRIVATE не больше трёх (SSH2 ENCRYPTED): «BEGIN BEGIN …» иначе перебирался бы до конца от каждого.
-# Тело может идти после строк «Имя: значение» (_PEM_ARMOUR: броня PGP — Version:, Comment:; шифрованный PEM — Proc-Type:,
-# DEK-Info:; SSH2 — Comment:) и одной пустой строки. Ряды, отделённые от заголовка пробелом («---- BEGIN SSH2 ENCRYPTED
-# PRIVATE KEY ----»), — тоже заголовок с телом, а не блок до конца текста: «-- BEGIN RSA PRIVATE KEY --» бывает и тире.
-# Строку «Имя: значение», которая кончается обратной косой чертой, продолжает следующая строка (RFC 4716, SSH2).
-_DASHES = "-—–"
-_PEM_BEGIN = re.compile(r"B(?<!\wB)EGIN (?:[A-Z0-9]++ ){0,3}PRIVATE KEY(?: BLOCK)?(?P<dashes>[-—–]{2,}+)?")
-_PEM_END = re.compile(r"E(?<!\wE)ND (?:[A-Z0-9]++ ){0,3}PRIVATE KEY(?: BLOCK)?[-—–]*+")
-_PEM_ARMOUR = re.compile(
-    r"[ \t]*+(?:[-—–]++[ \t]*+)?(?:\r?\n[ \t]*+[A-Za-z][\w-]*+:[ \t][^\r\n]*+(?:(?<=\\)\r?\n[^\r\n]*+)*+)*+"
-)
-_PEM_BODY = re.compile(
-    r"(?:\r?\n[ \t]*+(?=\r?\n))?(?=\r?\n[ \t]*[A-Za-z0-9+/]{16})(?:\r?\n(?![ \t]*+(?:[-—–]++[ \t]?)?END )[ \t]*\S[^\r\n]*)++"
-    r"(?:\r?\n[ \t]*+(?:[-—–]++[ \t]?)?END (?:[A-Z0-9]++ ){0,3}PRIVATE KEY(?: BLOCK)?(?:[ \t]?[-—–]++)?)?"
-)
-# Ключ PuTTY (версии 2 и 3): строка «PuTTY-User-Key-File-3: ssh-ed25519», поля «Имя: значение» и строки base64 — до поля
-# Private-MAC включительно или до строки другого вида (пустой, прозы). Секрет — только блок со строкой тела (_KEY_LINE):
-# заголовок в прозе («файл начинается с PuTTY-User-Key-File-3: ssh-ed25519») ключом не считается.
-_PUTTY = re.compile(
-    r"P(?<![\w-]P)uTTY-User-Key-File-\d++:[^\r\n]*+"
-    r"(?:\r?\n[ \t]*+(?!Private-MAC:)(?:[A-Z][\w-]*+:[^\r\n]*+|[A-Za-z0-9+/]++=*+[ \t]*+(?![^\r\n])))*+"
-    r"(?:\r?\n[ \t]*+Private-MAC:[^\r\n]*+)?"
-)
-_KEY_LINE = re.compile(r"\n[ \t]*+[A-Za-z0-9+/]{16}")
-# В OpenSSH имя формата дано и перед ключом, и в начале его base64-данных. В файле SSH2 оно записано только внутри.
-_SSH_PUBLIC_TYPE = re.compile(
-    r"(?:(?:ssh-(?:ed25519|rsa|dss|mldsa44-ed25519)|ecdsa-sha2-nistp(?:256|384|521))(?:-cert-v01@openssh\.com)?"
-    r"|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)(?:-cert-v01)?@openssh\.com)"
-)
-_SSH_BLOB = r"AAAA[A-Za-z0-9+/]++={0,2}+"
-_OPENSSH_PUBLIC = re.compile(rf"(?P<kind>{_SSH_PUBLIC_TYPE.pattern})[ \t]++(?P<blob>{_SSH_BLOB})(?![A-Za-z0-9+/=])")
-_SSH_COMMENT = re.compile(r"[ \t]++[^\r\n]*+")
-_SSH2_BEGIN = re.compile(r"^---- BEGIN SSH2 PUBLIC KEY ----", re.MULTILINE)
-_SSH2_BODY = re.compile(
-    rf"(?P<body>\r?\n{_SSH_BLOB}(?:\r?\n[A-Za-z0-9+/]++={{0,2}}+)*+)\r?\n---- END SSH2 PUBLIC KEY ----",
-)
-# Подпись может быть пустой («alg: none»): такой токен раньше находило правило JWT из detect-secrets.
-_JWT = re.compile(r"e(?<![\w-]e)yJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]*")
-# Токены GitLab всех видов — от 20 знаков после префикса (Devise.friendly_token): у правила detect-secrets значение — группа
-# префикса («gldt», короче 8 знаков, отбрасывается), а правила glimt-, glptt-, gloas- ждут токен ровно своей длины.
-# У маршрутизируемого токена за телом через точку — девять знаков длины и контрольной суммы, перед ними может быть
-# версия («glpat-<тело>.01.<9 знаков>»); точка в конце предложения за токеном в него не входит.
-_TOKEN = re.compile(
-    r"""[Agxsn\d](?<![\w-][Agxsn\d])(?:
-        (?<=A)KIA[0-9A-Z]{16}
-      | (?<=g)h[pousr]_[A-Za-z0-9]{36,}
-      | (?<=g)ithub_pat_[A-Za-z0-9_]{40,}
-      | (?<=g)l(?:pat|dt|ft|soat|rtr?|cbt|ffct|imt|ptt|agent|oas|wt)-[\w-]{20,}(?:(?:\.[0-9a-z]{2})?\.[0-9a-z]{9})?
-      | (?<=x)ox[baprs]-[A-Za-z0-9-]{10,}
-      | (?<=s)k_live_[A-Za-z0-9]{16,}
-      | (?<=A)Iza[\w-]{35}
-      | (?<=s)k-[A-Za-z0-9_-]{20,}
-      | (?<=n)pm_[A-Za-z0-9]{36}
-      | (?<=\d)\d{7,9}:AA[\w-]{33}
-    )(?![\w-])""",
-    re.VERBOSE,
-)
-# Ключ восстановления BitLocker — восемь групп по шесть цифр через дефис; группа — шестнадцать бит, умноженные на 11, то
-# есть делится на 11 и меньше 720 896 (_bitlocker). Без проверки так выглядел бы любой ряд чисел.
-_BITLOCKER = re.compile(r"\d(?<![\w-]\d)\d{5}(?:-\d{6}){7}(?![\w-])")
+# Блоки ключей, токены с префиксами и ключи восстановления распознаёт detectors_keys.rs.
 
 # Значение без кавычек тянется до пробела. «;», «&» и «,» внутри пароля законны; концом значения
 # они служат, только если за ними пробел, конец текста или следующее поле вида «имя=»
 # (строка подключения, параметры адреса). Имя поля пробелов не содержит: в «pwd=Qw,er7y retries=3»
 # запятая — часть пароля. Исключение — «;» перед словами с заглавной буквы через пробел и «=»:
-# это поля ADO.NET («;Persist Security Info=», «;User ID=»; _ADO_FIELD, его же видит _NEXT_FIELD).
+# это поля ADO.NET («;Persist Security Info=», «;User ID=»).
 _ADO_FIELD = r"[A-Z][\w.-]*(?: [A-Z][\w.-]*)+="
 _BARE = rf"(?P<bare>(?:[^\s;&,\"'<>]|[;&,](?![\s;&,]|[\w.-]+=|(?<=;){_ADO_FIELD}|$))+)"
 _DOUBLE_QUOTED = r'(?P<dq>(?:\\[^\r\n]|[^"\\\r\n])++)'
 _SINGLE_QUOTED = r"(?P<sq>(?:\\[^\r\n]|[^'\\\r\n])++)"
 _QUOTED_VALUE = rf"""(?:"{_DOUBLE_QUOTED}"|'{_SINGLE_QUOTED}')"""
 _VALUE = rf"(?:{_QUOTED_VALUE}|{_BARE})"
-# Имя ключа содержит слово целиком или склеенным: db_password, dbpass, userpwd, accessToken.
-# Имя берётся целиком одним проходом без возвратов («++»), а слово секрета ищется в нём кодом:
-# предел длины имени пропускал длинные ключи (spring….client-secret), а без предела выражение
-# со словом внутри перебирало «tokentoken…» квадратичное время. Значение разбирается отдельно и
-# только у ключа со словом секрета: пара без него не съедает соседнюю («id:token=…»).
-_KEY_NAME = re.compile(r"""(?<![\w.-])(?P<key>[\w.-]++)["']?\s*(?P<sep>[:=])(?P<gap>\s*)""")
-# Значение со следующей строки («Пароль:\nQwerty123») — значение, а следующее поле («DB_PASSWORD=\nDB_USER=app», YAML
-# «password:\n  user: app») — нет: поле пусто. Иначе следующее поле становилось искомым секретом чата. Поле — имя-ключ
-# с тем же разделителем, что у ключа (_next_field): «Пароль:\nQwerty=2024x», «token:\n  dGhp…==» — значения.
-_FIELD = re.compile(r"""(?P<q>["']?)(?P<name>[^\W\d][\w.-]*+)(?P=q)[ \t]*+(?P<sep>=|:(?=[\s"']|$))""")
-# PSK и IPsec sec — суффиксы поля, чтобы не скрывать psk_identity и ipsec_timeout_sec.
-_SHARED_KEY_END = r"(?<![^_.-])(?i:psk|ipsec[_.-]sec|pre[_.-]?shared[_.-]?key)$"
-_KEY_WORD = re.compile(
-    r"password|passwd|passphrase|pass|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
-    rf"|(?:master|signing|encryption|hmac|auth)[_-]?key|credential|пароль|{_SHARED_KEY_END}",
-    re.IGNORECASE,
-)
-_VALUE_AT = re.compile(_VALUE)
-# Строгий режим для строк .env: границы значения определяет синтаксис, включая экранирование в двойных кавычках.
-_CONFIG_LINE = re.compile(
-    r"""[ \t]*+(?:(?:export[ \t]++)?[A-Za-z_][\w.-]*+[ \t]*+=[ \t]*+"""
-    r"""(?:"(?P<dq>(?:[^"\\\r]|\\[^\r])*+)"|'(?P<sq>[^'\r]*+)'"""
-    rf"""|(?P<bare>{labels.SHAPE.pattern}|[^ \t\r'"\\#;|&<>`]*+))[ \t]*+)?"""
-    r"""(?:#(?P<comment>[^\r]*))?"""
-)
-# Имена ключей, которые содержат те же слова, но хранят не секрет: счётчики токенов,
-# политики паролей, атрибуты Active Directory, обычные слова с «pass».
-_NOT_SECRET_KEY = re.compile(
-    r"""(?:[\w.-]*[_.-])?(?:max|min|num|total|prompt|completion|input|output|context)[_.-]?tokens?
-      | tokens
-      | (?:[\w.-]*[_.-])?tokens?[_.-]?(?:type|count|limit|usage|budget|endpoint|url|uri|ttl|lifetime|expir\w*)
-      | [\w.-]*tokeniz\w*
-      | [\w.-]*(?:bypass|compass|passive|passed|passage|passenger|pass[_.-]?through)[\w.-]*
-      | (?:bad|max|min)?pwd(?:lastset|properties|historylength|count|age|length)
-      | badpasswordtime
-      | [\w.-]*password[_.-]?(?:policy|length|min\w*|max\w*|expir\w*|age|complexity|history
-                              |last[_.-]?set|neverexpires|required|changed|reset\w*)""",
-    re.IGNORECASE | re.VERBOSE,
-)
-# Ключ, который кончается словом секрета, хранит секрет, какие бы слова ни стояли перед ним:
-# bypass_token, passwordResetToken, VERCEL_AUTOMATION_BYPASS_SECRET. Список выше его не отменяет.
-_SECRET_END = re.compile(
-    r"(?:^|[_.-])(?i:password|passwd|passphrase|pass|pwd|secret|token|key|credentials?|пароль)$"
-    r"|(?<=[a-z])(?:Password|Passwd|Passphrase|Pass|Pwd|Secret|Token|Key|Credentials?)$"
-    rf"|{_SHARED_KEY_END}"
-)
 _XML = re.compile(
     r"<(?P<tag>(?:[\w.-]{1,64}:)?[\w.-]{0,64}(?:password|passwd|secret|token|"
     r"(?:api|master|signing|encryption|hmac|auth)[_-]?key)[\w.-]{0,64})(?:\s+[^<>]*+)?>"
@@ -220,7 +106,7 @@ _COMMANDS = (
     ),
 )
 # «net user имя пароль» — второе слово после «user», кроме параметров и «*» (запрос пароля). Флага перед паролем нет,
-# поэтому слово прозы («net user ivanov покажет сведения») — не пароль (_net_user_password). Имя (группы qlogin, login) —
+# поэтому слово прозы («net user ivanov покажет сведения») не считается паролем. Имя (группы qlogin, login) —
 # учётная запись пары (credentials).
 _NET_USER = re.compile(
     r"n(?<![\w-]n)et[ \t]+user[ \t]+(?:\"(?P<qlogin>[^\"\r\n]+)\"|(?P<login>(?![/*\"])\S++))[ \t]+(?![/*])" + _VALUE,
@@ -238,7 +124,7 @@ _SECURE = re.compile(
     re.IGNORECASE,
 )
 # После тире или дефиса в прозе часто идёт не пароль («Пароль — это строка…»). Такое значение
-# отбрасывается, только если это слово прозы (_prose_word) и на пароль оно не похоже; продолжение фразы
+# отбрасывается, только если это слово прозы и на пароль оно не похоже. Продолжение фразы
 # за ним не в счёт: «Пароль от Wi-Fi — sunflower для гостей» — пароль. После «:» и «=» берётся любое, кроме связки.
 # Перед тире — до шести слов («Пароль для входа в систему — …»), перед «:» и «=» — до трёх: значение там на прозу не
 # проверяется. От четырёх до шести слов перед «:» с пробелом после него (colon; «at 10:30» — время) значение проверяется,
@@ -250,19 +136,12 @@ _PHRASE = re.compile(
     r"|(?:[ \t]++\w[\w-]*+){4,6}(?P<colon>[ \t]*+:[ \t]++))" + _VALUE,
     re.IGNORECASE,
 )
-# После связки значение — следующее слово: «Пароль — это Qwerty123», «пароль — это: Zx81kLmN», «Пароль: это Zx81kLmN»;
-# связка без слова за ней («Пароль: это») — не значение.
-_COPULAS = frozenset({"это", "is", "was"})
-_NEXT_VALUE = re.compile(r"[ \t]+" + _VALUE)
-# Знаки в конце — не часть слова прозы: «Password - here!», «Пароль — какой?», «это:».
-_TRAILING = "?!:;,.…"
-# Слово сразу после «пароль» (password, password is, password was) — пароль, если похоже на пароль (_looks_like_password)
+# Слово сразу после «пароль» (password, password is, password was) — пароль, если похоже на пароль (password_like)
 # или это не меньше шести цифр: «пароль 482913», «Wi-Fi пароль 12345678». Число скрывается только на своём месте, как
-# после тире (_after_dash); четыре цифры — скорее год («пароль 2024 года»).
+# после тире. Четыре цифры — скорее год («пароль 2024 года»).
 _PROSE = re.compile(
     r"[пp](?<!\w[пp])(?:(?<=п)ароль|(?<=p)assword)(?:\s+(?:is|was))?\s+(?P<bare>(?!-)[^\s,;:=]+)", re.IGNORECASE
 )
-_DIGIT_PASSWORD = re.compile(r"[0-9]{6,}")
 # Токен или код в тексте без ключа присваивания: «пришёл код восстановления 3f8e…», «Подтвердите действие токеном 8c7b…»,
 # «API-ключ для доступа к эндпоинту api_3f…», «смс с кодом 847593». После слова «токен», «код», «ключ», «пароль» (token,
 # code, key, password) в любом падеже — до четырёх слов без знаков препинания, «:» или пробел и ближайшее значение вида
@@ -279,16 +158,6 @@ _TOKEN_PHRASE = re.compile(
     r"|(?(code)\d{6,8}+|(?!)))(?![\w+/=-])(?!\.\w)",
     re.IGNORECASE,
 )
-# Код из цифр после слова ошибки, события, выхода, состояния или классификатора — не одноразовый: «код ошибки 80070005»
-# (HRESULT Windows), «error code 80244022», «ошибка с кодом 80070005», «код по ОКТМО 45380000». Слово стоит между «код» и
-# числом или прямо перед «код» (и через «с», «со», with); «ошибка входа, пришёл код 847593» — одноразовый код.
-_STATUS_WORD = re.compile(
-    r"(?<!\w)(?:ошибк\w*|событи\w*|возврат\w*|завершени\w*|выхода|состояни\w*|статус\w*|сбо(?:й|я|ю|ем|е)|исключени\w*"
-    r"|errors?|exit|status|return\w*|events?|hresult|result|stop|exception|fault|failure|bugcheck"
-    r"|ок(?:по|тмо|ато|вэд2?|огу|фс|опф|уд|пд2?|дп|см|в|еи|оф)|кбк)(?!\w)",
-    re.IGNORECASE,
-)
-_PREPOSITIONS = frozenset({"с", "со", "with"})
 # ПИН-код — от четырёх до восьми цифр после «ПИН», «ПИН-код», PIN, PIN code, до двух слов между ними, «:», «=», тире
 # или пробел: «ПИН-код 4821», «PIN: 4821», «пин-код от карты 48213». Скрывается только на своём месте, как код из цифр.
 # «PIN-диод», «пин 3 разъёма», «PIN-1234» на плате — не ПИН-код.
@@ -298,23 +167,9 @@ _PIN = re.compile(
     r"(?:[ \t]*+[:=—–][ \t]*+|[ \t]++(?:-[ \t]++)?)(?P<bare>\d{4,8}+)(?![\w+/=-])(?!\.\w)",
     re.IGNORECASE,
 )
-# Имя из слов, а не токен: части через «_», «/», «-» — слово (строчное, с заглавной, заглавное, camelCase) с числом в конце
-# или без, число до восьми цифр со словом за ним или без, строчное слово с числом внутри («gpt4o», «k8s»):
-# «customer_order_line_v2_id», «cleaner/core/detect/secrets2», «gpt-4o-mini-2024-07-18», «API_KEY_2024_PRODUCTION_V2».
-# Часть со случайными знаками («c5b6a7f8», «Zx81kLmN», «W269N» ключа продукта) делает значение токеном.
-_NAME_WORD = r"[A-Z]*+[a-z]*+(?:[A-Z][a-z]++)*+"
-_NAME_PART = rf"(?:{_NAME_WORD}(?:\d{{1,8}}+)?+|\d{{1,8}}+{_NAME_WORD}|[a-z]++\d{{1,8}}+[a-z]++)(?![^_/-])"
-_IDENTIFIER = re.compile(rf"{_NAME_PART}(?:[_/-]{_NAME_PART})++")
-# Три группы и больше одной длины от четырёх знаков — вид ключа, а не имени: «1234-abcd-5678-efab-9012»,
-# «AB12-CD34-EF56-GH78» по частям похожи на слова и числа, и до 12 % случайных ключей из групп по четыре оставались
-# открытыми (второе ревью). Имя из слов одной длины («user-data-test-mode») после «ключ» — цена: оно скрывается.
-_KEY_GROUPS = re.compile(r"[_/-]")
-# Русское слово через дефис («по-прежнему», «кто-то») похоже на пароль только дефисом, а то же слово
-# без дефиса паролем в тексте и так не считается.
-_HYPHENATED_WORD = re.compile(r"[а-яё]+(?:-[а-яё]+)+", re.IGNORECASE)
 _LINKING_WORDS = frozenset({"это", "is", "was", "not", "see", "не", "см"})
 # Слова, которые в тексте стоят после «Пароль —» вместо пароля. Русские служебные слова, местоимения,
-# прилагательные, наречия, числительные и глаголы распознаёт словарь (_prose_word), здесь — только то, что он
+# прилагательные, наречия, числительные и глаголы распознаёт словарь, здесь — только то, что он
 # читает существительным; английские — списком.
 _PROSE_WORDS = _LINKING_WORDS | frozenset({
     "минимум", "рабочий", "строка", "набор", "комбинация", "сочетание", "слово", "фраза", "дата", "номер", "имя",
@@ -329,89 +184,32 @@ _PROSE_WORDS = _LINKING_WORDS | frozenset({
     # Отрезанные апострофом: значение без кавычек кончается перед «'» («doesn't work» -> doesn).
     "isn", "doesn", "don", "didn", "wasn",
 })
-_RUSSIAN_WORD = re.compile(r"[а-яё]+(?:-[а-яё]+)*", re.IGNORECASE)
 _AUTH = re.compile(
     r"a(?<!\wa)uthorization\s*[:=]\s*[\"']?(?:bearer|basic|token|negotiate|ntlm|apikey)\s+(?P<bare>[^\s\"'<>,;]+)",
     re.IGNORECASE,
 )
 _BEARER = re.compile(r"b(?<!\wb)earer\s+(?P<bare>[A-Za-z0-9._~+/=-]{16,})", re.IGNORECASE)
-# После «bearer» в тексте бывают слова («bearer authentication», «Bearer authentication-scheme»):
-# в настоящем токене есть цифры или заглавные внутри слова.
-_WORDS = re.compile(r"[A-Za-z][a-z]*(?:[-./][A-Za-z][a-z]*)*")
-# Под ключом со словом секрета в коде часто стоит не значение, а вызов команды PowerShell
-# («$pwd = Read-Host», «$token = Invoke-RestMethod»).
-_CMDLET = re.compile(r"(?:Get|Read|ConvertTo|ConvertFrom|Import|Invoke|New)-[A-Z][A-Za-z]*")
-
 _NOT_SECRET = frozenset({
     "true", "false", "yes", "no", "none", "null", "nil", "on", "off", "required", "optional",
     "enabled", "disabled", "bearer", "basic", "string", "text", "prompt", "да", "нет", "ok",
 })
-# Подстановки и выражения — не значения: ${VAR}, $(...), $env:VAR, %VAR%, {{...}}, <...>, [[...]],
-# $VAR и $var без цифр (переменная), «(…» без закрывающей скобки и слово или число в скобках — пояснение
-# («(optional)», «(см. выше)», «(1)»). «$ecret123» с цифрами и «(Qw1)» — значения.
-_TEMPLATE = re.compile(
-    r"^(?:[*xX•·.]+|\$\{.*\}|\$\(.*|\$env:\w+|%\w+%|\{\{.*\}\}|<[^>]*>|\[\[[^\]]*\]\]|\$[A-Za-z_]+"
-    r"|\([^)]*|\((?:[^\W\d_]+(?:[./-][^\W\d_]+)*\.?|\d+)\))$"
-)
-# Закрывающая скобка в конце значения без кавычек — его часть, если её пара внутри значения («Ab[1]», «(Qw1)»);
-# иначе это скобка вокруг («f(password=abc)»).
-_OPENING = {")": "(", "]": "[", "}": "{"}
-# Вызов или индекс в коде после ключа — тоже не значение: «password = input()», «token = os.environ["TOKEN"]»,
-# «api_key=config.get("key")» давали секреты «input(», «os.environ[», и обрывок кода скрывался во всём чате.
-# Имя через точку перед скобкой — код всегда («getpass.getpass()», «$cred.GetNetworkCredential().Password»).
-# Имя без точки — когда скобки пусты («input()»), за скобкой сразу кавычка (аргумент или индекс строкой) или
-# в скобках только имена из букв, а имя функции — со строчной буквы, «_» или «$» («get_secret(name)», «tokens[i]»;
-# аргументы после «, » в значение не входят). «password=Ab(1», «Ab(1)», «Pass(word)», «Summer2024(» — пароли.
-# Атрибут без скобок — код, если имена из букв и «_», первое — объект кода (_CODE_OBJECTS, переменная PowerShell, имя
-# с «_» или заглавной внутри), а в последнем слово секрета целиком (_SECRET_NAME): «self.password»,
-# «settings.SECRET_KEY», «$cred.Password», «db_config.password». «Summer.2024», «Ab.Cd», «summer.night», «My.Password»,
-# «admin.secret», «my.pass», «self.compass» — пароли. Значение в кавычках не проверяется: «"self.password"» — строка.
-# Всё это — только после ключа присваивания в коде (_in_code): в адресе, команде, XML, прозе и строке подключения
-# вызов и атрибут — пароль («redis://:my.pass@», «sshpass -p top.secret», «Пароль: qwerty(abc)»).
-_CALL = re.compile(r"(?P<name>\$?[A-Za-z_]\w*)(?P<dotted>(?:\.[A-Za-z_]\w*)+)?[(\[]")
-_CLOSING = {"(": ")", "[": "]"}
-_VARIABLE = re.compile(r"\$|[a-z_]")
-_NAMES = re.compile(r"[A-Za-z_][A-Za-z_.]*(?:,[A-Za-z_][A-Za-z_.]*)*")
-_ATTRIBUTE = re.compile(r"(?P<first>(?:\$[A-Za-z_]|[a-z_])[A-Za-z_]*)(?:\.[A-Za-z_]+)*\.(?P<last>[A-Za-z_]+)")
 # Первое имя, которое в пароле не встречается: объекты и настройки из кода. Любое другое имя из строчных букв
 # («admin», «my», «north», «user») — часть пароля: лишняя замена атрибута дешевле открытого пароля.
 _CODE_OBJECTS = frozenset({
     "self", "this", "cls", "settings", "config", "cfg", "os", "env", "process", "options", "opts", "args", "params",
 })
-_CAMEL = re.compile(r"[a-z][A-Z]")
-# Слово секрета целиком — между краями имени, «_» и границами camelCase («SECRET_KEY», «client_secret», «accessToken»),
-# а не внутри слова («compass»). Без «pass»: в Python это ключевое слово, атрибута с таким именем нет, и «$ecret.Pass» —
-# скорее пароль, чем код.
-_SECRET_NAME = re.compile(
-    r"(?:^|(?<=_)|(?<=[a-z])(?=[A-Z]))"
-    r"(?i:password|passwd|passphrase|pwd|secret|token|credentials?|(?:api|access|private)_?key)"
-    r"(?:$|(?=_)|(?<=[a-z])(?=[A-Z]))"
-)
-# Поле строки подключения: «;» прямо перед ключом или после значения перед следующим полем, как их видит _BARE
-# («Server=db;Password=…», «Password=…;User ID=app»). Значение поля — строка как есть, а не код.
-_NEXT_FIELD = re.compile(rf";(?:[\w.-]+=|{_ADO_FIELD})")
-
 # Правила по энтропии и по ключевым словам шумят на обычном тексте; контекст у нас свой.
 # Правила npm, JWT и OpenAI без начала слова перебирают строку от каждого «//», «eyJ», «sk-» —
 # квадратичное время под общей блокировкой интерпретатора, то есть остановка службы для всех.
-# Их токены находят свои правила: _TOKEN (npm_, sk-), _JWT и ключ «_authToken=» в .npmrc.
+# Их токены находят правила detectors_keys.rs и разбор поля «_authToken=» в .npmrc.
 # IP-адреса — работа слоя 3: там они получают подмену и восстанавливаются (спецификация 6.2).
 # Правило приватных ключей находит только фразу заголовка («BEGIN RSA PRIVATE KEY») — и в прозе тоже, а сам ключ
-# не скрывает; блок PEM целиком, и с испорченным заголовком, находит _private_keys.
+# не скрывает. Блок PEM целиком, в том числе с повреждённым заголовком, распознаёт detectors_keys.rs.
 _SKIPPED_PLUGINS = frozenset({
     "Base64HighEntropyString", "HexHighEntropyString", "KeywordDetector",
     "NpmDetector", "JwtTokenDetector", "OpenAIDetector", "IPPublicDetector", "PrivateKeyDetector",
 })
-# Выражение без групп отдаёт совпадение целиком, а правило Artifactory берёт в него и края: пробел (любой, и неразрывный:
-# «\s» в выражении), «=», «:» или кавычку перед значением, пробел или кавычку после. Края в значение не входят («=» в
-# конце — часть ключа Azure в base64).
-_LEADING_EDGE = "=:\""
-_TRAILING_EDGE = "\""
-# Правила IBM, Cloudant и Softlayer разбирают пробелы вокруг «=» тремя повторами подряд (« *», « +»,
-# « *»): на длинном ряде пробелов это кубическое время. Ряд сжимается до одного пробела — повторы
-# принимают любое их число, а двух пробелов подряд нет ни в одном значении этих правил.
-_SPACES = re.compile(" {2,}")
-# Выражения тех же правил (и IbmCos) для ключа с именем начинаются с выбора без опорного знака («(?<=\W)|(?<=^)»,
+# Выражения IBM, Cloudant, Softlayer и IbmCos для ключа с именем начинаются с выбора без опорного знака («(?<=\W)|(?<=^)»,
 # необязательные скобка и кавычка), и re пробует их с каждой позиции текста: три четверти цены всех правил библиотеки на
 # тексте. В имени ключа у них обязательна группа из слов key, pwd, pw, password, pass, token (у IbmCos — secret…key), и
 # текст без этих слов они пропускают. Только выражения с такой группой: у Cloudant и Softlayer есть и выражения для
@@ -444,160 +242,14 @@ def _library_rules() -> tuple[tuple[re.Pattern[str], bool], ...]:
     )
 
 
-def _library_hits(squeezed: str, rules: tuple[re.Pattern[str], ...]) -> dict[str, list[int]]:
-    """Значения правил в строке -> их начала, в порядке analyze_string. Значение — как у него: findall отдаёт
-    непустые группы совпадения, а у выражения без групп — всё совпадение (здесь — без краёв, см. _LEADING_EDGE)."""
-    hits: dict[str, list[int]] = {}
-    for regex in rules:
-        groups = range(1, regex.groups + 1) if regex.groups else (0,)
-        for m in regex.finditer(squeezed):
-            for group in groups:
-                value, start = m.group(group) or "", m.start(group)
-                if not group:                           # края совпадения целиком (_LEADING_EDGE)
-                    stripped = value.lstrip().lstrip(_LEADING_EDGE)
-                    value, start = stripped.rstrip().rstrip(_TRAILING_EDGE), start + len(value) - len(stripped)
-                if len(value) >= 8:
-                    hits.setdefault(value, []).append(start)
-    return hits
-
-
-def _library_spans(text: str, own: list[Span]) -> list[Span]:
-    """Токены известных сервисов по правилам detect-secrets — там, где свои правила ничего не нашли."""
-    # По строкам идут только правила, которые нашли что-то во всём тексте: вызов правила на строке стоит около 0,4 мкс,
-    # и 50 000 коротких строк шли 0,66 с, хотя токенов в них нет. Совпадение в строке — совпадение и в тексте на том же
-    # месте: «^» и «(?<=^)» у правил стоят рядом с «\s» и «(?<=\W)», а знак конца строки — пробельный и не буквенный.
-    squeezed = _SPACES.sub(" ", text)
-    worded = _RULE_WORDS.search(squeezed) is not None
-    rules = tuple(regex for regex, words in _library_rules() if (worded or not words) and regex.search(squeezed))
-    if not rules:
-        return []
-    rows = []
-    offset = 0
-    for line in text.splitlines(keepends=True):
-        if hits := _library_hits(_SPACES.sub(" ", line), rules):
-            rows.append(((offset, offset + len(line)), list(hits.items())))
-        offset += len(line)
-    return [Span(start, end, EntityType.SECRET, name, validated=True)
-            for start, end in rust.library_secrets(text, [(s.start, s.end) for s in own], rows, _REPEATS)]
-
-
-def _value(m: re.Match[str], minimum: int = 3, code: bool = False) -> tuple[int, int] | None:
-    """Границы значения в совпадении или None, если это не секрет. После имени ключа или параметра
-    берётся и короткое значение (minimum=2): «password=Q7» — тоже пароль. code — значение стоит после ключа
-    присваивания в коде (_in_code), и вызов или атрибут (_code) там не значение."""
-    for group in ("dq", "sq", "bare"):
-        if group not in m.re.groupindex or m.group(group) is None:
-            continue
-        start, end = m.span(group)
-        if _TEMPLATE.match(m.group(group)):    # до обрезки: закрывающая скобка — часть подстановки
-            return None
-        if group == "bare":
-            end = _trimmed_end(m.string, start, end)
-            if code and _code(m.string, start, end):
-                return None
-        value = m.string[start:end]
-        if len(value) < minimum or value.lower() in _NOT_SECRET or _TEMPLATE.match(value):
-            return None
-        return start, end
-    return None
-
-
-def _trimmed_end(string: str, start: int, end: int) -> int:
-    """Конец значения string[start:end] без точек, запятых и скобок в конце, кроме скобки с парой внутри (_OPENING).
-    Скобки считаются один раз: пересчёт на каждом знаке шёл квадратичное время на ряде «)))…»."""
-    balance = {c: string.count(o, start, end) - string.count(c, start, end) for c, o in _OPENING.items()}
-    while end > start and string[end - 1] in ".,)]}":
-        closing = string[end - 1]
-        if closing in balance:
-            if balance[closing] >= 0:          # открывающих не меньше, чем закрывающих: пара последней внутри
-                break
-            balance[closing] += 1
-        end -= 1
-    return end
-
-
-def _code(string: str, start: int, end: int) -> bool:
-    """Значение без кавычек string[start:end] — вызов, индекс или атрибут в коде (см. _CALL), и в скобках тоже:
-    «(input())». Скобки снимаются только парой по краям; «(Qw1)», «(Ab(1))» внутри — не код, «(a)(b)» — тоже. Снятое
-    берётся копией: знак за ним (_CALL, «f(password=abc)») — своя скобка, а не текст после значения."""
-    inner = start
-    while end - inner > 2 and string[inner] == "(" and string[end - 1] == ")":
-        inner, end = inner + 1, end - 1
-    if inner > start:
-        string, start, end = string[inner:end], 0, end - inner
-    call = _CALL.match(string, start, end)
-    if call is None:
-        attribute = _ATTRIBUTE.fullmatch(string, start, end)
-        return (
-            attribute is not None and _code_object(attribute.group("first"))
-            and _SECRET_NAME.search(attribute.group("last")) is not None
-        )
-    if call.group("dotted") is not None or (call.end() == end < len(string) and string[end] in ")]\"'"):
-        return True
-    closed = string[end - 1] == _CLOSING[string[call.end() - 1]]
-    if not closed and not string.startswith(",", end):     # за значением — следующий аргумент («f(name, x)»)
-        return False
-    arguments = string[call.end():end - closed]
-    return (closed and not arguments) or (
-        _VARIABLE.match(call.group("name")) is not None and _NAMES.fullmatch(arguments) is not None
-    )
-
-
-def _code_object(name: str) -> bool:
-    return name.startswith("$") or "_" in name or _CAMEL.search(name) is not None or name in _CODE_OBJECTS
-
-
-def _looks_like_password(value: str) -> bool:
-    kinds = (
-        any(c.islower() for c in value),
-        any(c.isupper() for c in value),
-        any(c.isdigit() for c in value),
-        any(not c.isalnum() for c in value),
-    )
-    return len(value) >= 6 and sum(kinds) >= 2 and (kinds[2] or kinds[3])
-
-
-def _prose_word(value: str) -> bool:
-    """Слово фразы после «Пароль —», а не пароль: из _PROSE_WORDS или русское слово словаря, кроме существительного.
-    Существительное и слово не из словаря — значение: «подсолнух», «йцукен» бывают паролями. Цена — русское
-    прилагательное или глагол в роли пароля («Пароль — зелёный») остаётся открытым."""
-    word = value.lower().replace("ё", "е")
-    return word in _PROSE_WORDS or (
-        _RUSSIAN_WORD.fullmatch(word) is not None and part_of_speech(word) not in (None, "NOUN")
-    )
-
-
-def _dictionary_word_after_words(m: re.Match[str]) -> bool:
-    """Значение без кавычек после слов между «пароль» и «:» — слово словаря, не похожее на пароль: в стенограмме
-    «…указал пароль клиент: пользователь заблокирован» это речь, и такое слово проверяется, как после тире (_after_dash).
-    Слово не из словаря, похожее на пароль, и значение сразу после «Пароль:» или после «=» остаются искомыми."""
-    bare = m.group("bare")
-    if bare is None or ":" not in m.group("sep") or len(m.string[m.start():m.start("sep")].split()) < 2:
-        return False
-    word = bare.rstrip(_TRAILING)
-    lowered = word.lower().replace("ё", "е")
-    return (
-        not _looks_like_password(word) and _RUSSIAN_WORD.fullmatch(lowered) is not None
-        and part_of_speech(lowered) is not None
-    )
-
-
-def _net_user_password(m: re.Match[str]) -> tuple[int, int] | None:
-    """Границы пароля в «net user имя пароль» (_NET_USER) или None. Русское слово или слово прозы без кавычек —
-    продолжение фразы, а не пароль: цена — такой пароль открыт."""
-    bounds = _value(m, minimum=2)
-    word = m.string[bounds[0]:bounds[1]].rstrip(_TRAILING).lower() if bounds and m.group("bare") is not None else ""
-    return bounds if bounds and not (_RUSSIAN_WORD.fullmatch(word) or word in _PROSE_WORDS) else None
-
-
-def _docker_auth(value: str) -> bool:
-    """Значение поля «auth» — base64 от «имя:пароль» с непустым паролем."""
-    try:
-        decoded = base64.b64decode(value, validate=True).decode("utf-8")
-    except (binascii.Error, UnicodeDecodeError):
-        return False
-    login, colon, password = decoded.partition(":")
-    return bool(colon and password) and decoded.isprintable()
+# Регулярные выражения хоста с проверками контекста и обратными ссылками.
+# Порядок групп определяет порядок находок при совпадении нескольких правил.
+_PATTERNS = (
+    ("add", _ADD_KEY), ("url", _URL), ("url", _ORACLE), ("xml", _XML),
+    ("command", _CLI), ("secure", _SECURE), ("auth", _AUTH), ("auth", _BEARER),
+    *(("command", pattern) for pattern in _COMMANDS), ("net", _NET_USER), ("docker", _DOCKER_AUTH),
+    ("phrase", _PHRASE), ("prose", _PROSE), ("space", _SPACE_KEY), ("token", _TOKEN_PHRASE), ("pin", _PIN),
+)
 
 
 def detect_config(text: str) -> list[Span]:
@@ -609,54 +261,9 @@ def detect_config(text: str) -> list[Span]:
         raise DetectorError(f"Строка {exc.args[0]} не подходит для строгой очистки .env") from None
 
 
-def _capture(m: re.Match[str]) -> tuple[int, int, bool]:
-    for group in ("dq", "sq", "bare"):
-        if group in m.re.groupindex and m.group(group) is not None:
-            return *m.span(group), group == "bare"
-    raise DetectorError("В правиле секрета нет значения")
-
-
-def _candidates(text: str):
-    """Границы из выражений с проверками назад, ссылками на группы и жадными повторами без возврата."""
-    for m in _ADD_KEY.finditer(text):
-        yield "add", _capture(m), m.span("key")
-    for pattern in (_URL, _ORACLE):
-        for m in pattern.finditer(text):
-            yield "url", _capture(m), None
-    for m in _XML.finditer(text):
-        yield "xml", _capture(m), m.span("tag")
-    for pattern, rule in (
-        (_CLI, "command"), (_SECURE, "secure"), (_AUTH, "auth"), (_BEARER, "auth"),
-        *((pattern, "command") for pattern in _COMMANDS), (_NET_USER, "net"),
-    ):
-        for m in pattern.finditer(text):
-            yield rule, _capture(m), None
-    for m in _DOCKER_AUTH.finditer(text):
-        yield "docker", _capture(m), None
-    for m in _PHRASE.finditer(text):
-        if m["sep"] is None or _dictionary_word_after_words(m):
-            yield "dash", _capture(m), (m.start(), m.start())
-        else:
-            yield "phrase", _capture(m), (m.start(), m.start("sep"))
-    for m in _PROSE.finditer(text):
-        yield "prose", _capture(m), None
-    for m in _SPACE_KEY.finditer(text):
-        yield "wifi" if m["wifi"] else "space", _capture(m), None
-    for m in _TOKEN_PHRASE.finditer(text):
-        yield "password" if m["password"] else "token", _capture(m), m.span("word")
-    for m in _PIN.finditer(text):
-        yield "pin", _capture(m), None
-
-
-def _native_secrets(text: str) -> list[Span]:
-    spans = [Span(start, end, EntityType.SECRET, name, validated=True) for start, end in rust.detect_keys(text)]
-    spans.extend(rust.detect_secrets(
-        text, _candidates(text), (_NOT_SECRET, _PROSE_WORDS, _CODE_OBJECTS),
-        lambda start, end, searchable: Span(start, end, EntityType.SECRET, name, searchable=searchable),
-        lambda start, end: _prose_word(text[start:end].rstrip(_TRAILING)),
-    ))
-    return spans + _library_spans(text, spans)
-
-
 def detect(text: str, ctx: DetectContext) -> list[Span]:
-    return _native_secrets(text)
+    return rust.detect_secrets(
+        text, _PATTERNS, (_NOT_SECRET, _PROSE_WORDS, _CODE_OBJECTS),
+        lambda a, b, searchable, validated: Span(a, b, EntityType.SECRET, name, 1.0, validated, searchable),
+        part_of_speech, (_library_rules(), _RULE_WORDS, _REPEATS),
+    )

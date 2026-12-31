@@ -425,6 +425,10 @@ impl DomainRules {
 }
 
 #[cfg(feature = "python")]
+#[path = "detectors_infra_scan.rs"]
+mod scan;
+
+#[cfg(feature = "python")]
 mod bindings {
     use super::*;
     use crate::detectors::invalid;
@@ -465,7 +469,7 @@ mod bindings {
             .map(|p| p.0)
         }
 
-        fn detect_hosts(
+        pub(super) fn detect_hosts(
             &self,
             text: &str,
             captures: Vec<Host>,
@@ -485,35 +489,8 @@ mod bindings {
         }
     }
 
-    #[pyfunction]
-    fn detect_addresses(
-        py: Python<'_>,
-        text: &str,
-        ipv4: Vec<V4>,
-        ipv6: Vec<Range>,
-        macs: Vec<Range>,
-    ) -> PyResult<Vec<Detected>> {
-        py.detach(|| addresses(text, &ipv4, &ipv6, &macs))
-            .ok_or_else(invalid)
-    }
-
-    #[pyfunction]
-    fn detect_accounts(
-        py: Python<'_>,
-        text: &str,
-        logins: Vec<Login>,
-        profiles: Vec<Range>,
-        known: Words,
-        builtin: Words,
-        placeholders: Words,
-    ) -> PyResult<Vec<Detected>> {
-        py.detach(|| accounts(text, &logins, &profiles, known, &builtin, &placeholders))
-            .ok_or_else(invalid)
-    }
-
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(detect_addresses, m)?)?;
-        m.add_function(wrap_pyfunction!(detect_accounts, m)?)?;
+        m.add_function(wrap_pyfunction!(scan::detect_infra, m)?)?;
         m.add_class::<DomainRules>()?;
         Ok(())
     }

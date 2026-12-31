@@ -249,8 +249,49 @@ fn validate(node: &Obj<'_>, path: &[&str], schema: bool, names: bool) -> PyResul
 }
 
 #[pyfunction]
-fn agent_validate(body: &Obj<'_>) -> PyResult<()> {
+pub(super) fn agent_validate(body: &Obj<'_>) -> PyResult<()> {
     validate(body, &[], false, false)
+}
+
+// Array positions are represented by empty path steps in the recursive
+// schema walker. A caller starting at a subtree must use the same encoding.
+fn fragment_path(path: &[Obj<'_>]) -> PyResult<Vec<String>> {
+    path.iter()
+        .map(|step| Ok(label(step)?.to_owned()))
+        .collect()
+}
+
+#[pyfunction]
+fn agent_validate_fragment(
+    node: &Obj<'_>,
+    path: Vec<Obj<'_>>,
+    schema: bool,
+    names: bool,
+) -> PyResult<()> {
+    let path = fragment_path(&path)?;
+    validate(
+        node,
+        &path.iter().map(String::as_str).collect::<Vec<_>>(),
+        schema,
+        names,
+    )
+}
+
+#[pyfunction]
+fn agent_parameters<'py>(
+    node: &Obj<'py>,
+    path: Vec<Obj<'py>>,
+    data: bool,
+) -> PyResult<Strings<'py>> {
+    let path = fragment_path(&path)?;
+    let out = PyList::empty(node.py());
+    parameters(
+        &out,
+        node,
+        &path.iter().map(String::as_str).collect::<Vec<_>>(),
+        data,
+    )?;
+    Ok(out)
 }
 
 #[pyfunction]
@@ -676,6 +717,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m,
         agent_identity,
         agent_validate,
+        agent_validate_fragment,
+        agent_parameters,
         agent_validate_opaque,
         agent_strings,
         agent_text_runs,

@@ -80,6 +80,18 @@ fn close<'py>(
 }
 
 #[pyfunction]
+fn agent_anthropic_close<'py>(
+    opened: &Obj<'py>,
+    index: &Obj<'py>,
+    restore: &Obj<'py>,
+    pairs: &Bound<'py, PyList>,
+) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(opened.py());
+    close(&out, opened, index, Some(restore), pairs)?;
+    Ok(out)
+}
+
+#[pyfunction]
 fn agent_anthropic_cut<'py>(
     blocks: &Dict<'py>,
     pairs: &Bound<'py, PyList>,
@@ -281,6 +293,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m,
         agent_anthropic_feed,
         agent_anthropic_cut,
+        agent_anthropic_close,
         agent_anthropic_complete
     );
     Ok(())

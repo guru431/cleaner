@@ -1,7 +1,6 @@
 """Хранилище: содержимое зашифровано, у каждого чата свой ключ, состояние чата — одним столбцом."""
 from __future__ import annotations
 
-import hmac
 import json
 import os
 import sqlite3
@@ -19,7 +18,8 @@ from cleaner.core import cache
 from cleaner.core.agent import ledger
 from cleaner.core.detect import dictionary
 from cleaner.core.entities import hostmap
-from cleaner.core.types import ChatState, EntityType, Policy, Settings
+from cleaner.core.types import ChatState, EntityType, Settings
+from cleaner.core.types import Policy as Policy
 # Нативный репозиторий загружает эти имена из данного модуля.
 from cleaner.core.types import CustomPattern as CustomPattern
 from cleaner.core.types import default_policies as default_policies
@@ -246,7 +246,9 @@ class ApiKey:
     hold_secrets: bool = True                  # шлюз: секреты и учётные записи в адресах чужих узлов не восстанавливаются
 
 
-class Repository:
+class Repository(rust.storage.RepositoryQueries):
+    """Соединение, блокировки и транзакции. Одиночные запросы и их результаты — в storage_queries.rs."""
+
     def __init__(
         self, conn: sqlite3.Connection, master_key: bytes, clock: Clock, *, read_only: bool = False,
         create_key: bool = True,
@@ -304,7 +306,7 @@ class Repository:
                 if self._readers:
                     self._wal_due = True
                     return "deferred"
-                if not self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                if rust.storage.checkpoint(self.conn):
                     self._wal_due = False
                     return "truncated"
                 self._wal_due = True
@@ -340,32 +342,9 @@ class Repository:
 
     # --- пользователи и сессии ---------------------------------------------
 
-    @staticmethod
-    def _user(row: sqlite3.Row | None) -> User | None:
-        if row is None:
-            return None
-        return rust.storage.user(row)
-
-    def create_user(self, login: str, password_hash: str, role: str, *, auth_source: str = "local") -> str:
-        user_id = uuid.uuid4().hex
-        self._run(
-            "INSERT INTO users(id, login, password_hash, role, disabled, created_at, auth_source) VALUES (?, ?, ?, ?, 0, ?, ?)",
-            user_id, login, password_hash, role, self._now(), auth_source,
-        )
-        return user_id
-
     def create_local_user(self, login: str, password_hash: str, role: str) -> str:
         with self.lock, transaction(self.conn):
             return rust.storage.create_local_user(self, login, password_hash, role)
-
-    def user(self, user_id: str) -> User | None:
-        return self._user(self._one("SELECT * FROM users WHERE id = ?", user_id))
-
-    def user_by_login(self, login: str) -> User | None:
-        return self._user(self._one("SELECT * FROM users WHERE login = ?", login))
-
-    def users(self) -> list[User]:
-        return rust.storage.users(self)
 
     def set_password(self, user_id: str, password_hash: str, *,
                      expected_hash: str | None = None, session_hash: str | None = None) -> bool:
@@ -391,24 +370,6 @@ class Repository:
         with self.lock, transaction(self.conn):
             return rust.storage.set_disabled(self.conn, user_id, disabled)
 
-    def chat_ids(self, user_id: str) -> list[str]:
-        """Чаты пользователя без расшифровки названий."""
-        return [row["id"] for row in self._all("SELECT id FROM chats WHERE user_id = ? ORDER BY id", user_id)]
-
-    def delete_user(self, user_id: str) -> bool:
-        """Удаление отключённой учётной записи, у которой уже нет чатов: их удаляет вызывающий через
-        ChatService.delete_chat (задания, кэши, журнал), а каскадом схемы уходят только сессии и ключи доступа.
-        Затем контрольная точка с усечением журнала WAL; не вышла — CheckpointBusy, а запись уже удалена.
-        False — записи нет, она включена или у неё появились чаты."""
-        with self.lock:
-            deleted = self._run(
-                "DELETE FROM users WHERE id = ? AND disabled = 1 AND NOT EXISTS (SELECT 1 FROM chats WHERE user_id = ?)",
-                user_id, user_id,
-            ) == 1
-        if deleted and self.truncate_wal() == "busy":
-            raise CheckpointBusy(user_id)
-        return deleted
-
     def create_session(self, token_hash: str, user_id: str, csrf: str, password_hash: str) -> bool:
         """Сессия — одной записью и только для того хэша пароля, что проверен при входе, у включённой учётной
         записи. Пока Argon2 проверял пароль, его могли сменить, а запись — отключить: сессии они уже закрыли,
@@ -417,34 +378,8 @@ class Repository:
         with self.lock:
             return rust.storage.create_session(self.conn, token_hash, user_id, csrf, password_hash, now)
 
-    @staticmethod
-    def _session(row: sqlite3.Row) -> Session:
-        return rust.storage.session(row)
-
-    def session(self, token_hash: str) -> Session | None:
-        row = self._one("SELECT * FROM sessions WHERE token_hash = ?", token_hash)
-        return None if row is None else self._session(row)
-
-    def sessions(self, user_id: str) -> list[Session]:
-        """Сессии пользователя, свежие первыми."""
-        return rust.storage.sessions(self, user_id)
-
-    def delete_sessions(self, user_id: str) -> int:
-        """«Выйти на всех устройствах»: все сессии пользователя; число закрытых."""
-        return self._run("DELETE FROM sessions WHERE user_id = ?", user_id)
-
-    def delete_expired_sessions(self, seen_before: str, created_before: str) -> int:
-        """Истёкшие сессии всех пользователей — без запросов с seen_before или открытые до created_before
-        (простой и срок от входа, web/deps.py). Брошенную сессию браузер больше не пришлёт. Число удалённых."""
-        return self._run("DELETE FROM sessions WHERE last_seen_at < ? OR created_at < ?", seen_before, created_before)
-
     def studio_access(self, issuer: str) -> list[StudioAccess]:
         return rust.storage.studio_access(self, issuer)
-
-    def studio_key_enabled(self, user_id: str, issuer: str | None) -> bool:
-        return bool(issuer) and self._one(
-            "SELECT 1 FROM studio_access WHERE user_id = ? AND enabled = 1 AND issuer = ?", user_id, issuer,
-        ) is not None
 
     def set_studio_access(self, issuer: str, subject: str, enabled: bool) -> bool:
         with self.lock, transaction(self.conn):
@@ -471,23 +406,6 @@ class Repository:
     def _studio_user(self, issuer: str, subject: str, login: str) -> str | None:
         return rust.storage.studio_user(self, issuer, subject, login)
 
-    def studio_session(self, token_hash: str) -> StudioSession | None:
-        row = self._one("SELECT issuer, subject, checked_at, access_token_enc FROM studio_sessions WHERE token_hash = ?",
-                        token_hash)
-        return StudioSession(*row) if row is not None else None
-
-    def studio_session_token(self, token_hash: str, session: StudioSession) -> str:
-        return self._dec(self.global_key, session.access_token_enc, f"studio_sessions.access_token:{token_hash}")
-
-    def checked_studio_session(self, token_hash: str) -> bool:
-        return self._run("UPDATE studio_sessions SET checked_at = ? WHERE token_hash = ?", self._now(), token_hash) == 1
-
-    def touch_session(self, token_hash: str) -> None:
-        self._run("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?", self._now(), token_hash)
-
-    def delete_session(self, token_hash: str) -> None:
-        self._run("DELETE FROM sessions WHERE token_hash = ?", token_hash)
-
     # --- чаты и их элементы --------------------------------------------------
 
     def _dek(self, chat_id: str) -> bytes:
@@ -505,27 +423,6 @@ class Repository:
         with self.lock:
             rust.storage.create_chat(self.conn, self.master, chat_id, user_id, title, state_to_json(state), (now, kind))
         return chat_id
-
-    _CHAT_COLUMNS = "id, user_id, title_enc, dek_wrapped, updated_at, kind, created_at"
-
-    def _chat(self, row: sqlite3.Row) -> Chat:
-        return rust.storage.chat(self.master, row)
-
-    def chat(self, chat_id: str) -> Chat | None:
-        row = self._one(f"SELECT {self._CHAT_COLUMNS} FROM chats WHERE id = ?", chat_id)
-        return None if row is None else self._chat(row)
-
-    def chats(self, user_id: str, skip_kind: str = "", *, only_kind: str | tuple[str, ...] | None = None) -> list[Chat]:
-        """Ограничения по виду применяются до расшифровки заголовков."""
-        return rust.storage.chats(self, user_id, skip_kind, only_kind)
-
-    def chat_count(self, user_id: str, kind: str) -> int:
-        return self._one("SELECT COUNT(*) AS n FROM chats WHERE user_id = ? AND kind = ?", user_id, kind)["n"]
-
-    def item_states(self, user_id: str) -> dict[str, list[tuple[str, str, bool]]]:
-        """Для списка чатов: вид, состояние и отметка «проверено» каждого элемента чатов владельца — без расшифровки
-        и без текстов. Чат -> [(kind, status, reviewed)] в порядке элементов."""
-        return rust.storage.item_states(self, user_id)
 
     def rename_chat(self, chat_id: str, title: str) -> None:
         with self.lock:
@@ -579,13 +476,6 @@ class Repository:
             raise CheckpointBusy(chat_id, gold_count=count)
         return wal
 
-    def chat_version(self, chat_id: str) -> int:
-        """Версия состояния без расшифровки: по ней шлюз узнаёт, годится ли состояние, которое он держит в памяти."""
-        row = self._one("SELECT version FROM chats WHERE id = ?", chat_id)
-        if row is None:
-            raise KeyError(chat_id)
-        return row["version"]
-
     def chat_secret(self, chat_id: str) -> bytes:
         """Ключ отпечатков блоков журнала отправленного — выведен из ключа чата (спецификация 2026-10-28, 7.2)."""
         return ledger.chat_secret(self._dek(chat_id))
@@ -602,32 +492,14 @@ class Repository:
         with self.lock:
             return rust.storage.save_undo(self.conn, self._dek(chat_id), chat_id, before, version, action)
 
-    def undo_action(self, chat_id: str) -> tuple[str, int] | None:
-        """Вид правки, которую можно отменить, и версия чата, к которой относится снимок; None — отменять нечего.
-        Снимок действует, только пока версия чата та, что дала правка (без расшифровки — для кнопки на странице)."""
-        row = self._one("SELECT undo_action, undo_version, version FROM chats WHERE id = ? AND undo_enc IS NOT NULL", chat_id)
-        if row is None or row["undo_version"] != row["version"]:
-            return None
-        return row["undo_action"], row["version"]
-
     def undo_snapshot(self, chat_id: str) -> tuple[ChatState, str, int, int] | None:
         """Снимок до правки, её вид, версия чата, которую дала правка, и нынешняя версия: снимок действует, только
         пока они равны. None — снимка нет."""
         with self.lock:
             return rust.storage.undo_snapshot(self.conn, self.master, chat_id)
 
-    def clear_undo(self, chat_id: str, undo_version: int) -> None:
-        self._run("UPDATE chats SET undo_enc = NULL, undo_action = NULL, undo_version = NULL "
-                  "WHERE id = ? AND undo_version = ?", chat_id, undo_version)
-
     def _item(self, row: sqlite3.Row, key: bytes) -> Item:
         return rust.storage.item(key, row)
-
-    def running_answers(self, chat_id: str) -> list[str]:
-        return [row["id"] for row in self._all(
-            "SELECT id FROM items WHERE chat_id = ? AND kind = 'answer' AND source IN ('api', 'local') "
-            "AND status IN ('queued', 'running')", chat_id,
-        )]
 
     def items(self, chat_id: str) -> list[Item]:
         with self.lock:
@@ -636,30 +508,8 @@ class Repository:
 
     def item(self, chat_id: str, item_id: str) -> Item | None:
         with self.lock:
-            row = self._one("SELECT * FROM items WHERE id = ? AND chat_id = ?", item_id, chat_id)
-            return None if row is None else self._item(row, self._dek(chat_id))
+            return rust.storage.read_item(self, chat_id, item_id)
 
-    def next_ready_input(self, chat_id: str, seq: int) -> str:
-        row = self._one(
-            "SELECT id FROM items WHERE chat_id = ? AND seq > ? AND kind = 'input' AND status = 'done' "
-            "ORDER BY seq LIMIT 1", chat_id, seq,
-        )
-        return row[0] if row else ""
-
-    def item_status(self, chat_id: str, item_id: str) -> str | None:
-        """Опрос задания без чтения и расшифровки оригинала и результата."""
-        row = self._one("SELECT status FROM items WHERE id = ? AND chat_id = ?", item_id, chat_id)
-        return None if row is None else row["status"]
-
-    def accepted_request(self, chat_id: str, receipt_hash: str, *, source: str = "api") -> tuple[str, str] | None:
-        row = self._one(
-            "SELECT id, status FROM items WHERE chat_id = ? AND source = ? AND kind = 'answer' "
-            "AND json_extract(meta, '$.receipt_hash') = ?", chat_id, source, receipt_hash,
-        )
-        return None if row is None else (row["id"], row["status"])
-
-    def manual_transfer(self, chat_id: str) -> sqlite3.Row | None:
-        return self._one("SELECT * FROM manual_transfers WHERE chat_id = ?", chat_id)
 
     def last_request(self, chat_id: str) -> dict[int, str] | None:
         with self.lock:
@@ -673,28 +523,11 @@ class Repository:
         return rust.storage.manual_digest(self._dek(chat_id), digest.encode("ascii"))
 
     def _protect_manual_digests(self) -> None:
-        sql = "SELECT chat_id, digest FROM manual_transfers WHERE digest NOT GLOB 'v1:*'"
-        if self._one(sql + " LIMIT 1") is None:
+        if not rust.storage.legacy_digests(self):
             return
         with self.lock, transaction(self.conn):
             rust.storage.protect_manual_digests(self.conn, self.master)
         self.truncate_wal()
-
-    def studio_manual_cleanup(self, chat_id: str) -> str | None:
-        row = self._one("SELECT digest FROM studio_manual_cleanup WHERE chat_id = ?", chat_id)
-        return row["digest"] if row else None
-
-    def studio_manual_owner(self, chat_id: str, digest: str) -> str | None:
-        row = self._one(
-            "SELECT c.user_id, m.digest FROM studio_manual_cleanup m JOIN chats c ON c.id = m.chat_id "
-            "WHERE c.id = ? AND c.kind = 'studio_manual'", chat_id,
-        )
-        if row is None or not hmac.compare_digest(row["digest"], digest):
-            return None
-        return row["user_id"]
-
-    def save_studio_manual_cleanup(self, chat_id: str, digest: str) -> None:
-        self._run("INSERT INTO studio_manual_cleanup (chat_id, digest) VALUES (?, ?)", chat_id, digest)
 
     def save_manual_transfer(self, chat_id: str, transfer_id: str, digest: str, count: int, state: ChatState) -> None:
         with self.lock:
@@ -704,9 +537,6 @@ class Repository:
     def manual_transfer_state(self, chat_id: str, transfer: sqlite3.Row) -> ChatState:
         with self.lock:
             return rust.storage.manual_transfer_state(self._dek(chat_id), chat_id, transfer)
-
-    def consume_manual_transfer(self, chat_id: str, transfer_id: str) -> bool:
-        return bool(self._run("DELETE FROM manual_transfers WHERE chat_id = ? AND id = ?", chat_id, transfer_id))
 
     def add_item(self, chat_id: str, item: Item, *, validate: Callable[[], None] | None = None) -> Item:
         """Элемент в очередь фоновой обработки: состояние чата не меняется. Возвращается с номером."""
@@ -744,22 +574,6 @@ class Repository:
         """Состояние обработки. error — причина отказа для пользователя, без его данных (FR-2.9)."""
         with self.lock:
             return rust.storage.update_meta(self.conn, chat_id, item_id, status, error, cancelled, None)
-
-    def recent_batches(self, user_id: str, batch: str | None = None) -> list:
-        return self._all(
-            """WITH files AS (
-                 SELECT i.chat_id, i.id, i.status, json_extract(i.meta, '$.error') AS error,
-                        json_extract(i.meta, '$.batch') AS batch, json_extract(i.meta, '$.position') AS position,
-                        i.created_at, i.rowid AS ord
-                 FROM items i JOIN chats c ON c.id = i.chat_id
-                 WHERE c.user_id = ? AND i.source = 'file' AND json_extract(i.meta, '$.batch') IS NOT NULL
-               ), recent AS (
-                 SELECT batch FROM files WHERE (? IS NULL OR batch = ?)
-                 GROUP BY batch ORDER BY max(created_at) DESC, max(ord) DESC LIMIT 100
-               )
-               SELECT files.* FROM files JOIN recent USING (batch) ORDER BY created_at DESC, ord DESC""",
-            user_id, batch, batch,
-        )
 
     def queue_item(self, chat_id: str, item_id: str) -> bool:
         """Готовый или отказавший входной текст — снова в очередь, одним UPDATE. False — он уже в очереди
@@ -821,14 +635,6 @@ class Repository:
 
     # --- элементы, исключённые из запросов облачной модели (раздел 10.1) --------------
 
-    def excluded_seqs(self, chat_id: str) -> frozenset[int]:
-        """Номера элементов, которые пользователь исключил из запросов: без расшифровки, для состава по умолчанию."""
-        return frozenset(row["seq"] for row in self._all("SELECT seq FROM items WHERE chat_id = ? AND excluded = 1", chat_id))
-
-    def set_item_excluded(self, chat_id: str, item_id: str, excluded: bool) -> bool:
-        """Отметка «не входит в запросы» у одного элемента; False — элемента нет."""
-        return self._run("UPDATE items SET excluded = ? WHERE id = ? AND chat_id = ?", int(excluded), item_id, chat_id) == 1
-
     def set_excluded(self, chat_id: str, shown: Iterable[int], excluded: Iterable[int]) -> None:
         """Выбор «Состава запроса»: у показанных номеров (shown) отметка ставится исключённым и снимается с остальных;
         у непоказанных элементов не меняется. Пишутся только номера элементов чата: форма может прислать сколько угодно
@@ -843,37 +649,11 @@ class Repository:
 
     # --- слои 4 и 5 в чате (FR-3.8) -------------------------------------------------
 
-    def chat_layers(self, chat_id: str) -> dict[str, bool]:
-        """Только явные решения пользователя в этом чате."""
-        row = self._one("SELECT layers, kind FROM chats WHERE id = ?", chat_id)
-        if row is None:
-            raise KeyError(chat_id)
-        return rust.storage.chat_layers(row)
-
     def set_chat_layer(self, chat_id: str, layer: str, enabled: bool) -> None:
         with self.lock, transaction(self.conn):
             return rust.storage.set_chat_layer(self.conn, chat_id, layer, bool(enabled))
 
-    def layer_defaults(self) -> dict[str, bool]:
-        raw = self.setting("layers.default")
-        return rust.storage.layer_defaults(DEFAULT_LAYERS, raw)
-
-    def set_layer_defaults(self, values: dict[str, bool]) -> None:
-        self.set_setting("layers.default", json.dumps({name: bool(values[name]) for name in DEFAULT_LAYERS}))
-
-    def label_style(self) -> str:
-        """Вид метки новых чатов (FR-5.10): angle — <ТИП_N>, square — [[ТИП_N]]."""
-        return self.setting("labels.style") or "angle"
-
-    def set_label_style(self, style: str) -> None:
-        if style not in LABEL_STYLES:
-            raise ValueError(style)
-        self.set_setting("labels.style", style)
-
     # --- подключения к облачным моделям (FR-8.1, FR-8.3) --------------------------------
-
-    def _provider(self, row: sqlite3.Row) -> Provider:
-        return rust.storage.provider(self.global_key, row)
 
     def add_provider(self, provider: Provider) -> str:
         provider_id = uuid.uuid4().hex
@@ -886,37 +666,11 @@ class Repository:
         with self.lock, transaction(self.conn):
             return rust.storage.save_provider(self.conn, self.global_key, provider.id, provider, api_key, None)
 
-    def providers(self) -> list[Provider]:
-        return rust.storage.providers(self, self.global_key)
-
-    def provider(self, provider_id: str) -> Provider | None:
-        row = self._one("SELECT * FROM providers WHERE id = ?", provider_id)
-        return None if row is None else self._provider(row)
-
-    def delete_provider(self, provider_id: str) -> bool:
-        return self._run("DELETE FROM providers WHERE id = ?", provider_id) == 1
-
     def provider_usage(self, provider: Provider) -> dict:
         with self.lock:
             return rust.storage.provider_usage(self.conn, provider.id, provider.models)
 
-    def chat_provider(self, chat_id: str) -> tuple[str | None, str]:
-        """Подключение и модель, выбранные в чате; подключение могли удалить — тогда вызывающий получит None."""
-        row = self._one("SELECT provider_id, model FROM chats WHERE id = ?", chat_id)
-        if row is None:
-            raise KeyError(chat_id)
-        return row["provider_id"], row["model"]
-
-    def set_chat_provider(self, chat_id: str, provider_id: str | None, model: str) -> None:
-        if self._run("UPDATE chats SET provider_id = ?, model = ? WHERE id = ?", provider_id, model, chat_id) != 1:
-            raise KeyError(chat_id)
-
     # --- ключи доступа программ (FR-13.1) ------------------------------------------
-
-    def _api_key(self, row: sqlite3.Row | None) -> ApiKey | None:
-        if row is None:
-            return None
-        return rust.storage.api_key(self.global_key, row, KEY_LAYERS)
 
     def add_api_key(
         self, user_id: str, name: str, token_hash: str, tail: str,
@@ -930,35 +684,9 @@ class Repository:
                                      (upstream, models, layers or KEY_LAYERS, hold_secrets), KEY_LAYERS, self._now())
         return key_id
 
-    def set_key_chat(self, key_id: str, chat_id: str | None) -> None:
-        """Текущий чат шлюза ключа; None — следующий новый разговор начнёт новый чат («Начать заново»)."""
-        self._run("UPDATE api_keys SET chat_id = ? WHERE id = ?", chat_id, key_id)
-
-    def restart_key_chat(self, key_id: str) -> None:
-        """Explicit reset: clients without stable session ids get a new persistent namespace. Identified sessions can
-        continue their existing conversation; a new session or X-Cleaner-Conversation-Id starts a separate one."""
-        self._run("UPDATE api_keys SET chat_id = NULL, agent_epoch = agent_epoch + 1 WHERE id = ?", key_id)
-
-    def api_key_by_hash(self, token_hash: str) -> ApiKey | None:
-        return self._api_key(self._one("SELECT * FROM api_keys WHERE token_hash = ?", token_hash))
-
-    def api_key(self, key_id: str) -> ApiKey | None:
-        return self._api_key(self._one("SELECT * FROM api_keys WHERE id = ?", key_id))
-
     def api_keys(self, user_id: str | None = None) -> list[ApiKey]:
         """Ключи пользователя, None — всех; новые первыми."""
         return rust.storage.api_keys(self, self.global_key, KEY_LAYERS, user_id)
-
-    def disable_api_key(self, key_id: str) -> bool:
-        """Отзыв насовсем: включить отозванный ключ нельзя, выпускается новый."""
-        return self._run("UPDATE api_keys SET disabled = 1 WHERE id = ?", key_id) == 1
-
-    def disable_api_keys(self, user_id: str) -> int:
-        """Отзыв всех действующих ключей пользователя; число отозванных."""
-        return self._run("UPDATE api_keys SET disabled = 1 WHERE user_id = ? AND disabled = 0", user_id)
-
-    def touch_api_key(self, key_id: str) -> None:
-        self._run("UPDATE api_keys SET last_used_at = ? WHERE id = ?", self._now(), key_id)
 
     # --- разговоры агентов и журнал отправленного (спецификация 2026-10-28, 6.3, 7) -------------
 
@@ -982,14 +710,6 @@ class Repository:
         now = self._now()
         with self.lock, transaction(self.conn):
             return rust.storage.add_conversation(self.conn, conv_id, chat_id, key_id, session, now)
-
-    def touch_conversation(self, conv_id: str, session: str) -> None:
-        """Запрос разговора: время и счётчик; сессия агента записывается первая увиденная — для просмотра."""
-        self._run(
-            "UPDATE agent_conversations SET last_seen = ?, requests = requests + 1, "
-            "session = CASE WHEN session = '' THEN ? ELSE session END WHERE id = ?",
-            self._now(), session, conv_id,
-        )
 
     def _insert_ledger(self, key: bytes, entries: Iterable[LedgerEntry], now: str) -> list[LedgerEntry]:
         """Под замком и в транзакции вызывающего. INSERT OR IGNORE: блок, записанный параллельным запросом, остаётся
@@ -1027,12 +747,7 @@ class Repository:
     def ledger_page(self, chat_id: str, offset: int, limit: int) -> list[tuple[LedgerEntry, str]]:
         """Записи журнала чата шлюза — новые первыми — и время первой записи каждой; limit -1 — все."""
         with self.lock:
-            key = self._dek(chat_id)
-            rows = self._all(
-                "SELECT l.* FROM agent_ledger l JOIN agent_conversations c ON c.id = l.conversation WHERE c.chat_id = ? AND c.last_seen > ? "
-                "ORDER BY l.first_seen DESC, l.rowid DESC LIMIT ? OFFSET ?",
-                chat_id, self._ledger_cutoff(), limit, offset,
-            )
+            key, rows = rust.storage.history_rows(self, chat_id, offset, limit, False)
         return rust.storage.ledger_page(key, rows)
 
     def add_agent_receipt(self, chat_id: str, conversation: str, receipt: dict, receipt_id: str | None = None) -> str:
@@ -1045,26 +760,14 @@ class Repository:
             rust.storage.store_receipt(self.conn, self._dek(chat_id), request_id, conversation, self._now(), data)
         return request_id
 
-    @staticmethod
-    def _agent_receipt(key: bytes, row: sqlite3.Row) -> dict:
-        return rust.storage.receipt(key, row)
-
     def agent_receipts(self, chat_id: str, offset: int = 0, limit: int = 20) -> list[dict]:
         with self.lock:
-            key = self._dek(chat_id)
-            rows = self._all(
-                "SELECT r.* FROM agent_receipts r JOIN agent_conversations c ON c.id = r.conversation WHERE c.chat_id = ? AND c.last_seen > ? "
-                "ORDER BY r.created_at DESC, r.rowid DESC LIMIT ? OFFSET ?", chat_id, self._ledger_cutoff(), limit, offset,
-            )
+            key, rows = rust.storage.history_rows(self, chat_id, offset, limit, True)
         return rust.storage.receipts(key, rows)
 
     def agent_receipt(self, chat_id: str, request_id: str) -> dict | None:
         with self.lock:
-            row = self._one(
-                "SELECT r.* FROM agent_receipts r JOIN agent_conversations c ON c.id = r.conversation "
-                "WHERE c.chat_id = ? AND r.id = ? AND c.last_seen > ?", chat_id, request_id, self._ledger_cutoff(),
-            )
-            return None if row is None else self._agent_receipt(self._dek(chat_id), row)
+            return rust.storage.read_receipt(self, chat_id, request_id)
 
     def prune_agent(self, before: str) -> int:
         """Удаляет просроченные разговоры и осиротевшие чаты, включая просроченные текущие чаты ключей."""
@@ -1082,18 +785,6 @@ class Repository:
             raise CheckpointBusy(orphans[0] if orphans else "")
         return len(orphans)
 
-    # --- настройки в базе ---------------------------------------------------------
-
-    def setting(self, key: str) -> str | None:
-        row = self._one("SELECT value FROM settings WHERE key = ?", key)
-        return None if row is None else row["value"]
-
-    def set_setting(self, key: str, value: str) -> None:
-        self._run(
-            "INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            key, value,
-        )
-
     # --- эталонный набор (FR-6.10, QA-1) -----------------------------------------------
 
     def add_gold(self, user_id: str | None, text: str, spans: list[dict], metadata: dict | None = None,
@@ -1101,17 +792,6 @@ class Repository:
         metadata = metadata or {}
         with self.lock, transaction(self.conn):
             return rust.storage.save_gold(self, user_id, text, spans, metadata, source_item, shown)
-
-    def gold_annotation(self, gold_id: str) -> tuple[str, list] | None:
-        row = self._one("SELECT text_enc, spans_enc FROM gold WHERE id = ?", gold_id)
-        if row:
-            return rust.storage.gold_annotation(self.global_key, gold_id, row)
-        return None
-
-    def gold(self) -> list[GoldRow]:
-        key = self.global_key
-        rows = self._all("SELECT * FROM gold ORDER BY created_at, id")
-        return rust.storage.gold_rows(key, rows, False)
 
     def gold_overview(self) -> tuple[int, dict]:
         from cleaner.eval.coverage import matrix
@@ -1121,8 +801,7 @@ class Repository:
 
     def delete_gold(self, gold_id: str) -> bool:
         with self.lock:
-            self._gold_overview = None
-            deleted = self._run("DELETE FROM gold WHERE id = ?", gold_id) == 1
+            deleted = rust.storage.delete_gold(self, gold_id)
         if deleted and self.truncate_wal() == "busy":
             self.audit("error", kind=CheckpointBusy.__name__, stage="gold_delete")
         return deleted
@@ -1140,24 +819,15 @@ class Repository:
     def chat_gold(self, chat_id: str) -> list[str]:
         return list(self.gold_links(chat_id))
 
-    def gold_links(self, chat_id: str) -> dict[str, dict]:
-        """Примеры эталона, сохранённые из чата: отметка chat в метаданных (ChatService.save_gold) или источник по
-        умолчанию «chat:<id>» у сохранённых до отметки. Расшифровываются только метаданные, не тексты."""
-        key = self.global_key
-        rows = self._all("SELECT id, metadata_enc FROM gold WHERE metadata_enc IS NOT NULL")
-        return rust.storage.gold_links(key, chat_id, rows)
-
     # --- словарь, шаблоны, политики -------------------------------------------
 
     def dictionary_timestamps(self) -> Iterator[str]:
         """Следующие отметки в порядке вставки внутри одной транзакции импорта."""
-        last = self.conn.execute("SELECT max(created_at) FROM dictionary").fetchone()[0]
-        stamp = self.clock.now()
-        if last:
-            stamp = max(stamp, datetime.fromisoformat(last) + timedelta(microseconds=1))
+        step = timedelta(microseconds=1)
+        stamp = rust.storage.dictionary_start(self, step)
         while True:
             yield stamp.isoformat(timespec="microseconds")
-            stamp += timedelta(microseconds=1)
+            stamp += step
 
     def _insert_dictionary(
         self, list_: str, value: str, type_: EntityType | None, aliases: tuple[str, ...], comment: str,
@@ -1196,42 +866,11 @@ class Repository:
             rust.storage.update_dictionary(self.conn, key, entry_id, aliases, comment, inflect)
         dictionary.inflected.cache_clear()
 
-    def dictionary(self) -> list[DictionaryRow]:
-        key = self.global_key
-        rows = self._all("SELECT * FROM dictionary ORDER BY created_at, id")
-        return rust.storage.dictionary(key, rows)
-
-    def in_dictionary(self, list_: str, value: str) -> bool:
-        """Значение уже есть в списке — без учёта регистра, как при импорте CSV. Значения зашифрованы,
-        поэтому сравнение — после расшифровки только значений нужного списка, до первого совпадения."""
-        return rust.storage.in_dictionary(self, list_, value)
-
-    def delete_dictionary(self, entry_id: str) -> None:
-        self._run("DELETE FROM dictionary WHERE id = ?", entry_id)
-        dictionary.inflected.cache_clear()
-
     def add_pattern(self, name: str, regex: str, type_: EntityType) -> str:
         pattern_id = uuid.uuid4().hex
         with self.lock:
             rust.storage.add_pattern(self.conn, self.global_key, pattern_id, name, regex, type_.value)
         return pattern_id
-
-    def patterns(self) -> list[PatternRow]:
-        records = self._all("SELECT * FROM patterns ORDER BY rowid")
-        return rust.storage.patterns(self.global_key, records)
-
-    def delete_pattern(self, pattern_id: str) -> bool:
-        deleted = self._run("DELETE FROM patterns WHERE id = ?", pattern_id) == 1
-        if deleted and self.truncate_wal() == "busy":
-            self.audit("error", kind=CheckpointBusy.__name__, stage="pattern_delete")
-        return deleted
-
-    def policies(self) -> dict[EntityType, Policy]:
-        rows = self._all("SELECT type, policy FROM policies")
-        return rust.storage.policies(rows)
-
-    def set_policy(self, type_: EntityType, policy: Policy) -> None:
-        self._run("INSERT OR REPLACE INTO policies(type, policy) VALUES (?, ?)", type_.value, policy.value)
 
     def internal_suffixes(self) -> tuple[str, ...]:
         raw = self.setting(SUFFIXES_KEY)
@@ -1267,20 +906,7 @@ class Repository:
             rust.storage.purge_audit(self.conn, now.isoformat(timespec="seconds"), before, AUDIT_DAYS)
         self._audit_purged = now.date().isoformat()
 
-    @staticmethod
-    def _audit_where(
-        event: str | None, user_id: str | None, since: str | None, before: str | None, kind: str | None,
-    ) -> tuple[str, list]:
-        """Условие отбора журнала; событие и время идут по индексам audit_by_event и audit_by_ts."""
-        return rust.storage.audit_where(event, user_id, since, before, kind)
-
-    def audit_count(
-        self, event: str | None = None, user_id: str | None = None,
-        since: str | None = None, before: str | None = None, kind: str | None = None,
-    ) -> int:
-        """Число событий отбора audit_events — без загрузки строк и разбора JSON."""
-        where, args = self._audit_where(event, user_id, since, before, kind)
-        return self._one("SELECT COUNT(*) FROM audit" + where, *args)[0]
+    _audit_where = staticmethod(rust.storage.audit_where)
 
     def audit_sums(
         self, event: str, fields: tuple[str, ...], counters: tuple[str, ...], since: str | None = None,
@@ -1315,7 +941,7 @@ class Repository:
                 rust.storage.audit_snapshot(self.conn, snapshot, (event, user_id, since, before, None))
 
             def batches():
-                with closing(snapshot.execute("SELECT * FROM events ORDER BY rowid")) as rows:
+                with closing(rust.storage.audit_cursor(snapshot)) as rows:
                     while chunk := rows.fetchmany(256):
                         yield rust.storage.audit_rows(chunk)
 
@@ -1324,7 +950,7 @@ class Repository:
 
     def backup(self, target: Path) -> None:
         """Копия базы средствами SQLite, без остановки службы. Ключ в копию не входит."""
-        path = self._one("PRAGMA database_list")["file"]
+        path = rust.storage.database_path(self)
         if not path:
             with self.lock:
                 db.backup(self.conn, target)

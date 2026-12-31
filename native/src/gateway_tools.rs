@@ -108,6 +108,10 @@ impl AgentCalls {
         Self::default()
     }
 
+    fn part_index(&self, part: &Dict<'_>) -> PyResult<usize> {
+        self.index(part, string(part, "id")?.as_deref())
+    }
+
     fn heads<'py>(
         &mut self,
         parts: &Obj<'py>,

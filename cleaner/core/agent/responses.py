@@ -15,17 +15,13 @@ from dataclasses import dataclass, field
 from cleaner.native import rust
 from cleaner.core.agent import ledger
 from cleaner.core.agent.stream import DeltaRestorer, RestorationBudget, map_strings
-from cleaner.core.agent.walk import (
-    OTHER_KEYS, SCHEMA_KEYS, Unit, parsed_arguments, strings,
-)
+from cleaner.core.agent.walk import Unit, parsed_arguments
 from cleaner.core.types import ChatState, Settings
 MEDIA = frozenset({"input_image", "input_file", "input_audio"})
 OPAQUE = frozenset({"reasoning", "compaction", "context_compaction", "web_search_call", "image_generation_call"})
 KEEP = ("id", "status")         # из элемента агента при сборке: в отпечатке их нет
-_ITEM_KEYS = frozenset({"type", "id", "call_id", "status"})
 _MESSAGE_KEYS = frozenset({"type", "id", "role", "content", "status"})
 _TOOLS_ITEM_KEYS = frozenset({"type", "id", "role", "tools"})
-_TOOL_SERVICE = frozenset({"type", "name", "strict", "format"})     # format — грамматика свободного инструмента
 _USAGE = {"input_tokens": "input", "output_tokens": "output", "input_tokens_details.cached_tokens": "cache_read"}
 
 
@@ -59,15 +55,7 @@ def structural(body: dict) -> list[str]:
 def _tool_def(node: dict, clean: Callable[[str], str]) -> dict:
     """Описание инструмента: вид, имя, strict и грамматика format — служебные; схема parameters — без служебных ключей
     схемы; пространство имён — вложенные описания тем же порядком."""
-    out = {}
-    for key, value in node.items():
-        if key in _TOOL_SERVICE:
-            out[key] = value
-        elif key == "tools" and isinstance(value, list):
-            out[key] = [_tool_def(tool, clean) if isinstance(tool, dict) else strings(tool, clean, _ITEM_KEYS) for tool in value]
-        else:
-            out[key] = strings(value, clean, SCHEMA_KEYS if key == "parameters" else OTHER_KEYS)
-    return out
+    return rust.agent_sanitize("responses", "tool_def", node, clean, None)
 
 
 def sanitize_unit(unit: Unit, clean: Callable[[str], str]) -> object:
@@ -86,9 +74,7 @@ def placeholder(unit: Unit, reason: str) -> object:
 
 
 def model_kind(node: dict) -> str:
-    if node.get("type") in OPAQUE:
-        return "opaque"
-    return "text" if node.get("type") == "output_text" else "tool_use"
+    return rust.agent_model_kind("responses", node)
 
 
 def ledger_node(role: str, kind: str, node: object) -> object:
@@ -107,7 +93,7 @@ def add_instruction(body: dict, text: str) -> dict:
 
 
 def error_event(message: str) -> dict:
-    return {"type": "error", "code": "server_error", "message": message, "param": None}
+    return rust.agent_error_event("responses", message)
 
 
 def usage(event: dict) -> dict[str, int]:
@@ -159,7 +145,7 @@ class ResponsesStream:
 
     @staticmethod
     def finished(event: dict) -> bool:
-        return event.get("type") in ("response.completed", "response.incomplete", "response.failed")
+        return rust.agent_finished("responses", event, None)
 
     def _slot(self, event: dict) -> tuple[tuple, _Part]:
         key = (self._item_key(event.get("item_id"), event.get("output_index")), event.get("content_index", 0))
@@ -176,12 +162,7 @@ class ResponsesStream:
 
     def _close(self, item_id: object = None, output_index: object = None) -> list[dict]:
         """Остатки текста открытых частей элемента (всех — без id и индекса) перед его итоговым объектом."""
-        out = []
-        for key, part in self.texts.items():
-            if not part.done and ((item_id is None and output_index is None) or key[0] == self._item_key(item_id, output_index)):
-                part.done = True
-                out += self._delta(key, part, part.restorer.finish())
-        return out
+        return rust.agent_responses_close(self, item_id, output_index)
 
     def _pair(self, item: dict, restored: dict) -> None:
         self.pairs.append((_call_node(restored), _item_node(item)))

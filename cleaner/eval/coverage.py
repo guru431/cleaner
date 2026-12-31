@@ -1,11 +1,9 @@
 """Покрытие собственного эталона: только счётчики и явные отметки проверившего."""
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Sequence
 
-from cleaner.core.types import EntityType
-from cleaner.eval.metrics import CLASSES, class_table, entity_classes
+from cleaner.eval.metrics import CLASSES, class_table
 from cleaner.native import rust
 
 SCENARIOS = (
@@ -19,18 +17,7 @@ CHECKS = (
 
 
 def metadata(scenario: str = "", checks: Sequence[str] = (), purpose: str = "", source: str = "") -> dict:
-    if scenario and scenario not in dict(SCENARIOS):
-        raise ValueError("Неизвестный сценарий эталона")
-    if set(checks) - dict(CHECKS).keys():
-        raise ValueError("Неизвестная отметка проверки эталона")
-    if purpose not in ("", "tuning", "control"):
-        raise ValueError("Неизвестное назначение эталона")
-    result = {"scenario": scenario, "checks": sorted(set(checks))}
-    if purpose:
-        if not source or len(source) > 256:
-            raise ValueError("Укажите источник документа (до 256 знаков)")
-        result.update(purpose=purpose, source=source)
-    return result
+    return rust.eval_metadata(scenario, checks, purpose, source, dict(SCENARIOS), dict(CHECKS))
 
 
 def matrix(examples: Sequence) -> dict:
@@ -46,26 +33,5 @@ def matrix(examples: Sequence) -> dict:
 
 def independence(rows):
     """Control coverage by distinct document, without exposing document identifiers."""
-    sources = {}
-    missing = {}
-    for row in rows:
-        if row.metadata.get("purpose") != "control":
-            continue
-        entities = {}
-        for span in row.spans:
-            entities.setdefault(span["entity"], []).append(span)
-        for mentions in entities.values():
-            for title in entity_classes((EntityType(m["type"]), m.get("origin", ""), m.get("secret_context", ""))
-                                        for m in mentions):
-                sources.setdefault(title, Counter())[row.metadata.get("source")] += 1
-                missing.setdefault(title, Counter())[row.metadata.get("scenario")] += 1
-    result = []
-    for title, _, target in CLASSES:
-        if target is None:
-            continue
-        counts = sources.get(title, Counter())
-        total = sum(counts.values())
-        scenario = min(SCENARIOS, key=lambda pair: missing.get(title, {}).get(pair[0], 0))[1]
-        result.append((title, len(counts.keys() - {None, ""}), total,
-                       round(100 * max(counts.values(), default=0) / total) if total else 0, scenario))
-    return result
+    targets = [title for title, _, target in CLASSES if target is not None]
+    return rust.eval_independence(rows, class_table(), targets, SCENARIOS)

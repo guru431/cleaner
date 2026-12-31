@@ -61,12 +61,21 @@ impl<'a> Input<'a> {
     }
 }
 
+#[cfg(feature = "python")]
+#[path = "detectors_capture.rs"]
+mod capture;
+#[cfg(any(feature = "python", test))]
+#[path = "detectors_merge.rs"]
+mod combine;
 #[path = "detectors_composed.rs"]
 pub mod composed;
 #[path = "detectors_credentials.rs"]
 pub mod credentials;
 #[path = "detectors_dictionary.rs"]
 pub mod dictionary;
+#[cfg(any(feature = "python", test))]
+#[path = "detectors_hosts.rs"]
+mod hosts;
 #[path = "detectors_infra.rs"]
 pub mod infra;
 #[path = "detectors_keys.rs"]
@@ -75,6 +84,8 @@ pub mod keys;
 pub mod llm;
 #[path = "detectors_ner.rs"]
 pub mod ner;
+#[path = "detectors_network.rs"]
+pub mod network;
 #[path = "detectors_orgs.rs"]
 pub mod orgs;
 #[path = "detectors_rules.rs"]
@@ -93,6 +104,7 @@ fn invalid() -> PyErr {
 #[cfg(feature = "python")]
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     secrets::register(m)?;
+    combine::register(m)?;
     composed::register(m)?;
     credentials::register(m)?;
     dictionary::register(m)?;

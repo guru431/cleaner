@@ -59,7 +59,7 @@ fn pref_set<'py>(defaults: &Dict<'py>, values: &Dict<'py>) -> PyResult<Dict<'py>
 }
 
 #[pyfunction]
-fn layer_defaults<'py>(defaults: &Dict<'py>, raw: &Obj<'py>) -> PyResult<Dict<'py>> {
+pub(super) fn layer_defaults<'py>(defaults: &Dict<'py>, raw: &Obj<'py>) -> PyResult<Dict<'py>> {
     if !raw.is_truthy()? {
         return defaults.copy();
     }
@@ -67,7 +67,7 @@ fn layer_defaults<'py>(defaults: &Dict<'py>, raw: &Obj<'py>) -> PyResult<Dict<'p
 }
 
 #[pyfunction]
-fn chat_layers<'py>(row: &Obj<'py>) -> PyResult<Dict<'py>> {
+pub(super) fn chat_layers<'py>(row: &Obj<'py>) -> PyResult<Dict<'py>> {
     let layers = loads(&row.get_item("layers")?)?.cast_into::<PyDict>()?;
     let result = PyDict::new(row.py());
     for (name, value) in layers.iter() {
@@ -101,7 +101,7 @@ fn set_chat_layer(conn: &Obj<'_>, chat: &str, name: &str, enabled: bool) -> PyRe
 }
 
 #[pyfunction]
-fn provider<'py>(key: &[u8], row: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn provider<'py>(key: &[u8], row: &Obj<'py>) -> PyResult<Obj<'py>> {
     let id: String = row.get_item("id")?.extract()?;
     let token = open_text(
         key,
@@ -126,7 +126,7 @@ fn provider<'py>(key: &[u8], row: &Obj<'py>) -> PyResult<Obj<'py>> {
 }
 
 #[pyfunction]
-fn providers<'py>(repo: &Obj<'py>, key: &[u8]) -> PyResult<Vec<Obj<'py>>> {
+pub(super) fn providers<'py>(repo: &Obj<'py>, key: &[u8]) -> PyResult<Vec<Obj<'py>>> {
     let rows = repo.call_method1("_all", ("SELECT * FROM providers ORDER BY name, id",))?;
     rows.try_iter()?.map(|row| provider(key, &row?)).collect()
 }
@@ -271,7 +271,7 @@ fn provider_usage<'py>(conn: &Obj<'py>, id: &str, models: Vec<String>) -> PyResu
 }
 
 #[pyfunction]
-fn api_key<'py>(key: &[u8], row: &Obj<'py>, defaults: &Dict<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn api_key<'py>(key: &[u8], row: &Obj<'py>, defaults: &Dict<'py>) -> PyResult<Obj<'py>> {
     let py = row.py();
     let id: String = row.get_item("id")?.extract()?;
     let name = open_text(
@@ -351,6 +351,62 @@ fn add_api_key(
     Ok(())
 }
 
+#[pyfunction]
+fn local_settings<'py>(repo: &Obj<'py>, factory: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let py = repo.py();
+    let defaults = factory.call0()?;
+    let setting = |key: &str| repo.call_method1("setting", (format!("local_llm.{key}"),));
+    let value = |key: &str| -> PyResult<Obj<'py>> {
+        let current = setting(key)?;
+        if current.is_truthy()? {
+            Ok(current)
+        } else {
+            defaults.getattr(key)
+        }
+    };
+    let stored = setting("trusted")?;
+    let trusted = if stored.is_truthy()? {
+        py.import("builtins")?
+            .getattr("frozenset")?
+            .call1((loads(&stored)?,))?
+    } else {
+        defaults.getattr("trusted")?
+    };
+    let schema = setting("schema")?;
+    let schema = !schema.is_truthy()? || schema.eq("response_format")?;
+    factory.call1((
+        value("url")?,
+        value("model")?,
+        trusted,
+        schema,
+        value("ocr_model")?,
+    ))
+}
+
+#[pyfunction]
+fn save_local_settings(repo: &Obj<'_>, settings: &Obj<'_>) -> PyResult<()> {
+    transaction(&repo.getattr("conn")?)?;
+    let trusted = repo
+        .py()
+        .import("builtins")?
+        .getattr("sorted")?
+        .call1((settings.getattr("trusted")?,))?;
+    let schema = if settings.getattr("schema")?.is_truthy()? {
+        "response_format"
+    } else {
+        "prompt"
+    };
+    for key in ["url", "model", "ocr_model"] {
+        repo.call_method1(
+            "set_setting",
+            (format!("local_llm.{key}"), settings.getattr(key)?),
+        )?;
+    }
+    repo.call_method1("set_setting", ("local_llm.trusted", dumps(&trusted, true)?))?;
+    repo.call_method1("set_setting", ("local_llm.schema", schema))?;
+    Ok(())
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(
         m,
@@ -358,6 +414,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         allowed_models,
         key_tail,
         layer_defaults,
+        local_settings,
+        save_local_settings,
         chat_layers,
         set_chat_layer,
         provider,

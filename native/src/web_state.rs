@@ -1,12 +1,18 @@
 //! Request admission and volatile server state. Time is injected and only
 //! already encrypted receipts and one-time keys are kept between requests.
 use super::{Dict, Obj};
+use crate::crypto;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use indexmap::IndexMap;
 use pyo3::{
     prelude::*,
-    types::{PyBytes, PyDict, PyList},
+    types::{PyBytes, PyDict, PyList, PyTuple},
 };
 use std::collections::{HashMap, HashSet};
+use zeroize::Zeroizing;
+
+#[path = "web_keys.rs"]
+mod keys;
 
 #[pyclass(module = "_cleaner_core")]
 struct AgentSlots {
@@ -113,6 +119,56 @@ impl IssuedKeys {
     fn __len__(&self) -> usize {
         self.entries.len()
     }
+
+    fn prune(&mut self, now: f64) {
+        self.entries.retain(|_, entry| entry.expires > now);
+    }
+
+    fn issue(
+        &mut self,
+        now: f64,
+        secret: &[u8],
+        session: &str,
+        user: String,
+        key_id: String,
+        key: &str,
+    ) -> PyResult<Option<String>> {
+        let failed = || pyo3::exceptions::PyValueError::new_err("key encryption failed");
+        let ticket = URL_SAFE_NO_PAD.encode(crypto::random::<32>().map_err(|_| failed())?);
+        let aad = format!("{session}{ticket}");
+        let sealed = crypto::seal(secret, key.as_bytes(), aad.as_bytes()).map_err(|_| failed())?;
+        Ok(self
+            .put(
+                now,
+                ticket.clone(),
+                user,
+                session.to_owned(),
+                key_id,
+                sealed,
+            )
+            .then_some(ticket))
+    }
+
+    fn reveal<'py>(
+        &mut self,
+        py: Python<'py>,
+        now: f64,
+        secret: &[u8],
+        session: &str,
+        ticket: &str,
+    ) -> PyResult<Option<(String, Bound<'py, pyo3::types::PyString>)>> {
+        let Some((id, sealed)) = self.take(now, session, ticket) else {
+            return Ok(None);
+        };
+        let aad = format!("{session}{ticket}");
+        let plain = Zeroizing::new(
+            crypto::unseal(secret, &sealed, aad.as_bytes())
+                .map_err(|_| pyo3::exceptions::PyValueError::new_err("key decryption failed"))?,
+        );
+        let key = std::str::from_utf8(&plain)
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid key"))?;
+        Ok(Some((id, pyo3::types::PyString::new(py, key))))
+    }
     fn put(
         &mut self,
         now: f64,
@@ -122,7 +178,7 @@ impl IssuedKeys {
         key_id: String,
         sealed: Vec<u8>,
     ) -> bool {
-        self.entries.retain(|_, entry| entry.expires > now);
+        self.prune(now);
         if self.entries.len() >= 256
             || self.entries.values().filter(|v| v.user == user).count() >= 16
         {
@@ -141,7 +197,7 @@ impl IssuedKeys {
         true
     }
     fn take(&mut self, now: f64, session: &str, ticket: &str) -> Option<(String, Vec<u8>)> {
-        self.entries.retain(|_, entry| entry.expires > now);
+        self.prune(now);
         if self.entries.get(ticket)?.session != session {
             return None;
         }
@@ -217,6 +273,47 @@ fn key_options(
             .filter_map(|(name, _)| name.strip_prefix(&prefix).map(str::to_owned))
             .collect(),
     )
+}
+
+/// Under the task lock a worker and a cancellation compete for the same
+/// payload. An expired job uses the normal cancellation path. Clear file
+/// bytes before calling any callback, including on deferred executors.
+#[pyfunction]
+fn claim_job<'py>(task: &Obj<'py>, now: Option<f64>) -> PyResult<Option<(Obj<'py>, Obj<'py>)>> {
+    if !task.getattr("state")?.eq("queued")? {
+        return Ok(None);
+    }
+    let py = task.py();
+    let deadline = task.getattr("deadline")?.extract::<Option<f64>>()?;
+    let run = now.is_some_and(|time| deadline.is_none_or(|limit| time < limit));
+    let payload = if run {
+        (task.getattr("fn")?, task.getattr("args")?)
+    } else {
+        (py.None().into_bound(py), task.getattr("future")?)
+    };
+    task.setattr("state", if run { "running" } else { "cancelled" })?;
+    task.setattr("fn", py.None())?;
+    task.setattr("args", PyTuple::empty(py))?;
+    let timer = task.getattr("timer")?;
+    if !timer.is_none() {
+        timer.call_method0("cancel")?;
+    }
+    Ok(Some(payload))
+}
+
+#[pyfunction]
+fn cancel_targets<'py>(
+    tasks: &Dict<'py>,
+    chat: &str,
+    item: Option<&str>,
+) -> PyResult<Vec<Obj<'py>>> {
+    let mut result = vec![];
+    for (_, task) in tasks.iter() {
+        if task.getattr("chat")?.eq(chat)? && (item.is_none() || task.getattr("item")?.eq(item)?) {
+            result.push(task);
+        }
+    }
+    Ok(result)
 }
 
 #[pyfunction]
@@ -324,11 +421,14 @@ fn job_batches<'py>(rows: &Obj<'py>) -> PyResult<(Dict<'py>, bool)> {
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    keys::register(m)?;
     m.add_class::<AgentSlots>()?;
     m.add_class::<IssuedKeys>()?;
     m.add_class::<ManualCopies>()?;
     m.add_function(wrap_pyfunction!(body_admission, m)?)?;
     m.add_function(wrap_pyfunction!(key_options, m)?)?;
+    m.add_function(wrap_pyfunction!(claim_job, m)?)?;
+    m.add_function(wrap_pyfunction!(cancel_targets, m)?)?;
     m.add_function(wrap_pyfunction!(owned_jobs, m)?)?;
     m.add_function(wrap_pyfunction!(job_overview, m)?)?;
     m.add_function(wrap_pyfunction!(job_positions, m)?)?;

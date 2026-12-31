@@ -8,6 +8,9 @@ use pyo3::{
 };
 use std::collections::BTreeSet;
 
+#[path = "api_studio.rs"]
+mod studio;
+
 type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
 
@@ -511,6 +514,7 @@ fn studio_rule_check(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    studio::register(m)?;
     m.add_function(wrap_pyfunction!(studio_preview, m)?)?;
     m.add_function(wrap_pyfunction!(api_restore, m)?)?;
     m.add_function(wrap_pyfunction!(api_entities, m)?)?;

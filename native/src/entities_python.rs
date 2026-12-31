@@ -7,7 +7,7 @@ use super::{
     people::{self, Mention, Parts, Person},
     post::{self, LinkHosts, RestoreExtras},
     readers::LinkReaders,
-    resolver::resolve_entities,
+    resolver::snapshot,
 };
 use crate::restore::Piece;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
@@ -243,6 +243,7 @@ fn retained_marks(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    super::morphology::register(m)?;
     m.add_class::<BareLinks>()?;
     m.add_class::<RestoreExtras>()?;
     m.add_class::<LinkHosts>()?;
@@ -272,7 +273,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         person_compatible,
         person_add,
         person_rank,
-        resolve_entities,
+        snapshot::resolve_entities,
+        snapshot::name_parts,
+        snapshot::name_rules,
         super::dotted,
         super::separator,
         super::unpadded,

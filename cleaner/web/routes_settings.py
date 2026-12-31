@@ -12,8 +12,7 @@ from dataclasses import replace
 from cleaner.core.types import ChatState, CustomPattern
 from cleaner.core.pipeline import sanitize
 from datetime import date, datetime, time, timedelta, timezone
-from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 import regex
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -36,7 +35,7 @@ from cleaner.eval import coverage, runner
 from cleaner.eval.metrics import CLASSES
 from cleaner.native import rust
 from cleaner.storage.db import transaction
-from cleaner.storage.repo import SUFFIXES_KEY, CheckpointBusy, Provider, User
+from cleaner.storage.repo import SUFFIXES_KEY, Provider
 from cleaner.web import auth, render
 from cleaner.web.deps import templates, Viewer, get_admin, get_form, page, repo_of, service_of
 from cleaner.web.deps import _local as local_time
@@ -255,23 +254,6 @@ def _gold_state(request: Request) -> dict:
 # Пулы app.state.job_pools по порядку (app.create_app) — подписи для панели «Служба».
 POOL_NAMES = ("Очистка, слои 4–5, локальная модель", "Разбор файлов и сканов", "Отправки облаку", "Замер эталона")
 CHECKPOINT_DAYS = 30
-_MIB = 1024 * 1024
-NOT_CHECKED = "не проверялось"
-
-
-def _db_size(repo) -> tuple[int, int]:
-    """Размер файла базы по страницам SQLite и журнала WAL рядом с ним — в байтах."""
-    with repo.lock:
-        pages = repo.conn.execute("PRAGMA page_count").fetchone()[0]
-        size = repo.conn.execute("PRAGMA page_size").fetchone()[0]
-        file = repo.conn.execute("PRAGMA database_list").fetchone()[2]
-    wal = Path(f"{file}-wal") if file else None
-    return pages * size, wal.stat().st_size if wal is not None and wal.exists() else 0
-
-
-def _busy(share: float) -> str:
-    """Занятость предела: полный — bad (новое получает отказ), от 80 % — warn."""
-    return "bad" if share >= 1 else "warn" if share >= 0.8 else "good"
 
 
 def _service(request: Request, gold: dict | None = None) -> dict:
@@ -279,44 +261,14 @@ def _service(request: Request, gold: dict | None = None) -> dict:
     очередь со сроками, отказы контрольной точки, размер базы, модели и внешние службы. Внешние службы здесь не
     опрашиваются (страница обновляется опросом): итога их проверки служба не хранит — «не проверялось».
     Только счётчики и время: ни владельцев, ни чатов, ни текстов."""
-    _ = for_request(request)
-    app, repo, engines = request.app, repo_of(request), request.app.state.engines
-    budget = app.state.jobs.budget
-    jobs, used = budget.usage()
-    now = app.state.clock.now()
-    pools = []
-    for number, pool in enumerate(app.state.job_pools):
-        state = pool.overview()
-        left = (datetime.fromisoformat(state["expires"]) - now).total_seconds() if state["expires"] else None
-        pools.append(state | {
-            "name": _(POOL_NAMES[number] if number < len(POOL_NAMES) else "Другие задания"),
-            "left": None if left is None else max(0, int(left)),
-            "state": "warn" if state["queued"] else "good",
-        })
-    slots = app.state.agent_slots
-    since = (now - timedelta(days=CHECKPOINT_DAYS)).isoformat(timespec="seconds")
-    checkpoint = repo.audit_count("error", since=since, kind="CheckpointBusy")
-    last = repo.audit_events("error", since=since, limit=1, kind="CheckpointBusy") if checkpoint else []
-    database, wal = _db_size(repo)
-    models = engines.status()["models"] if engines is not None else {}
-    local = local_settings(repo)
-    providers = repo.providers()
-    return {
-        "budget": {"jobs": jobs, "max_jobs": budget.max_jobs, "mib": round(used / _MIB), "max_mib": budget.max_bytes // _MIB,
-                   "state": _busy(max(jobs / budget.max_jobs, used / budget.max_bytes))},
-        "pools": pools,
-        "agents": {"busy": slots.busy, "limit": slots.limit, "refused": slots.refused, "state": _busy(slots.busy / slots.limit)},
-        "checkpoint": {"count": checkpoint, "last": last[0].ts if last else "", "days": CHECKPOINT_DAYS},
-        "database": {"mib": round(database / _MIB, 1), "wal_mib": round(wal / _MIB, 1)},
-        "models": {"present": sum(models.values()), "total": len(models)},
-        "local": {"connected": engines is not None, "key": bool(engines is not None and engines.status()["key"]),
-                  "model": local.model},
-        "ocr": local.ocr_model or _("служба ocr-ru"),
-        "providers": {"enabled": sum(p.enabled for p in providers), "total": len(providers)},
-        "gold": _gold_state(request) if gold is None else gold,
-        "measure": app.state.measure["status"],
-        "not_checked": _(NOT_CHECKED),
-    }
+    state, repo = request.app.state, repo_of(request)
+    since = (state.clock.now() - timedelta(days=CHECKPOINT_DAYS)).isoformat(timespec="seconds")
+    count = repo.audit_count("error", since=since, kind="CheckpointBusy")
+    last = repo.audit_events("error", since=since, limit=1, kind="CheckpointBusy") if count else []
+    with repo.lock:
+        sizes = rust.database_size(repo.conn)
+    return rust.service_panel(state, sizes, _gold_state(request) if gold is None else gold, local_settings(repo),
+                              for_request(request), POOL_NAMES, (count, last[0].ts if last else "", CHECKPOINT_DAYS))
 
 
 @router.get("")
@@ -361,25 +313,9 @@ def policies(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
 @router.post("/policies")
 def save_policies(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     repo = repo_of(request)
-    wanted: dict[EntityType, Policy] = {}
-    for type_ in EntityType:                      # сначала проверить всё, потом записывать
-        raw = form.get(f"policy-{type_.value}")
-        if raw is None:
-            continue
-        try:
-            wanted[type_] = Policy(raw)
-        except ValueError:
-            raise HTTPException(400, "Неизвестная политика") from None
-    current = repo.policies()
-    if form.get("reset"):                         # «Вернуть умолчание» у строки — тоже через оценку влияния
-        type_ = _type(form["reset"])
-        wanted[type_] = default_policies()[type_]
-    if form.get("action") == "impact" or form.get("reset"):
-        return _impact(request, viewer, {"kind": "policies", "policies": {t.value: p.value for t, p in wanted.items()}})
-    for type_, policy in wanted.items():
-        if policy is not current[type_]:
-            repo.set_policy(type_, policy)
-            repo.audit("policy_changed", viewer.user.id, type=type_.value, policy=policy.value)
+    preview = rust.policy_form(repo, viewer.user.id, form, default_policies(), Policy)
+    if preview is not None:
+        return _impact(request, viewer, {"kind": "policies", "policies": preview})
     return _redirect("/settings/policies")
 
 
@@ -696,11 +632,7 @@ def local_llm(request: Request, viewer: Viewer = Depends(get_admin)) -> Response
 
 @router.post("/local-llm")
 def save_local_llm(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    url, model = form.get("url", "").strip(), form.get("model", "").strip()
-    if not url or not model:
-        raise HTTPException(400, "Укажите адрес и модель")
-    trusted = frozenset(line.strip().lower() for line in form.get("trusted", "").splitlines() if line.strip())
-    settings = LocalSettings(url, model, trusted, form.get("schema") != "prompt", form.get("ocr_model", "").strip())
+    settings = rust.local_fields(form, LocalSettings)
     try:
         save_local_settings(repo_of(request), settings)
     except ValueError as exc:
@@ -792,15 +724,7 @@ def update_provider(request: Request, provider_id: str, form: dict[str, str] = D
     provider, key = _provider_form(request, form, provider_id)
     # Ключ уходит туда, куда указывает адрес: без нового ключа сменой адреса его можно было бы увести на свой узел
     # кнопкой «Проверить соединение» (FR-8.10). Схема — тоже: у адреса без порта она задаёт порт (443 или 80).
-    try:
-        new, before = urlsplit(provider.base_url), urlsplit(old.base_url)
-        moved = (
-            (new.scheme, new.hostname, new.port) != (before.scheme, before.hostname, before.port)
-            or provider.auth_style != old.auth_style
-        )
-    except ValueError:
-        moved = True
-    if moved and key is None:
+    if key is None and rust.provider_moved(old, provider):
         raise HTTPException(400, "Адрес или способ передачи ключа изменился: укажите ключ заново")
     repo_of(request).update_provider(provider, key)
     repo_of(request).audit("provider_changed", viewer.user.id, action="update", id=provider_id, key_changed=key is not None)
@@ -868,13 +792,6 @@ def change_networks(request: Request, form: dict[str, str] = Depends(get_form), 
 
 # --- пользователи (FR-12.1) -------------------------------------------------------
 
-def _target(request: Request, user_id: str) -> User:
-    user = repo_of(request).user(user_id)
-    if user is None:
-        raise HTTPException(404, "Пользователь не найден")
-    return user
-
-
 def _hash(form: dict[str, str]) -> str:
     try:
         return auth.hash_password(form.get("password", ""))
@@ -911,12 +828,7 @@ def create_user(request: Request, form: dict[str, str] = Depends(get_form), view
 
 @router.post("/users/{user_id}/password")
 def change_password(request: Request, user_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    if _target(request, user_id).auth_source == "studio":
-        raise HTTPException(403, "Пароль этой учётной записи меняется в Студии")
-    repo = repo_of(request)
-    if not repo.set_password(user_id, _hash(form)):
-        raise HTTPException(404, "Учётная запись не найдена")
-    repo.audit("password_changed", viewer.user.id, target=user_id)
+    rust.admin_account(request.app.state, viewer.user.id, user_id, "password", form)
     return _redirect("/settings/users")
 
 
@@ -924,29 +836,13 @@ def change_password(request: Request, user_id: str, form: dict[str, str] = Depen
 def change_role(request: Request, user_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     """Роль на месте — без отключения и потери чатов. С себя роль не снимается; последнего активного администратора
     защищает и repo.set_role (два администратора, снимающие роль друг с друга разом)."""
-    _target(request, user_id)
-    role = form.get("role", "")
-    if role not in ("admin", "user"):
-        raise HTTPException(400, "Неизвестная роль")
-    if role != "admin" and user_id == viewer.user.id:
-        raise HTTPException(400, "Нельзя снять роль администратора с себя")
-    repo = repo_of(request)
-    if not repo.set_role(user_id, role):
-        raise HTTPException(400, "Нельзя снять роль с последнего активного администратора")
-    repo.audit("user_role_changed", viewer.user.id, target=user_id, role=role)
+    rust.admin_account(request.app.state, viewer.user.id, user_id, "role", form)
     return _redirect("/settings/users")
 
 
 @router.post("/users/{user_id}/disable")
 def disable_user(request: Request, user_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    _target(request, user_id)
-    disabled = form.get("disabled") == "yes"
-    if disabled and user_id == viewer.user.id:
-        raise HTTPException(400, "Нельзя отключить собственную учётную запись")
-    repo = repo_of(request)
-    if not repo.set_disabled(user_id, disabled):
-        raise HTTPException(400, "Нельзя отключить последнего активного администратора")
-    repo.audit("user_disabled" if disabled else "user_enabled", viewer.user.id, target=user_id)
+    rust.admin_account(request.app.state, viewer.user.id, user_id, "disable", form)
     return _redirect("/settings/users")
 
 
@@ -954,23 +850,7 @@ def disable_user(request: Request, user_id: str, form: dict[str, str] = Depends(
 def delete_user(request: Request, user_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     """Учётная запись и все её чаты — только у отключённой записи (она не входит, ключи её не принимаются) и после
     ввода её логина. Чаты — через ChatService.delete_chat, как кнопкой пользователя (FR-1.4)."""
-    user = _target(request, user_id)
-    if not user.disabled:
-        raise HTTPException(400, "Удалить можно только отключённую учётную запись")
-    if form.get("confirm", "").strip() != user.login:
-        raise HTTPException(400, "Для подтверждения введите логин удаляемой учётной записи")
-    repo, service = repo_of(request), service_of(request)
-    chat_ids = repo.chat_ids(user_id)
-    for chat_id in chat_ids:
-        service.delete_chat(chat_id, viewer.user.id, via="user_deleted")
-    try:
-        deleted = repo.delete_user(user_id)
-    except CheckpointBusy as exc:
-        deleted = True              # запись удалена; копии страниц в журнале WAL сотрёт следующая контрольная точка
-        repo.audit("error", viewer.user.id, kind=type(exc).__name__, stage="delete_user")
-    if not deleted:
-        raise HTTPException(409, "Пока удалялись чаты, у учётной записи появились новые — повторите удаление")
-    repo.audit("user_deleted", viewer.user.id, target=user_id, chats=len(chat_ids))
+    rust.admin_account(request.app.state, viewer.user.id, user_id, "delete", form)
     return _redirect("/settings/users")
 
 

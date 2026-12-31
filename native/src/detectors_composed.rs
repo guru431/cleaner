@@ -232,40 +232,121 @@ use pyo3::prelude::*;
 
 #[cfg(feature = "python")]
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    type Limits = (
-        HashMap<String, u8>,
-        HashMap<String, String>,
-        Words,
-        Words,
-        u8,
-    );
+    use super::{capture::Obj, invalid};
+    use pyo3::types::{PyDict, PyList, PySlice};
 
     #[pyfunction]
-    fn outside_spans(
-        text: &str,
-        spans: Vec<Source>,
+    fn outside_spans<'py>(
+        source: &Obj<'py>,
+        spans: &Bound<'py, PyList>,
         ranges: Vec<Range>,
-        limits: Limits,
-        known: &Bound<'_, PyAny>,
-        names: &Bound<'_, PyAny>,
-    ) -> PyResult<Vec<Part>> {
-        let (strictness, retyped, mailboxes, generic, block) = limits;
+        ctx: &Obj<'py>,
+        limits: (HashMap<String, u8>, u8),
+        helpers: (Obj<'py>, Obj<'py>, Obj<'py>),
+        classes: (Obj<'py>, Obj<'py>, Obj<'py>),
+    ) -> PyResult<Bound<'py, PyList>> {
+        let py = source.py();
+        let (ranks, block) = limits;
+        let (kind, merged, replace) = classes;
+        let (known, names, originals) = helpers;
+        let mut strictness = HashMap::new();
+        for row in ctx
+            .getattr("settings")?
+            .getattr("policies")?
+            .call_method0("items")?
+            .try_iter()?
+        {
+            let row = row?;
+            let rank = ranks
+                .get(row.get_item(1)?.extract::<&str>()?)
+                .copied()
+                .unwrap_or_default();
+            strictness.insert(row.get_item(0)?.extract()?, rank);
+        }
+        let mut retyped = HashMap::new();
+        for row in ctx.getattr("manual")?.try_iter()? {
+            let row = row?;
+            if let Some(ty) = row.get_item(1)?.extract::<Option<String>>()?
+                && !matches!(ty.as_str(), "HOST" | "DOMAIN")
+            {
+                retyped.insert(normalize(row.get_item(0)?.extract()?), ty);
+            }
+        }
+        let builtin = ctx.getattr("builtin")?;
+        let mut mailboxes = builtin.getattr("builtin_accounts")?.extract::<Words>()?;
+        // Service mailboxes next to an issued domain do not identify a person.
+        mailboxes.extend(
+            [
+                "postmaster",
+                "hostmaster",
+                "webmaster",
+                "abuse",
+                "noc",
+                "security",
+                "info",
+                "marketing",
+                "sales",
+                "support",
+                "noreply",
+                "no-reply",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
         let policy = Policies {
             strictness,
             retyped,
             mailboxes,
-            generic,
+            generic: builtin.getattr("generic_labels")?.extract()?,
             block,
         };
-        outside(
-            text,
-            &spans,
+        let mut rows = Vec::with_capacity(spans.len());
+        for span in spans {
+            rows.push((
+                span.getattr("start")?.extract()?,
+                span.getattr("end")?.extract()?,
+                span.getattr("type")?.extract()?,
+                span.getattr("ruled")?.extract()?,
+                span.getattr("mail")?.is_truthy()?,
+                span.getattr("parted")?.is_truthy()?,
+            ));
+        }
+        let parts = outside(
+            source.extract()?,
+            &rows,
             &ranges,
             &policy,
             |value| known.call1((value,))?.extract(),
             |value, precedes| names.call1((value, precedes))?.extract(),
-            super::invalid,
-        )
+            invalid,
+        )?;
+        let result = PyList::empty(py);
+        for (index, start, end, ty, follows, precedes, split, whole_email) in parts {
+            let span = spans.get_item(index)?;
+            if split || whole_email || follows || precedes {
+                let kwargs = PyDict::new(py);
+                if !split && whole_email {
+                    let value =
+                        source.get_item(PySlice::new(py, start as isize, end as isize, 1))?;
+                    kwargs.set_item("value", originals.call1((value,))?)?;
+                } else {
+                    kwargs.set_item("follows", follows)?;
+                    kwargs.set_item("precedes", precedes)?;
+                }
+                let changed = if split {
+                    merged.call(
+                        (start, end, kind.call1((ty,))?, span.getattr("sources")?),
+                        Some(&kwargs),
+                    )?
+                } else {
+                    replace.call((span,), Some(&kwargs))?
+                };
+                result.append(changed)?;
+            } else {
+                result.append(span)?;
+            }
+        }
+        Ok(result)
     }
     m.add_function(wrap_pyfunction!(outside_spans, m)?)?;
     Ok(())

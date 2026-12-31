@@ -1,0 +1,351 @@
+//! Key issuance, access checks and the keys page.
+use super::{Dict, IndexMap, Obj, PyDict, PyList, PyTuple, key_options};
+use pyo3::prelude::*;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+#[path = "web_key_settings.rs"]
+mod settings;
+
+type Options<'py> = (Option<String>, Bound<'py, PyTuple>, Option<Dict<'py>>, bool);
+
+#[pyfunction]
+fn web_key_form<'py>(
+    repo: &Obj<'py>,
+    form: IndexMap<String, String>,
+    admin: bool,
+    subscriptions: HashSet<String>,
+    client: &str,
+    access: &Obj<'py>,
+) -> PyResult<Option<Options<'py>>> {
+    let py = repo.py();
+    let Some(names) = key_options(form.clone(), subscriptions, client) else {
+        return Ok(None);
+    };
+    let get = |key: &str| form.get(key).map(String::as_str).unwrap_or_default();
+    let provider = get("provider");
+    let hold = get("restore_foreign") != "1";
+    if provider.is_empty() {
+        let mode = (get("key_mode") == "isolated").then(|| "isolated".to_owned());
+        return Ok(Some((mode, PyTuple::empty(py), None, hold)));
+    }
+    let options = PyDict::new(py);
+    options.set_item("admin", admin)?;
+    let (upstream, models): (String, Bound<'py, PyTuple>) = access
+        .call((repo, provider, PyTuple::new(py, names)?), Some(&options))?
+        .extract()?;
+    let layers = PyDict::new(py);
+    for name in ["ner", "llm"] {
+        layers.set_item(name, get(name) == "1")?;
+    }
+    // A client response is displayed in a browser. This guard is mandatory.
+    let hold = hold || upstream == client;
+    Ok(Some((Some(upstream), models, Some(layers), hold)))
+}
+
+fn audit(repo: &Obj<'_>, event: &str, user: &Obj<'_>, name: &str, value: &Obj<'_>) -> PyResult<()> {
+    let fields = PyDict::new(repo.py());
+    fields.set_item(name, value)?;
+    repo.call_method("audit", (event, user), Some(&fields))?;
+    Ok(())
+}
+
+// The caller wraps creation, audit and ticket reservation in one transaction.
+// The only value returned to the redirect is the opaque receipt identifier.
+#[pyfunction]
+fn web_key_issue<'py>(
+    repo: &Obj<'py>,
+    viewer: &Obj<'py>,
+    name: &str,
+    options: Options<'py>,
+    issued: &Obj<'py>,
+    auth: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let user = viewer.getattr("user")?.getattr("id")?;
+    let session = viewer.getattr("session")?.getattr("token_hash")?;
+    let (upstream, models, layers, hold) = options;
+    let key = auth.call_method0("new_api_key")?;
+    let hash = auth.call_method1("token_hash", (&key,))?;
+    let value = key.extract::<&str>()?;
+    let tail = value
+        .get(value.len().saturating_sub(4)..)
+        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("invalid key"))?;
+    let id = repo.call_method1(
+        "add_api_key",
+        (&user, name, hash, tail, upstream, models, layers, hold),
+    )?;
+    audit(repo, "key_created", &user, "id", &id)?;
+    let owner = PyDict::new(repo.py());
+    owner.set_item("user_id", user)?;
+    issued.call_method("put", (session, id, key), Some(&owner))
+}
+
+#[pyfunction]
+fn web_key_revoke_all(repo: &Obj<'_>, user: &Obj<'_>, shown: Option<&str>) -> PyResult<bool> {
+    if let Some(shown) = shown {
+        let mut active = HashSet::new();
+        for key in repo.call_method1("api_keys", (user,))?.try_iter()? {
+            let key = key?;
+            if !key.getattr("disabled")?.is_truthy()? {
+                active.insert(key.getattr("id")?.extract::<String>()?);
+            }
+        }
+        let mut expected = HashSet::new();
+        if !shown.is_empty() {
+            expected.extend(shown.split(',').map(str::to_owned));
+        }
+        if expected != active {
+            return Ok(false);
+        }
+    }
+    let total = repo.call_method1("disable_api_keys", (user,))?;
+    audit(repo, "api_keys_revoked_all", user, "keys", &total)?;
+    Ok(true)
+}
+
+#[pyfunction]
+fn web_key_action(repo: &Obj<'_>, viewer: &Obj<'_>, id: &str, restart: bool) -> PyResult<bool> {
+    let user = viewer.getattr("user")?.getattr("id")?;
+    let key = repo.call_method1("api_key", (id,))?;
+    if key.is_none()
+        || (!key.getattr("user_id")?.eq(&user)? && !viewer.getattr("is_admin")?.is_truthy()?)
+    {
+        return Ok(false);
+    }
+    let (action, event) = if restart {
+        ("restart_key_chat", "key_restarted")
+    } else {
+        ("disable_api_key", "key_disabled")
+    };
+    let id = key.getattr("id")?;
+    repo.call_method1(action, (&id,))?;
+    audit(repo, event, &user, "id", &id)?;
+    Ok(true)
+}
+
+fn translated<'py>(catalog: &Dict<'py>, translate: &Obj<'py>) -> PyResult<Dict<'py>> {
+    let result = PyDict::new(catalog.py());
+    for (name, label) in catalog.iter() {
+        result.set_item(name, translate.call1((label,))?)?;
+    }
+    Ok(result)
+}
+
+fn details<'py>(
+    key: &Obj<'py>,
+    channel: &str,
+    protocol: &str,
+    translate: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    if matches!(channel, "api" | "isolated") {
+        return translate.call1(("Слои по настройкам чата",));
+    }
+    let enabled = key.getattr("layers")?;
+    let mut layers = "1–3".to_owned();
+    for (name, suffix) in [("ner", ", 4"), ("llm", ", 5")] {
+        if enabled.is_truthy()? && enabled.call_method1("get", (name,))?.is_truthy()? {
+            layers.push_str(suffix);
+        }
+    }
+    let options = PyDict::new(key.py());
+    options.set_item("protocol", protocol)?;
+    options.set_item("layers", layers)?;
+    if key.getattr("hold_secrets")?.is_truthy()? {
+        options.set_item("guard", "")?;
+    } else {
+        options.set_item(
+            "guard",
+            translate.call1((" · секреты в адресах чужих узлов восстанавливаются",))?,
+        )?;
+    }
+    let template = if protocol.is_empty() {
+        "Слои {layers}{guard} · автоматическая отправка"
+    } else {
+        "{protocol} · слои {layers}{guard} · автоматическая отправка"
+    };
+    translate.call((template,), Some(&options))
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn web_keys_page<'py>(
+    repo: &Obj<'py>,
+    viewer: &Obj<'py>,
+    query: &Obj<'py>,
+    base: &str,
+    tls: bool,
+    translate: &Obj<'py>,
+    issued: &str,
+    stored: &Obj<'py>,
+    allowed: &Obj<'py>,
+) -> PyResult<Dict<'py>> {
+    let py = repo.py();
+    let strings = py.import("cleaner.web.routes_keys")?;
+    let protocols = strings.getattr("PROTOCOL_LABELS")?;
+    let permissions = strings.getattr("RIGHTS")?;
+    let subscriptions = strings
+        .getattr("SUBSCRIPTION_NAMES")?
+        .cast_into::<PyDict>()?;
+    let client = translate.call1((strings.getattr("CLIENT_NAME")?,))?;
+    let admin = viewer.getattr("is_admin")?.is_truthy()?;
+    let mine = !admin || !issued.is_empty() || query.call_method1("get", ("scope",))?.eq("mine")?;
+    let owner = if mine {
+        Some(viewer.getattr("user")?.getattr("id")?)
+    } else {
+        None
+    };
+    let keys = repo.call_method1("api_keys", (owner,))?;
+    let logins = PyDict::new(py);
+    if admin {
+        for user in repo.call_method0("users")?.try_iter()? {
+            let user = user?;
+            logins.set_item(user.getattr("id")?, user.getattr("login")?)?;
+        }
+    }
+    let gateway = PyList::empty(py);
+    let names = PyDict::new(py);
+    let mut providers = HashMap::new();
+    for provider in repo.call_method0("providers")?.try_iter()? {
+        let provider = provider?;
+        let id = format!("provider:{}", provider.getattr("id")?);
+        if provider.getattr("enabled")?.is_truthy()?
+            && allowed.contains(provider.getattr("protocol")?)?
+        {
+            gateway.append(&provider)?;
+        }
+        names.set_item(&id, provider.getattr("name")?)?;
+        providers.insert(id, provider);
+    }
+    names.update(translated(&subscriptions, translate)?.as_mapping())?;
+    names.set_item("api", translate.call1(("Личный API",))?)?;
+    names.set_item("isolated", translate.call1(("Изолированная очистка",))?)?;
+    names.set_item("client", &client)?;
+    let state = query
+        .call_method1("get", ("state", ""))?
+        .extract::<String>()?;
+    let channel = query
+        .call_method1("get", ("channel", ""))?
+        .extract::<String>()?;
+    let access = PyDict::new(py);
+    let rights = PyDict::new(py);
+    let availability = PyDict::new(py);
+    let summary = PyDict::new(py);
+    let visible = PyList::empty(py);
+    let mut channels = BTreeSet::new();
+    let deleted = translate.call1(("подключение удалено",))?;
+    let all = translate.call1(("все модели",))?;
+    for key in keys.try_iter()? {
+        let key = key?;
+        let upstream = key
+            .getattr("upstream")?
+            .extract::<Option<String>>()?
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "api".to_owned());
+        channels.insert(upstream.clone());
+        if (!channel.is_empty() && channel != upstream)
+            || (matches!(state.as_str(), "active" | "disabled")
+                && key.getattr("disabled")?.is_truthy()? != (state == "disabled"))
+        {
+            continue;
+        }
+        visible.append(&key)?;
+        let id = key.getattr("id")?;
+        let models = key.getattr("models")?;
+        let name = names
+            .get_item(&upstream)?
+            .unwrap_or_else(|| deleted.clone());
+        if matches!(upstream.as_str(), "api" | "isolated" | "client") {
+            access.set_item(&id, name)?;
+        } else {
+            let list = models.extract::<Vec<String>>()?.join(", ");
+            let label = if list.is_empty() {
+                all.extract::<&str>()?
+            } else {
+                &list
+            };
+            access.set_item(&id, format!("{name}: {label}"))?;
+        }
+        let provider = providers.get(&upstream);
+        let protocol = match upstream.as_str() {
+            "claude-subscription" => "anthropic".to_owned(),
+            "chatgpt-subscription" => "responses".to_owned(),
+            "client" => "openai".to_owned(),
+            _ => match provider {
+                Some(p) => p.getattr("protocol")?.extract()?,
+                None => String::new(),
+            },
+        };
+        let label = protocols.call_method1("get", (protocol, ""))?;
+        summary.set_item(&id, details(&key, &upstream, label.extract()?, translate)?)?;
+        let mode = if upstream.starts_with("provider:") {
+            let models = match provider {
+                Some(p) if p.getattr("enabled")?.is_truthy()? => p
+                    .call_method1("allowed_models", (models,))?
+                    .extract::<Vec<String>>()?
+                    .join(", "),
+                _ => String::new(),
+            };
+            availability.set_item(&id, models)?;
+            "connection"
+        } else if subscriptions.contains(&upstream)? {
+            "subscription"
+        } else {
+            &upstream
+        };
+        rights.set_item(
+            id,
+            permissions.call_method1("get", (mode, "подключение удалено"))?,
+        )?;
+    }
+    let cert = translate.call1((strings.getattr("CERT")?,))?;
+    let (snippets, check) = settings::snippets(
+        stored,
+        issued,
+        base,
+        tls,
+        &providers,
+        translate,
+        cert.extract()?,
+    )?;
+    let data = PyDict::new(py);
+    data.set_item("keys", visible)?;
+    data.set_item("logins", logins)?;
+    data.set_item("issued", issued)?;
+    data.set_item("endpoint", format!("{base}api/v1/chats"))?;
+    data.set_item("rights", rights)?;
+    data.set_item("permissions", permissions)?;
+    data.set_item("mine", mine)?;
+    data.set_item("channels", PyList::new(py, channels)?)?;
+    data.set_item("names", names)?;
+    data.set_item("availability", availability)?;
+    data.set_item("access", access)?;
+    data.set_item("gateway", gateway)?;
+    data.set_item("protocols", protocols)?;
+    data.set_item("agent_settings", snippets)?;
+    data.set_item("cert", tls)?;
+    data.set_item("key_details", summary)?;
+    data.set_item("check_command", check)?;
+    data.set_item(
+        "issued_client",
+        !stored.is_none() && stored.getattr("upstream")?.eq("client")?,
+    )?;
+    if admin {
+        data.set_item("client_name", client)?;
+        data.set_item(
+            "subscriptions",
+            translated(strings.getattr("SUBSCRIPTION_OPTIONS")?.cast()?, translate)?,
+        )?;
+    } else {
+        data.set_item("client_name", "")?;
+        data.set_item("subscriptions", PyDict::new(py))?;
+    }
+    Ok(data)
+}
+
+pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(web_keys_page, m)?)?;
+    m.add_function(wrap_pyfunction!(web_key_form, m)?)?;
+    m.add_function(wrap_pyfunction!(web_key_issue, m)?)?;
+    m.add_function(wrap_pyfunction!(web_key_revoke_all, m)?)?;
+    m.add_function(wrap_pyfunction!(web_key_action, m)?)?;
+    Ok(())
+}

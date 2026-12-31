@@ -2,11 +2,9 @@
 import asyncio
 import logging
 import os
-import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import timezone, tzinfo
-from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -36,19 +34,8 @@ from cleaner.web.jobs import FILE_INTERRUPTED, INTERRUPTED, Jobs, shutdown
 
 log = logging.getLogger("cleaner.web")
 
-SECURITY_HEADERS = {
-    "Content-Security-Policy": (
-        "default-src 'self'; img-src 'self' data:; connect-src 'self'; "
-        "frame-ancestors 'none'; object-src 'none'; form-action 'self'; base-uri 'none'"
-    ),
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
-    "Cache-Control": "no-store",
-}
-# Только по TLS: браузер запомнит, что этот узел открывается лишь по HTTPS. Без includeSubDomains.
-HSTS = "max-age=31536000"
-_STATUS_TEXT = {404: "Страница не найдена", 405: "Такое действие здесь не поддерживается"}
-_INTERNAL = "Внутренняя ошибка. Текст не обработан и никуда не передан."
+SECURITY_HEADERS = rust.response_headers(False, None)
+HSTS = rust.HSTS
 SEND_WORKERS = 4
 # Распознавание сканов ждёт шлюз, а не процессор; запросов распознавания одновременно столько же, сколько было
 # при общем пуле, — служба OCR сервера держит ограниченную очередь.
@@ -70,38 +57,10 @@ ADDRESS_BODY_BYTES = 128 * 1024 * 1024
 # Форма входа — логин, пароль и токен формы. 64 КиБ uvicorn и так держит в буфере каждого соединения (предел управления
 # потоком), поэтому вход общий бюджет не резервирует и при занятом бюджете не получает 503.
 LOGIN_BODY_BYTES = 64 * 1024
-_UPLOAD_PATH = re.compile(r"(?:/chats/[^/]+/upload|/api/v1/chats/[^/]+/files)")
-_CERT_BLOCK = re.compile(rb"-----BEGIN CERTIFICATE-----\r?\n.*?-----END CERTIFICATE-----", re.DOTALL)
-
-
-class AgentSlots:
-    """Одновременные запросы агентов (POST /agent/…) — от приёма тела до конца потока ответа. Поток ответа держится
-    минуты; без своего предела 16 таких запросов занимали общий входной бюджет, и вход и /api/v1 отвечали 503.
-    Сверх предела — сразу 429 в виде протокола агента: агент повторит по Retry-After. Счётчики читает панель
-    состояния: busy — занято сейчас, refused — отказов с запуска службы. Только цикл событий — замок не нужен."""
-
-    def __init__(self, limit: int):
-        self.limit = limit
-        self.busy = 0
-        self.refused = 0
-
-    def acquire(self) -> bool:
-        if self.busy >= self.limit:
-            self.refused += 1
-            return False
-        self.busy += 1
-        return True
-
-    def release(self) -> None:
-        self.busy -= 1
-
-
 def _agent_busy(scope: Scope, limit: int) -> Response:
     message = f"шлюз агентов занят: одновременно идут {limit} запросов, повторите позже"
-    headers = {"Retry-After": "5"}
-    if scope["path"].startswith("/agent/openai/"):
-        return _openai_error(429, message, headers, "agent_busy")
-    return _agent_error(429, message, headers)
+    _, _, body = rust.http_failure(scope["path"], 429, message, "busy")
+    return JSONResponse(body, status_code=429, headers={"Retry-After": "5"})
 
 
 class BodyLimit:
@@ -116,29 +75,20 @@ class BodyLimit:
         self.app = app
         self.limit = limit
 
+    def _admission(self, scope: Scope, method: str, headers) -> tuple[int, bool, bool]:
+        files = getattr(scope["app"].state, "max_file_bytes", 0) + _UPLOAD_HEADROOM
+        return rust.body_admission(method, scope["path"], headers,
+                                   (self.limit, AGENT_BODY_BYTES, LOGIN_BODY_BYTES, files))
+
     def _limit(self, scope: Scope) -> int:
-        """У загрузки файла (страница и /api/v1) свой предел — max_file_mb (FR-2.2); у шлюза агентов — 32 МиБ (вся
-        история разговора); у входа — LOGIN_BODY_BYTES; у остальных запросов — общий."""
-        if scope["path"].startswith("/agent/"):
-            return AGENT_BODY_BYTES
-        if scope["path"] == "/login":
-            return LOGIN_BODY_BYTES
-        if scope["path"] == "/studio/workspace":
-            return 512
-        if _UPLOAD_PATH.fullmatch(scope["path"]):
-            return scope["app"].state.max_file_bytes + _UPLOAD_HEADROOM
-        return self.limit
+        return self._admission(scope, "", ())[0]
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         received = 0
-        files = getattr(scope["app"].state, "max_file_bytes", 0) + _UPLOAD_HEADROOM
-        limit, reserve, agent = rust.body_admission(
-            scope.get("method", ""), scope["path"], scope.get("headers", ()),
-            (self.limit, AGENT_BODY_BYTES, LOGIN_BODY_BYTES, files),
-        )
+        limit, reserve, agent = self._admission(scope, scope.get("method", ""), scope.get("headers", ()))
         reservation = None
         complete = False
 
@@ -184,62 +134,18 @@ class BodyLimit:
                 slots.release()
 
 
-def _for_program(request: Request) -> bool:
-    """Запрос программы: ошибки — JSON, а не страница (спецификация 2026-10-28, раздел 15)."""
-    return request.url.path.startswith("/api/")
-
-
-_API_CODES = {
-    400: "bad_request", 401: "invalid_key", 403: "forbidden", 404: "not_found", 405: "method_not_allowed",
-    408: "body_timeout", 409: "conflict", 413: "request_too_large", 415: "unsupported_media_type",
-    422: "invalid_input", 429: "rate_limited", 500: "internal_error", 503: "unavailable",
-}
-
-
-def _json_error(status: int, message: str, headers: dict[str, str] | None = None, reason: str = "") -> Response:
-    code = reason or _API_CODES.get(status, "request_failed")
-    return JSONResponse({"error": {"code": code, "message": message}}, status_code=status, headers=headers)
-
-
-def _for_agent(request: Request) -> bool:
-    """Запрос агента: ошибки — в виде протокола Anthropic (спецификация 2026-10-28, раздел 12)."""
-    return request.url.path.startswith("/agent/anthropic/")
-
-
-_AGENT_KINDS = {
-    400: "invalid_request_error", 401: "authentication_error", 403: "permission_error", 404: "not_found_error",
-    413: "request_too_large", 415: "invalid_request_error", 429: "rate_limit_error", 503: "overloaded_error",
-}
-
-
-def _cleaner_message(message: str) -> str:
-    """Сообщение начинается с «Cleaner:» — агент показывает его пользователю, и видно, кто отказал."""
-    return message if message.startswith("Cleaner:") else f"Cleaner: {message[:1].lower()}{message[1:]}"
-
-
-def _agent_error(code: int, message: str, headers: dict[str, str] | None = None, kind: str = "") -> Response:
-    error = {"type": kind or _AGENT_KINDS.get(code, "api_error"), "message": _cleaner_message(message)}
-    return JSONResponse({"type": "error", "error": error}, status_code=code, headers=headers)
-
-
-def _for_openai_agent(request: Request) -> bool:
-    """Запрос агента по протоколам OpenAI: ошибки — в виде OpenAI (спецификация 2026-10-28, раздел 12)."""
-    return request.url.path.startswith("/agent/openai/")
-
-
-_OPENAI_KINDS = {
-    400: "invalid_request_error", 401: "authentication_error", 403: "permission_error", 404: "not_found_error",
-    405: "invalid_request_error", 413: "invalid_request_error", 415: "invalid_request_error", 429: "rate_limit_error",
-}
-_OPENAI_CODES = {400: "bad_request", 401: "invalid_key", 408: "body_timeout", 429: "rate_limited", 500: "internal_error"}
-
-
-def _openai_error(code: int, message: str, headers: dict[str, str] | None = None, reason: str = "") -> Response:
-    """code в теле — причина отказа шлюза или общий код HTTP для служебных ошибок."""
-    kind = _OPENAI_KINDS.get(code, "server_error" if code >= 500 else "invalid_request_error")
-    error = {"message": _cleaner_message(message), "type": kind,
-             "code": reason or _OPENAI_CODES.get(code) or HTTPStatus(code).name.lower()}
-    return JSONResponse({"error": error}, status_code=code, headers=headers)
+def _failure(request: Request, status: int, detail: str = "", *, event: str = "", headers=None,
+             reason: str = "", kind: str = "") -> Response:
+    status, message, body = rust.http_failure(request.url.path, status, detail, event, reason, kind)
+    if body is not None:
+        return JSONResponse(body, status_code=status, headers=headers)
+    if event == "update":
+        # Вход закрыт до завершения обновления. Не читаем сессии из базы.
+        return page(request, "error.html", None, status_code=status, code=status, message=message, back=None)
+    response = _error_page(request, status, message)
+    if headers:
+        response.headers.update(headers)
+    return response
 
 
 def _signed_in(request: Request) -> Viewer | None:
@@ -286,26 +192,12 @@ def _error_page(request: Request, status: int, message: str) -> Response:
 
 
 def _queue_error(request: Request, exc: QueueFull) -> Response:
-    headers = {"Retry-After": str(exc.retry_after)}
-    if _for_openai_agent(request):
-        return _openai_error(exc.status, str(exc), headers, "queue_full")
-    if _for_agent(request):
-        return _agent_error(exc.status, str(exc), headers)
-    if _for_program(request):
-        return _json_error(exc.status, str(exc), headers)
-    response = _error_page(request, exc.status, str(exc))
-    response.headers.update(headers)
-    return response
+    return _failure(request, exc.status, str(exc), event="queue", headers={"Retry-After": str(exc.retry_after)})
 
 
 def _secure_response(request: Request, response: Response, secure: bool) -> None:
-    response.headers.update(SECURITY_HEADERS)
-    if is_workspace(request):
-        response.headers["Content-Security-Policy"] = SECURITY_HEADERS["Content-Security-Policy"].replace(
-            "frame-ancestors 'none'", f"frame-ancestors {request.app.state.studio_oidc.issuer}",
-        )
-    if secure:
-        response.headers["Strict-Transport-Security"] = HSTS
+    issuer = request.app.state.studio_oidc.issuer if is_workspace(request) else None
+    response.headers.update(rust.response_headers(secure, issuer))
 
 
 class UpdateAdmission:
@@ -323,29 +215,17 @@ class UpdateAdmission:
         access = scope["app"].state.network_access
         client = scope.get("client")
         if access is not None and not access.permits(client[0] if client else ""):
-            headers = dict(SECURITY_HEADERS)
-            if self.secure:
-                headers["Strict-Transport-Security"] = HSTS
+            headers = rust.response_headers(self.secure, None)
             await Response(status_code=403, headers=headers)(scope, receive, send)
             return
-        checking_startup = (
-            self.startup_gate is not None and self.startup_gate.exists()
-            and (scope["method"], scope["path"]) != ("GET", "/login")
-        )
-        if scope["path"].startswith("/static/") and not checking_startup:
+        gate = rust.update_gate(scope["method"], scope["path"],
+                                self.startup_gate is not None and self.startup_gate.exists(), self.drain.client is not None)
+        if gate == "static":
             await self.app(scope, receive, send)
             return
-        if self.drain.client is not None or checking_startup:
+        if gate == "busy":
             request = Request(scope)
-            message = "Служба готовится к обновлению. Повторите запрос позже."
-            if _for_openai_agent(request):
-                response = _openai_error(503, message, reason="service_updating")
-            elif _for_agent(request):
-                response = _agent_error(503, message)
-            elif _for_program(request):
-                response = _json_error(503, message)
-            else:
-                response = page(request, "error.html", None, status_code=503, code=503, message=message, back=None)
+            response = _failure(request, 503, event="update")
             _secure_response(request, response, self.secure)
             response.headers["Retry-After"] = "5"
             await response(scope, receive, send)
@@ -438,7 +318,7 @@ def create_app(
     app.state.service = service
     app.state.agent = agent
     app.state.agent_pool = agent_pool
-    app.state.agent_slots = (rust.AgentSlots)(AGENT_WORKERS)
+    app.state.agent_slots = rust.AgentSlots(AGENT_WORKERS)
     app.state.throttle = auth.Throttle(clock)
     app.state.workspace_throttle = auth.Throttle(clock)
     app.state.key_throttle = auth.Throttle(clock)            # неверные ключи доступа — по адресу клиента
@@ -471,7 +351,7 @@ def create_app(
         if not app.state.cert_file:
             raise StarletteHTTPException(404)
         try:
-            blocks = _CERT_BLOCK.findall(Path(app.state.cert_file).read_bytes())
+            blocks = rust.public_certificates(Path(app.state.cert_file).read_bytes())
         except FileNotFoundError:
             raise StarletteHTTPException(404) from None
         except OSError:
@@ -479,7 +359,7 @@ def create_app(
         if not blocks:
             raise StarletteHTTPException(404)
         return Response(
-            b"".join(block + b"\n" for block in blocks), media_type="application/x-pem-file",
+            blocks, media_type="application/x-pem-file",
             headers={"content-disposition": 'attachment; filename="cleaner-cert.pem"'},
         )
 
@@ -498,45 +378,22 @@ def create_app(
 
     @app.exception_handler(ManualTransferPending)
     async def transfer_pending(request: Request, exc: ManualTransferPending) -> Response:
-        if _for_program(request):
-            return _json_error(409, str(exc))
-        return _error_page(request, 409, str(exc))
+        return _failure(request, 409, str(exc))
 
     @app.exception_handler(AgentRefused)
     async def agent_refused(request: Request, exc: AgentRefused) -> Response:
-        if _for_openai_agent(request):
-            return _openai_error(exc.status, exc.message, exc.headers, exc.reason)
-        return _agent_error(exc.status, exc.message, exc.headers, exc.kind)
+        return _failure(request, exc.status, exc.message, event="agent", headers=exc.headers,
+                        reason=exc.reason, kind=exc.kind)
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException) -> Response:
-        if _for_agent(request) or _for_openai_agent(request):
-            detail = str(exc.detail)
-            standard = detail == HTTPStatus(exc.status_code).phrase
-            message = _STATUS_TEXT.get(exc.status_code, detail) if standard else detail
-            if _for_openai_agent(request):
-                return _openai_error(exc.status_code, message, exc.headers)
-            return _agent_error(exc.status_code, message, exc.headers)
-        if _for_program(request):
-            # Своё сообщение маршрута («Чат не найден») — как есть; стандартное английское Starlette — по-русски.
-            standard = exc.detail == HTTPStatus(exc.status_code).phrase
-            message = _STATUS_TEXT.get(exc.status_code, exc.detail) if standard else exc.detail
-            return _json_error(exc.status_code, message, exc.headers, getattr(exc, "reason", ""))
-        # Странице — так же: причина маршрута («Текст не найден») видна, стандартная фраза Starlette — по-русски.
-        standard = exc.detail == HTTPStatus(exc.status_code).phrase
-        detail = str(exc.detail)
-        return _error_page(request, exc.status_code, _STATUS_TEXT.get(exc.status_code, detail) if standard else detail)
+        return _failure(request, exc.status_code, str(exc.detail), event="http", headers=exc.headers,
+                        reason=getattr(exc, "reason", ""))
 
     @app.exception_handler(RequestValidationError)
     async def bad_request(request: Request, exc: RequestValidationError) -> Response:
         # Стандартный ответ FastAPI повторяет присланные значения — здесь их нет.
-        if _for_openai_agent(request):
-            return _openai_error(400, "Неверный запрос")
-        if _for_agent(request):
-            return _agent_error(400, "Неверный запрос")
-        if _for_program(request):
-            return _json_error(422, "Неверный запрос")
-        return _error_page(request, 400, "Неверный запрос")
+        return _failure(request, 400, event="validation")
 
     # Раньше guard: так предел оказывается внутри него, и отказ 413 доходит до обработчика ошибок.
     app.add_middleware(BodyLimit)
@@ -552,14 +409,7 @@ def create_app(
                 await asyncio.to_thread(repo.audit, "error", kind=type(exc).__name__, path=request.url.path)
             except Exception as audit_error:
                 log.error("не удалось записать ошибку в журнал: %s", type(audit_error).__name__)
-            if _for_openai_agent(request):
-                response = _openai_error(500, "внутренняя ошибка, проверьте состояние доставки перед повтором")
-            elif _for_agent(request):
-                response = _agent_error(500, "внутренняя ошибка, проверьте состояние доставки перед повтором")
-            elif _for_program(request):
-                response = _json_error(500, _INTERNAL)
-            else:
-                response = _error_page(request, 500, _INTERNAL)
+            response = _failure(request, 500, event="internal")
         _secure_response(request, response, secure_cookies)
         return response
 

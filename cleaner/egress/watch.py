@@ -37,6 +37,8 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 
+from cleaner.native import rust
+
 _LOOKUPS = frozenset({"socket.getaddrinfo", "socket.gethostbyname"})        # аргументы: имя, (порт, …)
 _EVENTS = _LOOKUPS | {"socket.connect", "socket.sendto", "socket.sendmsg", "socket.gethostbyaddr", "socket.getnameinfo"}
 # Модули, через которые идёт соединение: источник — первый модуль вне их.
@@ -56,22 +58,6 @@ def _name(host: object) -> str:
     if isinstance(host, (bytes, bytearray)):
         host = bytes(host).decode("ascii", "replace")
     return str(host or "").strip().rstrip(".").lower()
-
-
-def _ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    try:
-        address = ipaddress.ip_address(host.split("%", 1)[0])           # IPv6 с зоной: fe80::1%eth0
-    except ValueError:
-        return None
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-        return address.ipv4_mapped
-    return address
-
-
-def _kind(address: ipaddress.IPv4Address | ipaddress.IPv6Address | None) -> str:
-    if address is None:
-        return "name"
-    return "private" if address.is_private else "public"
 
 
 def _destination(event: str, args: tuple) -> object:
@@ -104,7 +90,7 @@ class Watch:
         self._report = report
         self._resolve = resolve
         self._now = now
-        self._resolved: dict[str, dict[str, float]] = {}      # имя → адреса в порядке получения (старые — первыми)
+        self._resolved = rust.AgentDns()
         self._reported: set[tuple[str, object, str]] = set()
         self._lock = threading.Lock()
         self._inside = threading.local()
@@ -130,9 +116,9 @@ class Watch:
     def pin(self, host: str, address: str) -> None:
         """Адрес, проверенный pinned.public_target для имени scope этого потока: с ним одним соединение и пускается.
         Вне scope или для другого имени — ничего (соединение получит отказ)."""
-        ip = _ip(_name(address))
+        ip = rust.agent_dns_ip(_name(address))
         if ip is not None and self._scoped(_name(host)):
-            self._scope.addresses.add(str(ip))
+            self._scope.addresses.add(ip)
 
     def _learn(self, name: str, port: object) -> None:
         """Адреса разрешённого имени. Свой getaddrinfo проходит сторожа (то же имя), но без повторного запроса."""
@@ -140,8 +126,8 @@ class Watch:
             return
         self._inside.active = True
         try:
-            found = {str(_ip(str(info[4][0]))) for info in self._resolve(name, 443 if port is None else port,
-                                                                         proto=socket.IPPROTO_TCP)}
+            found = {str(info[4][0]) for info in self._resolve(name, 443 if port is None else port,
+                                                               proto=socket.IPPROTO_TCP)}
         except OSError:
             return              # имя не разрешилось — не разрешится и у вызывающего, он получит свою ошибку
         finally:
@@ -152,12 +138,7 @@ class Watch:
         """Сверх предела вытесняются самые старые адреса, а не все: иначе ответ соседнему потоку стёр бы адрес, к
         которому этот поток соединяется сразу после своего getaddrinfo."""
         with self._lock:
-            known = self._resolved.setdefault(name, {})
-            for address in found:
-                known.pop(address, None)
-                known[address] = self._now() + 600
-            for address in list(known)[:max(0, len(known) - _KEEP_ADDRESSES)]:
-                del known[address]
+            self._resolved.remember(name, list(found), self._now(), _KEEP_ADDRESSES)
 
     def wrap(self, getaddrinfo: Callable[..., list]) -> Callable[..., list]:
         """socket.getaddrinfo, который запоминает и ответ вызывающему. Балансировка DNS отдаёт на каждый запрос свой
@@ -168,8 +149,8 @@ class Watch:
         def guarded(host, port, *args, **kwargs):
             infos = getaddrinfo(host, port, *args, **kwargs)
             name = _name(host)
-            if name and name != "localhost" and _ip(name) is None and not self._scoped(name):
-                self._remember(name, {str(_ip(str(info[4][0]))) for info in infos})
+            if rust.agent_dns_name(name, getattr(self._scope, "name", None)):
+                self._remember(name, {str(info[4][0]) for info in infos})
             return infos
 
         return guarded
@@ -178,10 +159,8 @@ class Watch:
         """None — можно; иначе вид назначения для журнала: name, private или public."""
         if event in _LOOKUPS:
             name = _name(args[0])
-            if not name or name == "localhost" or _ip(name) is not None:
+            if not rust.agent_dns_name(name, getattr(self._scope, "name", None)):
                 return None
-            if self._scoped(name):
-                return None                                     # имя провайдера клиента: только DNS, адреса — pin
             if name not in self._hosts():
                 return "name"
             self._learn(name, args[1] if len(args) > 1 else None)
@@ -190,21 +169,17 @@ class Watch:
         if not isinstance(address, tuple):
             return None                                         # AF_UNIX: путь к файлу сокета
         name = _name(address[0])
-        ip = _ip(name)
-        if name == "localhost" or ip is not None and ip.is_loopback:
+        if rust.agent_dns_local(name):
             return None
-        hosts = self._hosts(address[1] if len(address) > 1 else None)
-        if ip is None:                                          # имя в connect разрешается внутри, без события
-            return None if name in hosts else "name"
-        if any(_ip(host) == ip for host in hosts):
-            return None
-        if event == "socket.connect" and len(address) > 1 and address[1] == 443 \
-                and str(ip) in (getattr(self._scope, "addresses", None) or ()):     # проверенный адрес request_scope
-            return None
+        port = address[1] if len(address) > 1 else None
+        hosts = self._hosts(port)
+        pinned = event == "socket.connect" and port == 443
+        addresses = getattr(self._scope, "addresses", None)
         with self._lock:
-            if any(self._resolved.get(host, {}).get(str(ip), 0) > self._now() for host in hosts):
-                return None
-        return _kind(ip)
+            denied = self._resolved.denied(name, hosts, pinned, addresses, self._now())
+        if denied in (None, "name"):
+            return denied
+        return "private" if ipaddress.ip_address(denied).is_private else "public"
 
     def hook(self, event: str, args: tuple) -> None:
         if event not in _EVENTS:

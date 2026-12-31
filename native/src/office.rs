@@ -251,6 +251,22 @@ impl OfficeScan {
     fn begin_part(&mut self, visible: bool) {
         self.reset(visible);
     }
+    pub(crate) fn exceeded(
+        &self,
+        chars: usize,
+        cell_chars: u64,
+        area: u64,
+    ) -> Option<&'static str> {
+        if self.chars > chars {
+            Some("text")
+        } else if self.shown.saturating_mul(cell_chars) > chars as u64 {
+            Some("cells")
+        } else if self.cells() > area {
+            Some("area")
+        } else {
+            None
+        }
+    }
     fn on_start(&mut self, name: &str, attrs: Attributes) -> Option<bool> {
         self.start(name, &attrs)
     }

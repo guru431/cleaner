@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -14,12 +13,6 @@ from cleaner.core.types import Entity
 from cleaner.native import rust
 
 FIXED_RANK = 1_000_000          # значение для восстановления задал пользователь — разбор его больше не меняет
-_ROLES = (("Surn", "last"), ("Name", "first"), ("Patr", "middle"))
-_TOKEN = re.compile(r"[^\W\d_]\.|[^\W\d_]+(?:-[^\W\d_]+)*")
-_CYRILLIC = re.compile(r"[а-яё]", re.IGNORECASE)
-_LETTERS = re.compile(r"[^\W\d_]+")
-_PROPER = ("Name", "Surn", "Patr", "Geox", "Orgn", "Trad")   # имя, фамилия, отчество, топоним, организация, марка
-_FUNCTION = ("PREP", "CONJ", "PRCL")
 
 
 @dataclass(frozen=True)
@@ -31,10 +24,6 @@ class Word:
     nominative: bool = True
 
 
-def _fold(value: str) -> str:
-    return value.lower().replace("ё", "е")
-
-
 @lru_cache(maxsize=1)
 def _morph():
     import pymorphy3
@@ -44,28 +33,8 @@ def _morph():
 
 @lru_cache(maxsize=8192)
 def _word(token: str) -> Word:
-    if token.endswith("."):
-        return Word(initial=_fold(token[0]))
-    if not _CYRILLIC.search(token):
-        return Word((("word", _fold(token)),))
-    parses = _morph().parse(token)
-    options: list[tuple[str, str]] = []
-    nominative = False
-    for parse_ in parses:
-        if "plur" in parse_.tag:
-            continue        # «Петров» — ещё и «(нет) Петров», род. п. мн. ч. имени Пётр: человек в упоминании один
-        for grammeme, role in _ROLES:
-            if grammeme in parse_.tag:
-                option = (role, _fold(parse_.normal_form))
-                if option not in options:
-                    options.append(option)
-                nominative = nominative or "nomn" in parse_.tag
-    if not options:          # не имя по словарю: слово сравнивается по начальной форме и как написано
-        options = [("word", _fold(parses[0].normal_form))] if parses else []
-        if ("word", _fold(token)) not in options:
-            options.append(("word", _fold(token)))
-        nominative = bool(parses) and "nomn" in parses[0].tag
-    return Word(tuple(options), nominative=nominative)
+    options, initial, nominative = rust.name_word(token, _morph)
+    return Word(tuple(options), initial, nominative)
 
 
 def parse(mention: str) -> tuple[Word, ...]:
@@ -80,13 +49,7 @@ def analyses(mention: tuple[Word, ...]):
 @lru_cache(maxsize=8192)
 def _kind(word: str) -> str:
     """noun — нарицательное существительное из словаря, function — предлог, союз или частица, other — прочее."""
-    morph = _morph()
-    parses = morph.parse(word)
-    if parses[0].tag.POS in _FUNCTION:
-        return "function"           # раньше имён: у «из» есть разбор «(нет) Ий»
-    if not morph.word_is_known(word) or any(grammeme in p.tag for p in parses for grammeme in _PROPER):
-        return "other"
-    return "noun" if parses[0].tag.POS == "NOUN" else "other"
+    return rust.noun_kind(word, _morph())
 
 
 @lru_cache(maxsize=8192)
@@ -100,7 +63,7 @@ def part_of_speech(word: str) -> str | None:
 def animate(word: str) -> bool:
     """Среди разборов слова как существительного есть одушевлённый: «волк», «кузнец», «ворона» бывают фамилиями,
     а «копию», «счёт», «сервер» — нет."""
-    return any(p.tag.POS == "NOUN" and "anim" in p.tag for p in _morph().parse(word))
+    return rust.animate_noun(word, _morph())
 
 
 def common_nouns(value: str) -> bool:
@@ -108,8 +71,7 @@ def common_nouns(value: str) -> bool:
 
     Прилагательное не в счёт: «чапаевская аллея», «васильевского острова» — часть адреса.
     """
-    kinds = [_kind(word.lower()) for word in _LETTERS.findall(value)]
-    return "noun" in kinds and "other" not in kinds
+    return rust.common_nouns(value, _kind)
 
 
 def _add(entity: Entity, mention: tuple[Word, ...]) -> None:
@@ -135,22 +97,13 @@ def compatible(mention: tuple[Word, ...], entity: Entity) -> bool:
 def entity_keys(entity: Entity) -> set[str]:
     """Ключи сущности для отбора кандидатов в compatible (word_keys): «=часть», «.инициал», «-роль», которой у неё нет, и
     «-.» — нет ни имени, ни отчества. У сущности без частей (до этапа 2 их соберёт _ensure) ключ один — пустая строка."""
-    if not entity.parts and not entity.words:
-        return {""}
-    keys = {"=" + value for value in (*entity.parts.values(), *entity.words)}
-    keys |= {"." + entity.parts[role][0] for role in ("first", "middle") if entity.parts.get(role)}
-    keys |= {"-" + role for _, role in _ROLES if role not in entity.parts}
-    if not entity.parts.get("first") and not entity.parts.get("middle"):
-        keys.add("-.")
-    return keys
+    return rust.person_keys(list(entity.parts.items()), entity.words)
 
 
 def word_keys(word: Word) -> set[str]:
     """Ключи сущностей, которым слово упоминания не противоречит (_outcome — match или new): сущность, совместимая с
     упоминанием, есть среди сущностей с ключами каждого его слова."""
-    if word.initial:
-        return {"", "." + word.initial, "-first", "-middle"}
-    return {"", *("=" + value for _, value in word.options), *("-" + role for role, _ in word.options if role != "word")}
+    return rust.person_word_keys((word.options, word.initial, word.nominative))
 
 
 def rank(mention: tuple[Word, ...]) -> int:

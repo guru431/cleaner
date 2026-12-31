@@ -408,12 +408,14 @@ fn import_key<'py>(
 fn _cleaner_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::chat::register(m)?;
     crate::admission::register(m)?;
+    crate::administration::register(m)?;
     crate::annotations::register(m)?;
     crate::api::register(m)?;
     crate::codec::register(m)?;
     crate::detectors::register(m)?;
     crate::documents::register(m)?;
     crate::document_io::register(m)?;
+    crate::fingerprint::register(m)?;
     m.add_class::<crate::office::OfficeScan>()?;
     crate::entities::register(m)?;
     crate::exchange::register(m)?;
@@ -422,6 +424,7 @@ fn _cleaner_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::impact::register(m)?;
     crate::impact_preview::register(m)?;
     crate::model_passes::register(m)?;
+    crate::models::register(m)?;
     crate::pipeline::register(m)?;
     crate::quality::register(m)?;
     crate::restore_lookup::register(m)?;

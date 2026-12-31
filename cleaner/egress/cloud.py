@@ -7,7 +7,6 @@
 """
 from __future__ import annotations
 
-import ipaddress
 import json
 import secrets
 import threading
@@ -74,25 +73,10 @@ def check_url(url: str) -> None:
     try:
         parts = urlsplit(url)
         parsed = httpx.URL(url)
-        if (any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
-                or any(c in url for c in "\\?#") or parts.netloc.endswith(":")
-                or parts.port == 0 or not parsed.host):
-            raise ValueError
+        port = parts.port
     except (ValueError, httpx.InvalidURL):
         raise ValueError("Недопустимый адрес или порт") from None
-    host = (parts.hostname or "").lower()
-    if not host or parts.scheme not in ("https", "http"):
-        raise ValueError("нужен адрес вида https://узел/путь")
-    if "@" in parts.netloc:
-        raise ValueError("логин и пароль в адресе не указываются: ключ — в поле «Ключ»")
-    if parts.scheme == "https":
-        return
-    try:
-        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        loopback = False
-    if not loopback:
-        raise ValueError("без TLS (http://) допускается только петлевой адрес")
+    rust.agent_check_url(url, parts, parsed.host, port, None)
 
 
 def check_extra_body(extra: object, protocol: str = "") -> None:

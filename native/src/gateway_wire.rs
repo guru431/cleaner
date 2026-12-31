@@ -1,6 +1,5 @@
-//! Protocol envelopes and reply metadata. URL checks, authorization decisions,
-//! pinning and transport stay in the application. These functions only process
-//! data and never open connections.
+//! Protocol envelopes and reply metadata. URL parsing, pinning and transport
+//! stay in the application. These functions never open connections.
 use super::*;
 use crate::text::space;
 
@@ -25,7 +24,7 @@ fn agent_valid_lists(body: &Dict<'_>) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn agent_hold_names(raw: &str, limit: usize) -> Option<Vec<&str>> {
+pub(super) fn agent_hold_names(raw: &str, limit: usize) -> Option<Vec<&str>> {
     let mut names = vec![];
     if !raw.is_empty() {
         for name in raw.split(',').map(|s| s.trim_matches(space)) {
@@ -45,7 +44,7 @@ fn agent_hold_names(raw: &str, limit: usize) -> Option<Vec<&str>> {
 }
 
 #[pyfunction]
-fn agent_session(
+pub(super) fn agent_session(
     protocol: &str,
     headers: &Obj<'_>,
     session_name: &str,
@@ -76,7 +75,9 @@ fn agent_session(
 }
 
 #[pyfunction]
-fn agent_chat_options<'py>(body: &Dict<'py>) -> PyResult<(Obj<'py>, Bound<'py, PyList>)> {
+pub(super) fn agent_chat_options<'py>(
+    body: &Dict<'py>,
+) -> PyResult<(Obj<'py>, Bound<'py, PyList>)> {
     let py = body.py();
     let n = field(body, "n")?;
     let count = if n.is_exact_instance_of::<PyInt>() && n.gt(0)? {
@@ -160,7 +161,7 @@ fn agent_login_values<'py>(headers: &Dict<'py>) -> PyResult<Bound<'py, PyList>> 
 }
 
 #[pyfunction]
-fn agent_reply_headers<'py>(
+pub(super) fn agent_reply_headers<'py>(
     upstream: &Dict<'py>,
     streaming: bool,
     unavailable: bool,
@@ -253,7 +254,7 @@ fn replay_count(groups: &Dict<'_>) -> PyResult<usize> {
 }
 
 #[pyfunction]
-fn agent_send_audit<'py>(
+pub(super) fn agent_send_audit<'py>(
     identity: (String, String, String),
     new: usize,
     repeated: &Dict<'py>,
@@ -287,7 +288,7 @@ type Summary<'py> = (
 );
 
 #[pyfunction]
-fn agent_receipt<'py>(
+pub(super) fn agent_receipt<'py>(
     identity: (String, String, String),
     result: (usize, String, usize),
     layers: &Obj<'py>,

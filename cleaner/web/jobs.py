@@ -55,30 +55,24 @@ class Task:
 
     def run(self):
         with self.lock:
-            if self.state != "queued":
-                return
-            expired = self.deadline is not None and time.monotonic() >= self.deadline
-            if not expired:
-                self.state = "running"
-                fn, args = self.fn, self.args
-                self.fn, self.args = None, ()
-                if self.timer:
-                    self.timer.cancel()
-        if expired:
-            self.cancel(EXPIRED)
+            work = rust.claim_job(self, time.monotonic())
+        if work is None:
             return
-        _run(fn, args)
+        fn, args = work
+        if fn is None:
+            self._cancelled(EXPIRED, args)
+        else:
+            _run(fn, args)
 
     def cancel(self, reason):
         with self.lock:
-            if self.state != "queued":
-                return False
-            self.state = "cancelled"
-            # Future.cancel сам по себе оставляет аргументы в очереди ThreadPoolExecutor до следующего worker.
-            self.fn, self.args = None, ()
-            if self.timer:
-                self.timer.cancel()
-            future = self.future
+            work = rust.claim_job(self, None)
+        if work is None:
+            return False
+        self._cancelled(reason, work[1])
+        return True
+
+    def _cancelled(self, reason, future):
         try:
             if self.cancelled:
                 self.cancelled(reason)
@@ -89,7 +83,6 @@ class Task:
             self.cancellation_done.set()
             if future:
                 future.cancel()
-        return True
 
 
 class Jobs:
@@ -173,12 +166,12 @@ class Jobs:
 
     def cancel_item(self, chat: str, item: str) -> bool:
         with self._lock:
-            tasks = [t for t in self._tasks.values() if t.chat == chat and t.item == item]
+            tasks = rust.cancel_targets(self._tasks, chat, item)
         return any(task.cancel(_cancelled(task.kind)) for task in tasks)
 
     def cancel_chat(self, chat: str) -> None:
         with self._lock:
-            tasks = [t for t in self._tasks.values() if t.chat == chat]
+            tasks = rust.cancel_targets(self._tasks, chat, None)
         for task in tasks:
             task.cancel(_cancelled(task.kind))
 

@@ -28,46 +28,18 @@ def _workbook(data, omissions, max_chars):
                 col.set("min", col.get("max"))
             super().parse_column_dimensions(col)
 
-    def check(size):
-        if size > max_chars:
-            raise ExtractError("Таблица слишком большая. Разделите её на части")
-
-    sections = []
     # Read-only mode never materializes drawings, charts or image relationships.
     with closing(load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False)) as book:
-        for sheet in book.worksheets:
-            if sheet.sheet_state != "visible":
-                continue
-            values, rows, cols = {}, set(), set()
-            length = 0
+        def read(sheet, remaining):
             with sheet._get_source() as source:
                 parser = Reader(source, sheet._shared_strings, data_only=True, epoch=book.epoch,
                                 date_formats=book._date_formats, timedelta_formats=book._timedelta_formats)
-                result = rust.visible_sheet(parser, sheet.title, max_chars)
-                if result is None:
-                    raise ExtractError("Таблица слишком большая. Разделите её на части")
-                section, skipped_rows, skipped_columns = result
-                for key, count in (("rows", skipped_rows), ("columns", skipped_columns)):
-                    if count:
-                        omissions[key] = omissions.get(key, 0) + count
-                if section:
-                    max_chars -= len(section) + (2 if sections else 0)
-                    check(0)
-                    sections.append(section)
-                continue
-            for key, count in (("rows", len(rows)), ("columns", len(cols))):
-                if count:
-                    omissions[key] = omissions.get(key, 0) + count
-            if values:
-                columns = sorted({c for r, c in values})
-                indices = sorted({r for r, c in values})
-                check(length + 3 * len(columns) * len(indices))
-                visible = [[values.get((r, c), "") for c in columns] for r in indices]
-                section = "## " + sheet.title + "\n\n" + table(visible)
-                max_chars -= len(section) + (2 if sections else 0)
-                check(0)
-                sections.append(section)
-    return "\n\n".join(sections)
+                return rust.visible_sheet(parser, sheet.title, remaining)
+
+        result = rust.visible_workbook(book.worksheets, read, max_chars, omissions)
+        if result is None:
+            raise ExtractError("Таблица слишком большая. Разделите её на части")
+        return result
 
 
 def _word(data, omissions):
@@ -84,35 +56,9 @@ def _word(data, omissions):
     except (ValueError, KeyError):
         from docling.backend.msword_backend import MsWordDocumentBackend
         doc = MsWordDocumentBackend.load_msword_file(io.BytesIO(data), "memory")
-    default = doc.styles.default(1)
-    default_id = default.style_id if default is not None else None
-    mark = doc.styles.element.find("/".join(qn("w:" + tag) for tag in ("docDefaults", "rPrDefault", "rPr", "vanish")))
-    default_hidden = mark is not None and mark.get(qn("w:val"), "1") not in ("0", "false", "off")
-    styles = {s.style_id: s for s in doc.styles if hasattr(s, "font")}
-
-    def hidden(style_id):
-        seen = set()
-        style = styles.get(style_id)
-        while hasattr(style, "font") and style.style_id not in seen:
-            seen.add(style.style_id)
-            if style.font.hidden is not None:
-                return style.font.hidden
-            style = style.base_style
-        return None
-
-    for part in doc.part.package.parts:
-        root = getattr(part, "element", None)
-        note = part.content_type in (CT.WML_FOOTNOTES, CT.WML_ENDNOTES)
-        if note:
-            root = parse_xml(part.blob)
-        if root is None:
-            continue
-        removed = rust.visible_runs(root, styles, Run, qn("w:r"), qn("w:p"), default_id, default_hidden)
-        if removed:
-            omissions["runs"] = omissions.get("runs", 0) + removed
-            if note:
-                part._blob = serialize_part_xml(root)
-        continue
+    removed = rust.visible_word(doc, Run, qn, (CT.WML_FOOTNOTES, CT.WML_ENDNOTES), parse_xml, serialize_part_xml)
+    if removed:
+        omissions["runs"] = removed
     return doc
 
 

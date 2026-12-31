@@ -6,16 +6,13 @@
 index и уходят одной частью перед частью с finish_reason, восстановленные точно (10.3)."""
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from cleaner.native import rust
 from cleaner.core.agent import ledger
 from cleaner.core.agent.stream import DeltaRestorer, RestorationBudget, map_strings
-from cleaner.core.agent.walk import (
-    OTHER_KEYS, SCHEMA_KEYS, Unit, parsed_arguments, strings,
-)
+from cleaner.core.agent.walk import Unit, parsed_arguments
 from cleaner.core.restore import LinkContext
 from cleaner.core.types import ChatState, Settings
 
@@ -48,20 +45,9 @@ def structural(body: dict) -> list[str]:
     return rust.agent_structural("chat", body)
 
 
-_TOOL_SERVICE = ("type", "name", "strict")
-
-
 def _tool_def(node: dict, clean: Callable[[str], str]) -> dict:
     """Описание инструмента: имя, вид и strict — служебные; схема parameters — без служебных ключей схемы."""
-    out = {}
-    for key, value in node.items():
-        if key in _TOOL_SERVICE:
-            out[key] = value
-        elif key == "function" and isinstance(value, dict):
-            out[key] = _tool_def(value, clean)
-        else:
-            out[key] = strings(value, clean, SCHEMA_KEYS if key == "parameters" else OTHER_KEYS)
-    return out
+    return rust.agent_sanitize("chat", "tool_def", node, clean, None)
 
 
 def sanitize_unit(unit: Unit, clean: Callable[[str], str]) -> object:
@@ -80,7 +66,7 @@ def placeholder(unit: Unit, reason: str) -> object:
 
 
 def model_kind(node: dict) -> str:
-    return "tool_use" if "function" in node else "text"
+    return rust.agent_model_kind("chat", node)
 
 
 def add_instruction(body: dict, text: str) -> dict:
@@ -93,7 +79,7 @@ def sse(event: dict) -> bytes:
 
 
 def error_event(message: str) -> dict:
-    return {"error": {"message": message, "type": "server_error", "code": "server_error"}}
+    return rust.agent_error_event("chat", message)
 
 
 def usage(event: dict) -> dict[str, int]:
@@ -143,10 +129,10 @@ class ChatStream:
         return map_strings(value, self._exact)
 
     def finished(self, event: dict) -> bool:
-        return len(self._finished_choices) == self.expected_choices and self.all_choices()
+        return rust.agent_finished("chat", event, self)
 
     def all_choices(self) -> bool:
-        return len(self.choices) == self.expected_choices and all(i < self.expected_choices for i in self.choices)
+        return rust.agent_all_choices(self)
 
     def _slot(self, index: int) -> _Choice:
         if index not in self.choices:
@@ -162,50 +148,15 @@ class ChatStream:
     def _index(slot: _Choice, part: dict) -> int:
         """Номер вызова. Совместимые провайдеры шлют части без index: часть с новым id — следующий вызов, без id —
         продолжение последнего."""
-        if "index" in part:
-            return part["index"]
-        call_id = part.get("id")
-        if call_id is None:
-            return slot.last
-        known = next((index for index, call in slot.calls.items() if call.head.get("id") == call_id), None)
-        return known if known is not None else max(slot.calls, default=-1) + 1
+        return slot.native.part_index(part)
 
     def _close(self, slot: _Choice, *, complete: bool = False) -> list[dict]:
         """Конец ответа: аргументы каждого вызова целиком, восстановленные точно (инструмент из hold — как прислала
         модель); пары — в pairs."""
-        out = self._close_calls(slot, complete)
-        if slot.parts:
-            self.pairs.append(({"type": "text", "text": "".join(slot.shown)}, {"type": "text", "text": "".join(slot.parts)}))
-            slot.parts, slot.shown = [], []
-        return out
+        return rust.agent_chat_close(self, slot, complete)
 
     def _close_calls(self, slot: _Choice, complete: bool) -> list[dict]:
-        out = []
-        for index in sorted(slot.calls):
-            call = slot.calls[index]
-            raw = "".join(call.parts) or "{}"
-            try:
-                arguments = json.loads(raw)
-            except ValueError:
-                out.append({"index": index, "function": {"arguments": raw}})       # незаконченный JSON — как пришёл
-                continue
-            name = (call.head.get("function") or {}).get("name")
-            if self.hold and (
-                not name or name in self.hold or self.hold.intersection(call.names)
-                or (not complete and any(tool.startswith(part) for part in call.names | {name}
-                                         if part not in self.tool_names for tool in self.hold))
-            ):
-                restored = arguments
-                out.append({"index": index, "function": {"arguments": raw}})
-            else:
-                restored = self._restore_arguments(arguments)
-                out.append({"index": index, "function": {"arguments": json.dumps(restored, ensure_ascii=False)}})
-            head = {"id": call.head.get("id"), "type": call.head.get("type", "function")}
-            self.pairs.append((
-                {**head, "function": {"name": name, "arguments": restored}}, {**head, "function": {"name": name, "arguments": raw}},
-            ))
-        slot.calls.clear()
-        return out
+        return slot.native.close(self._restore_arguments, self.hold, self.tool_names, complete, self.pairs)
 
     def feed(self, event: dict) -> list[dict]:
         return rust.agent_chat_feed(self, event)

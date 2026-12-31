@@ -258,35 +258,54 @@ macro_rules! export {
     };
 }
 
+#[path = "gateway_access.rs"]
+mod access;
 #[path = "gateway_anthropic.rs"]
 mod anthropic;
+#[path = "gateway_check.rs"]
+mod check;
 #[path = "gateway_clean.rs"]
 mod clean;
 #[path = "gateway_coverage.rs"]
 mod coverage;
+#[path = "gateway_delivery.rs"]
+mod delivery;
 #[path = "gateway_delta.rs"]
 mod delta;
 #[path = "gateway_egress.rs"]
 mod egress;
+#[path = "gateway_endpoints.rs"]
+mod endpoints;
 #[path = "gateway_frames.rs"]
 mod frames;
 #[path = "gateway_history.rs"]
 mod history;
 #[path = "gateway_local.rs"]
 mod local;
+#[path = "gateway_oidc.rs"]
+mod oidc;
 #[path = "gateway_openai.rs"]
 mod openai;
+#[path = "gateway_prepare.rs"]
+mod prepare;
+#[path = "gateway_receipts.rs"]
+mod receipts;
+#[path = "gateway_session.rs"]
+mod session;
 #[path = "gateway_tools.rs"]
 mod tools;
 #[path = "gateway_transport.rs"]
 mod transport;
 #[path = "gateway_walk.rs"]
 mod walk;
+#[path = "gateway_watch.rs"]
+mod watch;
 #[path = "gateway_wire.rs"]
 mod wire;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(m, agent_canonical, agent_json, agent_sse, agent_usage);
+    access::register(m)?;
     walk::register(m)?;
     wire::register(m)?;
     coverage::register(m)?;
@@ -297,6 +316,14 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     frames::register(m)?;
     history::register(m)?;
     local::register(m)?;
+    session::register(m)?;
+    check::register(m)?;
+    prepare::register(m)?;
+    receipts::register(m)?;
+    delivery::register(m)?;
+    endpoints::register(m)?;
+    watch::register(m)?;
+    oidc::register(m)?;
     tools::register(m)?;
     anthropic::register(m)?;
     openai::register(m)?;

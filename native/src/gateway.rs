@@ -2,6 +2,9 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
+#[cfg(any(feature = "python", test))]
+#[path = "gateway_network.rs"]
+mod network;
 #[path = "gateway_stream.rs"]
 pub mod stream;
 

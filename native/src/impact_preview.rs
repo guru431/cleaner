@@ -1,10 +1,14 @@
 //! Compare two tentative settings snapshots without committing chat state.
 //! Only the owner's previews have a nonzero example budget.
+use crate::service::fields;
 use pyo3::{
     prelude::*,
     types::{PyDict, PyList},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+
+#[path = "impact_settings.rs"]
+mod settings;
 
 type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
@@ -205,7 +209,86 @@ fn conflict_changes<'py>(
     Ok(out)
 }
 
+fn totals(py: Python<'_>) -> PyResult<Dict<'_>> {
+    let counter = py.import("collections")?.getattr("Counter")?;
+    Ok(
+        fields!(py, "chats" => 0, "items" => 0, "blocked" => 0, "replacements" => 0,
+        "answers" => 0, "snapshots" => 0, "unavailable" => vec![0, 0],
+        "reasons" => vec![counter.call0()?, counter.call0()?]),
+    )
+}
+
+#[pyfunction]
+fn impact_chats<'py>(
+    snap: &Obj<'py>,
+    user_id: &str,
+    before: &Obj<'py>,
+    after: &Obj<'py>,
+    trial_for: &Obj<'py>,
+    restore: &Obj<'py>,
+    min_owners: usize,
+) -> PyResult<Dict<'py>> {
+    let py = snap.py();
+    let mine = totals(py)?;
+    let others = totals(py)?;
+    let own = PyList::empty(py);
+    let mut owners = HashSet::new();
+    let mut pending = 0;
+    let mut frozen = 0;
+    let copy = py.import("copy")?.getattr("deepcopy")?;
+    for user in snap.call_method0("users")?.try_iter()? {
+        let uid = user?.getattr("id")?.extract::<String>()?;
+        let personal = uid == user_id;
+        for chat in snap.call_method1("chats", (&uid,))?.try_iter()? {
+            let chat = chat?;
+            match chat.getattr("kind")?.extract::<&str>()? {
+                "client" => continue,
+                "agent" => {
+                    frozen += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            let id = chat.getattr("id")?;
+            let old = snap.call_method1("load_state", (&id,))?.get_item(0)?;
+            let new = copy.call1((&old,))?;
+            let enabled = snap
+                .call_method0("layer_defaults")?
+                .cast::<PyDict>()?
+                .copy()?;
+            enabled.call_method1("update", (snap.call_method1("chat_layers", (&id,))?,))?;
+            let trial = trial_for.call1((enabled,))?;
+            let items = snap.call_method1("items", (id,))?.cast_into::<PyList>()?;
+            let (touched, waiting) = preview_chat(
+                &items,
+                old,
+                new,
+                before,
+                after,
+                &trial,
+                restore,
+                if personal { &mine } else { &others },
+                personal.then_some(&own),
+            )?;
+            pending += waiting;
+            if !personal && touched {
+                owners.insert(uid.clone());
+            }
+        }
+    }
+    // Hide even zero counts when the group is small. A dictionary edit
+    // must not let an administrator probe another person's text.
+    let show = owners.len() >= min_owners;
+    Ok(
+        fields!(py, "mine" => mine, "own" => own, "pending" => pending, "frozen" => frozen,
+        "min_owners" => min_owners, "owners" => show.then_some(owners.len()),
+        "others" => show.then_some(others)),
+    )
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    settings::register(m)?;
+    m.add_function(wrap_pyfunction!(impact_chats, m)?)?;
     m.add_function(wrap_pyfunction!(preview_chat, m)?)?;
     m.add_function(wrap_pyfunction!(settings_events, m)?)?;
     m.add_function(wrap_pyfunction!(conflict_changes, m)?)?;

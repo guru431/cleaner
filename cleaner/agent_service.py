@@ -6,13 +6,12 @@
 (SEC-11, FR-11.2): туда — идентификаторы, числа и коды."""
 from __future__ import annotations
 
-import json
 import logging
 import re
 import threading
 import time
 import uuid
-from collections import Counter, OrderedDict
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
@@ -31,7 +30,8 @@ from cleaner.core.types import ChatState, Policy, Settings
 from cleaner.egress import ProviderError, cloud, forward as egress, pinned, watch
 from cleaner.egress.streaming import DONE, ResponseLimit, events as sse_events
 from cleaner.native import rust
-from cleaner.storage.repo import API_KEY_PREFIX, LEDGER_DAYS, ApiKey, CheckpointBusy, LedgerEntry, Repository, StaleState, User
+from cleaner.storage.repo import API_KEY_PREFIX as API_KEY_PREFIX
+from cleaner.storage.repo import LEDGER_DAYS, ApiKey, CheckpointBusy, LedgerEntry, Repository, StaleState, User
 
 AGENT_CHAT_DAYS = 30            # текущий чат ключа сменяется новым (6.3); постоянные, а не настройки: менять их некому
 AGENT_CHAT_ENTITIES = 20_000
@@ -144,16 +144,9 @@ class _Prepared:
 # Роли, текст которых дали пользователь и оператор агента (сообщения и системные инструкции): узлы в нём известны
 # SecretGuard. Результаты инструментов (tool_result, function_call_output, сообщения role=tool), описания инструментов и
 # текст модели — нет: их пишут внешние источники, в том числе враждебная страница.
-_TRUSTED_ROLES = frozenset({"user", "system", "developer"})
-
-
 def _trusted_text(proto: GatewayProtocol, body: dict) -> str:
     """Текст пользователя и оператора в очищенном теле, до добавления служебной инструкции Cleaner."""
-    return "\n".join(
-        unit.node["text"] for unit in proto.units(body)
-        if unit.kind == "text" and unit.role in _TRUSTED_ROLES and isinstance(unit.node, dict)
-        and isinstance(unit.node.get("text"), str)
-    )
+    return rust.agent_trusted_text(proto.name, body)
 
 
 # Имя поля или значение type, которое можно показать в квитанции: имя протокола, а не данные пользователя.
@@ -162,18 +155,7 @@ _SHAPE_NAME = re.compile(r"[A-Za-z_$][\w.$-]{0,63}")
 
 def _snapshot(state: ChatState) -> ChatState:
     """Копирует таблицу перед очисткой новых блоков, пока ответы читают прежнюю версию чата."""
-    # В режиме точных написаний Resolver отделяет затронутую сущность до первого изменения.
-    entities = state.entities.copy() if state.written else {
-        key: replace(e, forms=e.forms.copy(), parts=e.parts.copy(), words=e.words.copy())
-        for key, e in state.entities.items()
-    }
-    return replace(
-        state, entities=entities,
-        surrogates=dict(state.surrogates), issued=dict(state.issued),
-        rules=list(state.rules), key_alias=dict(state.key_alias), foreign_labels=set(state.foreign_labels),
-        reserved_names=set(state.reserved_names), person_splits={k: dict(v) for k, v in state.person_splits.items()},
-        counters=dict(state.counters), net6=dict(state.net6), surrogate_held=dict(state.surrogate_held),
-    )
+    return rust.agent_snapshot(state, replace)
 
 
 def _json(node: object) -> str:
@@ -194,25 +176,7 @@ def gateway_access(
     """Доступ ключа шлюза: включённое подключение с протоколом, на котором говорит шлюз, и модели из его списка, или
     подписка — только у администратора (SEC-20), модели любые (пусто — все), или client — только у администратора, без
     моделей: их выбирает клиент у провайдера из запроса. ValueError с причиной."""
-    if access == CLIENT:
-        if not admin:
-            raise ValueError("доступ Studio (client) — только у администратора")
-        if any(models):
-            raise ValueError("у доступа Studio (client) модели не задаются")
-        return CLIENT, ()
-    if access in SUBSCRIPTIONS:
-        if not admin:
-            raise ValueError("доступ по подписке — только у администратора")
-        return access, tuple(dict.fromkeys(model for model in models if model))
-    provider = repo.provider(access)
-    if provider is None or not provider.enabled:
-        raise ValueError("подключение не найдено или выключено")
-    if provider.protocol not in GATEWAY_PROTOCOLS:
-        raise ValueError("шлюз для агентов не работает с протоколом этого подключения")
-    unknown = [model for model in models if model not in provider.models]
-    if unknown:
-        raise ValueError("таких моделей нет в подключении")
-    return f"provider:{provider.id}", tuple(dict.fromkeys(models))
+    return rust.agent_key_access(repo, access, models, admin)
 
 
 class AgentService:
@@ -233,7 +197,7 @@ class AgentService:
         self.subscription_urls = {access: url for access, (_, url) in SUBSCRIPTIONS.items()} | dict(subscription_urls or {})
         self._guard = threading.Lock()
         self._locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
-        self._states: OrderedDict[str, tuple[int, ChatState]] = OrderedDict()
+        self._states = rust.AgentStateCache()
         self._active_receipts: set[tuple[str, str, str]] = set()
         repo.on_chat_deleted(self.forget_chat)
         self._pruned: datetime | None = None
@@ -278,23 +242,14 @@ class AgentService:
         """Снимок текущей версии, общий для запросов без новых блоков. Вызывается под замком чата."""
         version = self.repo.chat_version(chat_id)
         with self._guard:
-            cached = self._states.get(chat_id)
-            if cached is not None and cached[0] == version:
-                self._states.move_to_end(chat_id)
-                return cached[1], version
+            cached = self._states.lookup(chat_id, version)
+            if cached is not None:
+                return cached, version
         return self.repo.load_state(chat_id)
 
     def _remember(self, chat_id: str, version: int, state: ChatState | None) -> None:
         with self._guard:
-            if state is None:
-                self._states.pop(chat_id, None)
-                return
-            if state.cache_lease is None or not state.cache_lease.active:
-                return
-            self._states[chat_id] = (version, state)
-            self._states.move_to_end(chat_id)
-            while len(self._states) > STATE_CACHE:
-                self._states.popitem(last=False)
+            self._states.remember(chat_id, version, state, STATE_CACHE)
 
     def _refuse(
         self, call: AgentCall, status: int, kind: str, message: str, reason: str, headers: dict | None = None,
@@ -315,103 +270,42 @@ class AgentService:
         без ключа. family — anthropic | openai (путь маршрута); ok у проверки: True, False или None — не проверить отсюда.
         Ключ client: адрес провайдера (upstream — X-Cleaner-Upstream) и GET {адрес}/models с authorization клиента —
         только если адрес прислан (login — это ключ провайдера, а не ключ Cleaner)."""
-        checks: list[dict] = []
+        checks, url = rust.agent_check_plan(self, key, user, family, model, login)
+        try:
+            layers = True if rust.agent_layers(self.engines, key) is not None else None
+        except DetectorError:
+            layers = False
+        client = key.upstream == CLIENT and family == "openai"
+        outcome = None
+        try:
+            if client and upstream:
+                outcome = self._check_client(upstream, authorization if login else "")
+            elif url:
+                outcome = self.reach(url)
+        except egress.ProviderTimeout:
+            outcome = "timeout"
+        except egress.ProviderLimit:
+            outcome = "limit"
+        except (ProviderError, ValueError):
+            outcome = "unavailable"
+        return rust.agent_check_result(checks, layers, tls, client, login and bool(authorization), outcome, MODELS_BYTES)
 
-        def add(name: str, ok: bool | None, detail: str) -> None:
-            checks.append({"name": name, "ok": ok, "detail": detail})
-
-        add("key", True, "ключ действует")
-        url, protocol, allowed = "", "", ()
-        unrestricted = False
-        if key.upstream == CLIENT:
-            add("access", True, "ключ Studio: адрес и ключ провайдера — в запросе")
-            add("protocol", family == "openai", "агенту — /agent/openai/v1/chat/completions")
-        elif not key.upstream or key.upstream == "isolated":
-            add("access", False, "у ключа нет доступа к модели — он только для /api/v1")
-        elif key.upstream in SUBSCRIPTIONS:
-            protocol, url = SUBSCRIPTIONS[key.upstream][0], self.subscription_urls[key.upstream]
-            add("access", user.role == "admin", "подписка" if user.role == "admin" else "доступ по подписке — только у администратора")
-            allowed = key.models
-            unrestricted = not allowed
-            add("login", True if login else None,
-                "агент прислал вход подписки" if login else "вход подписки агента проверяется на первом запросе")
-        else:
-            kind, _, provider_id = key.upstream.partition(":")
-            provider = self.repo.provider(provider_id) if kind == "provider" else None
-            if provider is None or not provider.enabled:
-                add("access", False, "подключение ключа удалено или выключено")
-            else:
-                add("access", True, "подключение Cleaner")
-                protocol, url, allowed = provider.protocol, provider.base_url, provider.allowed_models(key.models)
-        if protocol:
-            wanted = ("anthropic",) if family == "anthropic" else ("openai", "responses")
-            endpoint = {"anthropic": "/agent/anthropic", "openai": "/agent/openai/v1/chat/completions",
-                        "responses": "/agent/openai/v1/responses"}[protocol]
-            add("protocol", protocol in wanted, f"агенту — {endpoint}")
-            if model:
-                permitted = unrestricted or model in allowed
-                add("model", permitted, "модель разрешена ключу" if permitted else "модель не разрешена ключу")
-            elif unrestricted:
-                add("model", True, "разрешены все модели")
-            else:
-                add("model", bool(allowed), f"разрешены: {', '.join(allowed)}" if allowed else "нет разрешённых моделей")
-        layers = [name for name in ("ner", "llm") if key.layers.get(name)]
-        if layers:
-            try:
-                if self.engines is None:
-                    raise DetectorError("слоёв 4–5 в службе нет")
-                for name in layers:
-                    getattr(self.engines, name)()
-                add("layers", True, "слои 4–5 ключа доступны")
-            except DetectorError:
-                add("layers", False, "включённый для ключа слой очистки недоступен — запросы получат 503")
-        add("tls", True if tls else None, "соединение по TLS: сертификат службы принят" if tls else "служба работает без TLS")
-        if key.upstream == CLIENT and upstream and family == "openai":
-            self._check_client(add, upstream, authorization if login else "")
-        if url:
-            try:
-                status = self.reach(url)
-            except egress.ProviderTimeout:
-                add("provider", False, "провайдер не ответил вовремя")
-            except (ProviderError, ValueError):
-                add("provider", False, "провайдер недоступен")
-            else:
-                add("provider", status < 500, f"провайдер ответил HTTP {status}")
-        return {"ok": all(item["ok"] is not False for item in checks), "checks": checks}
-
-    def _check_client(self, add: Callable[[str, bool | None, str], None], upstream: str, authorization: str) -> None:
-        """Адрес провайдера ключа client (правила pinned.public_target) и его ответ на GET {адрес}/models. Ключ
-        провайдера уходит, только если клиент его прислал: так видно, принят ли он."""
+    def _check_client(self, upstream: str, authorization: str) -> int | str:
+        """GET /models с ключом клиента — только внутри проверки и закрепления адреса провайдера."""
         try:
             host, _ = pinned.upstream_address(upstream)
         except ValueError:
-            add("upstream", False, _UPSTREAM_REFUSED.removeprefix("Cleaner: "))
-            return
+            return "refused"
         with watch.request_scope(host):
             try:
                 target = self._target(upstream)
             except ValueError:
-                add("upstream", False, _UPSTREAM_REFUSED.removeprefix("Cleaner: "))
-                return
-            add("upstream", True, "адрес провайдера публичный")
-            try:
-                status, _, _ = self.get(
-                    f"{upstream.rstrip('/')}/models", {"authorization": authorization} if authorization else {}, target,
-                    limit=MODELS_BYTES,
-                )
-            except egress.ProviderTimeout:
-                add("provider", False, "провайдер не ответил вовремя")
-            except egress.ProviderLimit:          # /models ответит 502: самопроверка не обещает обратного
-                add("provider", False, f"список моделей больше {MODELS_BYTES // (1024 * 1024)} МиБ")
-            except (ProviderError, ValueError):
-                add("provider", False, "провайдер недоступен")
-            else:
-                rejected = bool(authorization) and status in (401, 403)
-                if status == 404:
-                    add("provider", False, "маршрута /models у провайдера нет — проверьте базовый адрес")
-                else:
-                    add("provider", status < 500 and not rejected,
-                        "провайдер не принял ключ" if rejected else f"провайдер ответил HTTP {status}")
+                return "refused"
+            status, _, _ = self.get(
+                f"{upstream.rstrip('/')}/models", {"authorization": authorization} if authorization else {}, target,
+                limit=MODELS_BYTES,
+            )
+            return status
 
     @staticmethod
     def _client_scope(upstream: str) -> AbstractContextManager[None]:
@@ -431,31 +325,12 @@ class AgentService:
         Authorization (на его месте ключ Cleaner ушёл бы провайдеру); адрес — X-Cleaner-Upstream, проверенный
         client_target после проверки контекста чата. Ключ провайдера и ключ Cleaner живут только в памяти запроса:
         ключ Cleaner — ключом подключения passthrough, он не отправляется, но вычищается из ответа провайдера."""
-        if proto.name != "chat":
-            raise self._refuse(
-                call, 400, "invalid_request_error", "Cleaner: ключ Studio работает только с /chat/completions", "protocol",
-            )
-        cleaner_key = str(call.headers.get("x-cleaner-key", "")).strip()
-        login = str(call.headers.get("authorization", "")).partition(" ")[2].strip()
-        if not cleaner_key.startswith(API_KEY_PREFIX) or not login or login.startswith(API_KEY_PREFIX):
-            raise self._refuse(
-                call, 401, "authentication_error",
-                "Cleaner: ключ Cleaner — в X-Cleaner-Key, ключ провайдера — в Authorization: Bearer", "client_login",
-            )
-        raw = str(call.headers.get("x-cleaner-hold-tools", "")).strip()
-        names = rust.agent_hold_names(raw, HOLD_TOOLS)
-        if names is None:
-            raise self._refuse(
-                call, 400, "invalid_request_error",
-                f"Cleaner: X-Cleaner-Hold-Tools — до {HOLD_TOOLS} имён инструментов через запятую", "hold_tools",
-            )
-        url = str(call.headers.get("x-cleaner-upstream", "")).strip()
+        access = rust.agent_access(self, call, proto)
         try:
-            pinned.upstream_address(url)
+            pinned.upstream_address(access.connection.base_url)
         except ValueError:
             raise self._refuse(call, 400, "invalid_request_error", _UPSTREAM_REFUSED, "upstream") from None
-        connection = cloud.Connection(proto.provider_protocol, url, "passthrough", cleaner_key, 0)
-        return _Access(CLIENT, connection, proto.headers | {"authorization"}, hold=frozenset(names))
+        return access
 
     def _pin_client(self, call: AgentCall, access: _Access) -> _Access:
         """Разрешить имя провайдера и закрепить адрес внутри _client_scope."""
@@ -486,105 +361,14 @@ class AgentService:
 
     # --- запрос ------------------------------------------------------------------------
 
-    def _subscription(self, call: AgentCall, proto: GatewayProtocol, access: str) -> _Access:
-        """Подписка (9.4): роль администратора — на момент запроса (SEC-20); вход агента — его Authorization, к провайдеру
-        уходит он, а не ключ подключения."""
-        if call.user.role != "admin":
-            raise self._refuse(
-                call, 403, "permission_error", "Cleaner: доступ по подписке — только у администратора", "subscription_role",
-            )
-        if proto.name != SUBSCRIPTIONS[access][0]:
-            raise self._refuse(call, 400, "invalid_request_error", "Cleaner: протокол агента и подписки не совпадает", "protocol")
-        login = str(call.headers.get("authorization", "")).partition(" ")[2].strip()
-        if not login or login.startswith(API_KEY_PREFIX):         # ключ Cleaner на месте входа ушёл бы провайдеру
-            raise self._refuse(call, 401, "authentication_error", "Cleaner: агент не прислал вход подписки", "subscription_login")
-        if call.key.models and call.body.get("model") not in call.key.models:
-            raise self._refuse(call, 400, "invalid_request_error", "Cleaner: эта модель ключу не разрешена", "model")
-        connection = cloud.Connection(proto.provider_protocol, self.subscription_urls[access], "passthrough", "", 0)
-        return _Access(access, connection, proto.headers | proto.subscription_headers)
-
-    def _access(self, call: AgentCall, proto: GatewayProtocol) -> _Access:
-        upstream = call.key.upstream
-        if not upstream or upstream == "isolated":
-            raise self._refuse(
-                call, 403, "permission_error", "Cleaner: у ключа нет доступа к модели — он только для /api/v1", "no_upstream",
-            )
-        if upstream in SUBSCRIPTIONS:
-            return self._subscription(call, proto, upstream)
-        kind, _, provider_id = upstream.partition(":")
-        provider = self.repo.provider(provider_id) if kind == "provider" else None
-        if provider is None or not provider.enabled:
-            raise self._refuse(
-                call, 400, "invalid_request_error", "Cleaner: подключение ключа удалено или выключено", "connection_gone",
-            )
-        model = call.body.get("model")
-        allowed = provider.allowed_models(call.key.models)
-        if model not in allowed:
-            raise self._refuse(call, 400, "invalid_request_error", "Cleaner: эта модель ключу не разрешена", "model")
-        if provider.protocol != proto.provider_protocol:
-            raise self._refuse(
-                call, 400, "invalid_request_error", "Cleaner: протокол агента и подключения не совпадает", "protocol",
-            )
-        connection = cloud.Connection(
-            provider.protocol, provider.base_url, provider.auth_style, provider.api_key, provider.max_tokens,
-            provider.extra_body,
-        )
-        return _Access(provider.id, connection, proto.headers)     # Authorization и x-api-key агента не уходят никогда
-
     def _layers(self, call: AgentCall) -> pipeline.Layers:
         """Слои 4 и 5 ключа (решение владельца 4): включённый, но недоступный — 503, агент повторит."""
-        key = call.key
-        ner = llm = None
         try:
-            if key.layers.get("ner"):
-                if self.engines is None:
-                    raise DetectorError("слоёв 4–5 в службе нет")
-                ner = self.engines.ner()
-            if key.layers.get("llm"):
-                if self.engines is None:
-                    raise DetectorError("слоёв 4–5 в службе нет")
-                llm = _Checked(self.engines.llm())
+            return rust.agent_layers(self.engines, call.key) or pipeline.Layers()
         except DetectorError:
             raise self._refuse(
                 call, 503, "overloaded_error", "Cleaner: включённый для ключа слой очистки недоступен", "layer_down", _RETRY,
             ) from None
-        return pipeline.Layers(ner=ner, llm=llm)
-
-    def _chat(self, key: ApiKey, conv_id: str, session: str) -> str:
-        """Чат разговора: свой, если разговор уже идёт, иначе текущий чат ключа — или новый, если текущего нет или он
-        старше AGENT_CHAT_DAYS (6.3). Блокировка репозитория защищает выбор и продление разговора от фоновой уборки."""
-        with self.repo.lock:
-            conversation = self.repo.conversation(conv_id)
-            if conversation is not None:
-                self.repo.touch_conversation(conv_id, session)
-                return conversation.chat_id
-            current = self.repo.api_key(key.id).chat_id
-            chat = self.repo.chat(current) if current else None
-            fresh = chat is not None and chat.kind == "agent" and (
-                self._now() - datetime.fromisoformat(chat.created_at) < timedelta(days=AGENT_CHAT_DAYS)
-            )
-            if not fresh:
-                title = f"Агент: {key.name}, {self._now().strftime('%d.%m.%Y')}"
-                current = self.repo.create_chat(key.user_id, title, kind="agent")
-                self.repo.set_key_chat(key.id, current)
-                self.repo.audit("agent_chat_created", key.user_id, current, key=key.id)
-            conversation = self.repo.add_conversation(conv_id, current, key.id, session)
-            self.repo.touch_conversation(conv_id, session)
-            return conversation.chat_id
-
-    def _require_client_chat(self, call: AgentCall, chat_id: str) -> None:
-        chat = self.repo.chat(chat_id) if chat_id else None
-        if chat is None or chat.user_id != call.key.user_id or chat.kind != CLIENT:
-            raise self._refuse(call, 404, "not_found_error", "Cleaner: контекст Studio не найден", "chat")
-
-    def _client_chat(self, call: AgentCall, chat_id: str, conv_id: str) -> None:
-        """Контекст ключа client — чат из X-Cleaner-Chat: владельца ключа и вида client, иначе 404 (чужой и несуществующий
-        не различаются). В нём один разговор шлюза; смены чата по сроку и размеру нет (спецификация Studio 6.2 п. 4)."""
-        with self.repo.lock:
-            self._require_client_chat(call, chat_id)  # контекст мог быть удалён, пока разрешалось имя провайдера
-            if self.repo.conversation(conv_id) is None:
-                self.repo.add_conversation(conv_id, chat_id, call.key.id, "")
-            self.repo.touch_conversation(conv_id, "")
 
     def handle(self, call: AgentCall) -> AgentReply:
         started = time.perf_counter()
@@ -594,45 +378,22 @@ class AgentService:
         self._prune()
         proto = PROTOCOLS[call.protocol]
         if call.key.upstream != CLIENT:
-            return self._handle(call, proto, self._access(call, proto), started)
+            return self._handle(call, proto, rust.agent_access(self, call, proto), started)
         access = self._client_headers(call, proto)
         chat_id = str(call.headers.get("x-cleaner-chat", "")).strip()
-        self._require_client_chat(call, chat_id)
+        rust.agent_require_client(self, call, chat_id)
         # Проверка адреса провайдера и соединение с ним — в одном контексте сторожа (watch.request_scope).
         with self._client_scope(access.connection.base_url):
             return self._handle(call, proto, self._pin_client(call, access), started, chat_id)
 
     def _handle(self, call: AgentCall, proto: GatewayProtocol, access: _Access, started: float, chat_id: str = "") -> AgentReply:
         client = access.id == CLIENT
-        if client:
-            # Разговор — по чату, а не по первому сообщению: Studio правит и сжимает историю диалога.
-            conv_id = ledger.conversation_id(
-                ledger.conversation_secret(self.repo.global_key), call.key.id, chat_id, session=chat_id,
-            )
-        else:
-            selected = rust.agent_session(proto.name, call.headers, proto.session_header)
-            if selected is None:
-                raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный идентификатор разговора", "session")
-            identity, legacy_safe = selected
-            conv_id = ledger.conversation_id(
-                ledger.conversation_secret(self.repo.global_key), call.key.id, proto.first_user(call.body),
-                session=identity, epoch=self.repo.api_key(call.key.id).agent_epoch,
-            )
-            # Upgrade compatibility: versions through 31.10 ignored session ids in the digest but retained the first
-            # supplied id in the conversation row. Adopt that history only when its actual client id matches; a new
-            # session with an identical first message must never inherit it. Explicit Cleaner ids always start a namespace.
-            if identity and legacy_safe and self.repo.conversation(conv_id) is None:
-                legacy_id = ledger.conversation_id(ledger.conversation_secret(self.repo.global_key), call.key.id, proto.first_user(call.body))
-                legacy = self.repo.conversation(legacy_id)
-                client_ids = {call.headers.get(proto.session_header, ""), call.headers.get("thread-id", "")}
-                if legacy is not None and legacy.session and legacy.session in client_ids:
-                    conv_id = legacy_id
-            session = f"session:{conv_id[:12]}" if identity else ""
+        context = chat_id if client else None
+        conv_id, session = rust.agent_conversation(self, call, proto, context)
         layers = self._layers(call)
-        if client:
-            self._client_chat(call, chat_id, conv_id)
-        else:
-            chat_id = self._chat(call.key, conv_id, session)
+        # Не дать уборке удалить разговор между выбором и продлением.
+        with self.repo.lock:
+            chat_id = rust.agent_chat(self, call, conv_id, session, context, timedelta(days=AGENT_CHAT_DAYS))
         settings = self.repo.settings()
         prepared = None
         request_id = uuid.uuid4().hex   # id квитанции; ключу client — и заголовком ответа (X-Cleaner-Request)
@@ -658,11 +419,7 @@ class AgentService:
         self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access,
         prepared: _Prepared, started: float, request_id: str,
     ) -> AgentReply:
-        for direction, digests in prepared.repeated.items():
-            if digests:
-                self.repo.touch_ledger(chat_id, conv_id, direction, digests)
-        if prepared.withheld:
-            self.repo.audit("agent_withheld", call.user.id, chat_id, key=call.key.id, reasons=dict(prepared.withheld))
+        rust.agent_touch(self.repo, call, chat_id, conv_id, prepared)
         reply = self._send(call, proto, chat_id, conv_id, access, prepared, started, request_id)
         if reply.events is None:
             try:
@@ -679,127 +436,32 @@ class AgentService:
     ) -> None:
         """Whole-request boundary, under the chat key; credential values and arbitrary header/query values are absent.
         Ключу client — и sent, только если запрос ушёл провайдеру: для маршрута «что ушло модели»."""
-        out = prepared.out if prepared else None
-        delivery = prepared.delivery if prepared else "not_sent"
-        extra = {"delivery": delivery}
-        if prepared:
-            extra.update(journal_error=prepared.journal_error, request_journal_error=prepared.request_journal_error,
-                         usage=prepared.usage)
-        if access.id == CLIENT and prepared and delivery != "not_sent":
-            extra["sent"] = prepared.sent
-        summary = None if prepared is None else (
-            prepared.new, prepared.repeated, prepared.withheld, prepared.blocks,
-            prepared.guard.held if prepared.guard else 0, prepared.unfamiliar, prepared.model_blocks, prepared.model_fresh,
+        rust.agent_save_receipt(
+            self.repo, call, proto, chat_id, conv_id, access, prepared, _ms(started), status, reason, request_id,
         )
-        extra.update(rust.agent_receipt(
-            (proto.name, access.id, str(call.body.get("model", ""))), (status, reason, _ms(started)), call.key.layers,
-            [name for name, _ in out.headers] if out else [], bool(out and out.query),
-            call.key.upstream in SUBSCRIPTIONS, summary,
-        ))
-        self.repo.add_agent_receipt(chat_id, conv_id, extra, request_id)
-        return
 
     def _prepare(
         self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access, settings: Settings,
         layers: pipeline.Layers,
     ) -> _Prepared:
         """Шаги 5–7 раздела 8 под замком чата; StaleState — повтор до ATTEMPTS раз."""
-        for _ in range(ATTEMPTS):
-            state, version = self._load(chat_id)
-            try:
-                prepared, entries = self._clean(call, proto, chat_id, conv_id, access, state, settings, layers)
-            except _LayerDown:
-                self._remember(chat_id, version, None)
-                raise self._refuse(
-                    call, 503, "overloaded_error", "Cleaner: локальная модель недоступна", "layer_down", _RETRY, chat_id=chat_id,
-                ) from None
-            except BaseException:
-                self._remember(chat_id, version, None)
-                raise
-            state = prepared.state
-            if not entries:
-                self._remember(chat_id, version, state)         # всё из журнала: состояние не менялось
-                return prepared
-            try:
-                self.repo.commit_chat(chat_id, state, version)
-                prepared.pending = entries
-            except StaleState:
-                self._remember(chat_id, version, None)
-                continue
-            self._remember(chat_id, version + 1, state)
-            if len(state.entities) >= AGENT_CHAT_ENTITIES and self.repo.api_key(call.key.id).chat_id == chat_id:
-                self.repo.set_key_chat(call.key.id, None)       # новые разговоры — в новый чат (6.3)
-            return prepared
-        raise self._refuse(
-            call, 503, "overloaded_error", "Cleaner: чат шлюза меняют в интерфейсе, повторите запрос", "busy", _RETRY,
-            chat_id=chat_id,
+        return rust.agent_prepare(
+            self, call, proto, chat_id, conv_id, access, settings, layers, ATTEMPTS, AGENT_CHAT_ENTITIES, StaleState,
         )
 
     def _clean(
         self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access, state: ChatState,
         settings: Settings, layers: pipeline.Layers,
     ) -> tuple[_Prepared, list[LedgerEntry]]:
-        secret = self.repo.chat_secret(chat_id)
-        from cleaner.core.agent import coverage
-        try:
-            coverage.validate(call.body)
-        except ValueError:
-            raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный cache_control", "cache_control", chat_id=chat_id) from None
-        # X-Cleaner-Hold-Tools ключа client — служебная строка запроса: входит в проверку утечек (спецификация Studio 6.2 п. 6).
-        structural = [*proto.structural(call.body), *sorted(access.hold)]
-        # Заголовок сессии провайдера (OpenCode Go) — из отпечатка разговора; присланный агентом заменяется.
-        session = cloud.session_headers(access.connection.base_url, conv_id)
-        result = _Prepared(secret=secret, settings=settings, state=state, repeated={"in": [], "out": []})
-        # Старые записи подтверждают проверку стыков только слоями 1–3.
-        checks = [name for name in ("ner", "llm") if call.key.layers.get(name)]
-        try:
-            history = rust.AgentHistory(
-                proto.name, call.body, result, checks,
-                lambda direction, keys: self.repo.ledger_wire(chat_id, conv_id, direction, keys), walk.Unit,
-            )
-        except ValueError as exc:
-            if str(exc) not in ("invalid_attribution", "invalid_opaque_role"):
-                raise
-            raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный непрозрачный блок", "opaque", chat_id=chat_id) from None
-        fresh = history.fresh
-        if fresh:
-            state = result.state = _snapshot(state)
-        instruction = pipeline.system_prompt(state.label_style)
-        trust = call.key.hold_secrets or access.id == CLIENT
-        # Блоки очищаются по одному: значение, найденное в позднем блоке (учётная запись из пути профиля в описании
-        # инструмента), в раннем осталось бы открытым, и проверка отказывала бы запросу при каждом повторе агента.
-        # Второй проход очищает новые блоки с уже полным состоянием чата.
-        for _ in range(2):
-            replaced, checked, entries = history.rewrite(
-                result, conv_id, structural,
-                lambda unit, direction: self._new(proto, unit, direction, state, settings, layers),
-                lambda text: pipeline.sanitize(state, text, settings, layers),
-                lambda unit: proto.placeholder(unit, ledger.REASONS["failed"]), _LayerDown, LedgerEntry,
-            )
-            body, frozen, result.trusted = history.envelope(proto.rebuild(call.body, replaced), instruction, trust)
-            try:
-                out, leaks = pipeline.build_agent_outgoing(
-                    state, settings, chat_id=chat_id, provider_id=access.id, path=call.path, query=call.query,
-                    headers={**call.headers, **session}, allowed=access.headers | session.keys(), prefixes=proto.header_prefixes,
-                    body=body, checked=checked, protocol=proto.name, frozen=tuple(frozen),
-                )
-            except ValueError:
-                raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неподдерживаемые параметры URL", "query", chat_id=chat_id) from None
-            if not leaks:
-                break
-        if leaks:
-            in_service = bool(pipeline.checked_leaks(structural, state, settings))
-            reason = "leak_structural" if in_service else "leak"
-            self.repo.audit("agent_refused", call.user.id, chat_id, key=call.key.id, reason=reason, count=len(leaks))
-            where = "в служебном поле запроса (имя инструмента, metadata, модель)" if in_service else "в исходящем тексте"
-            raise AgentRefused(
-                400, "invalid_request_error",
-                f"Cleaner: {where} найдено известное значение ({len(leaks)}), запрос не отправлен",
-                reason=reason,
-            )
-        result.out = out
-        if access.id == CLIENT:
-            result.sent = history.outline(call.body, instruction)
+        # Rust отделяет снимок при первом новом блоке. Оба прохода получают именно этот снимок.
+        result = _Prepared(self.repo.chat_secret(chat_id), settings, state, {"in": [], "out": []})
+        entries = rust.agent_clean(
+            self, call, proto, chat_id, conv_id, access, result,
+            lambda direction, keys: self.repo.ledger_wire(chat_id, conv_id, direction, keys),
+            lambda unit, direction: self._new(proto, unit, direction, result.state, settings, layers),
+            lambda text: pipeline.sanitize(result.state, text, settings, layers),
+            lambda unit: proto.placeholder(unit, ledger.REASONS["failed"]),
+        )
         return result, entries
 
     def _new(
@@ -827,124 +489,39 @@ class AgentService:
 
     # --- отправка и ответ ---------------------------------------------------------------
 
-    def _remember_sent(self, prepared: _Prepared, chat_id: str) -> None:
-        if not prepared.pending:
-            return
-        try:
-            ignored = self.repo.add_ledger(chat_id, prepared.pending) or ()
-            versions = rust.agent_versions(prepared.secret, ignored, replace)
-            if versions:
-                self.repo.add_ledger(chat_id, versions.values())
-                rust.agent_bind_versions(versions, prepared.blocks)
-            prepared.pending.clear()
-        except Exception as exc:
-            prepared.journal_error = True
-            prepared.request_journal_error = True
-            logging.getLogger(__name__).error("Agent request ledger failed: kind=%s", type(exc).__name__)
-
     def _send(
         self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access, prepared: _Prepared,
         started: float, request_id: str,
     ) -> AgentReply:
-        connection = access.connection
-        audit = rust.agent_send_audit(
-            (call.key.id, access.id, str(call.body.get("model", ""))), prepared.new, prepared.repeated,
-            prepared.withheld, prepared.replaced, _ms(started),
-        )
+        delivery = rust.AgentDelivery(self, call, proto, chat_id, conv_id, access, prepared, started, request_id, _ms(started))
         sent = time.perf_counter()
         try:
             pinned_to = {"target": access.target} if access.target is not None else {}     # ключ client
-            upstream = self.forward(prepared.out, connection, prepared.state, prepared.settings, passed=proto.passed_back,
-                                    **pinned_to)
-            prepared.delivery = "responded"
-            self._remember_sent(prepared, chat_id)
-            audit["ms_upstream"] = _ms(sent)
-            passthrough = upstream.status >= 300 or call.path.endswith("/count_tokens")
+            upstream = self.forward(prepared.out, access.connection, prepared.state, prepared.settings,
+                                    passed=proto.passed_back, **pinned_to)
+            passthrough, read = delivery.responded(upstream.status, _ms(sent))
             raw = None
-            if passthrough or not call.body.get("stream"):
+            if read:
                 try:
                     raw = upstream.read(_BODY_BYTES, strict=upstream.status < 300)
                 finally:
                     upstream.close()
-        except cloud.LeakDetected as exc:
-            self.repo.audit("agent_refused", call.user.id, chat_id, key=call.key.id, reason="leak_egress", count=exc.count)
-            raise AgentRefused(
-                400, "invalid_request_error",
-                f"Cleaner: в исходящем тексте найдено известное значение ({exc.count}), запрос не отправлен",
-                reason="leak_egress",
-            ) from None
-        except egress.ProviderLimit:
-            self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=502, reason="response_limit")
-            raise self._refuse(call, 502, "api_error", "Cleaner: превышен предел размера ответа провайдера",
-                               "response_limit", chat_id=chat_id) from None
-        except egress.ProviderTimeout as exc:
-            if prepared.delivery == "not_sent":
-                prepared.delivery = exc.delivery
-            if prepared.delivery != "not_sent":
-                self._remember_sent(prepared, chat_id)
-            audit["ms_upstream"] = _ms(sent)
-            self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=504)
-            raise AgentRefused(504, "api_error", "Cleaner: провайдер не ответил вовремя", reason="provider_timeout") from None
-        except (ProviderError, ValueError) as exc:
-            if isinstance(exc, ProviderError) and prepared.delivery == "not_sent":
-                prepared.delivery = exc.delivery
-            if prepared.delivery != "not_sent":
-                self._remember_sent(prepared, chat_id)
-            audit["ms_upstream"] = _ms(sent)
-            self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=502)
-            raise AgentRefused(502, "api_error", "Cleaner: провайдер недоступен", reason="provider_unavailable") from None
+        except (cloud.LeakDetected, ProviderError, ValueError) as exc:
+            try:
+                delivery.failure(exc, _ms(sent))
+            except AgentRefused as refusal:
+                raise refusal from None
+            raise
         if passthrough:
-            self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=upstream.status)
-            return AgentReply(upstream.status, dict(upstream.headers), body=raw)
+            return delivery.passthrough(upstream.status, upstream.headers, raw)
         try:
-            stream = proto.stream(prepared.state, prepared.settings)
-            if isinstance(stream, chat.ChatStream):
-                stream.expected_choices, names = rust.agent_chat_options(call.body)
-                stream.tool_names = frozenset(names)
-            elif isinstance(stream, chat.ChatStream):
-                n = call.body.get("n")
-                if type(n) is int and n > 0:
-                    stream.expected_choices = n
-                stream.tool_names = frozenset(
-                    unit.node["function"]["name"] for unit in proto.units(call.body)
-                    if unit.kind == "tool_def" and isinstance(unit.node, dict)
-                    and isinstance(unit.node.get("function"), dict) and isinstance(unit.node["function"].get("name"), str)
-                )
-            if access.id == CLIENT:
-                # Studio (спецификация Studio 6.2 п. 5–6): веб-инструменты получают аргументы с заменами, текст — браузеру.
-                stream.hold, stream.links = access.hold, True
-            if call.key.hold_secrets or access.id == CLIENT:
-                stream.budget.guard = prepared.guard = SecretGuard(prepared.trusted)
+            stream = delivery.stream(chat.ChatStream, SecretGuard)
         except BaseException:
             if raw is None:
                 upstream.close()
             raise
         if raw is not None:
-            try:
-                reply = json.loads(raw)
-                message = stream.complete(reply)
-            except RestoreLimit:
-                self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=502, reason="response_limit")
-                raise self._refuse(call, 502, "api_error", "Cleaner: превышен предел размера восстановленного ответа",
-                                   "response_limit", chat_id=chat_id) from None
-            except (ValueError, AttributeError, TypeError, KeyError):
-                self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=502)
-                raise AgentRefused(502, "api_error", "Cleaner: провайдер прислал не JSON",
-                                   reason="provider_response") from None
-            prepared.usage = proto.usage(reply)
-            try:
-                self._record(proto, chat_id, conv_id, prepared, stream)
-            except Exception as exc:
-                prepared.journal_error = True
-                logging.getLogger(__name__).error("Agent response ledger failed: kind=%s", type(exc).__name__)
-            try:
-                self.repo.audit("agent_send", call.user.id, chat_id, **audit, status=upstream.status, usage=prepared.usage)
-                self._restored(call, chat_id, audit["model"], access, prepared, stream)
-            except Exception as exc:
-                prepared.journal_error = True
-                logging.getLogger(__name__).error("Agent response audit failed: kind=%s", type(exc).__name__)
-            headers = rust.agent_reply_headers(upstream.headers, False, prepared.journal_error)
-            return AgentReply(upstream.status, headers, body=rust.agent_json(message))
+            return delivery.complete(stream, upstream.status, upstream.headers, raw)
         headers = rust.agent_reply_headers(upstream.headers, True, prepared.journal_error)
         active = (chat_id, request_id, call.key.id)
         with self._guard:
@@ -952,44 +529,21 @@ class AgentService:
         once = threading.Lock()         # не отпускается: конец ответа — один раз, из какого бы потока его ни позвали
 
         def end(finished: bool, usage: dict[str, int]) -> None:
-            nonlocal upstream, prepared, stream, call
+            nonlocal upstream, delivery, stream
             if not once.acquire(blocking=False):
                 return
-
-            def attempt(stage: str, action: Callable[[], None]) -> bool:
-                try:
-                    action()
-                    return True
-                except Exception as exc:
-                    # Exception messages/tracebacks may contain provider or request data (SEC-11).
-                    logging.getLogger(__name__).error("Agent finalization failed: stage=%s kind=%s", stage, type(exc).__name__)
-                    return False
-
             try:
-                attempt("close", upstream.close)
-                recorded = attempt("ledger", lambda: self._record(proto, chat_id, conv_id, prepared, stream))
-                reason = "" if finished else getattr(stream, "failure_reason", "stream_interrupted")
-                prepared.usage = usage
-                prepared.journal_error |= not recorded
-                if not recorded:
-                    reason = "stream_record_failed"
-                audited = attempt("audit", lambda: self.repo.audit(
-                    "agent_send", call.user.id, chat_id, **audit, status=502 if reason else 200,
-                    finished=not reason, usage=usage, **({"reason": reason} if reason else {}),
-                ))
-                if not audited:
-                    reason = "stream_record_failed"
-                attempt("receipt", lambda: self._receipt(
-                    call, proto, chat_id, conv_id, access, prepared, started, 502 if reason else 200, reason,
-                    request_id=request_id,
-                ))
-                attempt("restore", lambda: self._restored(call, chat_id, audit["model"], access, prepared, stream))
+                try:
+                    upstream.close()
+                except Exception as exc:
+                    logging.getLogger(__name__).error("Agent stream close failed: kind=%s", type(exc).__name__)
+                delivery.finish(stream, finished, usage)
             finally:
                 with self._guard:
                     self._active_receipts.discard(active)
                 # close живёт до уничтожения HTTP-ответа: после записи он не должен держать тело запроса и снимок
                 # из 20 000 сущностей (и заставлять GC обходить их на следующих запросах).
-                del upstream, prepared, stream, call
+                del upstream, delivery, stream
 
         events = self._events(proto, upstream, stream, end)
 
@@ -1000,22 +554,6 @@ class AgentService:
             end(False, {})
 
         return AgentReply(200, headers, events=events, stop=upstream.abort, close=close)
-
-    def _restored(
-        self, call: AgentCall, chat_id: str, model: str, access: _Access, prepared: _Prepared, stream: ProtocolStream,
-    ) -> None:
-        """Событие restore ответа шлюза — одно на ответ, для отчёта «Сохранность меток» (/settings/labels, FR-11.4):
-        счётчики восстановления текста модели (RestorationBudget.counters), подключение или вид подписки, модель из
-        запроса, вид метки чата, source="agent". Оборванный поток и отказ провайдера посреди потока — по уже
-        восстановленному тексту: метки в нём модель уже записала, как в неполном ответе чата. Ответ без текста (только
-        вызовы инструментов) и отказ провайдера до ответа события не дают."""
-        counters = stream.budget.counters()
-        if counters is None:
-            return
-        self.repo.audit(
-            "restore", call.user.id, chat_id, **counters, provider=access.id, model=model,
-            label_style=prepared.state.label_style, source="agent",
-        )
 
     def _record(
         self, proto: GatewayProtocol, chat_id: str, conv_id: str, prepared: _Prepared, stream: ProtocolStream,

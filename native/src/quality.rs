@@ -211,21 +211,33 @@ pub fn composition(before: &Composition, after: &Composition) -> Option<Vec<Chan
 }
 
 #[cfg(feature = "python")]
+#[path = "quality_controls.rs"]
+mod controls;
+#[cfg(feature = "python")]
+#[path = "quality_coverage.rs"]
+mod coverage;
+#[cfg(feature = "python")]
+#[path = "quality_examples.rs"]
+mod examples;
+#[cfg(feature = "python")]
+#[path = "quality_reports.rs"]
+mod reports;
+#[cfg(feature = "python")]
+#[path = "quality_run.rs"]
+mod run;
+
+#[cfg(feature = "python")]
 pub use python::register;
 
 #[cfg(feature = "python")]
 mod python {
     use super::*;
 
-    use pyo3::{
-        exceptions::PyValueError,
-        prelude::*,
-        types::{PyDict, PyTuple},
-    };
+    use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
     type Obj<'py> = Bound<'py, PyAny>;
-    type RuleTable = (Vec<String>, Classes, HashSet<usize>);
+    pub(super) type RuleTable = (Vec<String>, Classes, HashSet<usize>);
 
-    fn parse_rules((titles, classes, excluded): RuleTable) -> PyResult<Rules> {
+    pub(super) fn parse_rules((titles, classes, excluded): RuleTable) -> PyResult<Rules> {
         if classes.values().flatten().any(|&i| i >= titles.len()) {
             return Err(PyValueError::new_err("invalid quality class"));
         }
@@ -236,37 +248,7 @@ mod python {
         })
     }
 
-    #[pyfunction]
-    fn evaluate<'py>(
-        examples: &Obj<'py>,
-        table: RuleTable,
-        report: &Obj<'py>,
-        kind: &Obj<'py>,
-        observe: Option<&Obj<'py>>,
-    ) -> PyResult<()> {
-        let py = report.py();
-        let rules = parse_rules(table)?;
-        let mut scores = Report::default();
-        for example in examples.try_iter()? {
-            let (length, predicted, annotated, candidates, source, scenario, identifier) =
-                example?.extract()?;
-            let row = Example {
-                length,
-                predicted,
-                annotated,
-                candidates,
-                source,
-                scenario,
-                identifier,
-            };
-            let watching = observe.is_some();
-            let observations = py.detach(|| scores.add(&rules, row, watching));
-            if let Some(observe) = observe {
-                for (classes, hidden) in observations {
-                    observe.call1((PyTuple::new(py, classes)?, hidden))?;
-                }
-            }
-        }
+    pub(super) fn publish(scores: Report, report: &Obj<'_>, kind: &Obj<'_>) -> PyResult<()> {
         for (name, counts) in scores.gold {
             let ty = kind.call1((name,))?;
             for (field, n) in ["entities", "protected", "mentions", "mentions_hidden"]
@@ -320,28 +302,7 @@ mod python {
                     checked[n] += usize::from(done.contains(key)?);
                 }
             }
-            let mut entities = HashMap::<String, Entity>::new();
-            for span in row.getattr("spans")?.try_iter()? {
-                let span = span?;
-                let id = span.get_item("entity")?.repr()?.extract::<String>()?;
-                let origin = span.call_method1("get", ("origin",))?;
-                let context = span.call_method1("get", ("secret_context",))?;
-                let kind = span.get_item("type")?;
-                let kind = kind.extract::<&str>()?;
-                if !rules
-                    .classes
-                    .contains_key(&(kind.to_owned(), false, String::new()))
-                {
-                    return Err(PyValueError::new_err("invalid entity type"));
-                }
-                rules.record(
-                    entities.entry(id).or_default(),
-                    kind,
-                    origin.extract::<&str>().unwrap_or_default(),
-                    context.extract::<&str>().unwrap_or_default(),
-                    false,
-                );
-            }
+            let entities = coverage::grouped(&row, &rules)?;
             let mut present = HashSet::new();
             for entity in entities.into_values() {
                 repeated += usize::from(entity.mentions > 1);
@@ -372,7 +333,11 @@ mod python {
     }
 
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(evaluate, m)?)?;
+        controls::register(m)?;
+        coverage::register(m)?;
+        examples::register(m)?;
+        reports::register(m)?;
+        run::register(m)?;
         m.add_function(wrap_pyfunction!(coverage_matrix, m)?)?;
         m.add_function(wrap_pyfunction!(composition_changes, m)?)?;
         m.add_function(wrap_pyfunction!(outcome_changes, m)?)?;

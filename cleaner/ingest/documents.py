@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from cleaner.ingest.extract import ExtractError
+from cleaner.native import rust
 
 log = logging.getLogger("cleaner.ingest")
 
@@ -92,25 +93,7 @@ class Docling:
         # PDFium и нативный renderer по-разному относят цифровой заголовок к BODY/FURNITURE. Колонтитулы PDF —
         # видимый текст документа: не теряем их при экспорте даже тогда, когда layout-модель считает их оформлением.
         layers = {ContentLayer.BODY, ContentLayer.FURNITURE}
-        selected, ocr = set(pages), set(ocr_pages)
-        splits = []
-        if ocr:
-            for item, _level in document.iterate_items(included_content_layers=layers):
-                if not isinstance(item, TextItem) or not item.prov:
-                    continue
-                referenced = {ref.page_no for ref in item.prov}
-                if len(referenced) < 2 or not (referenced & ocr):
-                    continue
-                if any(not 0 <= ref.charspan[0] < ref.charspan[1] <= len(item.text) for ref in item.prov):
-                    continue
-                splits.append((item, item.text, item.prov))
-                selected |= referenced
-
-        result = {}
-        for page in sorted(selected):
-            for item, text, provenance in splits:
-                refs = [ref for ref in provenance if ref.page_no == page]
-                item.prov = refs or provenance[:1]
-                item.text = " ".join(text[ref.charspan[0]:ref.charspan[1]] for ref in refs)
-            result[page] = document.export_to_markdown(page_no=page, included_content_layers=layers, **_EXPORT)
-        return result
+        return rust.pdf_export(
+            list(pages), list(ocr_pages), document.iterate_items(included_content_layers=layers), TextItem,
+            lambda page: document.export_to_markdown(page_no=page, included_content_layers=layers, **_EXPORT),
+        )

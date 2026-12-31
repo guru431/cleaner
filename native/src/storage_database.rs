@@ -4,6 +4,127 @@ use super::*;
 use indexmap::IndexMap;
 use std::collections::BTreeSet;
 
+#[pyclass(module = "_cleaner_core.storage")]
+struct Transaction {
+    conn: Py<PyAny>,
+}
+
+fn rollback(conn: &Obj<'_>) -> PyResult<()> {
+    if conn.getattr("in_transaction")?.is_truthy()?
+        && let Err(error) = conn.call_method1("execute", ("ROLLBACK",))
+        && !error.matches(conn.py(), conn.py().import("sqlite3")?.getattr("Error")?)?
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[pymethods]
+impl Transaction {
+    #[new]
+    fn new(conn: Py<PyAny>) -> Self {
+        Self { conn }
+    }
+
+    fn __enter__<'py>(&self, py: Python<'py>) -> PyResult<Obj<'py>> {
+        let conn = self.conn.bind(py);
+        conn.call_method1("execute", ("BEGIN IMMEDIATE",))?;
+        Ok(conn.clone())
+    }
+
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        typ: &Obj<'_>,
+        _error: &Obj<'_>,
+        _traceback: &Obj<'_>,
+    ) -> PyResult<bool> {
+        let conn = self.conn.bind(py);
+        if !typ.is_none() {
+            rollback(conn)?;
+        } else if let Err(error) = conn.call_method1("execute", ("COMMIT",)) {
+            // A deferred constraint may fail at COMMIT and leave the
+            // transaction open on the shared connection.
+            rollback(conn)?;
+            return Err(error);
+        }
+        Ok(false)
+    }
+}
+
+#[pyclass]
+struct SealPattern {
+    key: Option<Py<PyBytes>>,
+}
+
+#[pymethods]
+impl SealPattern {
+    fn __call__<'py>(
+        &self,
+        py: Python<'py>,
+        value: &str,
+        aad: &str,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let Some(key) = &self.key else {
+            return Err(schema_error(
+                py,
+                "Для переноса шаблонов нужен общий ключ".into(),
+            )?);
+        };
+        seal(py, key.bind(py).as_bytes(), value.as_bytes(), aad)
+    }
+}
+
+#[pyfunction]
+fn migrate<'py>(
+    conn: &Obj<'py>,
+    steps: Vec<(i64, Obj<'py>)>,
+    target: Option<i64>,
+    schema: Obj<'py>,
+    key: Option<Py<PyBytes>>,
+    apply: &Obj<'py>,
+) -> PyResult<()> {
+    let py = conn.py();
+    for (number, path) in pending_migrations(conn, steps, target, schema)? {
+        let path = path.extract::<std::path::PathBuf>()?;
+        let script = py
+            .detach(|| std::fs::read_to_string(path))?
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        if number != 22 {
+            apply.call1((conn, script, number))?;
+            continue;
+        }
+        // An empty database has no key yet and no pattern rows either.
+        let callback = Py::new(
+            py,
+            SealPattern {
+                key: key.as_ref().map(|k| k.clone_ref(py)),
+            },
+        )?;
+        conn.call_method1("create_function", ("seal_pattern", 2, callback))?;
+        let outcome = apply.call1((conn, script, number));
+        conn.call_method1("create_function", ("seal_pattern", 2, py.None()))?;
+        outcome?;
+        if !checkpoint(conn)? {
+            return Err(schema_error(
+                py,
+                "После переноса шаблонов не удалось усечь WAL".into(),
+            )?);
+        }
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn checkpoint(conn: &Obj<'_>) -> PyResult<bool> {
+    Ok(!conn
+        .call_method1("execute", ("PRAGMA wal_checkpoint(TRUNCATE)",))?
+        .call_method0("fetchone")?
+        .get_item(0)?
+        .is_truthy()?)
+}
+
 fn schema_error(py: Python<'_>, message: String) -> PyResult<PyErr> {
     let error = py.import("cleaner.storage.db")?.getattr("SchemaError")?;
     Ok(PyErr::from_value(error.call1((message,))?))
@@ -327,6 +448,7 @@ pub(super) fn verify_content(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Transaction>()?;
     export!(
         m,
         configure,
@@ -334,6 +456,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         pending_migrations,
         migrations,
         apply_migration,
+        migrate,
+        checkpoint,
         verify_structure,
         verify_content
     );

@@ -8,6 +8,10 @@ use pyo3::{
 
 type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
+type Parts = Vec<(Option<String>, String)>;
+
+#[path = "restore_engine.rs"]
+mod engine;
 
 pub struct Lookup<'py> {
     table: Dict<'py>,
@@ -49,19 +53,46 @@ impl<'py> Lookup<'py> {
         self.policies.call_method1("get", (kind,))?.eq("hide")
     }
 
-    pub fn resolve(&self, key: &str, exact: bool, check_guard: bool) -> PyResult<Value> {
-        let surrogate = self.table.as_any().get_item(key)?;
-        let owner = self.entity(&surrogate)?;
-        let kind = surrogate.getattr("kind")?.extract::<String>()?;
-        let parts = if exact && kind == "host" && !self.issued.contains(key)? {
+    fn parts(&self, key: &str, surrogate: &Obj<'py>) -> PyResult<Parts> {
+        if surrogate.getattr("kind")?.eq("host")? && !self.issued.contains(key)? {
             let raw = surrogate.getattr("original")?;
             host_parts(
                 &self.table,
                 key,
                 Some(raw.extract::<Option<&str>>()?.unwrap_or_default()),
-            )?
+            )
         } else {
-            vec![]
+            Ok(vec![])
+        }
+    }
+
+    fn original(&self, surrogate: &Obj<'py>, owner: &Obj<'py>, parts: Parts) -> PyResult<String> {
+        if !parts.is_empty() {
+            let mut labels = Vec::with_capacity(parts.len());
+            for (name, value) in parts {
+                let fixed = if let Some(name) = name {
+                    self.fixed(&self.entity(&self.table.as_any().get_item(name)?)?)?
+                } else {
+                    None
+                };
+                labels.push(fixed.unwrap_or(value));
+            }
+            Ok(labels.join("."))
+        } else if let Some(original) = surrogate.getattr("original")?.extract::<Option<String>>()? {
+            Ok(self.fixed(owner)?.unwrap_or(original))
+        } else {
+            owner.getattr("restore_value")?.extract()
+        }
+    }
+
+    pub fn resolve(&self, key: &str, exact: bool, check_guard: bool) -> PyResult<Value> {
+        let surrogate = self.table.as_any().get_item(key)?;
+        let owner = self.entity(&surrogate)?;
+        let kind = surrogate.getattr("kind")?.extract::<String>()?;
+        let parts = if exact {
+            self.parts(key, &surrogate)?
+        } else {
+            Vec::new()
         };
         let guard = check_guard && exact && self.guarded.is_truthy()?;
         let mut held = false;
@@ -93,21 +124,8 @@ impl<'py> Lookup<'py> {
             String::new()
         } else if !exact {
             owner.getattr("restore_value")?.extract()?
-        } else if !parts.is_empty() {
-            let mut labels = Vec::with_capacity(parts.len());
-            for (name, value) in parts {
-                let fixed = if let Some(name) = name {
-                    self.fixed(&self.entity(&self.table.as_any().get_item(name)?)?)?
-                } else {
-                    None
-                };
-                labels.push(fixed.unwrap_or(value));
-            }
-            labels.join(".")
-        } else if let Some(original) = surrogate.getattr("original")?.extract::<Option<String>>()? {
-            self.fixed(&owner)?.unwrap_or(original)
         } else {
-            owner.getattr("restore_value")?.extract()?
+            self.original(&surrogate, &owner, parts)?
         };
         Ok(Value {
             kind,
@@ -168,6 +186,7 @@ fn join_restored(pieces: &Bound<'_, PyList>, max_bytes: Option<usize>) -> PyResu
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    engine::register(m)?;
     m.add_function(wrap_pyfunction!(restored_text, m)?)?;
     m.add_function(wrap_pyfunction!(join_restored, m)?)?;
     Ok(())

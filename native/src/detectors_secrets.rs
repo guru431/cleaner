@@ -610,68 +610,13 @@ pub fn library(text: &str, own: &[Range], rows: &[Line], repeats: usize) -> Opti
 }
 
 #[cfg(feature = "python")]
-use pyo3::prelude::*;
+#[path = "detectors_secret_scan.rs"]
+mod scan;
 
 #[cfg(feature = "python")]
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    #[pyfunction]
-    fn detect_secrets<'py>(
-        py: Python<'py>,
-        text: &str,
-        candidates: &Bound<'py, PyAny>,
-        lists: (Words, Words, Words),
-        span: &Bound<'py, PyAny>,
-        prose_word: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
-        // Consume captures one at a time. Large log lines used to keep three
-        // Python tuples per capture alive until the entire pass finished.
-        let candidates = candidates
-            .try_iter()?
-            .map(|row| row?.extract::<Candidate>())
-            .collect::<PyResult<Vec<_>>>()?;
-        let (blocked, prose, objects) = lists;
-        let found = py
-            .detach(|| detect(text, &candidates, &blocked, &prose, &objects))
-            .ok_or_else(super::invalid)?;
-        let result = pyo3::types::PyList::empty(py);
-        // Assignment and free-text rules can point to the exact same
-        // occurrence. Keep their order and multiplicity, sharing frozen spans.
-        let mut rows = std::collections::HashMap::new();
-        for hit @ (a, b, searchable, check) in found {
-            let row = match rows.entry(hit) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    if check && prose_word.call1((a, b))?.is_truthy()? {
-                        continue;
-                    }
-                    e.insert(span.call1((a, b, searchable))?)
-                }
-            };
-            result.append(&*row)?;
-        }
-        Ok(result)
-    }
-
-    #[pyfunction]
-    fn library_secrets(
-        py: Python<'_>,
-        text: &str,
-        own: Vec<Range>,
-        rows: Vec<Line>,
-        repeats: usize,
-    ) -> PyResult<Vec<Range>> {
-        py.detach(|| library(text, &own, &rows, repeats))
-            .ok_or_else(super::invalid)
-    }
-
-    #[pyfunction]
-    fn detect_keys(py: Python<'_>, text: &str) -> Vec<Range> {
-        py.detach(|| super::keys::detect(text))
-    }
-
-    m.add_function(wrap_pyfunction!(detect_secrets, m)?)?;
-    m.add_function(wrap_pyfunction!(library_secrets, m)?)?;
-    m.add_function(wrap_pyfunction!(detect_keys, m)?)?;
+pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
+    use pyo3::prelude::*;
+    m.add_function(wrap_pyfunction!(scan::detect_secrets, m)?)?;
     Ok(())
 }
 

@@ -80,6 +80,7 @@ impl Protocol {
     }
 }
 
+#[pyfunction(name = "agent_all_choices")]
 fn all_choices(stream: &Obj<'_>) -> PyResult<bool> {
     let choices = stream.getattr("choices")?.cast_into::<PyDict>()?;
     if !stream.getattr("expected_choices")?.eq(choices.len())? {
@@ -91,6 +92,16 @@ fn all_choices(stream: &Obj<'_>) -> PyResult<bool> {
         }
     }
     Ok(true)
+}
+
+#[pyfunction]
+fn agent_finished(protocol: &str, event: &Obj<'_>, stream: &Obj<'_>) -> PyResult<bool> {
+    Protocol::parse(protocol)?.finished(stream, event)
+}
+
+#[pyfunction]
+fn agent_error_event<'py>(py: Python<'py>, protocol: &str, message: &str) -> PyResult<Obj<'py>> {
+    Protocol::parse(protocol)?.error(py, message)
 }
 
 #[pyfunction]
@@ -245,6 +256,12 @@ impl AgentFrames {
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    export!(m, agent_event_usage);
+    export!(
+        m,
+        agent_event_usage,
+        agent_finished,
+        agent_error_event,
+        all_choices
+    );
     m.add_class::<AgentFrames>()
 }

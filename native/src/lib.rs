@@ -38,9 +38,13 @@ pub mod tables;
 pub mod text;
 
 #[cfg(feature = "python")]
+mod administration;
+#[cfg(feature = "python")]
 mod api;
 #[cfg(feature = "python")]
 mod document_io;
+#[cfg(feature = "python")]
+mod fingerprint;
 #[cfg(feature = "python")]
 mod impact_preview;
 #[cfg(feature = "python")]

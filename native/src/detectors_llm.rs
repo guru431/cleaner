@@ -9,10 +9,13 @@ use crate::{
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 
-fn body(raw: &str) -> Option<Value> {
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn model_payload(raw: &str) -> &str {
     let mut s = raw.trim_matches(space);
     while let Some(thought) = s.strip_prefix("<think>") {
-        let (_, rest) = thought.split_once("</think>")?;
+        let Some((_, rest)) = thought.split_once("</think>") else {
+            break;
+        };
         s = rest.trim_start_matches(space);
     }
     if let Some(inner) = s.strip_prefix("```").and_then(|v| v.strip_suffix("```")) {
@@ -21,7 +24,11 @@ fn body(raw: &str) -> Option<Value> {
             .unwrap_or(inner)
             .trim_matches(space);
     }
-    serde_json::from_str(s).ok()
+    s
+}
+
+fn body(raw: &str) -> Option<Value> {
+    serde_json::from_str(model_payload(raw)).ok()
 }
 
 pub type Item = (String, String);
@@ -200,6 +207,32 @@ impl RiskGuesses {
 #[cfg(feature = "python")]
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[pyfunction]
+    fn assess_risk(
+        sanitized: &str,
+        kinds: Words,
+        limits: (usize, usize, usize),
+        ask: &Bound<'_, PyAny>,
+    ) -> PyResult<(Vec<Guess>, bool)> {
+        let (size, overlap, maximum) = limits;
+        let mut guesses = RiskGuesses::new(kinds, maximum);
+        let offsets = sanitized
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain([sanitized.len()])
+            .collect::<Vec<_>>();
+        for (start, end) in
+            super::ner::chunks(offsets.len() - 1, size, overlap).ok_or_else(super::invalid)?
+        {
+            let chunk = &sanitized[offsets[start]..offsets[end]];
+            let response = ask.call1((chunk,))?;
+            let raw = response.extract::<&str>()?;
+            ask.py()
+                .detach(|| guesses.ingest(chunk, raw))
+                .ok_or_else(super::invalid)?;
+        }
+        Ok((guesses.found, guesses.partial))
+    }
+    #[pyfunction]
     fn model_items(py: Python<'_>, raw: &str) -> PyResult<Vec<Item>> {
         py.detach(|| items(raw)).ok_or_else(super::invalid)
     }
@@ -217,6 +250,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         })
     }
 
+    m.add_function(wrap_pyfunction!(model_payload, m)?)?;
+    m.add_function(wrap_pyfunction!(assess_risk, m)?)?;
     m.add_function(wrap_pyfunction!(model_items, m)?)?;
     m.add_function(wrap_pyfunction!(second_model, m)?)?;
     m.add_class::<RiskGuesses>()?;

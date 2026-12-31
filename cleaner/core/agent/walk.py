@@ -3,7 +3,6 @@
 (удерживается, 7.4) или незнакомый (очищается весь, кроме служебных ключей). Служебные строки — для проверки утечек."""
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -15,9 +14,6 @@ Path = tuple[str | int, ...]
 # Рассуждения модели и блоки инструментов, которые исполняет провайдер, — как пришли (7.2.3).
 OPAQUE = frozenset({"thinking", "redacted_thinking", "server_tool_use", "web_search_tool_result"})
 MEDIA = frozenset({"image", "document", "file"})
-# Значения этих ключей схемы инструмента — не текст: тип, формат, ссылка, имена обязательных свойств, адрес схемы.
-SCHEMA_KEYS = frozenset({"type", "format", "$ref", "required", "$schema"})
-OTHER_KEYS = frozenset({"type", "id", "cache_control"})
 
 
 @dataclass(frozen=True)
@@ -33,17 +29,11 @@ class Unit:
 
 
 def bare(block: object) -> object:
-    return {key: value for key, value in block.items() if key != "cache_control"} if isinstance(block, dict) else block
+    return rust.agent_bare(block)
 
 
 def is_media(block: object) -> bool:
-    if not isinstance(block, dict):
-        return False
-    source = block.get("source")
-    kind = block.get("type")
-    return (isinstance(kind, str) and kind in MEDIA) or (
-        isinstance(source, dict) and source.get("type") in ("base64", "url")
-    )
+    return rust.agent_part(block) == "media"
 
 
 # Изображение и файл на любой глубине (8.3, FR-8.8): части медиа всех трёх протоколов, строка data: с base64 и длинная
@@ -61,14 +51,7 @@ def hold_media(node: object, text_type: str = "text") -> tuple[object, bool]:
 
 
 def _kind(block: object) -> str:
-    if is_media(block):
-        return "media"
-    type_ = block.get("type") if isinstance(block, dict) else None
-    if type_ == "text" and isinstance(block.get("text"), str):
-        return "text"
-    if type_ in ("tool_result", "tool_use"):
-        return type_
-    return "opaque" if isinstance(type_, str) and type_ in OPAQUE else "other"
+    return rust.agent_part(block)
 
 
 def text_block(text: str) -> dict:
@@ -95,19 +78,7 @@ def structural(body: dict) -> list[str]:
     return rust.agent_structural("anthropic", body)
 
 
-SCHEMA_ROOTS = (("text", "format", "schema"), ("response_format", "json_schema", "schema"),
-                ("output_config", "format", "schema"))
 _SCHEMA_TYPES = ("string", "number", "integer", "boolean", "object", "array", "null")
-_SCHEMA_MAPS = frozenset({"properties", "patternProperties", "definitions", "$defs", "dependentSchemas"})
-_TOOL_FIELDS = frozenset({"name", "type", "description", "input_schema", "parameters", "function", "strict", "format", "cache_control"})
-_SCHEMA_FIELDS = frozenset({
-    "$id", "$schema", "$ref", "$anchor", "$comment", "$defs", "title", "description", "type", "format", "default",
-    "examples", "enum", "const", "properties", "patternProperties", "definitions", "dependentSchemas", "required",
-    "additionalProperties", "unevaluatedProperties", "propertyNames", "items", "prefixItems", "additionalItems",
-    "contains", "minContains", "maxContains", "minItems", "maxItems", "uniqueItems", "minimum", "maximum",
-    "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "pattern", "minProperties",
-    "maxProperties", "dependentRequired", "allOf", "anyOf", "oneOf", "not", "if", "then", "else", "readOnly", "writeOnly",
-})
 _UNIT_FIELDS = {
     "text": frozenset({"type", "text", "cache_control"}),
     "tool_use": frozenset({"type", "id", "call_id", "status", "name", "input", "function", "arguments", "action"}),
@@ -115,27 +86,11 @@ _UNIT_FIELDS = {
     "reasoning": frozenset({"type", "id", "status", "text", "summary", "content"}),
     "media": frozenset({"type", "text"}),     # withheld placeholders have a text envelope
 }
-_PARAM_FIELDS = _SCHEMA_FIELDS | _TOOL_FIELDS | frozenset({
-    "schema", "json_schema", "metadata", "effort", "summary", "verbosity", "budget_tokens", "display", "enabled",
-    "disable_parallel_tool_use", "include_usage", "edits", "trigger", "clear_at_least", "keep", "clear_tool_inputs",
-    "exclude_tools", "cache_creation", "scope", "ttl", "value", "container", "skills", "version", "skill_id",
-})
 
 
 def parameter_strings(node: object, path: Path = (), *, data: bool = False) -> Iterator[str]:
     """Only protocol-defined schema roots get the JSON Schema exceptions."""
-    if path in SCHEMA_ROOTS:
-        yield from checked_strings("tool_def", node, schema=True)
-    elif data or not isinstance(node, (dict, list)):
-        yield from strings_of(node)
-    elif isinstance(node, list):
-        for index, item in enumerate(node):
-            yield from parameter_strings(item, (*path, index))
-    else:
-        for key, item in node.items():
-            if key not in _PARAM_FIELDS:
-                yield key
-            yield from parameter_strings(item, (*path, key), data=key == "metadata")
+    yield from rust.agent_parameters(node, path, data)
 
 
 def checked_strings(kind: str, node: object, *, schema: bool = False, names: bool = False) -> Iterator[str]:
@@ -147,35 +102,10 @@ def checked_strings(kind: str, node: object, *, schema: bool = False, names: boo
     return
 
 
-_NUMBER_FIELDS = {
-    "kpp": "КПП ", "кпп": "КПП ", "bik": "БИК ", "бик": "БИК ",
-    "phone": "Телефон ", "телефон": "Телефон ", "passport": "Паспорт ", "паспорт": "Паспорт ",
-}
-
-
 def strings(value: object, clean: Callable[[str], str], skip: frozenset[str], field: str = "") -> object:
     """Все строки на любой глубине через clean; ключи не трогаются, значения ключей skip — тоже (кроме объектов: свойство
     схемы по имени «type» — схема, и её описание — текст)."""
-    if isinstance(value, str):
-        return clean(value)
-    if type(value) in (int, float) and abs(value) >= 100_000_000:
-        # A JSON number has no leading zeroes or '+'. Keep its type unless a detector replaces it.
-        digits = str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
-        prefix = _NUMBER_FIELDS.get(field.lower(), "")
-        if len(digits) == 11 and digits.startswith("7") and (prefix == "Телефон " or digits.startswith("79")):
-            digits = "+" + digits
-        masked = clean(prefix + digits)
-        if masked != prefix + digits:
-            return masked.removeprefix(prefix)
-        return value
-    if isinstance(value, list):
-        return [strings(item, clean, skip, field) for item in value]
-    if isinstance(value, dict):
-        return {
-            key: item if key in skip and not isinstance(item, dict) else strings(item, clean, skip, key)
-            for key, item in value.items()
-        }
-    return value
+    return rust.agent_clean_strings(value, clean, skip, field)
 
 
 def _fields(kind: str, protocol: str, node: dict) -> set[str] | frozenset[str]:
@@ -232,13 +162,7 @@ def add_instruction(body: dict, text: str) -> dict:
 def parsed_arguments(raw: object) -> object:
     """Аргументы вызова из истории (строка JSON) разобранными — для отпечатка: агент пишет строку заново. Не объект и не
     список JSON — строка как есть (очищается как текст)."""
-    if isinstance(raw, str):
-        try:
-            value = json.loads(raw)
-        except ValueError:
-            return raw
-        return value if isinstance(value, (dict, list)) else raw
-    return raw
+    return rust.agent_parsed(raw)
 
 
 def rebuild(body: dict, replaced: dict[Path, object], keep: tuple[str, ...] = ("cache_control",)) -> dict:

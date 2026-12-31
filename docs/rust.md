@@ -89,12 +89,27 @@ cargo build --release --locked --manifest-path native/Cargo.toml --bin cleaner
 | [Проверка](../native/src/review.rs) | Экранирование HTML, приоритет утечек в разметке, смещения подмен и расчёт метрик покрытия. [Словари](../native/src/impact.rs) включают сравнение версий, устранение дублей, поиск конфликтов и выбор строк для отмены правок. |
 | [Настройки](../native/src/settings.rs) | Разбор cleaner.toml, проверка привязки и TLS. Отдельно перенесены [строгий разбор .env](../native/src/config.rs) и хеширование файлов моделей. |
 
-В Python остаются FastAPI, проверка владельца и полномочий, подтверждение и запрет отправки,
-управление заданиями и потоками, драйвер и границы транзакций SQLite, чтение файлов миграций и часть запросов.
-Python вызывает PyTorch, Docling, OCR, морфологический словарь, справочник суффиксов и плагины поиска
-секретов. Часть сложных регулярных выражений, чтение ZIP и XML, загрузка входного JSON, сетевые клиенты,
-установка и запуск службы тоже зависят от Python. Расширение обращается к библиотекам и объектам приложения через PyO3.
-Бинарный файл без Python по-прежнему поддерживает только проверку моделей.
+### Как устроена серверная часть
+
+| Операция | Реализация в Rust |
+| --- | --- |
+| Допуск запроса | [Сеансы и ключи](../native/src/web_access.rs) учитывают срок, роль, владельца, вид чата и необходимость проверки в Studio. [HTTP](../native/src/web_protocol.rs) задаёт заголовки, режим обновления, выбор публичных блоков PEM и формат ошибок для каждого клиента. |
+| Очереди | [Бюджет](../native/src/reservations.rs) выдаёт, увеличивает, делит и освобождает резерв. [Переходы заданий](../native/src/web_state.rs) выполняются под блокировкой приложения. |
+| Запросы к данным | [RepositoryQueries](../native/src/storage_queries.rs) служит базовым классом репозитория. Он выполняет запросы через примитивы соединения под блокировкой. [Миграции и транзакции](../native/src/storage_database.rs) читают SQL, проверяют версию, управляют фиксацией, откатом и шифрованием шаблонов. |
+| Переписка | [Ввод и проверка риска](../native/src/service_input.rs), [текущий вид диалога](../native/src/service_view.rs), [правки](../native/src/service_rules.rs), [ручная передача](../native/src/service_manual.rs) и [отправка](../native/src/service_delivery.rs) используют одну таблицу чата. [Studio](../native/src/api_studio.rs) проверяет квитанции и повторы запросов. |
+| Отображение | Rust собирает [ленту](../native/src/web_timeline.rs), [историю агента](../native/src/web_history.rs), [события потока ответов](../native/src/web_answers.rs), данные [ручного API](../native/src/web_manual.rs) и [панели службы](../native/src/web_dashboard.rs). Для вывода HTML используются штатные функции экранирования и шаблоны. |
+| Управление | [Команды пользователей и ключей](../native/src/administration.rs), [действия администратора](../native/src/web_admin.rs), [выдача ключей через веб](../native/src/web_keys.rs) и [применение настроек](../native/src/impact_settings.rs) учитывают действующие ограничения доступа и сохраняют аудит. |
+| Шлюз | Rust выбирает [доступ](../native/src/gateway_access.rs) и [разговор](../native/src/gateway_session.rs), [готовит запрос](../native/src/gateway_prepare.rs), обрабатывает [доставку](../native/src/gateway_delivery.rs) и [квитанции](../native/src/gateway_receipts.rs). Проверки [сетевых адресов](../native/src/gateway_network.rs) и [OIDC](../native/src/gateway_oidc.rs) используют данные транспортных адаптеров. |
+| Обработка содержимого | [Детекторы](../native/src/detectors_secret_scan.rs), [индекс утечек](../native/src/pipeline_index.rs), [восстановление](../native/src/restore_engine.rs), [выбор обработки файлов](../native/src/document_intake.rs), [страницы PDF](../native/src/document_pages.rs), [почта](../native/src/visible_mail.rs) и [Office](../native/src/document_office.rs) вызываются через расширение. |
+| Модели и контроль качества | Обе команды проверки используют [общий обход каталога и сверку манифеста](../native/src/models.rs). Rust обрабатывает [примеры](../native/src/quality_examples.rs), выполняет [проходы оценки](../native/src/quality_run.rs) и готовит [отчёты](../native/src/quality_reports.rs). |
+
+Для сервера нужен CPython. Основная точка входа остаётся `python -m cleaner serve`.
+Uvicorn и FastAPI принимают запросы, Pydantic проверяет схемы, Jinja формирует страницы. В Python остаются
+асинхронный ввод-вывод, управление пулами потоков и блокировками, драйвер SQLite, адаптеры DNS и HTTP,
+Argon2 и проверка подписи JWT. Через Python также вызываются PyTorch, Docling, OCR, морфологический словарь,
+справочник суффиксов, плагины поиска секретов, часть регулярных выражений и библиотек документов.
+Часть модулей Rust использует эти объекты через PyO3 и работает только в сборке с функцией `python`.
+Автономная программа без CPython поддерживает только проверку моделей.
 
 В режиме точных написаний обычный ход читает нужные сущности по ключу из текущего снимка.
 Для сопоставления по дополнительным написаниям и работы с объединёнными сущностями используется вся таблица.
@@ -145,7 +160,12 @@ cargo test --release --locked --manifest-path native/Cargo.toml
 cargo clippy --release --locked --manifest-path native/Cargo.toml --all-targets --features python -- -D warnings
 ```
 
-Запустите [быстрый набор](../CLAUDE.md#tests). Проверки охватывают
+Запустите [быстрый набор](../CLAUDE.md#tests). [Сверка экспортов](../tests/test_imports.py) проверяет
+ссылки адаптеров на функции собранного расширения. Дополнительные тесты охватывают
+[доступ и очереди](../tests/test_rust_web_server.py), [службу чатов](../tests/test_rust_chat_service.py),
+[сеансы агентов](../tests/test_rust_agent_service.py), [контроль качества](../tests/test_rust_eval_contract.py),
+[восстановление](../tests/test_rust_cleaning_engine.py) и [разбор файлов](../tests/test_rust_documents.py).
+Другие проверки охватывают
 [сервер](../tests/test_rust_server.py), [детекторы](../tests/test_rust_detectors.py),
 [сущности](../tests/test_rust_entities.py), [шлюз](../tests/test_rust_gateway.py),
 [конвейер, документы и оценку](../tests/test_rust_processing.py), [репозиторий](../tests/test_rust_repository.py),

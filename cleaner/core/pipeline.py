@@ -2,21 +2,19 @@
 Здесь же — сборка исходящего запроса к облачной модели (раздел 10.1)."""
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Protocol
 
 from cleaner.core import leakcheck, restore, surrogates
 from cleaner.core.detect import dictionary, infra, ner, orgs, rules, secrets
 from cleaner.core.detect import credentials
-from cleaner.core.detect.base import DetectContext, Detector, DetectorError, StrictConfigError
+from cleaner.core.detect.base import DetectContext, Detector, StrictConfigError
 from cleaner.core.detect.merge import MergedSpan, merge
-from cleaner.core.entities import labels, netmap, ops
+from cleaner.core.entities import labels, ops
 from cleaner.core.entities.resolve import ResolvedSpan, Resolver, name_parts, name_rules
 from cleaner.core.leakcheck import Leak
-from cleaner.core.match import normalize
 from cleaner.core.types import STRICTNESS, ChatState, EntityType, Policy, Settings, Span
 from cleaner.native import rust
 
@@ -25,62 +23,7 @@ DETECTORS = (rules, secrets, infra, dictionary, orgs, credentials)
 # Второй проход ищет написания сущностей, найденных в этом же тексте; третий — страховка.
 _MAX_PASSES = 3
 
-# Фрагмент такого вида, задевший выданную замену, — это она сама в другой записи
-# («postmaster@domain-1.example», SID с RID) или новое значение рядом с ней («petrov@domain-1.example»,
-# «host-1.fabrikam.ru»). Замену второй раз не заменяют (FR-5.9), а часть вне неё скрывают.
-_COMPOSED = frozenset({
-    EntityType.EMAIL, EntityType.HOST, EntityType.DOMAIN, EntityType.IP,
-    EntityType.MAC, EntityType.SID, EntityType.DN,
-})
-# Составные записи, у которых часть вне замены — самостоятельное значение: «petrov» у адреса,
-# «fabrikam.ru» у имени, «OU=Servers,DC=fabrikam,DC=local» у DN. У адресов, MAC и SID такой части
-# не бывает: фрагмент вокруг их замены — та же замена в другой записи.
-_SPLIT = frozenset({EntityType.EMAIL, EntityType.HOST, EntityType.DOMAIN, EntityType.DN})
-_SEPARATORS = ".@,=\\/:;\"' \t\r\n"
-_WORD = re.compile(r"\w")
-_SEPARATOR = re.compile(r"\\{0,2}\.")           # точка между частями имени: и «\.», и «\\.» (hostmap.dotted)
-_SEPARATOR_BEFORE = re.compile(r"\\{0,2}\.$")
-# Служебные ящики (RFC 2142) человека не выдают: «postmaster@domain-1.example» — та же подмена домена.
-_ROLE_MAILBOXES = frozenset({
-    "postmaster", "hostmaster", "webmaster", "abuse", "noc", "security", "info", "marketing", "sales",
-    "support", "noreply", "no-reply",
-})
 _CHECKED_SEPARATOR = "\n\x00\n"         # между строками одного прохода проверки утечек (checked_leaks)
-
-
-def _at_sign(text: str, start: int, end: int) -> tuple[int, int]:
-    """«@» адреса в text[start:end] и его длина: «@» или «%40» в ссылке и журнале веб-сервера (слой 1); (-1, 0) — нет."""
-    at = text.find("@", start, end)
-    if at >= 0:
-        return at, 1
-    at = text.find("%40", start, end)
-    return (at, 3) if at >= 0 else (-1, 0)
-
-
-def _piece(text: str, span: MergedSpan, start: int, end: int, ctx: DetectContext) -> MergedSpan | None:
-    """Часть записи между заменами, без разделителей по краям; None — скрывать нечего."""
-    while start < end and text[start] in _SEPARATORS:
-        start += 1
-    while end > start and text[end - 1] in _SEPARATORS:
-        end -= 1
-    value = text[start:end]
-    if not _WORD.search(value):
-        return None         # одни разделители
-    ruled = [type_ for ruled_start, ruled_end, type_ in span.ruled if start < ruled_end and ruled_start < end]
-    if ruled:       # часть, которую задело правило пользователя, — тип правила (из нескольких — со строже политикой)
-        policies = ctx.settings.policies
-        return MergedSpan(start, end, max(ruled, key=lambda t: STRICTNESS.get(policies.get(t), 0)), span.sources)
-    if span.type is EntityType.DN:
-        # Имя атрибута без значения («CN=» перед заменой) ничего не выдаёт.
-        return MergedSpan(start, end, EntityType.DN, span.sources) if "=" in value else None
-    if (span.type is EntityType.EMAIL or span.mail) and _at_sign(text, span.start, start)[0] < 0:
-        if value.lower() in ctx.builtin.builtin_accounts | _ROLE_MAILBOXES:
-            return None
-        return MergedSpan(start, end, EntityType.ACCOUNT, span.sources)    # имя до «@»
-    # Часть имени узла. Общеизвестная («example» после подмены NetBIOS-имени, «www») — не значение.
-    if infra.well_known(value, ctx):
-        return None
-    return MergedSpan(start, end, EntityType.HOST, span.sources)           # домен из неё выделит Resolver
 
 
 def _native_outside(
@@ -89,27 +32,12 @@ def _native_outside(
 ) -> list[MergedSpan]:
     if not ranges and not any(s.parted for s in spans):
         return spans
-    records = [(s.start, s.end, s.type, s.ruled, s.mail, s.parted) for s in spans]
     rules = name_rules((value, type_) for value, type_, _ in ctx.manual)
-    retyped = {normalize(value): kind for value, kind, _ in ctx.manual
-               if kind is not None and kind not in (EntityType.HOST, EntityType.DOMAIN)}
-    limits = (
-        {kind: STRICTNESS.get(policy, 0) for kind, policy in ctx.settings.policies.items()}, retyped,
-        ctx.builtin.builtin_accounts | _ROLE_MAILBOXES, ctx.builtin.generic_labels, STRICTNESS[Policy.BLOCK],
+    return rust.outside_spans(
+        text, spans, ranges, ctx, (STRICTNESS, STRICTNESS[Policy.BLOCK]),
+        (lambda value: infra.well_known(value, ctx), lambda value, precedes: name_parts(value, precedes, rules), originals),
+        (EntityType, MergedSpan, replace),
     )
-    parts = rust.outside_spans(text, records, ranges, limits, lambda value: infra.well_known(value, ctx),
-                               lambda value, precedes: name_parts(value, precedes, rules))
-    out = []
-    for index, start, end, kind, follows, precedes, split, whole_email in parts:
-        span = spans[index]
-        if split:
-            span = MergedSpan(start, end, EntityType(kind), span.sources, follows=follows, precedes=precedes)
-        elif whole_email:
-            span = replace(span, value=originals(text[start:end]))
-        elif follows or precedes:
-            span = replace(span, follows=follows, precedes=precedes)
-        out.append(span)
-    return out
 
 
 class SecondPass(Protocol):
@@ -136,7 +64,7 @@ class Notice:
     code: str       # surrogate_in_input | surrogate_private_ip | foreign_label
     start: int
     end: int
-    held: tuple[EntityType, ...] = ()       # у выданной замены — типы её сущностей (_pasted)
+    held: tuple[EntityType, ...] = ()       # у выданной замены — типы её сущностей
 
 
 @dataclass
@@ -158,9 +86,7 @@ class SanitizeResult:
 class _KnownForms:
     """Reuse the two columns on each pass without allocating a tuple per form."""
     def __init__(self, state: ChatState):
-        values = state.entities.values()
-        self.forms = [form for entity in values for form in entity.forms]
-        self.types = [entity.type for entity in values for _ in entity.forms]
+        self.forms, self.types = rust.known_forms(state)
 
     def __iter__(self):
         return zip(self.forms, self.types)
@@ -182,68 +108,11 @@ def _context(state: ChatState, settings: Settings) -> DetectContext:
     )
 
 
-def _forms(state: ChatState) -> set[str]:
-    return {form.lower() for entity in state.entities.values() for form in entity.forms}
-
-
-def _apply(text: str, spans: list[ResolvedSpan]) -> str:
-    return rust.replace(text, [(s.start, s.end, s.surrogate) for s in spans])
-
-
-def _passes(
-    state: ChatState, text: str, settings: Settings,
-    protected: list[tuple[int, int]], starts: list[int], extra: list[Span], detectors: tuple[ModuleType, ...],
-    people: dict[str, str] | None = None,
-) -> tuple[list[ResolvedSpan], list[Span]]:
-    """Шаги 5.2–5.8 до трёх раз (раздел 5.10); находки слоёв 4–5 добавляются к каждому проходу. Возвращает и находки
-    последнего прохода — по ним _held."""
-    originals = restore.originals(state, settings)
-    def resolve(hits, ctx):
-        merged = _native_outside(text, merge(text, hits, ctx), protected, ctx, originals)
-        if not merged:
-            return []
-        resolver = Resolver(state, settings, text, ctx.builtin.generic_labels, reserve_text_labels=False)
-        return resolver.run(text, merged, people)
-
-    return rust.detect_passes(state, text, detectors, (secrets, orgs, credentials), rules, extra,
-                              lambda: _context(state, settings), resolve, _MAX_PASSES)
-
-
-def _pasted(state: ChatState, settings: Settings, hits: list[surrogates.Hit]) -> list[tuple[EntityType, ...]]:
-    """Типы сущностей выданных замен этого чата, вставленных в текст (FR-5.9): замена сущности с политикой «блокировать»
-    блокирует выдачу, как её оригинал (FR-4.2), — по политике на момент проверки; у имени узла — и замены его частей.
-    Сущность, значение которой открыто (правило «открыть», список «никогда не скрывать»), — нет: открытый оригинал выдачу
-    тоже не блокирует, и иначе вставленную замену было бы нечем снять."""
-    if not hits:
-        return []
-    opened = ops.open_values(state, settings)
-    by_key: dict[str, tuple[EntityType, ...]] = {}
-    held_types = surrogates.held_types(state)
-    keys = dict.fromkeys(hit.key for hit in hits)
-    rows = [(surrogates.owners(state, key), held_types.get(key, ())) for key in keys]
-    owners = {i: (e.type, e.forms) for ids, _ in rows for i in ids if (e := state.entities.get(i))}
-    blocked = [t for t, policy in settings.policies.items() if policy is Policy.BLOCK]
-    groups = rust.pasted_types(rows, owners, set(opened), blocked)
-    by_key = {key: tuple(map(EntityType, group)) for key, group in zip(keys, groups, strict=True)}
-    return [by_key[hit.key] for hit in hits]
-
-
-def _pasted_code(state: ChatState, key: str) -> str:
-    """Код уведомления о выданной замене. Подмена частного IPv4 переставляется в том же диапазоне (6.2), подмена локального
-    адреса канала IPv6 — номер в fe80::/10 (6.3); обе могут совпасть с настоящим адресом другого узла, появившимся после
-    их выдачи: отличить его от вставленной замены нельзя, и уведомление об этом — отдельное (surrogate_private_ip; имя
-    кода уже в API и сохранённых текстах); шлюз агентов держит такой блок (7.4 спецификации шлюза)."""
-    surrogate = state.surrogates.get(key)
-    if surrogate is not None and surrogate.kind in ("ip", "ip6") and netmap.shares_range(netmap.parse(key)[0]):
-        return "surrogate_private_ip"
-    return "surrogate_in_input"
-
-
 def pasted_notices(state: ChatState, settings: Settings, hits: list[surrogates.Hit]) -> list[Notice]:
-    return [
-        Notice(_pasted_code(state, hit.key), hit.start(), hit.end(), held)
-        for hit, held in zip(hits, _pasted(state, settings, hits))
-    ]
+    """Проверка владельцев подмен и вложенных типов по политике на момент выдачи (FR-5.9)."""
+    return rust.pasted_notices(
+        state, settings, hits, ops.open_values(state, settings), (surrogates.Finder, EntityType, Notice),
+    )
 
 
 def sanitize(
@@ -253,43 +122,20 @@ def sanitize(
 ) -> SanitizeResult:
     """Заменяет чувствительные фрагменты и обновляет state. Исключения слоёв не перехватываются (FR-3.7).
     detectors — слои 1–3; у ответа модели в исходящем запросе — только известные значения (FR-8.11)."""
-    if strict_config and settings.policies.get(EntityType.SECRET) is Policy.OFF:
-        raise StrictConfigError("Для строгой очистки .env включите скрытие секретов")
-    config_spans = secrets.detect_config(text) if strict_config else []
-    people = state.person_splits.get(item_id)
-    split_spans = rust.split_detections(state, people or {}, len(text), Span)
-    if strict_config:
-        hits, config_spans = rust.split_config(state, text, config_spans, surrogates.Hit)
-    else:
-        hits = surrogates.Finder(state, loose=True).finditer(text)
-    protected = [hit.span() for hit in hits]
-    notices = pasted_notices(state, settings, hits)
-    Resolver.reserve_names(state, text)
-    for start, end in rust.protect_labels(state, text, strict_config, answer):
-        notices.append(Notice("foreign_label", start, end))
-        protected.append((start, end))
-    protected.sort()
-    starts = [start for start, _ in protected]
-    resolved, found, extra = rust.model_passes(
-        text, state, layers, config_spans, split_spans, lambda: _context(state, settings), ner.visible,
-        lambda hits: _passes(state, text, settings, protected, starts, hits, detectors, people), _apply,
-        lambda: StrictConfigError("Исключение из очистки оставляет значение .env открытым"),
-    )
-    finder = None
+    def resolve(hits, ctx, protected, people, originals):
+        merged = _native_outside(text, merge(text, hits, ctx), protected, ctx, originals)
+        if not merged:
+            return []
+        resolver = Resolver(state, settings, text, ctx.builtin.generic_labels, reserve_text_labels=False)
+        return resolver.run(text, merged, people)
 
-    def held_keys(written):
-        nonlocal finder
-        if finder is None:
-            state.surrogate_held = surrogates.held_types(state)
-            finder = surrogates.Finder(state, loose=True)
-        return surrogates.held_keys(state, written, finder)
-
-    denied = {kind for kind, policy in settings.policies.items() if policy is Policy.BLOCK}
-    sanitized, resolved, blocked, pasted = rust.finalize_spans(
-        state, text, resolved, found, notices, set(ops.open_values(state, settings)), denied, EntityType, held_keys,
+    api = SimpleNamespace(
+        stable=(secrets, orgs, credentials), rules=rules, limit=_MAX_PASSES, detect_config=secrets.detect_config,
+        span=Span, notice=Notice, kind=EntityType, result=SanitizeResult, strict_error=StrictConfigError,
+        context=lambda: _context(state, settings), visible=ner.visible, originals=restore.originals,
+        finder=surrogates.Finder, resolve=resolve, opened=ops.open_values, leaks=leakcheck.check,
     )
-    return SanitizeResult(sanitized, resolved, notices, leakcheck.check(sanitized, state, settings),
-                          blocked, extra, pasted)
+    return rust.sanitize_chat(state, text, settings, layers, detectors, (strict_config, item_id, answer), api)
 
 
 # --- исходящий запрос к облачной модели (раздел 10) ---------------------------------------

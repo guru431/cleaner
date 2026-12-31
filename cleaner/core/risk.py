@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 
 from cleaner.core.detect.base import DetectorError
-from cleaner.core.detect.llm import CompletionError, Completer, chunks
+from cleaner.core.detect.llm import CHUNK, OVERLAP, CompletionError, Completer
 from cleaner.native import rust
 
 KINDS = {"org": "организация", "person": "человек", "place": "место"}
@@ -47,18 +47,16 @@ class Guesses(list[Guess]):
 
 
 def check(completer: Completer, sanitized: str, send_schema: bool = True) -> list[Guess]:
-    native = rust.RiskGuesses(set(KINDS), MAX_GUESSES)
-    for start, end in chunks(sanitized):
-        chunk = sanitized[start:end]
+    def ask(chunk):
         messages = [{"role": "system", "content": PROMPT}, {"role": "user", "content": chunk}]
-        try:
-            raw = completer.complete(messages, max_tokens=MAX_TOKENS, json_schema=SCHEMA if send_schema else None)
-            native.add(chunk, raw)
-        except CompletionError as exc:
-            raise DetectorError(f"Проверка остаточного риска: {exc}") from None
-        except ValueError:
-            raise DetectorError("Проверка остаточного риска: ответ локальной модели не разбирается") from None
-    rows, partial = native.results()
+        return completer.complete(messages, max_tokens=MAX_TOKENS, json_schema=SCHEMA if send_schema else None)
+
+    try:
+        rows, partial = rust.assess_risk(sanitized, set(KINDS), (CHUNK, OVERLAP, MAX_GUESSES), ask)
+    except CompletionError as exc:
+        raise DetectorError(f"Проверка остаточного риска: {exc}") from None
+    except ValueError:
+        raise DetectorError("Проверка остаточного риска: ответ локальной модели не разбирается") from None
     result = Guesses(Guess(*row) for row in rows)
     if partial and not result:
         raise DetectorError("Проверка остаточного риска: в ответе нет пригодных догадок")

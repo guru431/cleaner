@@ -3,8 +3,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Iterator
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing
 from pathlib import Path
 
 from cleaner.native import rust
@@ -56,30 +55,7 @@ def migrate(
     global_key: bytes | None = None,
 ) -> None:
     """Пустая база получает схему версии 1, затем все миграции по порядку, каждую — своей транзакцией."""
-    steps = migrations(directory)
-    pending = rust.storage.pending_migrations(conn, steps, target, _SCHEMA)
-    for number, path in pending:
-        script = path.read_text(encoding="utf-8")
-        if number != 22:
-            _apply(conn, script, number)
-            continue
-
-        # На новой базе общего ключа ещё нет, но и шифровать в ней нечего.
-        def seal_pattern(value: str, aad: str) -> bytes:
-            from cleaner.storage import crypto
-
-            if global_key is None:
-                raise SchemaError("Для переноса шаблонов нужен общий ключ")
-            return crypto.seal(global_key, value.encode("utf-8"), aad)
-
-        conn.create_function("seal_pattern", 2, seal_pattern)
-        try:
-            _apply(conn, script, number)
-        finally:
-            conn.create_function("seal_pattern", 2, None)
-        if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-            raise SchemaError("После переноса шаблонов не удалось усечь WAL")
-
+    rust.storage.migrate(conn, migrations(directory), target, _SCHEMA, global_key, _apply)
 
 
 def verify_structure(conn: sqlite3.Connection, version: int) -> None:
@@ -89,14 +65,4 @@ def verify_structure(conn: sqlite3.Connection, version: int) -> None:
         return rust.storage.verify_structure(expected, conn)
 
 
-@contextmanager
-def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        yield conn
-        conn.execute("COMMIT")
-    except BaseException:
-        if conn.in_transaction:
-            with suppress(sqlite3.Error):
-                conn.execute("ROLLBACK")
-        raise
+transaction = rust.storage.Transaction

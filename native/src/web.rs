@@ -1,10 +1,16 @@
-//! HTTP request policies and view models. Authentication, repository snapshots,
-//! and actual transmission remain with FastAPI.
+//! HTTP access decisions, request policies and view models. The ASGI adapter
+//! owns network I/O and calls Studio for online verification.
 use pyo3::{
     prelude::*,
     types::{PyDict, PyString},
 };
 
+#[path = "web_access.rs"]
+mod access;
+#[path = "web_admin.rs"]
+mod admin;
+#[path = "web_answers.rs"]
+mod answers;
 #[path = "web_chats.rs"]
 mod chats;
 #[path = "web_dashboard.rs"]
@@ -13,10 +19,14 @@ mod dashboard;
 mod details;
 #[path = "web_entities.rs"]
 mod entities;
+#[path = "web_history.rs"]
+mod history;
 #[path = "web_http.rs"]
 mod http;
 #[path = "web_manual.rs"]
 mod manual;
+#[path = "web_protocol.rs"]
+mod protocol;
 #[path = "web_requests.rs"]
 mod requests;
 #[path = "web_review.rs"]
@@ -25,6 +35,8 @@ mod review;
 mod settings;
 #[path = "web_state.rs"]
 mod state;
+#[path = "web_timeline.rs"]
+mod timeline;
 
 type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
@@ -51,15 +63,21 @@ fn pagination(count: usize, size: usize, page: &str) -> PyResult<(usize, usize)>
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    access::register(m)?;
+    admin::register(m)?;
+    answers::register(m)?;
     chats::register(m)?;
     dashboard::register(m)?;
     details::register(m)?;
     entities::register(m)?;
+    history::register(m)?;
     http::register(m)?;
     manual::register(m)?;
+    protocol::register(m)?;
     requests::register(m)?;
     review::register(m)?;
     settings::register(m)?;
     state::register(m)?;
+    timeline::register(m)?;
     Ok(())
 }

@@ -71,14 +71,7 @@ async def login(request: Request, form: dict[str, str] = Depends(_login_fields))
 
 def _account(request: Request, name: str, raw_name: str) -> tuple[float, User | None]:
     """Пауза логина после неудач, а без паузы — попытка в счёт паузы (Throttle.attempt) и учётная запись."""
-    wait = request.app.state.throttle.attempt(name)
-    if wait:
-        return wait, None
-    repo = repo_of(request)
-    user = repo.user_by_login(name)
-    if user is None and raw_name != name:
-        user = repo.user_by_login(raw_name)  # вход со старым логином, созданным CLI до проверки имён
-    return wait, user
+    return rust.login_account(request.app.state, name, raw_name)
 
 
 def _logged_in(request: Request, expected: str, name: str, user: User | None, password_ok: bool) -> Response:
@@ -87,15 +80,10 @@ def _logged_in(request: Request, expected: str, name: str, user: User | None, pa
     user — снимок до проверки пароля: пока она шла, пароль могли сменить, а учётную запись — отключить. Сессия
     открывается, только если проверенный хэш всё ещё действует (create_session); нет — проверенный пароль
     уже не тот, и это та же неудача."""
-    repo, throttle = repo_of(request), request.app.state.throttle
+    repo = repo_of(request)
     token, csrf = auth.new_token(), auth.new_token()
-    if (
-        not password_ok or user.disabled
-        or not repo.create_session(auth.token_hash(token), user.id, csrf, user.password_hash)
-    ):
-        repo.audit("login_failed", user.id if user else None)
+    if not rust.accept_login(request.app.state, name, user, password_ok, token, csrf):
         return _login_page(request, expected, 401, "Неверный логин или пароль")
-    throttle.succeeded(name)
     _drop_expired(request)
     repo.audit("login", user.id)
     response = RedirectResponse("/", status_code=303)

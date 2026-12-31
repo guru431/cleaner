@@ -9,7 +9,6 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from cleaner.egress import studio_oidc
 from cleaner.native import rust
-from cleaner.service import STUDIO_MANUAL
 from cleaner.storage import crypto
 from cleaner.web import auth, routes_auth
 from cleaner.web.deps import WORKSPACE_COOKIE, Viewer, get_admin, get_form, is_workspace, page, repo_of, session_hash
@@ -78,11 +77,7 @@ def workspace_session(request: Request, body: WorkspaceGrant) -> Response:
         if existing:
             repo.delete_session(token_hash)
         repo.audit("login", user_id, via="studio")
-    target = "/chats"
-    if len(body.chat) == 32 and all(c in "0123456789abcdef" for c in body.chat):
-        chat = repo.chat(body.chat)
-        if chat and chat.user_id == user_id and chat.kind in ("chat", "agent", STUDIO_MANUAL):
-            target += f"/{chat.id}"
+    target = rust.workspace_target(repo, body.chat, user_id)
     response = JSONResponse({"target": target})
     auth.set_workspace_cookie(response, WORKSPACE_COOKIE, token)
     return response

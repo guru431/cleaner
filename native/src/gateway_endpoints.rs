@@ -1,0 +1,172 @@
+//! URL and pinning policies. The Python adapter passes values from the actual
+//! HTTP client's parser as well as urlsplit, so a parser disagreement cannot
+//! silently change which host is pinned.
+use super::*;
+use crate::{gateway::network, text::space};
+use std::net::IpAddr;
+
+fn ip(value: &str) -> Option<IpAddr> {
+    if let Some((host, scope)) = value.split_once('%') {
+        if scope.is_empty() || scope.contains('%') {
+            return None;
+        }
+        return host.parse().ok().map(IpAddr::V6);
+    }
+    value.parse().ok()
+}
+
+#[pyfunction]
+fn local_loopback(host: &str) -> bool {
+    host == "localhost" || ip(host).is_some_and(|addr| addr.to_canonical().is_loopback())
+}
+
+#[pyfunction]
+fn agent_check_url(
+    url: &str,
+    parts: &Obj<'_>,
+    parsed_host: &str,
+    port: Option<u16>,
+    trusted: Option<&Obj<'_>>,
+) -> PyResult<()> {
+    let netloc = parts.getattr("netloc")?.extract::<String>()?;
+    if url
+        .chars()
+        .any(|c| space(c) || c <= '\x1f' || c == '\x7f' || matches!(c, '\\' | '?' | '#'))
+        || netloc.ends_with(':')
+        || port == Some(0)
+        || parsed_host.is_empty()
+    {
+        return Err(invalid("Недопустимый адрес или порт"));
+    }
+    let scheme = parts.getattr("scheme")?.extract::<String>()?;
+    let host = parts.getattr("hostname")?;
+    let host = label(&host)?.to_lowercase();
+    if host.is_empty() || !matches!(scheme.as_str(), "http" | "https") {
+        return Err(invalid(if trusted.is_some() {
+            "нужен адрес вида http://узел:порт/v1"
+        } else {
+            "нужен адрес вида https://узел/путь"
+        }));
+    }
+    if netloc.contains('@') {
+        return Err(invalid(if trusted.is_some() {
+            "логин и пароль в адресе не указываются: ключ шлюза задаётся окружением службы"
+        } else {
+            "логин и пароль в адресе не указываются: ключ — в поле «Ключ»"
+        }));
+    }
+    // A configured local gateway may listen on a mapped loopback. Preserve
+    // the separate, stricter HTTP rule for cloud provider addresses.
+    let loopback = if trusted.is_some() {
+        local_loopback(&host)
+    } else {
+        host == "localhost" || ip(&host).is_some_and(|addr| addr.is_loopback())
+    };
+    if scheme == "http" && !loopback {
+        return Err(invalid(
+            "без TLS (http://) допускается только петлевой адрес",
+        ));
+    }
+    let Some(trusted) = trusted else {
+        return Ok(());
+    };
+    if host == "localhost" || trusted.contains(&host)? {
+        return Ok(());
+    }
+    let Some(addr) = ip(&host).map(|ip| ip.to_canonical()) else {
+        return Err(PyValueError::new_err(format!(
+            "узла {host} нет в списке доверенных"
+        )));
+    };
+    let registry = parts
+        .py()
+        .import("ipaddress")?
+        .call_method1("ip_address", (addr.to_string(),))?;
+    if addr.is_unspecified()
+        || registry.getattr("is_link_local")?.is_truthy()?
+        || matches!(addr, IpAddr::V6(v6) if u128::from(v6) >> 96 == 0x2001_0db8)
+        || !(addr.is_loopback() || registry.getattr("is_private")?.is_truthy()?)
+    {
+        return Err(PyValueError::new_err(format!(
+            "{host} — не петлевой и не частный адрес, и его нет в списке доверенных"
+        )));
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn agent_upstream(
+    py: Python<'_>,
+    host: &str,
+    port: i64,
+    scheme: &str,
+    suffix: bool,
+) -> PyResult<bool> {
+    if scheme != "https" {
+        return Err(invalid("адрес провайдера — только https://"));
+    }
+    if host.is_empty() || !(1..=65535).contains(&port) || suffix {
+        return Err(invalid("нужен адрес вида https://узел/путь"));
+    }
+    let literal = ip(host).is_some();
+    if literal && !network::public(py, host)? {
+        return Err(invalid("адрес провайдера — не публичный"));
+    }
+    Ok(literal)
+}
+
+#[pyfunction]
+fn agent_resolved(py: Python<'_>, records: &Obj<'_>) -> PyResult<String> {
+    let mut first = None;
+    for info in records.try_iter()? {
+        let address = info?.get_item(4)?.get_item(0)?.str()?.extract::<String>()?;
+        if !network::public(py, &address)? {
+            return Err(invalid("адрес провайдера — не публичный"));
+        }
+        first.get_or_insert(address);
+    }
+    first.ok_or_else(|| invalid("имя провайдера не разрешилось"))
+}
+
+#[pyfunction]
+fn agent_host_header(
+    target: &Obj<'_>,
+    scheme: &str,
+    name: &str,
+    port: i64,
+    fragment: bool,
+) -> PyResult<String> {
+    if !(1..=65535).contains(&port) || fragment {
+        return Err(invalid("invalid upstream"));
+    }
+    if scheme != "https"
+        || !target.getattr("host")?.eq(name)?
+        || !target.getattr("port")?.eq(port)?
+    {
+        return Err(invalid(
+            "адрес запроса не совпадает с проверенным адресом провайдера",
+        ));
+    }
+    let mut host = if name.contains(':') {
+        format!("[{name}]")
+    } else {
+        name.to_owned()
+    };
+    if port != 443 {
+        host.push(':');
+        host.push_str(&port.to_string());
+    }
+    Ok(host)
+}
+
+pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    export!(
+        m,
+        local_loopback,
+        agent_check_url,
+        agent_upstream,
+        agent_resolved,
+        agent_host_header
+    );
+    Ok(())
+}

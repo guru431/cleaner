@@ -204,7 +204,227 @@ fn manual_answer<'py>(
     Ok(result)
 }
 
+/// The caller holds the repository lock and a transaction. Repeating a
+/// create is safe only for the same owner, kind and legacy cleanup grant.
+#[pyfunction]
+fn create_manual_chat(state: &Obj<'_>, body: &Obj<'_>, caller: &Obj<'_>) -> PyResult<bool> {
+    let py = state.py();
+    let repo = state.getattr("repo")?;
+    let title = body.getattr("title")?;
+    let id = body.getattr("id")?;
+    let owner = caller.getattr("user_id")?;
+    let cleanup = body.getattr("cleanup_digest")?;
+    let legacy = title.is_none();
+    let studio = caller.getattr("studio")?.is_truthy()?;
+    if (legacy && studio) == cleanup.is_none() {
+        return Err(super::admin::http_error(
+            py,
+            422,
+            "Неверные параметры удаления ручного диалога",
+        )?);
+    }
+    let kind = if legacy { "studio_manual" } else { "chat" };
+    let chat = repo.call_method1("chat", (&id,))?;
+    if !chat.is_none() {
+        if !chat.getattr("kind")?.eq(kind)?
+            || !chat.getattr("user_id")?.eq(owner)?
+            || (legacy
+                && studio
+                && !repo
+                    .call_method1("studio_manual_cleanup", (&id,))?
+                    .eq(&cleanup)?)
+        {
+            return Err(super::admin::http_error(py, 404, "Чат не найден")?);
+        }
+        return Ok(false);
+    }
+    let mut name = if legacy {
+        "Studio".to_owned()
+    } else {
+        title
+            .extract::<&str>()?
+            .trim_matches(crate::text::space)
+            .to_owned()
+    };
+    if name.is_empty() {
+        let now = state
+            .getattr("clock")?
+            .call_method0("now")?
+            .call_method1("astimezone", (state.getattr("tz")?,))?;
+        name = now
+            .call_method1("strftime", ("Чат от %d.%m.%Y %H:%M",))?
+            .extract()?;
+    }
+    let options = PyDict::new(py);
+    options.set_item("kind", kind)?;
+    options.set_item("chat_id", &id)?;
+    repo.call_method("create_chat", (owner, name), Some(&options))?;
+    if !cleanup.is_none() {
+        repo.call_method1("save_studio_manual_cleanup", (id, cleanup))?;
+    }
+    Ok(true)
+}
+
+#[pyfunction]
+fn manual_entries<'py>(
+    dialogue: &Obj<'py>,
+    render: &Obj<'py>,
+    tr: &Obj<'py>,
+) -> PyResult<Vec<Dict<'py>>> {
+    let entities = dialogue
+        .getattr("state")?
+        .getattr("entities")?
+        .cast_into::<PyDict>()?;
+    let types = render.getattr("TYPE_NAMES")?.cast_into::<PyDict>()?;
+    let segments = render.getattr("SEGMENT_NAMES")?.cast_into::<PyDict>()?;
+    let mut rows = vec![];
+    for entry in dialogue.getattr("items")?.try_iter()? {
+        let entry = entry?;
+        let item = entry.getattr("item")?;
+        let row = if item.getattr("kind")?.eq("input")? {
+            manual_input(&entry, &entities, &types, tr)?
+        } else {
+            manual_answer(&item, &segments, Some(&entry.getattr("result")?))?
+        };
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+#[pyfunction]
+fn manual_candidate<'py>(
+    repo: &Obj<'py>,
+    chat: &str,
+    preview: &Obj<'py>,
+    headings: HashMap<String, String>,
+) -> PyResult<Dict<'py>> {
+    let outgoing = preview.getattr("outgoing")?;
+    let result = PyDict::new(repo.py());
+    if outgoing.is_none() {
+        result.set_item("error", preview.getattr("refused")?)?;
+        return Ok(result);
+    }
+    result.set_item("stale", preview.getattr("stale")?)?;
+    result.set_item("leaks", outgoing.getattr("leaks")?.len()?)?;
+    result.set_item("blocked", outgoing.getattr("blocked")?)?;
+    let receipt = preview.getattr("manual_receipt")?;
+    if receipt.is_truthy()? {
+        let version = repo.call_method1("chat_version", (chat,))?.extract()?;
+        let text = manual_preview(&outgoing.getattr("context")?, version, headings)?;
+        result.call_method1("update", (text,))?;
+        result.set_item("receipt", receipt)?;
+    }
+    Ok(result)
+}
+
+#[pyfunction]
+fn manual_view<'py>(
+    repo: &Obj<'py>,
+    chat: &str,
+    preview: &Dict<'py>,
+    active: &Obj<'py>,
+) -> PyResult<Option<Obj<'py>>> {
+    // The internal receipt is never returned, even on a matching digest.
+    preview.call_method1("pop", ("receipt", repo.py().None()))?;
+    if active.is_none() {
+        return Ok(None);
+    }
+    let digest = preview.call_method1("get", ("digest",))?;
+    if !digest.is_truthy()?
+        || !active
+            .get_item("digest")?
+            .eq(repo.call_method1("manual_digest", (chat, digest))?)?
+    {
+        for field in ["text", "body", "digest"] {
+            preview.call_method1("pop", (field, repo.py().None()))?;
+        }
+    }
+    active.get_item("id").map(Some)
+}
+
+#[pyfunction]
+fn check_prompt(
+    state: &Obj<'_>,
+    chat: &str,
+    body: &Obj<'_>,
+    pending: &str,
+    changed: &str,
+) -> PyResult<bool> {
+    let repo = state.getattr("repo")?;
+    let items = repo.call_method1("items", (chat,))?;
+    let active = repo.call_method1("manual_transfer", (chat,))?;
+    let transfer = body.getattr("transfer")?;
+    if !(if active.is_none() {
+        transfer.is_none()
+    } else {
+        active.get_item("id")?.eq(transfer)?
+    }) {
+        return Err(super::admin::http_error(state.py(), 409, pending)?);
+    }
+    let previous = body.getattr("previous")?;
+    let count = items.len()?;
+    if !(if count == 0 {
+        previous.is_none()
+    } else {
+        items.get_item(count - 1)?.getattr("id")?.eq(previous)?
+    }) {
+        return Err(super::admin::http_error(state.py(), 409, changed)?);
+    }
+    let limit = state
+        .getattr("service")?
+        .getattr("max_text_chars")?
+        .extract::<usize>()?;
+    let mut size = body.getattr("text")?.len()?;
+    for item in items.try_iter()? {
+        size = size.saturating_add(item?.getattr("original")?.len()?);
+    }
+    if size > limit {
+        return Err(super::admin::http_error(
+            state.py(),
+            413,
+            "Достигнут предел длины диалога: начните новый",
+        )?);
+    }
+    Ok(!active.is_none())
+}
+
+#[pyfunction]
+fn manual_transfer_id(
+    repo: &Obj<'_>,
+    chat: &str,
+    active: &Obj<'_>,
+    digest: &str,
+    previous: Option<&str>,
+    pending: &str,
+) -> PyResult<(String, bool)> {
+    if !active.is_none() {
+        let id = active.get_item("id")?.extract::<String>()?;
+        if active
+            .get_item("digest")?
+            .eq(repo.call_method1("manual_digest", (chat, digest))?)?
+        {
+            return Ok((id, true));
+        }
+        if previous != Some(&id) {
+            return Err(super::admin::http_error(repo.py(), 409, pending)?);
+        }
+    }
+    let id = repo
+        .py()
+        .import("uuid")?
+        .call_method0("uuid4")?
+        .getattr("hex")?
+        .extract()?;
+    Ok((id, false))
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(create_manual_chat, m)?)?;
+    m.add_function(wrap_pyfunction!(manual_entries, m)?)?;
+    m.add_function(wrap_pyfunction!(manual_candidate, m)?)?;
+    m.add_function(wrap_pyfunction!(manual_view, m)?)?;
+    m.add_function(wrap_pyfunction!(check_prompt, m)?)?;
+    m.add_function(wrap_pyfunction!(manual_transfer_id, m)?)?;
     m.add_function(wrap_pyfunction!(manual_preview, m)?)?;
     m.add_function(wrap_pyfunction!(manual_input, m)?)?;
     m.add_function(wrap_pyfunction!(manual_answer, m)?)?;

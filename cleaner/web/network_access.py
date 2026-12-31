@@ -1,6 +1,5 @@
 """Подмножество клиентских сетей хоста, разрешённое администратором Cleaner."""
 from dataclasses import dataclass, replace
-from hashlib import sha256
 from ipaddress import IPv4Network
 
 from cleaner.native import rust
@@ -15,10 +14,6 @@ def _ranges(nets):
 
 def _networks(left, right, operation):
     return tuple(IPv4Network(net) for net in rust.client_networks(_ranges(left), _ranges(right), operation))
-
-
-def _exclude(ranges: tuple[IPv4Network, ...], net: IPv4Network) -> tuple[IPv4Network, ...]:
-    return _networks(ranges, (net,), "exclude")
 
 
 @dataclass(frozen=True)
@@ -44,7 +39,7 @@ class NetworkAccess:
 
     @property
     def revision(self) -> str:
-        return sha256(str((self.pool, self.allowed)).encode()).hexdigest()
+        return rust.token_hash(str((self.pool, self.allowed)))
 
     @property
     def blocked(self) -> tuple[IPv4Network, ...]:
@@ -58,19 +53,6 @@ class NetworkAccess:
             net = IPv4Network(value.strip())
         except ValueError:
             raise ValueError("Укажите IPv4-адрес или адрес сети с длиной префикса") from None
-        if not any(net.subnet_of(parent) for parent in self.pool):
-            raise ValueError("Адрес или сеть выходит за пределы CLIENTS хоста")
-        if action == "allow":
-            allowed = (_networks(self.allowed, (net,), "union"))
-        elif action == "revoke":
-            allowed = _exclude(self.allowed, net)
-        else:
-            raise ValueError("Неизвестное действие")
-        if allowed == self.allowed:
-            raise ValueError("Это правило уже действует")
-        if len(allowed) > 256:
-            raise ValueError("Список слишком велик. Объедините адреса в подсети")
-        result = replace(self, allowed=allowed)
-        if not result.permits(peer):
-            raise ValueError("Нельзя закрыть доступ для своего текущего адреса")
-        return result
+        allowed = rust.client_change(_ranges(self.pool), _ranges(self.allowed), action,
+                                     (int(net.network_address), net.prefixlen), peer, self.host_ip)
+        return replace(self, allowed=tuple(IPv4Network(item) for item in allowed))

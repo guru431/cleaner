@@ -67,7 +67,7 @@ fn items<'py>(conn: &Obj<'py>, key: &[u8], chat: &str) -> PyResult<Vec<Obj<'py>>
 }
 
 #[pyfunction]
-fn item_states<'py>(repo: &Obj<'py>, user: &str) -> PyResult<Dict<'py>> {
+pub(super) fn item_states<'py>(repo: &Obj<'py>, user: &str) -> PyResult<Dict<'py>> {
     let rows=repo.call_method1("_all",("SELECT i.chat_id, i.kind, CASE WHEN json_extract(i.meta,'$.aborted') THEN 'failed' ELSE i.status END status, \
         i.reviewed_at IS NOT NULL AS reviewed FROM items i JOIN chats c ON c.id = i.chat_id \
         WHERE c.user_id = ? AND i.excluded = 0 ORDER BY i.chat_id, i.seq",user))?;

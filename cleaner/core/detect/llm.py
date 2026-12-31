@@ -7,12 +7,10 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Protocol
 
 from cleaner.core import surrogates
 from cleaner.core.detect.base import DetectorError
-from cleaner.core.entities import labels
 from cleaner.core.types import ChatState, EntityType, Span
 from cleaner.native import rust
 
@@ -46,8 +44,6 @@ PROMPT = (
     '{"text": "qwerty12", "type": "SECRET"}]}. Выписывай только сами значения — имя, название, пароль, '
     "имя узла, — а не предложения и не весь текст."
 )
-_THINK = re.compile(r"^(?:<think>.*?</think>\s*)+", re.DOTALL)
-_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
 
 
 class CompletionError(Exception):
@@ -73,30 +69,11 @@ def chunks(text: str, size: int = CHUNK, overlap: int = OVERLAP) -> list[tuple[i
 
 def load_json(raw: str) -> object:
     """JSON из ответа модели: без блока рассуждений и обёртки ```json. ValueError, если это не JSON."""
-    body = _THINK.sub("", raw.strip())
-    try:
-        return json.loads(body)
-    except json.JSONDecodeError:
-        fenced = _FENCE.fullmatch(body)
-        if not fenced:
-            raise
-        return json.loads(fenced.group(1))
+    return json.loads(rust.model_payload(raw))
 
 
 def parse_items(raw: str) -> list[tuple[str, str]]:
     return rust.model_items(raw)
-
-
-def _acceptable(value: str, chunk: str, finder: surrogates.Finder) -> bool:
-    """Дословно во входной части, не пустая, без выданных замен и меток (раздел 5.6, шаг 3)."""
-    return (
-        1 < len(value) <= _MAX_VALUE and value in chunk
-        and not labels.SHAPE.search(value) and not finder.finditer(value)
-    )
-
-
-def _type(value: str) -> EntityType:
-    return EntityType(value) if value in TYPES else EntityType.TERM
 
 
 class LlmLayer:
@@ -111,6 +88,7 @@ class LlmLayer:
         # Поиск замен — один на проход: собранный для каждой строки модели, он проходил бы всю таблицу чата (4 с
         # на 120 000 знаков при 12 000 заменах).
         finder = surrogates.Finder(state, loose=True)
+
         def ask(chunk, retry):
             try:
                 return self._complete(chunk)
@@ -129,26 +107,3 @@ class LlmLayer:
     def _complete(self, chunk: str) -> str:
         messages = [{"role": "system", "content": PROMPT}, {"role": "user", "content": chunk}]
         return self.completer.complete(messages, max_tokens=MAX_TOKENS, json_schema=SCHEMA if self.send_schema else None)
-
-    def _ask(self, chunk: str, finder: surrogates.Finder, retry: bool) -> list[tuple[str, EntityType]]:
-        try:
-            pairs = parse_items(self._complete(chunk))
-        except CompletionError as exc:
-            # Пустой ответ — тот же сбой модели на этой части, что и обрыв: повтор половинами, а не отказ сразу.
-            if exc.code not in ("length", "empty") or not retry:
-                raise DetectorError(f"Слой 5: {exc}") from None
-            return self._halves(chunk, finder)
-        except ValueError:
-            if not retry:
-                raise DetectorError("Слой 5: ответ локальной модели не разбирается") from None
-            return self._halves(chunk, finder)
-        found = [(value.strip(), kind) for value, kind in pairs]
-        return [(value, _type(kind)) for value, kind in found if _acceptable(value, chunk, finder)]
-
-    def _halves(self, chunk: str, finder: surrogates.Finder) -> list[tuple[str, EntityType]]:
-        """Повтор половинами — один раз: вторая неудача прерывает очистку."""
-        half = (len(chunk) + 1) // 2 + OVERLAP // 2
-        found: list[tuple[str, EntityType]] = []
-        for start, end in chunks(chunk, size=half, overlap=OVERLAP // 2):
-            found += self._ask(chunk[start:end], finder, retry=False)
-        return found

@@ -1,9 +1,7 @@
 """Экран проверки, правки пользователя и таблица замен чата (FR-6, FR-1.6)."""
 import base64
-import re
-from collections import Counter
 from collections.abc import Callable, Mapping
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
@@ -26,7 +24,6 @@ from cleaner.service import last_included
 from cleaner.web.routes_settings import DUPLICATE, POLICY_NAMES
 
 router = APIRouter()
-_ITEM_ID = re.compile(r"[0-9a-f]{32}")
 _NOTICES = {
     "surrogate_in_input": "В тексте есть замены этого чата — они оставлены как есть.",
     "surrogate_private_ip": "В тексте есть замены частных или локальных (fe80::) адресов этого чата — они оставлены "
@@ -63,20 +60,7 @@ def _back(chat_id: str, form: dict[str, str]) -> str:
     """Возврат после правки: к экрану проверки текста, на страницу переноса вручную (back=manual — её «Очистить тексты
     чата заново»), иначе в таблицу замен — на ту же страницу с тем же фильтром. Адрес собирается здесь, не из формы:
     из поля back берутся только известные слово, код типа и число."""
-    item_id = form.get("item_id", "")
-    if _ITEM_ID.fullmatch(item_id):
-        return f"/chats/{chat_id}/items/{item_id}"
-    if form.get("back") == "manual":
-        return f"/chats/{chat_id}/manual"
-    back = parse_qs(form.get("back", ""))
-    type_ = back.get("type", [""])[0]
-    number = back.get("page", [""])[0]
-    search = back.get("search", [""])[0]
-    query = _entities_query(
-        type_ if type_ in EntityType.__members__ else "", int(number) if number.isascii() and number.isdigit()
-        and len(number) < 7 else 1, search if re.fullmatch(r"[A-Za-z0-9_=-]{1,1200}", search) else "",
-    )
-    return f"/chats/{chat_id}/entities{query}"
+    return rust.review_return(chat_id, form.get("item_id", ""), form.get("back", ""), EntityType.__members__)
 
 
 def _advice(type_name: str, policy: Policy, sources: list[str], *, tr=identity) -> str:
@@ -227,14 +211,7 @@ def _opened(text: str, state: ChatState) -> int:
 
 def _version(form: dict[str, str]) -> int | str | None:
     """Версия чата, для которой показан предпросмотр; без поля — правка напрямую, без сверки (прежние формы, тесты)."""
-    raw = form.get("version", "")
-    if not raw:
-        return None
-    if EDIT_PREVIEW_VERSION.fullmatch(raw):
-        return raw
-    if not raw.isascii() or not raw.isdigit() or len(raw) > 18:
-        raise HTTPException(400, "Неверная версия чата")
-    return int(raw)
+    return rust.edit_version(form.get("version", ""), EDIT_PREVIEW_VERSION)
 
 
 def _edit(
@@ -268,12 +245,9 @@ def _edit(
             except KeyError:
                 raise HTTPException(404, "Текст не найден") from None
         return RedirectResponse(_back(chat_id, form), status_code=303)
-    fields = [(key, value) for key, value in form.items() if key not in ("csrf", "version")]
     return page(
-        request, "edit_preview.html", viewer, chat=chat, preview=preview, what=title, fields=fields,
-        target=target, back=_back(chat_id, form), example=example,
-        totals={key: sum(getattr(t, key) for t in preview.texts) for key in ("hidden", "opened", "relabeled", "exposed")},
-        sent=[t.seq for t in preview.texts if t.sent], undoable=not target.endswith("/undo"),
+        request, "edit_preview.html", viewer, chat=chat, preview=preview, what=title,
+        target=target, back=_back(chat_id, form), example=example, **rust.edit_details(form, preview.texts, target),
     )
 
 
@@ -296,7 +270,6 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
     why = _why(item, state, view.settings.policies, tr=tr)
     fragments = rust.review_fragments(item, why)
     blocked = render.blocked_at(entry.blocked)
-    notices = Counter(notice["code"] for notice in item.notices)
     sanitized = item.sanitized or ""
     original_marks = render.original_marks(item, state, blocked, tr=tr)
     sanitized_marks = render.sanitized_marks(item, state, entry.leaks, blocked, tr=tr)
@@ -304,17 +277,9 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
                     render.opened_marks(sanitized, state, sanitized_marks, tr=tr))
     # Легенда в сводке — типы этого текста с числом замен (они же кнопки-фильтры: отдельного ряда значков типов нет),
     # затем состояния, которые тоже выделены цветом.
-    counts = {tr(label): count for label, count in render.summary(item, state)}
-    legend = list(dict.fromkeys((f"t-{w['code']}", w["type"], counts.get(w["type"], 0))
-                                for w in sorted(why.values(), key=lambda w: w["code"])))
-    if blocked:
-        legend.append(("blocked", tr("блокировка по политике"), 0))
-    if entry.leaks:
-        legend.append(("leak", tr("оригинал в очищенном"), 0))
-    if any(opened_marks):
-        legend.append(("opened", tr(render.OPENED).lower(), 0))
-    sources = [(code, tr(label)) for code, label in render.SOURCE_NAMES.items()
-               if any(code in w["sources"] for w in why.values())]
+    legend = rust.review_legend(why, item, names, render.summary(item, state), tr,
+                                (bool(blocked), bool(entry.leaks), any(opened_marks)),
+                                (_NOTICES, render.SOURCE_NAMES, render.OPENED))
     repo = repo_of(request)
     items = repo.items(chat_id)
     last = last_included(items)
@@ -382,11 +347,9 @@ def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
         layers_ran=layers_ran(item), readiness=entry.readiness, shown=shown_digest(item),
         original=render.highlight(item.original, original_marks + opened_marks[0]),
         sanitized=render.highlight(sanitized, sanitized_marks + opened_marks[1]),
-        fragments=fragments, why=why, legend=legend, sources=sources,
+        fragments=fragments, why=why, **legend,
         # Предложение «Сохранить как эталон?» — сразу после «Отметить проверенным» (идея «Сбор собственного эталона…»).
         offer_gold=request.query_params.get("offer") == "gold" and entry.readiness == "reviewed",
-        notices=[(tr(_NOTICES[code]) if code in _NOTICES else code, count) for code, count in notices.items()],
-        exposed=[", ".join(names.get(entity_id, ["?"])) for entity_id in item.exposed],
         types=render.TYPE_NAMES, pending=False, retry=can_retry(item), warnings=_warnings(item, tr=tr), layer_notes=_layer_notes(item, tr=tr),
         extraction=_extraction(item, tr=tr),
         risk=risk, risk_kinds=KINDS, clues=clues, hints=hints, unchecked=unchecked, gateway=gateway_ready(request),
@@ -508,7 +471,7 @@ def entities(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer
     token = request.query_params.get("search", "")
     search = ""
     if token:
-        if not re.fullmatch(r"[A-Za-z0-9_=-]{1,1200}", token):
+        if not rust.search_token(token):
             raise HTTPException(422, "Неверный фильтр поиска")
         try:
             blob = base64.b64decode(token, altchars=b"-_", validate=True)

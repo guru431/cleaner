@@ -7,7 +7,6 @@
 """
 from __future__ import annotations
 
-import ipaddress
 import socket
 import sys
 import time
@@ -68,14 +67,7 @@ class LocalLLMConfig:
 
 
 def is_loopback(url: str) -> bool:
-    host = urlsplit(url).hostname or ""
-    if host == "localhost":
-        return True
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
+    return rust.local_loopback(urlsplit(url).hostname or "")
 
 
 def check_address(url: str, trusted: frozenset[str]) -> None:
@@ -85,29 +77,10 @@ def check_address(url: str, trusted: frozenset[str]) -> None:
     try:
         parts = urlsplit(url)
         parsed = httpx.URL(url)
-        if (any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
-                or any(c in url for c in "\\?#") or parts.netloc.endswith(":")
-                or parts.port == 0 or not parsed.host):
-            raise ValueError
+        port = parts.port
     except (ValueError, httpx.InvalidURL):
         raise ValueError("Недопустимый адрес или порт") from None
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise ValueError("нужен адрес вида http://узел:порт/v1")
-    if "@" in parts.netloc:
-        raise ValueError("логин и пароль в адресе не указываются: ключ шлюза задаётся окружением службы")
-    host = parts.hostname.lower()
-    if parts.scheme == "http" and not is_loopback(url):
-        raise ValueError("без TLS (http://) допускается только петлевой адрес")
-    if host == "localhost" or host in trusted:
-        return
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        raise ValueError(f"узла {host} нет в списке доверенных") from None
-    address = getattr(address, "ipv4_mapped", None) or address
-    if (address.is_unspecified or address.is_link_local or address in ipaddress.ip_network("2001:db8::/32")
-            or not (address.is_loopback or address.is_private)):
-        raise ValueError(f"{host} — не петлевой и не частный адрес, и его нет в списке доверенных")
+    rust.agent_check_url(url, parts, parsed.host, port, trusted)
 
 
 def _code(response: httpx.Response) -> str:

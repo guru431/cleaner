@@ -240,7 +240,7 @@ fn store_receipt(
 }
 
 #[pyfunction]
-fn receipt<'py>(key: &[u8], row: &Obj<'py>) -> PyResult<Dict<'py>> {
+pub(super) fn receipt<'py>(key: &[u8], row: &Obj<'py>) -> PyResult<Dict<'py>> {
     let py = row.py();
     let id: String = row.get_item("id")?.extract()?;
     let data = unseal(

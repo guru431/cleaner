@@ -48,15 +48,16 @@ class RubertTagger:
         with _RUN:
             # Keep each window's offsets, reusing logits only for identical model inputs in this call.
             chunks = list(self._pipe.preprocess(text, **(self._pipe._preprocess_params | {"is_split_into_words": False})))
-        logits, outputs = {}, []
-        for chunk in chunks:
+
+        def tokens(chunk):
             with _RUN:
-                key = tuple(chunk[k].numpy().tobytes() for k in self._pipe.tokenizer.model_input_names if k in chunk)
-                if key not in logits:
-                    logits[key] = self._pipe.forward(chunk.copy())["logits"]
-            outputs.append(dict(chunk, logits=logits[key]))
-            if progress and len(chunks) > 1:
-                progress("RuBERT", len(outputs), len(chunks))
+                return tuple(chunk[k].numpy().tobytes() for k in self._pipe.tokenizer.model_input_names if k in chunk)
+
+        def forward(chunk):
+            with _RUN:
+                return self._pipe.forward(chunk)
+
+        outputs = rust.rubert_outputs(chunks, tokens, forward, progress)
         with _RUN:
             entities = self._pipe.postprocess(outputs, **self._pipe._postprocess_params)
         return rust.model_entities(Found, entities, None)
@@ -89,16 +90,12 @@ class GlinerTagger:
         splitter = self._model.data_processor.words_splitter
         # Repeated log/table windows share inference only inside this document.
         offsets = windows(text, size, min(40, size - 1), splitter=splitter)
-        unique, order = rust.unique_windows(text, offsets)
-        predictions = []
-        for index in range(0, len(unique), 4):
-            batch = unique[index:index + 4]
+
+        def infer(batch):
             with _RUN:
-                results = self._model.inference(batch, list(GLINER_LABELS), threshold=THRESHOLD, batch_size=len(batch))
-            predictions.extend(result for _, result in zip(batch, results, strict=True))
-            if progress and len(unique) > 4:
-                progress("GLiNER", len(predictions), len(unique))
-        return rust.model_entities(Found, predictions, order)
+                return self._model.inference(batch, list(GLINER_LABELS), threshold=THRESHOLD, batch_size=len(batch))
+
+        return rust.gliner_entities(text, offsets, infer, progress, Found)
 
 
 class NerModels:

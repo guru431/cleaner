@@ -6,11 +6,15 @@ use pyo3::{
 };
 use std::collections::HashSet;
 
+#[path = "pipeline_index.rs"]
+mod index;
+#[path = "pipeline_notices.rs"]
+mod notices;
+
 type Obj<'py> = Bound<'py, PyAny>;
 type List<'py> = Bound<'py, PyList>;
 type Dict<'py> = Bound<'py, PyDict>;
 
-#[pyfunction]
 fn protect_labels(
     state: &Obj<'_>,
     text: &str,
@@ -30,7 +34,6 @@ fn protect_labels(
     Ok(labels.notices)
 }
 
-#[pyfunction]
 fn split_detections<'py>(
     state: &Obj<'py>,
     people: &Dict<'py>,
@@ -147,17 +150,16 @@ fn changed(state: &Obj<'_>, before: &List<'_>) -> PyResult<bool> {
 
 // Only the immutable detectors can be memoized. Rules additionally depend
 // on issued domains. The other detectors must observe each new generation.
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn detect_passes<'py>(
     state: &Obj<'py>,
     text: &Obj<'py>,
-    detectors: Vec<Obj<'py>>,
-    stable: Vec<Obj<'py>>,
+    detectors: &[Obj<'py>],
+    stable: &[Obj<'py>],
     rules: &Obj<'py>,
     extra: &List<'py>,
     context: &Obj<'py>,
-    resolve: &Obj<'py>,
+    resolve: impl Fn(&List<'py>, &Obj<'py>) -> PyResult<List<'py>>,
     limit: usize,
 ) -> PyResult<(List<'py>, List<'py>)> {
     let py = state.py();
@@ -169,7 +171,7 @@ fn detect_passes<'py>(
             found = PyList::empty(py);
         }
         let ctx = context.call0()?;
-        for detector in &detectors {
+        for detector in detectors {
             let hits = if detector.is(rules) || stable.iter().any(|d| d.is(detector)) {
                 let key = (
                     detector,
@@ -192,7 +194,7 @@ fn detect_passes<'py>(
             found.call_method1("extend", (hits,))?;
         }
         found.call_method1("extend", (extra,))?;
-        resolved = resolve.call1((&found, &ctx))?.cast_into::<PyList>()?;
+        resolved = resolve(&found, &ctx)?;
         if resolved.is_empty() || pass + 1 == limit {
             break;
         }
@@ -227,7 +229,6 @@ type Final<'py> = (String, List<'py>, List<'py>, List<'py>);
 
 // Nested policies are attached to the resolved span itself and remembered
 // by surrogate, including aliases. A legacy unknown history stays unknown.
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn finalize_spans<'py>(
     state: &Obj<'py>,
@@ -238,7 +239,7 @@ fn finalize_spans<'py>(
     opened: HashSet<String>,
     denied: HashSet<String>,
     entity_type: &Obj<'py>,
-    held_keys: &Obj<'py>,
+    factory: &Obj<'py>,
 ) -> PyResult<Final<'py>> {
     let py = state.py();
     let invalid = || PyValueError::new_err("invalid span");
@@ -267,6 +268,8 @@ fn finalize_spans<'py>(
     let refused = PyList::empty(py);
     let pasted = PyList::empty(py);
     let mut replacements = Vec::with_capacity(spans.len());
+    let mut finder = None;
+    let table = state.getattr("surrogates")?.cast_into::<PyDict>()?;
     for ((span, (start, end)), group) in spans.iter().zip(positions).zip(groups) {
         let id = span.getattr("entity_id")?;
         let own = entities.get_item(&id)?.getattr("type")?;
@@ -293,10 +296,18 @@ fn finalize_spans<'py>(
         };
         let nested = span.getattr("held")?;
         if nested.is_truthy()? {
-            let keys = held_keys.call1((&surrogate,))?;
+            if finder.is_none() {
+                state.setattr("surrogate_held", notices::held_types(state, factory)?)?;
+                finder = Some(notices::finder(factory, state)?);
+            }
+            let keys = notices::held_keys(
+                &table,
+                surrogate.extract()?,
+                finder.as_ref().unwrap().get(),
+                true,
+            )?;
             let history = state.getattr("surrogate_held")?.cast_into::<PyDict>()?;
-            for key in keys.try_iter()? {
-                let key = key?;
+            for key in keys {
                 let kinds = PyDict::new(py);
                 if let Some(old) = history.get_item(&key)? {
                     if old.is_none() {
@@ -327,6 +338,154 @@ fn finalize_spans<'py>(
         .detach(|| text::replace(text, &replacements))
         .ok_or_else(invalid)?;
     Ok((sanitized, resolved, refused, pasted))
+}
+
+#[pyfunction]
+fn known_forms<'py>(state: &Obj<'py>) -> PyResult<(List<'py>, List<'py>)> {
+    let py = state.py();
+    let forms = PyList::empty(py);
+    let types = PyList::empty(py);
+    for (_, entity) in state.getattr("entities")?.cast::<PyDict>()?.iter() {
+        let kind = entity.getattr(pyo3::intern!(py, "type"))?;
+        for value in entity
+            .getattr(pyo3::intern!(py, "forms"))?
+            .cast::<PyList>()?
+        {
+            forms.append(value)?;
+            types.append(&kind)?;
+        }
+    }
+    Ok((forms, types))
+}
+
+#[derive(FromPyObject)]
+struct Pipeline<'py> {
+    stable: Vec<Obj<'py>>,
+    rules: Obj<'py>,
+    limit: usize,
+    detect_config: Obj<'py>,
+    span: Obj<'py>,
+    notice: Obj<'py>,
+    kind: Obj<'py>,
+    strict_error: Obj<'py>,
+    finder: Obj<'py>,
+    context: Obj<'py>,
+    visible: Obj<'py>,
+    originals: Obj<'py>,
+    resolve: Obj<'py>,
+    opened: Obj<'py>,
+    leaks: Obj<'py>,
+    result: Obj<'py>,
+}
+
+// All model and detector errors propagate to the caller. A strict .env
+// input must be fully covered before even a local second pass may see it.
+#[pyfunction]
+fn sanitize_chat<'py>(
+    state: &Obj<'py>,
+    text: &Obj<'py>,
+    settings: &Obj<'py>,
+    layers: &Obj<'py>,
+    detectors: Vec<Obj<'py>>,
+    mode: (bool, Obj<'py>, bool),
+    api: Pipeline<'py>,
+) -> PyResult<Obj<'py>> {
+    let (strict, item, answer) = mode;
+    let py = state.py();
+    let raw = text.extract::<&str>()?;
+    if strict
+        && settings
+            .getattr("policies")?
+            .call_method1("get", ("SECRET",))?
+            .eq("off")?
+    {
+        return Err(PyErr::from_value(
+            api.strict_error
+                .call1(("Для строгой очистки .env включите скрытие секретов",))?,
+        ));
+    }
+    let people = state
+        .getattr("person_splits")?
+        .cast::<PyDict>()?
+        .get_item(item)?
+        .map(|x| x.cast_into::<PyDict>())
+        .transpose()?
+        .unwrap_or_else(|| PyDict::new(py));
+    let splits = split_detections(state, &people, text.len()?, &api.span)?;
+    let (hits, config) = if strict {
+        let spans = api.detect_config.call1((text,))?;
+        crate::model_passes::split_config(state, text, spans.cast::<PyList>()?)?
+    } else {
+        let matcher = notices::finder(&api.finder, state)?;
+        let matcher = matcher.get();
+        (py.detach(|| matcher.0.find(raw, true)), PyList::empty(py))
+    };
+    let mut protected = hits.iter().map(|(a, b, _)| (*a, *b)).collect::<Vec<_>>();
+    let open = api
+        .opened
+        .call1((state, settings))?
+        .extract::<HashSet<String>>()?;
+    let blocked = notices::blocked_types(settings)?;
+    let notices = notices::notices(
+        state,
+        &hits,
+        &open,
+        &blocked,
+        (api.finder.clone(), api.kind.clone(), api.notice.clone()),
+    )?;
+    let names = crate::entities::reserved_names(&[raw.to_lowercase()], false);
+    let reserved = state.getattr("reserved_names")?.cast_into::<PySet>()?;
+    for name in names {
+        reserved.add(name)?;
+    }
+    for (a, b) in protect_labels(state, raw, strict, answer)? {
+        notices.append(api.notice.call1(("foreign_label", a, b))?)?;
+        protected.push((a, b));
+    }
+    protected.sort_unstable();
+    let ranges = PyList::new(py, protected)?;
+    let (resolved, found, extra) = crate::model_passes::model_passes(
+        text,
+        state,
+        layers,
+        &config,
+        &splits,
+        (&api.context, &api.visible, &api.strict_error),
+        |hits| {
+            let originals = api.originals.call1((state, settings))?;
+            detect_passes(
+                state,
+                text,
+                &detectors,
+                &api.stable,
+                &api.rules,
+                hits,
+                &api.context,
+                |found, ctx| {
+                    Ok(api
+                        .resolve
+                        .call1((found, ctx, &ranges, &people, &originals))?
+                        .cast_into::<PyList>()?)
+                },
+                api.limit,
+            )
+        },
+    )?;
+    let (cleaned, resolved, refused, pasted) = finalize_spans(
+        state,
+        raw,
+        &resolved,
+        &found,
+        &notices,
+        open,
+        blocked.into_iter().collect(),
+        &api.kind,
+        &api.finder,
+    )?;
+    let cleaned = pyo3::types::PyString::new(py, &cleaned);
+    let leaks = api.leaks.call1((&cleaned, state, settings))?;
+    api.result
+        .call1((cleaned, resolved, notices, leaks, refused, extra, pasted))
 }
 
 type Outgoing<'py> = (Vec<chat::Message>, usize, Vec<usize>, Dict<'py>, Dict<'py>);
@@ -378,12 +537,12 @@ fn outgoing_turns<'py>(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    notices::register(m)?;
+    index::register(m)?;
+    m.add_function(wrap_pyfunction!(sanitize_chat, m)?)?;
+    m.add_function(wrap_pyfunction!(known_forms, m)?)?;
     m.add_function(wrap_pyfunction!(domain_labels, m)?)?;
     m.add_function(wrap_pyfunction!(issued_names, m)?)?;
-    m.add_function(wrap_pyfunction!(protect_labels, m)?)?;
-    m.add_function(wrap_pyfunction!(split_detections, m)?)?;
-    m.add_function(wrap_pyfunction!(detect_passes, m)?)?;
-    m.add_function(wrap_pyfunction!(finalize_spans, m)?)?;
     m.add_function(wrap_pyfunction!(outgoing_turns, m)?)?;
     Ok(())
 }

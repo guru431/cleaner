@@ -5,9 +5,7 @@
 под именем с началом своего sha256 (write_snapshot)."""
 from __future__ import annotations
 
-import hashlib
 import json
-import re
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
@@ -30,8 +28,6 @@ PUBLIC_SOURCES = {
     "hivetrace": "hivetrace/pii-bench",
     "jayguard": "just-ai/jayguard-ner-benchmark",
 }
-_REVISION = re.compile(r"[0-9a-f]{7,64}")
-_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 # Метка набора -> тип ТЗ или часть: person — часть имени, street — улица, дом или весь адрес, place — город, регион, страна.
 LABELS = {
@@ -55,24 +51,7 @@ def bio_to_spans(
     """Токены с метками BIO -> (текст, [(начало, конец, метка)]). Без текста он собирается через пробел. I-метка
     продолжает только фрагмент предыдущего токена; после O или другой метки она начинает новый, как в conlleval: иначе
     «Иванов/I-PER и/O Петров/I-PER» было бы одним человеком вместе с «и» (ревью 24.10.2026)."""
-    if len(tokens) != len(tags):
-        return None
-    offsets: list[tuple[int, int]] = []
-    if text is None:
-        position = 0
-        for token in tokens:
-            offsets.append((position, position + len(token)))
-            position += len(token) + 1
-        text = " ".join(tokens)
-    else:
-        position = 0
-        for token in tokens:
-            found = re.compile(re.escape(token), re.IGNORECASE).search(text, position)
-            if found is None:
-                return None
-            offsets.append(found.span())
-            position = found.end()
-    return text, rust.bio_spans(offsets, tags)
+    return rust.bio_tokens(tokens, tags, text)
 
 
 def convert(text: str, spans: Sequence[tuple[int, int, str]], unmapped: Counter) -> dict:
@@ -82,9 +61,7 @@ def convert(text: str, spans: Sequence[tuple[int, int, str]], unmapped: Counter)
     Упоминания одного значения одного типа в разных местах примера — одна сущность: по QA-2 она защищена, только
     если скрыты все. Значение сравнивается без учёта регистра и пробелов; разные формы имени («Иванов», «Иванову»)
     остаются разными сущностями — у открытых наборов нет разметки, что это один человек."""
-    unmapped.update(label for _, _, label in spans if label not in LABELS)
-    mapped = [(start, end, LABELS[label]) for start, end, label in spans if label in LABELS]
-    return {"text": text, "spans": rust.convert_dataset(text, mapped, NAME_WORDS, ADDRESS_GAP_MAX)}
+    return rust.dataset_record(text, spans, LABELS, unmapped, NAME_WORDS, ADDRESS_GAP_MAX)
 
 
 def manifest_path(path: Path) -> Path:
@@ -92,7 +69,7 @@ def manifest_path(path: Path) -> Path:
 
 
 def file_sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return rust.snapshot_hash(path.read_bytes())
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
@@ -111,9 +88,7 @@ def write_snapshot(out: Path, name: str, records: Sequence[dict], source: str, r
     (<имя>-<начало его sha256>.jsonl, с манифестом, если он был): основное имя — у нового снимка, иначе снимок до
     манифестов или прежнего конвертера оставался по пути, который документирован, и проверка отправляла скачивать
     заново по кругу. Базовый замер привязан к отпечатку набора: сравнение с новым снимком скажет, что набор другой."""
-    kept = [record for record in records if record["spans"]]
-    data = "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in kept).encode("utf-8")
-    digest = hashlib.sha256(data).hexdigest()
+    data, digest, kept = rust.snapshot_data(records)
     path = out / f"{name}.jsonl"
     if path.exists() and (previous := file_sha256(path)) != digest:
         moved = out / f"{name}-{previous[:12]}.jsonl"
@@ -123,7 +98,7 @@ def write_snapshot(out: Path, name: str, records: Sequence[dict], source: str, r
     _write_atomic(path, data)
     manifest = {
         "name": name, "source": source, "revision": revision, "pinned": pinned, "sha256": digest,
-        "converter": CONVERTER, "examples": len(kept),
+        "converter": CONVERTER, "examples": kept,
     }
     _write_atomic(manifest_path(path), json.dumps(manifest, ensure_ascii=False, indent=1).encode("utf-8"))
     return path
@@ -135,26 +110,15 @@ def check_snapshot(path: Path, *, sha256: str | None = None) -> tuple[str, dict 
         manifest = json.loads(manifest_path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         manifest = None
-    if not isinstance(manifest, dict):
-        return path.stem, None, ["нет манифеста: источник, ревизия и версия конвертера неизвестны"]
-    problems = []
-    if manifest.get("sha256") != (file_sha256(path) if sha256 is None else sha256):
-        problems.append("файл не совпадает с манифестом (sha256): снимок изменён после загрузки")
-    converter = manifest.get("converter")
-    if type(converter) is not int:
-        converter = None
-    if converter != CONVERTER:
-        problems.append(
-            f"снимок собран конвертером версии {converter if converter is not None else 'неизвестно'}, нынешняя — {CONVERTER}: "
-            "скачайте наборы заново (scripts/fetch_open_sets.py)"
-        )
-    return str(manifest.get("name") or path.stem), manifest, problems
+    if isinstance(manifest, dict) and sha256 is None:
+        sha256 = file_sha256(path)
+    return rust.snapshot_check(path.stem, manifest, sha256, CONVERTER)
 
 
 def read_snapshot(path: Path) -> tuple[str, bytes, dict]:
     """Контрольная сумма и разметка получаются из одних прочитанных байтов."""
     data = path.read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
+    digest = rust.snapshot_hash(data)
     _, manifest, problems = check_snapshot(path, sha256=digest)
     if manifest is None:
         status = "missing"
@@ -168,28 +132,4 @@ def read_snapshot(path: Path) -> tuple[str, bytes, dict]:
 
 def snapshot_metadata(raw: dict) -> dict:
     """Паспорт содержит только диагностику и идентификаторы известных открытых наборов."""
-    meta = {}
-    if (status := raw.get("manifest_status")) in ("match", "mismatch", "missing"):
-        meta["manifest_status"] = status
-    if isinstance(digest := raw.get("sha256"), str) and _SHA256.fullmatch(digest):
-        meta["sha256"] = digest
-    for field in ("converter", "examples"):
-        if type(value := raw.get(field)) is int and 0 <= value <= 2**31 - 1:
-            meta[field] = value
-    name = raw.get("name")
-    if isinstance(name, str) and name in PUBLIC_SOURCES and raw.get("source") == PUBLIC_SOURCES[name]:
-        meta.update(name=name, source=PUBLIC_SOURCES[name])
-        if isinstance(revision := raw.get("revision"), str) and _REVISION.fullmatch(revision):
-            meta["revision"] = revision
-        if isinstance(pinned := raw.get("pinned"), bool):
-            meta["pinned"] = pinned
-    if status == "missing":
-        meta["warnings"] = ["нет манифеста: источник, ревизия и версия конвертера неизвестны"]
-    elif status in ("match", "mismatch"):
-        warnings = []
-        if status == "mismatch":
-            warnings.append("файл не совпадает с манифестом (sha256): снимок изменён после загрузки")
-        if meta.get("converter") != CONVERTER:
-            warnings.append("версия конвертера снимка отличается: скачайте наборы заново (scripts/fetch_open_sets.py)")
-        meta["warnings"] = warnings
-    return meta
+    return rust.snapshot_metadata(raw, PUBLIC_SOURCES, CONVERTER)

@@ -195,6 +195,7 @@ pub(super) fn opaque(kind: &str) -> bool {
     )
 }
 
+#[pyfunction(name = "agent_parsed")]
 pub(super) fn parsed<'py>(raw: Obj<'py>) -> PyResult<Obj<'py>> {
     if !raw.is_instance_of::<PyString>() {
         return Ok(raw);
@@ -207,6 +208,16 @@ pub(super) fn parsed<'py>(raw: Obj<'py>) -> PyResult<Obj<'py>> {
         Err(e) if e.is_instance_of::<PyValueError>(raw.py()) => Ok(raw),
         Err(e) => Err(e),
     }
+}
+
+#[pyfunction]
+fn agent_part(node: &Obj<'_>) -> PyResult<&'static str> {
+    Protocol::Anthropic.part(node)
+}
+
+#[pyfunction]
+fn agent_bare<'py>(node: &Obj<'py>) -> PyResult<Obj<'py>> {
+    without(node, &["cache_control"])
 }
 
 fn extra<'py>(
@@ -592,6 +603,9 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(
         m,
         agent_units,
+        agent_part,
+        agent_bare,
+        parsed,
         agent_first,
         agent_instruction,
         agent_rebuild

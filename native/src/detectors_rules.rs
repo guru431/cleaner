@@ -308,18 +308,104 @@ pub fn detect(text: &str, rules: &Rules) -> Option<Vec<Detected>> {
     Some(out)
 }
 
-#[cfg(feature = "python")]
-use pyo3::prelude::*;
+#[cfg(any(feature = "python", test))]
+#[path = "detectors_numeric.rs"]
+mod numeric;
 
 #[cfg(feature = "python")]
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    #[pyfunction]
-    fn detect_rules(py: Python<'_>, text: &str, rules: Rules) -> PyResult<Vec<Detected>> {
-        py.detach(|| detect(text, &rules))
-            .ok_or_else(super::invalid)
+pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
+    use super::{
+        Words,
+        capture::{Obj, group, matches, span},
+        invalid,
+    };
+    use pyo3::{prelude::*, types::PyString};
+
+    #[derive(FromPyObject)]
+    struct Patterns<'py> {
+        email: Obj<'py>,
+        login: Obj<'py>,
+        names: Obj<'py>,
+        numbers: Vec<(String, Obj<'py>)>,
+        written: Obj<'py>,
     }
 
     #[pyfunction]
+    fn detect_rules<'py>(
+        source: &Obj<'py>,
+        patterns: Patterns<'py>,
+        ctx: &Obj<'py>,
+        mut excluded: Words,
+    ) -> PyResult<Vec<Detected>> {
+        let py = source.py();
+        let text = source.extract::<&str>()?;
+        let mut emails = vec![];
+        let mut logins = vec![];
+        if text.contains('@') || text.contains("%40") {
+            for m in matches(&patterns.email, source)? {
+                emails.push(span(&m?)?);
+            }
+        }
+        if text.contains("://") {
+            for m in matches(&patterns.login, source)? {
+                logins.push(group(&m?, "login")?);
+            }
+        }
+        let mut out = vec![];
+        if !emails.is_empty() || !logins.is_empty() {
+            excluded.extend(
+                ctx.getattr("builtin")?
+                    .getattr("builtin_accounts")?
+                    .extract::<Words>()?,
+            );
+            let domains = ctx.getattr("issued_domains")?.extract::<Words>()?;
+            out = py
+                .detach(|| crate::contacts::classify(text, &emails, &logins, &excluded, &domains))
+                .ok_or_else(invalid)?;
+        }
+        let (adjusted, numeric, names, dates) = rule_inputs(py, text);
+        let value = adjusted.as_deref().map(|s| PyString::new(py, s).into_any());
+        let target = value.as_ref().unwrap_or(source);
+        let mut people = vec![];
+        if names {
+            for m in matches(&patterns.names, target)? {
+                let m = m?;
+                people.push(
+                    m.call_method1("span", (m.getattr("lastindex")?,))?
+                        .extract::<Range>()?,
+                );
+            }
+        }
+        if !numeric {
+            out.extend(people.into_iter().map(|(a, b)| (a, b, "PERSON", false)));
+            return Ok(out);
+        }
+        let mut rules = Rules::new();
+        rules.insert("person".into(), people);
+        for (name, pattern) in patterns.numbers {
+            let mut rows = vec![];
+            for m in matches(&pattern, target)? {
+                rows.push(span(&m?)?);
+            }
+            rules.insert(name, rows);
+        }
+        let mut written = vec![];
+        if dates {
+            for m in matches(&patterns.written, target)? {
+                written.push(span(&m?)?);
+            }
+        }
+        rules.insert("written".into(), written);
+        let text = adjusted.as_deref().unwrap_or(text);
+        out.extend(
+            py.detach(|| {
+                numeric::collect(text, dates, &mut rules);
+                detect(text, &rules)
+            })
+            .ok_or_else(invalid)?,
+        );
+        Ok(out)
+    }
     fn rule_inputs(py: Python<'_>, text: &str) -> (Option<String>, bool, bool, bool) {
         py.detach(|| {
             let mut replace = false;
@@ -353,7 +439,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
 
     m.add_function(wrap_pyfunction!(detect_rules, m)?)?;
-    m.add_function(wrap_pyfunction!(rule_inputs, m)?)?;
     Ok(())
 }
 

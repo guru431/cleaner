@@ -14,10 +14,15 @@ use std::{
 
 #[path = "entities_edits.rs"]
 pub mod edits;
+#[path = "entities_implicit.rs"]
+pub mod implicit;
 #[path = "entities_links.rs"]
 pub mod links;
 #[path = "entities_marks.rs"]
 pub mod marks;
+#[cfg(feature = "python")]
+#[path = "entities_morphology.rs"]
+mod morphology;
 #[path = "entities_people.rs"]
 pub mod people;
 #[path = "entities_restore.rs"]

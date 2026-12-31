@@ -6,7 +6,6 @@
 egress: 32 МиБ ответа и 2 МиБ одной строки SSE, включая аргументы инструментов."""
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -118,7 +117,7 @@ def named_sse(event: dict) -> bytes:
 
 
 def anthropic_error(message: str) -> dict:
-    return {"type": "error", "error": {"type": "api_error", "message": message}}
+    return rust.agent_error_event("anthropic", message)
 
 
 def map_strings(value: object, fn: Callable[[str], str]) -> object:
@@ -160,7 +159,7 @@ class AnthropicStream:
 
     @staticmethod
     def finished(event: dict) -> bool:
-        return event.get("type") == "message_stop"
+        return rust.agent_finished("anthropic", event, None)
 
     def _open(self, kind: str, start: dict) -> _Block:
         restorer = DeltaRestorer(self.state, self.settings, self._restore_text) if kind == "text" else None
@@ -177,33 +176,7 @@ class AnthropicStream:
 
     def _close(self, block: _Block, index: int) -> list[dict]:
         """Конец блока: остаток текста или аргументы целиком; пара — в pairs."""
-        if block.kind == "opaque":
-            if block.parts:
-                try:
-                    block.start["input"] = json.loads("".join(block.parts))
-                except ValueError:
-                    return []                       # незаконченный JSON уже отдан агенту, пары нет
-            self.pairs.append((dict(block.start), dict(block.start)))
-            return []
-        if block.kind == "text":
-            out = self._text_delta(block, index, block.restorer.finish())
-            self.pairs.append(({"type": "text", "text": "".join(block.shown)}, {"type": "text", "text": "".join(block.parts)}))
-            return out
-        raw = "".join(block.parts)
-        if not raw:
-            arguments = block.start.get("input") or {}
-            restored = self._restore_input(arguments)
-            out = [self._json_delta(index, json.dumps(restored, ensure_ascii=False))] if arguments else []
-        else:
-            try:
-                arguments = json.loads(raw)
-            except ValueError:
-                return [self._json_delta(index, raw)]       # незаконченный JSON — как пришёл, без пары
-            restored = self._restore_input(arguments)
-            out = [self._json_delta(index, json.dumps(restored, ensure_ascii=False))]
-        head = {"type": "tool_use", "id": block.start.get("id"), "name": block.start.get("name")}
-        self.pairs.append((dict(head, input=restored), dict(head, input=arguments)))
-        return out
+        return rust.agent_anthropic_close(block, index, self._restore_input, self.pairs)
 
     @staticmethod
     def _json_delta(index: int, partial: str) -> dict:

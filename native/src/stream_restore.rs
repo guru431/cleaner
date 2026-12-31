@@ -4,7 +4,10 @@ use crate::{
     gateway::stream::safe_cut,
     text::{space, word},
 };
-use pyo3::prelude::*;
+use pyo3::{
+    prelude::*,
+    types::{PySlice, PyString},
+};
 use std::collections::HashMap;
 
 const LINE: &str = "\r\n";
@@ -268,9 +271,58 @@ fn stream_prefix(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<AnswerStream>()?;
     m.add_function(wrap_pyfunction!(link_spans, m)?)?;
     m.add_function(wrap_pyfunction!(open_ends, m)?)?;
     m.add_function(wrap_pyfunction!(pending_opener, m)?)?;
     m.add_function(wrap_pyfunction!(stream_prefix, m)?)?;
     Ok(())
+}
+
+/// A chat preview shows the entire safe prefix, unlike an agent delta. Keep
+/// the source until finish: a later base tag may affect an earlier relative URL.
+#[pyclass(module = "_cleaner_core")]
+#[derive(Default)]
+struct AnswerStream {
+    text: String,
+    cut: usize,
+    shown: String,
+}
+
+#[pymethods]
+impl AnswerStream {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    #[getter]
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn feed(
+        &mut self,
+        chunk: &str,
+        links: &Obj<'_>,
+        tail: &Obj<'_>,
+        render: &Obj<'_>,
+    ) -> PyResult<String> {
+        self.text.push_str(chunk);
+        let py = links.py();
+        let source = PyString::new(py, &self.text);
+        let (cut, end) = stream_prefix(source.as_any(), self.cut, 256, links, tail)?;
+        let take = |start: usize, stop: usize| {
+            source.get_item(PySlice::new(py, start as isize, stop as isize, 1))
+        };
+        if cut != self.cut {
+            self.shown = render.call1((take(0, cut)?,))?.extract()?;
+            self.cut = cut;
+        }
+        let mut output = self.shown.clone();
+        if cut < end {
+            output.push_str(take(cut, end)?.extract::<&str>()?);
+        }
+        Ok(output)
+    }
 }

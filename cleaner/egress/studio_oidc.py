@@ -1,8 +1,6 @@
 """HTTPS-вход через зарегистрированный экземпляр Studio."""
 from __future__ import annotations
 
-import base64
-import hashlib
 import hmac
 import json
 import os
@@ -18,6 +16,8 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 import jwt
 
+from cleaner.native import rust
+
 ISSUER_ENV = "CLEANER_STUDIO_OIDC_ISSUER"
 REDIRECT_ENV = "CLEANER_STUDIO_OIDC_REDIRECT_URI"
 SECRET_ENV = "CLEANER_STUDIO_OIDC_CLIENT_SECRET"
@@ -28,7 +28,6 @@ SUBJECT = re.compile(r"[0-9a-f]{32}")
 PROFILE_LOGIN = re.compile(r"[a-z0-9._-]{2,32}")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43,128}")
 MANUAL_PREFIX = "sm1_"
-_MANUAL = re.compile(r"(sm1_[A-Za-z0-9_-]{43})\.([a-f0-9]{64})")
 RECHECK = timedelta(minutes=5)
 _REMOTE_SLOTS = BoundedSemaphore(4)
 _WORKSPACE_SLOTS = BoundedSemaphore(2)
@@ -52,9 +51,7 @@ class Identity:
 def _https(value: str, path: str) -> bool:
     try:
         url = urlsplit(value)
-        return bool(url.hostname and url.scheme == "https" and url.path == path and url.port != 0
-                    and url.username is None and not url.query and not url.fragment
-                    and not re.search(r"[\s\\?#;,]", value) and httpx.URL(value).host)
+        return rust.oidc_https(value, path, url, httpx.URL(value).host)
     except (ValueError, httpx.InvalidURL):
         return False
 
@@ -84,11 +81,8 @@ class StudioOIDC:
         return cls(issuer, redirect, secret, tls)
 
     def authorize(self, state: str, nonce: str, verifier: str) -> str:
-        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode().rstrip("=")
-        return self.issuer + "/oidc/authorize?" + urlencode({
-            "response_type": "code", "scope": "openid", "client_id": CLIENT_ID, "redirect_uri": self.redirect_uri,
-            "state": state, "nonce": nonce, "code_challenge": challenge, "code_challenge_method": "S256",
-        })
+        params = rust.oidc_authorization(CLIENT_ID, self.redirect_uri, state, nonce, verifier.encode("ascii"))
+        return self.issuer + "/oidc/authorize?" + urlencode(params)
 
     def _request(self, method: str, path: str, **options: object) -> dict:
         slots = _WORKSPACE_SLOTS if path == "/oidc/workspace-token" else _REMOTE_SLOTS
@@ -120,69 +114,47 @@ class StudioOIDC:
         tokens = self._request("POST", "/oidc/token", auth=(CLIENT_ID, self.client_secret), data={
             "code": code, "grant_type": "authorization_code", "redirect_uri": self.redirect_uri, "code_verifier": verifier,
         })
-        access, token = tokens.get("access_token"), tokens.get("id_token")
-        if (not isinstance(access, str) or not TOKEN.fullmatch(access) or not isinstance(token, str)
-                or not isinstance(tokens.get("token_type"), str) or tokens["token_type"].lower() != "bearer"):
-            raise Refused()
         try:
-            header = jwt.get_unverified_header(token)
-            if header.get("alg") != "RS256" or not header.get("kid") or "crit" in header:
-                raise Refused()
-            keys = self._request("GET", "/oidc/jwks").get("keys")
-            keys = [key for key in keys if isinstance(key, dict) and key.get("kid") == header["kid"]
-                    and key.get("kty") == "RSA" and key.get("use", "sig") == "sig"
-                    and key.get("alg", "RS256") == "RS256"] if isinstance(keys, list) else []
-            if len(keys) != 1:
-                raise Refused()
-            key = jwt.PyJWK.from_dict(keys[0], algorithm="RS256").key
+            access, token = rust.oidc_tokens(tokens, TOKEN)
+            kid = rust.oidc_kid(jwt.get_unverified_header(token))
+            jwk = rust.oidc_key(self._request("GET", "/oidc/jwks"), kid)
+            key = jwt.PyJWK.from_dict(jwk, algorithm="RS256").key
             if key.key_size not in {2048, 3072, 4096}:
                 raise Refused()
             claims = jwt.decode(token, key, algorithms=["RS256"], audience=CLIENT_ID, issuer=self.issuer, options={
                 "require": ["exp", "iat", "sub", "nonce", "at_hash"], "strict_aud": True,
                 "verify_exp": False, "verify_iat": False, "verify_nbf": False,
             })
+            # Время то же, что у сессий Cleaner. Проверка привязки — после подписи, issuer и audience.
+            rust.oidc_claims(claims, now.timestamp(), nonce.encode(), access.encode("ascii"), CLIENT_ID, hmac.compare_digest)
+            subject, login = rust.oidc_identity(claims, SUBJECT, None)
         except (jwt.PyJWTError, ValueError, TypeError, KeyError):
             raise Refused() from None
-        # Часы те же, что у локальных сессий. Studio выдаёт короткий ID token для одного входа.
-        issued, expires = claims["iat"], claims["exp"]
-        subject, echoed = claims["sub"], claims["nonce"]
-        access_hash = base64.urlsafe_b64encode(hashlib.sha256(access.encode("ascii")).digest()[:16]).decode().rstrip("=")
-        if (type(issued) is not int or type(expires) is not int or not issued < expires <= issued + 300
-                or issued > now.timestamp() + 30 or expires <= now.timestamp() - 30
-                or not isinstance(echoed, str) or not hmac.compare_digest(echoed.encode(), nonce.encode())
-                or not isinstance(subject, str) or not SUBJECT.fullmatch(subject)
-                or claims["at_hash"] != access_hash or claims.get("azp", CLIENT_ID) != CLIENT_ID or "nbf" in claims):
-            raise Refused()
-        login = claims.get("preferred_username")
-        return Identity(subject, login if isinstance(login, str) else "", access)
+        return Identity(subject, login, access)
 
     def check(self, subject: str, token: str) -> None:
         if self._request("GET", "/oidc/userinfo", headers={"Authorization": f"Bearer {token}"}).get("sub") != subject:
             raise Refused()
 
     def workspace_identity(self, grant: str) -> Identity:
-        if not re.fullmatch(r"sw1_[A-Za-z0-9_-]{43}", grant):
+        if not rust.oidc_workspace(grant):
             raise Refused()
         identity = self._request("POST", "/oidc/workspace-token", auth=(CLIENT_ID, self.client_secret),
                                  json={"token": grant})
-        subject, login, access = (identity.get(key) for key in ("sub", "preferred_username", "access_token"))
-        if (not isinstance(subject, str) or not SUBJECT.fullmatch(subject)
-                or not isinstance(access, str) or not TOKEN.fullmatch(access)):
-            raise Refused()
-        return Identity(subject, login if isinstance(login, str) else "", access)
+        try:
+            subject, login = rust.oidc_identity(identity, SUBJECT, TOKEN)
+        except ValueError:
+            raise Refused() from None
+        return Identity(subject, login, identity["access_token"])
 
     def manual_identity(self, bearer: str) -> tuple[str, str]:
         """Redeem a one-time token on the registered issuer, after checking its server proof."""
-        match = _MANUAL.fullmatch(bearer)
-        if match is None:
-            raise Refused()
-        token, proof = match.groups()
-        expected = hmac.new(self.client_secret.encode("ascii"), token.encode("ascii"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(proof, expected):
+        token = rust.oidc_manual(bearer, self.client_secret.encode("ascii"), MANUAL_PREFIX)
+        if token is None:
             raise Refused()
         identity = self._request("POST", "/oidc/manual-userinfo", auth=(CLIENT_ID, self.client_secret),
                                  json={"token": token})
-        subject, login = identity.get("sub"), identity.get("preferred_username")
-        if not isinstance(subject, str) or not SUBJECT.fullmatch(subject):
-            raise Refused()
-        return subject, login if isinstance(login, str) else ""
+        try:
+            return rust.oidc_identity(identity, SUBJECT, None)
+        except ValueError:
+            raise Refused() from None

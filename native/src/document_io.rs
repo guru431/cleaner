@@ -279,9 +279,10 @@ fn extract_pdf<'py>(
     all: bool,
     max_chars: usize,
     digital: &Obj<'py>,
-    scan: &Obj<'py>,
-    over_layer: &Obj<'py>,
-    merge: &Obj<'py>,
+    render: &Obj<'py>,
+    recognize: &Obj<'py>,
+    image_limit: usize,
+    errors: (Obj<'py>, Obj<'py>),
     progress: &Obj<'py>,
     extracted: &Obj<'py>,
     error: &Obj<'py>,
@@ -313,43 +314,49 @@ fn extract_pdf<'py>(
         progress.call1((done, ocr_pages.len()))?;
         let (kind, image, _) = &found[number - 1];
         let layer = &pdf.pages[number - 1];
-        let value = if kind == "scan" && layer.trim_matches(space).is_empty() {
-            let (recognized, reason): (String, Option<String>) =
-                scan.call1((number,))?.extract()?;
-            if let Some(reason) = reason {
+        let scan = kind == "scan" && layer.trim_matches(space).is_empty();
+        if down && !scan {
+            pdf.doubtful.push(number);
+            continue;
+        }
+        use ocr::Recognition;
+        let result = ocr::recognize(
+            recognize,
+            &render.call1((number,))?,
+            "image/png",
+            image_limit,
+            &errors,
+        )?;
+        let value = match result {
+            Recognition::Text(s) if scan => s,
+            Recognition::Text(s) => {
+                let (text, conflict) = ocr::pdf_reconcile(py, &s, layer)?;
+                if conflict {
+                    pdf.conflicts.push(number);
+                }
+                text
+            }
+            Recognition::Empty => {
+                if scan {
+                    pdf.unread.push(number);
+                } else if *image {
+                    pdf.doubtful.push(number);
+                }
+                continue;
+            }
+            Recognition::Refused(reason) if scan => {
                 pdf.failed.push(number);
                 refused.get_or_insert(reason);
                 continue;
             }
-            if recognized.is_empty() {
-                pdf.unread.push(number);
+            Recognition::Down(reason) if scan => {
+                return Err(PyErr::from_value(error.call1((reason,))?));
+            }
+            Recognition::Refused(_) | Recognition::Down(_) => {
+                down = matches!(result, Recognition::Down(_));
+                pdf.doubtful.push(number);
                 continue;
             }
-            recognized
-        } else {
-            let recognized: Option<String> = if down {
-                None
-            } else {
-                let (s, offline) = over_layer
-                    .call1((number,))?
-                    .extract::<(Option<String>, bool)>()?;
-                down = offline;
-                s
-            };
-            let Some(s) = recognized
-                .as_deref()
-                .filter(|s| !s.trim_matches(space).is_empty())
-            else {
-                if recognized.is_none() || *image {
-                    pdf.doubtful.push(number);
-                }
-                continue;
-            };
-            let (text, conflict) = merge.call1((s, layer))?.extract::<(String, bool)>()?;
-            if conflict {
-                pdf.conflicts.push(number);
-            }
-            text
         };
         if !pdf.set(number, value, max_chars) {
             return oversize();
@@ -379,7 +386,23 @@ fn extract_pdf<'py>(
     extracted.call((text, "pdf", found.len()), Some(&kwargs))
 }
 
+#[path = "document_pages.rs"]
+mod pages;
+
+#[path = "document_ocr.rs"]
+mod ocr;
+
+#[path = "document_office.rs"]
+mod office;
+
+#[path = "document_intake.rs"]
+mod intake;
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    intake::register(m)?;
+    office::register(m)?;
+    ocr::register(m)?;
+    pages::register(m)?;
     m.add_function(wrap_pyfunction!(csv_table, m)?)?;
     m.add_function(wrap_pyfunction!(visible_sheet, m)?)?;
     m.add_function(wrap_pyfunction!(check_package, m)?)?;

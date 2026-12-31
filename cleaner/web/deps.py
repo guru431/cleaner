@@ -14,7 +14,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from cleaner import version
-from cleaner.agent_service import CLIENT, AgentRefused
+from cleaner.agent_service import AgentRefused
 from cleaner.egress import studio_oidc
 from cleaner.native import rust
 from cleaner.queueing import Reservation
@@ -62,20 +62,11 @@ class LoginRequired(Exception):
 
 def is_workspace(request: Request) -> bool:
     """Keep framed authentication separate from the ordinary Cleaner login and API."""
-    if request.app.state.studio_oidc is None:
-        return False
-    dest = request.headers.get("sec-fetch-dest")
-    return dest == "iframe" or (
-        dest == "empty" and request.headers.get("sec-fetch-site") == "same-origin"
-        and (request.headers.get("x-cleaner-workspace") == "1"
-             or request.query_params.get("workspace_stream") == "1"
-             or (request.method == "GET" and request.url.path.endswith("/download")
-                 and request.query_params.get("workspace_download") == "1"))
-    )
+    return rust.workspace_request(request)
 
 
 def session_hash(token: str, *, workspace: bool) -> str:
-    return auth.token_hash(f"workspace:{token}" if workspace else token)
+    return rust.token_hash(token, workspace)
 
 
 @dataclass(frozen=True)
@@ -122,7 +113,7 @@ def own_chat(request: Request, chat_id: str, viewer: Viewer, allow_client: bool 
     тоже 404 для любого входа, и администратора: его текст, таблицу замен и журнал интерфейс не показывает (спецификация
     Studio 6.2 п. 11). allow_client — только страница сведений (даты и числа) и удаление."""
     chat = repo_of(request).chat(chat_id)
-    if chat is None or chat.user_id != viewer.user.id or (chat.kind == CLIENT and not allow_client):
+    if not rust.web_chat_allowed(chat, viewer.user.id, allow_client):
         raise HTTPException(404, "Чат не найден")
     return display_chat(request, chat)
 
@@ -152,36 +143,21 @@ def _viewer(request: Request, *, check_studio: bool) -> Viewer:
     repo = repo_of(request)
     framed = is_workspace(request)
     token = request.cookies.get(WORKSPACE_COOKIE if framed else SESSION_COOKIE, "")
-    session = repo.session(session_hash(token, workspace=framed)) if token else None
-    if session is None:
+    recheck = timedelta(seconds=15) if framed else studio_oidc.RECHECK
+    grant = rust.viewer_session(request.app.state, token, framed, check_studio, (IDLE, MAX_AGE, recheck))
+    if grant is None:
         raise LoginRequired()
-    user = repo.user(session.user_id)
-    now = request.app.state.clock.now()
-    idle = now - datetime.fromisoformat(session.last_seen_at)
-    if user is None or user.disabled or idle > IDLE or now - datetime.fromisoformat(session.created_at) > MAX_AGE:
-        repo.delete_session(session.token_hash)
-        raise LoginRequired()
-    studio = repo.studio_session(session.token_hash)
-    if framed and studio is None:
-        raise LoginRequired()
+    user, session, studio = grant
     if studio is not None:
-        provider = request.app.state.studio_oidc
-        if provider is None or provider.issuer != studio.issuer:
+        try:
+            request.app.state.studio_oidc.check(studio.subject, repo.studio_session_token(session.token_hash, studio))
+        except studio_oidc.Refused:
             repo.delete_session(session.token_hash)
+            raise LoginRequired() from None
+        except studio_oidc.Unavailable:
+            raise HTTPException(503, "Студия пока недоступна для проверки входа. Попробуйте ещё раз.") from None
+        if not repo.checked_studio_session(session.token_hash):
             raise LoginRequired()
-        recheck = timedelta(seconds=15) if framed else studio_oidc.RECHECK
-        if now - datetime.fromisoformat(studio.checked_at) >= recheck:
-            if not check_studio:
-                raise LoginRequired()
-            try:
-                provider.check(studio.subject, repo.studio_session_token(session.token_hash, studio))
-            except studio_oidc.Refused:
-                repo.delete_session(session.token_hash)
-                raise LoginRequired() from None
-            except studio_oidc.Unavailable:
-                raise HTTPException(503, "Студия пока недоступна для проверки входа. Попробуйте ещё раз.") from None
-            if not repo.checked_studio_session(session.token_hash):
-                raise LoginRequired()
     repo.touch_session(session.token_hash)
     return Viewer(user, session)
 
@@ -227,26 +203,17 @@ def get_api_caller(request: Request) -> ApiCaller:
     """Ключ из X-Cleaner-Key или Authorization: Bearer; cookie сессии /api/v1 не открывает. После пяти неверных
     ключей с одного адреса — нарастающая пауза для неверных ключей. Ключ отозван или его
     владелец отключён — тот же отказ, что у неизвестного (спецификация 2026-10-28, раздел 6.1)."""
-    repo = repo_of(request)
-    presented = _presented_key(request)
-    key = repo.api_key_by_hash(auth.token_hash(presented)) if presented.startswith(auth.API_KEY_PREFIX) else None
-    user = repo.user(key.user_id) if key is not None and not key.disabled else None
-    studio = request.app.state.studio_oidc
-    if key is None or user is None or user.disabled or (
-        user.auth_source == "studio" and (studio is None or not repo.studio_key_enabled(user.id, studio.issuer))
-    ):
+    grant = rust.api_grant(request.app.state, _presented_key(request), auth.API_KEY_PREFIX,
+                           request.headers.get("x-cleaner-key", ""))
+    if grant is None:
         failed_key_attempt(request)
         raise HTTPException(401, "Нужен действующий ключ доступа")
-    if key.upstream == CLIENT:
-        # Ключ Studio — только в X-Cleaner-Key: Authorization и x-api-key принадлежат провайдеру (спецификация Studio
-        # 6.2 п. 1). Роль администратора — на момент запроса, как у подписки (SEC-20): учётка без роли ключ теряет.
-        if request.headers.get("x-cleaner-key", "").strip() != presented:
-            raise _client_refused(request, 401, "client_login",
-                                  "ключ Cleaner — в X-Cleaner-Key, ключ провайдера — в Authorization: Bearer")
-        if user.role != "admin":
-            repo.audit("agent_refused", user.id, key=key.id, reason="client_role")
-            raise _client_refused(request, 403, "client_role", "ключ Studio действует только у администратора")
-    repo.touch_api_key(key.id)
+    user, key, reason = grant
+    if reason == "client_login":
+        raise _client_refused(request, 401, reason,
+                              "ключ Cleaner — в X-Cleaner-Key, ключ провайдера — в Authorization: Bearer")
+    if reason:
+        raise _client_refused(request, 403, reason, "ключ Studio действует только у администратора")
     return ApiCaller(user, key)
 
 
@@ -254,10 +221,7 @@ def api_chat(request: Request, chat_id: str, caller: ApiCaller, *, allow_manual:
     """Чат владельца ключа. Чужой и несуществующий неотличимы — 404 (FR-1.5). Контекст Studio (чат client) — только
     ключу client, и ключу client — только контексты: прочие ключи владельца его не видят."""
     chat = repo_of(request).chat(chat_id)
-    if (chat is None or chat.user_id != caller.user.id or (chat.kind == CLIENT) != (caller.key.upstream == CLIENT)
-            or (caller.key.upstream == "isolated" and chat.kind != f"isolated:{caller.key.id}")
-            or (chat.kind.startswith("isolated:") and caller.key.upstream != "isolated")
-            or (chat.kind == STUDIO_MANUAL and not allow_manual)):
+    if not rust.api_chat_allowed(chat, caller, allow_manual):
         raise HTTPException(404, "Чат не найден")
     return chat
 

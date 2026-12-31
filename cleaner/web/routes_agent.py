@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Receive, Scope, Send
 
-from cleaner.agent_service import CLIENT, SUBSCRIPTIONS, AgentCall, AgentRefused, AgentReply, AgentService
+from cleaner.agent_service import CLIENT, AgentCall, AgentRefused, AgentReply, AgentService
 from cleaner.native import rust
 from cleaner.storage.repo import API_KEY_PREFIX
 from cleaner.web.deps import AGENT_BODY_BYTES, ApiCaller, get_api_caller, repo_of
@@ -231,15 +231,7 @@ async def count_tokens(request: Request, caller: ApiCaller = Depends(get_api_cal
 def _model_names(request: Request, caller: ApiCaller) -> list[str]:
     """Модели ключа, а если у ключа их нет в списке — все модели подключения. У подписки списка нет: Claude Code и Codex
     его у шлюза не спрашивают (проверки 18.1a 5Б и 5В), а модели подписки знает провайдер."""
-    if caller.key.upstream in SUBSCRIPTIONS:
-        raise AgentRefused(404, "not_found_error", "Cleaner: у ключа с подпиской списка моделей нет")
-    if caller.key.upstream == CLIENT:       # Anthropic: ключ Studio — только Chat Completions
-        raise AgentRefused(404, "not_found_error", "Cleaner: ключу Studio список моделей — /agent/openai/v1/models")
-    kind, _, provider_id = (caller.key.upstream or "").partition(":")
-    provider = repo_of(request).provider(provider_id) if kind == "provider" else None
-    if provider is None:
-        raise AgentRefused(403, "permission_error", "Cleaner: у ключа нет доступа к модели — он только для /api/v1")
-    return list(provider.allowed_models(caller.key.models))
+    return list(rust.agent_model_names(repo_of(request), caller.key))
 
 
 @router.get("/v1/models")
@@ -252,10 +244,9 @@ def _check(request: Request, caller: ApiCaller, family: str) -> Response:
     """Самопроверка агента (раздел 14): ключ, доступ, протокол, модель (?model=…), слои, TLS и доступность провайдера —
     без текста пользователя. Вход подписки — Authorization, если это не сам ключ Cleaner."""
     authorization = request.headers.get("authorization", "").strip()
-    login = authorization.partition(" ")[2].strip()
     result = _agent(request).check(
         caller.key, caller.user, family, model=request.query_params.get("model", "")[:200],
-        tls=request.url.scheme == "https", login=bool(login) and not login.startswith(API_KEY_PREFIX),
+        tls=request.url.scheme == "https", login=rust.agent_has_login(authorization, API_KEY_PREFIX),
         upstream=request.headers.get("x-cleaner-upstream", "").strip(), authorization=authorization,
     )
     return JSONResponse(result, headers={"cache-control": "no-store"})
@@ -288,19 +279,6 @@ async def responses(request: Request, caller: ApiCaller = Depends(get_api_caller
     return await _handle(request, caller, "/responses", "responses")
 
 
-def _client_refused(status: int, code: str, message: str) -> AgentRefused:
-    return AgentRefused(status, "not_found_error", f"Cleaner: {message}", reason=code)
-
-
-def _text(content: object) -> str:
-    """Содержимое сообщения строкой: части — склейкой их текста; прочее (null у вызова инструмента) — пусто."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "".join(part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str))
-    return ""
-
-
 @openai_router.get("/v1/cleaner/chats/{chat_id}/requests/{request_id}")
 def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     """«Что ушло модели» (контракт Studio, спецификация Studio 6.2 п. 11): сообщения запроса со стороны провайдера —
@@ -308,54 +286,11 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
     число описаний инструментов, замены по типам — сумма журнала in этого запроса. Запрос, не ушедший провайдеру, —
     пустой список. Только ключу client и только в его контексте; квитанции или блока в журнале нет (журнал удалён за
     давностью) — 404 journal_gone."""
-    repo = repo_of(request)
-    chat = repo.chat(chat_id)
-    if caller.key.upstream != CLIENT or chat is None or chat.user_id != caller.user.id or chat.kind != CLIENT:
-        raise _client_refused(404, "chat", "контекст не найден")
-    receipt = repo.agent_receipt(chat_id, request_id)
-    if receipt is None:
-        if request.app.state.agent.receipt_pending(chat_id, request_id, caller.key.id):
-            return JSONResponse({"status": "pending"}, status_code=202,
-                                headers={"retry-after": "1", "cache-control": "no-store"})
-        receipt = repo.agent_receipt(chat_id, request_id)
-        if receipt is None:
-            raise _client_refused(404, "journal_gone", "журнал Cleaner удалён за давностью")
-    if receipt.get("request_journal_error") and receipt.get("sent") is not None:
-        raise _client_refused(503, "journal_unavailable", "квитанция сохранена, но запись блоков не завершилась")
-    outline = receipt.get("sent")
-    delivery = receipt.get("delivery", "responded" if isinstance(outline, dict) else "not_sent")
-    if not isinstance(outline, dict):
-        return JSONResponse({"messages": [], "tools": 0, "counts": {}, "delivery": delivery}, headers={"cache-control": "no-store"})
-    blocks = receipt.get("blocks", [])
-
-    def referenced(number: int) -> dict:
-        if type(number) is not int or not 0 <= number < len(blocks):
-            raise _client_refused(503, "journal_unavailable", "квитанция содержит неверную ссылку на блок")
-        return blocks[number]
-
-    try:
-        incoming, outgoing = rust.receipt_references(blocks, outline["messages"])
-    except (ValueError, TypeError):
-        raise _client_refused(503, "journal_unavailable", "квитанция содержит неверную ссылку на блок") from None
-    wanted = {"in": incoming, "out": outgoing}
-    entries = {direction: repo.ledger_get(chat_id, receipt["conversation"], direction, digests)
-               for direction, digests in wanted.items()}
-
-    def wire(number: int) -> object:
-        block = referenced(number)
-        entry = entries[block["direction"]].get(block["digest"])
-        if entry is None:
-            raise _client_refused(404, "journal_gone", "журнал Cleaner удалён за давностью")
-        return json.loads(entry.wire)
-
-    messages = _receipt_messages(outline["messages"], wire)
-    counts = rust.receipt_counts(wanted["in"], entries["in"])
-    return JSONResponse({"messages": messages, "tools": outline.get("tools", 0), "counts": counts, "delivery": delivery},
-                        headers={"cache-control": "no-store"})
-
-
-def _receipt_messages(rows, wire):
-    return rust.receipt_messages(rows, wire)
+    body = rust.agent_sent(repo_of(request), _agent(request), caller, chat_id, request_id)
+    if body is None:
+        return JSONResponse({"status": "pending"}, status_code=202,
+                            headers={"retry-after": "1", "cache-control": "no-store"})
+    return JSONResponse(body, headers={"cache-control": "no-store"})
 
 
 @openai_router.get("/v1/models")

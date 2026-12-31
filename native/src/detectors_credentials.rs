@@ -219,26 +219,88 @@ use pyo3::prelude::*;
 
 #[cfg(feature = "python")]
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    type Captures = (
-        Vec<Key>,
-        Vec<usize>,
-        Vec<Event>,
-        Vec<Range>,
-        Vec<(Range, Range)>,
-        Vec<Command>,
-    );
+    use super::capture::{Obj, first, group, matches, secret, span};
     type Lists = (Words, Words, Words, Words, Words, Words, Words);
 
+    #[derive(FromPyObject)]
+    struct Patterns<'py> {
+        key: Obj<'py>,
+        word: Obj<'py>,
+        event: Obj<'py>,
+        value: Obj<'py>,
+        sshd: Obj<'py>,
+        pair: Obj<'py>,
+        curl: Obj<'py>,
+        net: Obj<'py>,
+    }
+
     #[pyfunction]
-    fn detect_credentials(
-        py: Python<'_>,
-        text: &str,
-        captures: Captures,
+    fn detect_credentials<'py>(
+        source: &Obj<'py>,
+        patterns: Patterns<'py>,
         lists: Lists,
     ) -> PyResult<Vec<Account>> {
-        let (keys, words, events, sshd, pairs, commands) = captures;
+        let mut keys = vec![];
+        for hit in matches(&patterns.key, source)? {
+            let hit = hit?;
+            keys.push((
+                group(&hit, "word")?,
+                hit.get_item("quote")?.is_truthy()?,
+                hit.get_item("sep")?.eq("=")?,
+                span(&hit)?.1,
+            ));
+        }
+        let mut words = vec![];
+        for hit in matches(&patterns.word, source)? {
+            words.push(span(&hit?)?.1);
+        }
+        let mut events = vec![];
+        for hit in matches(&patterns.event, source)? {
+            let hit = hit?;
+            let (start, end) = span(&hit)?;
+            let is_name = hit.get_item("en")?.eq("Name")? || hit.get_item("ru")?.eq("Имя")?;
+            let value = patterns.value.call_method1("match", (source, end))?;
+            events.push((
+                start,
+                is_name,
+                if value.is_none() {
+                    None
+                } else {
+                    Some(group(&value, "value")?)
+                },
+            ));
+        }
+        let mut sshd = vec![];
+        for hit in matches(&patterns.sshd, source)? {
+            sshd.push(first(&hit?, &["login", "session"])?);
+        }
+        let mut pairs = vec![];
+        for hit in matches(&patterns.pair, source)? {
+            let hit = hit?;
+            pairs.push((group(&hit, "login")?, group(&hit, "password")?));
+        }
+        let mut commands = vec![];
+        for (regex, names, net) in [
+            (&patterns.curl, &["dlogin", "slogin", "blogin"][..], false),
+            (&patterns.net, &["qlogin", "login"][..], true),
+        ] {
+            let groups = regex.getattr("groupindex")?;
+            for hit in matches(regex, source)? {
+                let hit = hit?;
+                commands.push((first(&hit, names)?, secret(&hit, &groups)?, net));
+            }
+        }
+        if keys.is_empty()
+            && words.is_empty()
+            && events.is_empty()
+            && sshd.is_empty()
+            && pairs.is_empty()
+            && commands.is_empty()
+        {
+            return Ok(vec![]);
+        }
         let (excluded, accounts, builtin, objects, service, blocked, prose) = lists;
-        let matches = Candidates {
+        let captures = Candidates {
             keys,
             words,
             events,
@@ -255,7 +317,10 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             blocked,
             prose,
         };
-        py.detach(|| detect(text, &matches, &rules))
+        let text = source.extract::<&str>()?;
+        source
+            .py()
+            .detach(|| detect(text, &captures, &rules))
             .ok_or_else(super::invalid)
     }
     m.add_function(wrap_pyfunction!(detect_credentials, m)?)?;

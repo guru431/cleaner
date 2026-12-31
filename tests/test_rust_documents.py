@@ -1,0 +1,91 @@
+"""Document boundaries shared with PDFium, Docling, Expat and MIME."""
+from email.message import EmailMessage
+from email.parser import BytesParser
+from types import SimpleNamespace
+
+import pytest
+
+from cleaner.ingest.extract import Extractor
+from cleaner.native import rust
+
+
+def test_pdf_export_splits_only_spans_touching_recognition():
+    class Text:
+        text = "Первый 🌿 второй"
+        prov = [SimpleNamespace(page_no=1, charspan=(0, 8)), SimpleNamespace(page_no=2, charspan=(9, 15))]
+
+    item = Text()
+    values = rust.pdf_export([1], [2], [(item, 0)], Text, lambda page: (page, item.text, item.prov[0].page_no))
+    assert values == {1: (1, "Первый 🌿", 1), 2: (2, "второй", 2)}
+    other = Text()
+    assert rust.pdf_export([1], [3], [(other, 0)], Text, lambda _: other.text) == {1: Text.text}
+
+
+def test_mixed_page_respects_marks_unicode_and_numeric_conflicts():
+    ocr = "## **СЧЁТ** 10,20\n*Straße*"
+    same, conflict = rust.pdf_reconcile(ocr, "> счёт 10,20\nSTRASSE")
+    assert same == ocr and not conflict
+    _, conflict = rust.pdf_reconcile("По договору\n\nоплачено\n15,50", "По договору оплачено 15,51")
+    assert conflict
+
+
+def test_mixed_mail_discards_bcc_and_attachments_before_conversion():
+    message = EmailMessage()
+    message["Cc"] = "friend@example.org"
+    message["Bcc"] = "hidden@example.org"
+    message.set_content("first")
+    message.make_mixed()
+    html = EmailMessage()
+    html.set_content("<p>second</p>", subtype="html")
+    message.attach(html)
+    message.add_attachment(b"do not include", maintype="application", subtype="octet-stream")
+    calls = []
+
+    def convert(data, kind):
+        calls.append(kind)
+        if kind == "html":
+            assert b"second" in data
+            return "second"
+        parts = BytesParser().parsebytes(data)
+        assert not parts.get_all("Bcc")
+        return " ".join(p.get_payload(decode=True).decode().strip() for p in parts.get_payload())
+
+    result = Extractor(SimpleNamespace(convert=convert), None).extract("input.eml", message.as_bytes())
+    assert result.omitted_attachments == 1 and result.omissions == {"bcc": 1}
+    assert result.text == "Cc: friend@example.org\nfirst second"
+    assert calls == ["html", "eml"]
+
+
+def test_spreadsheet_size_counts_separator_and_omissions_across_sheets():
+    sheets = [SimpleNamespace(sheet_state=kind) for kind in ["visible", "hidden", "visible"]]
+    remaining = []
+
+    def read(sheet, limit):
+        assert sheet.sheet_state == "visible"
+        remaining.append(limit)
+        return "ёж", 1, 2
+
+    omissions = {}
+    assert rust.visible_workbook(sheets, read, 6, omissions) == "ёж\n\nёж"
+    assert omissions == {"rows": 2, "columns": 4} and remaining == [6, 4]
+    assert rust.visible_workbook(sheets, read, 5, {}) is None
+
+
+def test_hidden_worksheets_resolve_relocated_relationships_and_ignore_external():
+    rows = {
+        ("[Content_Types].xml", "Override"): [{"ContentType": "sheet", "PartName": "/nested/xl/book.xml"}],
+        ("nested/xl/_rels/book.xml.rels", "Relationship"): [
+            {"Id": "1", "Target": "../sheet.xml"}, {"Id": "2", "Target": "/nested/./other.xml"},
+            {"Id": "3", "Target": "foreign.xml", "TargetMode": "External"},
+        ],
+        ("nested/xl/book.xml", "sheet"): [
+            {"r id": "1", "state": "hidden"}, {"r id": "2"}, {"r id": "3", "state": "hidden"},
+        ],
+    }
+
+    def read(path, tag):
+        if (path, tag) not in rows:
+            pytest.fail("unexpected relationship")
+        return rows[path, tag]
+
+    assert rust.office_hidden(read, ["sheet"], "xl/workbook.xml") == {"nested/sheet.xml"}

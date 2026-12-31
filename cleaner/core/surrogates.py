@@ -104,45 +104,18 @@ class Finder:
 
 
 def owners(state: ChatState, key: str) -> list[str]:
-    """Сущности замены: у имени узла, составленного из замен частей, — и сущности частей (как их разбирает
-    restore._parts): политика любой части держит имя целиком (5.10), а сущность имени — та, что была строже при выдаче."""
-    table = state.surrogates
-    surrogate = table[key]
-    ids = [surrogate.entity_id]
-    if surrogate.kind == "host" and "." in key:
-        ids.extend(table[part].entity_id for part, _ in rust.host_parts(table, key, None) if part is not None)
-        return list(dict.fromkeys(ids))
-    return list(dict.fromkeys(ids))
+    """Сущности замены, включая владельцев отдельных частей составного имени узла."""
+    return rust.surrogate_owners(state.surrogates, key)
 
 
 def held_keys(state: ChatState, written: str, finder: Finder) -> list[str]:
     """Ключи замены с учётом её написания и восстановления сети без префикса."""
-    keys = [written] if written in state.surrogates else [hit.key for hit in finder.finditer(written)]
-    aliases = []
-    for key in keys:
-        surrogate = state.surrogates[key]
-        bare, slash, _ = key.partition("/")
-        if slash and surrogate.kind in ("ip", "ip6"):
-            alias = state.surrogates.get(bare)
-            if alias and alias.entity_id == surrogate.entity_id:
-                aliases.append(bare)
-    return keys + aliases
+    return rust.held_keys(state.surrogates, written, finder.native, finder.loose)
 
 
 def held_types(state: ChatState) -> dict[str, tuple[EntityType, ...] | None]:
     """Канонические ключи политик, в том числе у чатов со старой записью замен."""
-    held = state.surrogate_held
-    if all(key in state.surrogates for key in held):
-        return held
-    normalized = {key: types for key, types in held.items() if key in state.surrogates}
-    finder = Finder(state, loose=True)
-    for written, types in held.items():
-        if written in state.surrogates:
-            continue
-        for key in held_keys(state, written, finder):
-            old = normalized.get(key, ())
-            normalized[key] = None if types is None or old is None else tuple(dict.fromkeys((*old, *types)))
-    return normalized
+    return rust.held_types(state, Finder)
 
 
 def find(state: ChatState, text: str) -> list[tuple[int, int]]:

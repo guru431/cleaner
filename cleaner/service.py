@@ -10,7 +10,6 @@ import pickle
 import re
 import threading
 import uuid
-from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -18,25 +17,23 @@ from functools import wraps
 from typing import Any
 
 from cleaner.core import leakcheck, risk, surrogates
-from cleaner.core.detect import orgs
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError
 from cleaner.core.detect.ner import NerLayer
-from cleaner.core.entities import hostmap, labels, ops, resolve
+from cleaner.core.entities import hostmap, labels, resolve
 from cleaner.core.leakcheck import Leak
 from cleaner.core.match import normalize
 from cleaner.core.pipeline import (
-    Layers, LocalContext, NotSendable, Notice, Outgoing, OutgoingContext, SanitizeResult, Turn, build_outgoing,
+    Layers, LocalContext, Notice, Outgoing, OutgoingContext, SanitizeResult, Turn,
     pasted_notices, probe_context, sanitize,
 )
-from cleaner.core.restore import RestoreResult, Segment, restore, restore_answers, retained_segments
-from cleaner.core.types import STRICTNESS, ChatState, EntityType, Policy, Settings, Span
+from cleaner.core.restore import RestoreResult, restore, restore_answers
+from cleaner.core.types import ChatState, EntityType, Policy, Settings, Span
 from cleaner.egress import ProviderError, cloud
 from cleaner.engines import local_settings
 from cleaner.local_llm import is_loopback
 from cleaner.native import rust
-from cleaner.queueing import Budget, Reservation
-from cleaner.storage import crypto
+from cleaner.queueing import Budget
 from cleaner.storage.codec import state_to_json
 from cleaner.storage.repo import CheckpointBusy, Item, Provider, Repository, StaleState
 
@@ -46,7 +43,6 @@ _ATTEMPTS = 3
 LAYERS = ("ner", "llm")          # слой 4 и слой 5; совпадают с источником их фрагментов
 _INTERNAL = "Внутренняя ошибка очистки: текст не обработан и никуда не передан"
 _BUSY = "Чат меняли одновременно, текст не обработан — запустите его ещё раз"
-_IN_PROGRESS = "текст ещё обрабатывается"
 _CHANGED = "Чат изменился после предпросмотра: правка не применена — проверьте её последствия ещё раз"
 EDIT_PREVIEW_VERSION = re.compile(r"[0-9]{1,18}\.[a-f0-9]{64}")
 _NOTHING_TO_UNDO = "Отменять нечего: последнюю правку уже отменили или правок не было"
@@ -172,10 +168,6 @@ class ChatView:
     items: list[InputView | AnswerView]
 
 
-def _spans(result: SanitizeResult) -> list[dict]:
-    return rust.record_spans(result.spans, False)
-
-
 def _notices(notices: Iterable[Notice]) -> list[dict]:
     return rust.record_spans(notices, True)
 
@@ -222,15 +214,6 @@ def _edit_version(version):
 
 def _patterns(settings):
     return {"pattern_digest": hashlib.sha256(repr(settings.patterns).encode()).hexdigest()} if settings.patterns else {}
-
-
-def _move_splits(splits, old, new):
-    # A single edit outside a split preserves both unchanged ends, including repeated names.
-    moved = rust.move_splits(list(splits.items()), old, new)
-    if moved is None:
-        raise EditRefused("Не удалось однозначно перенести разделение вхождений. "
-                          "Исходник сохранён. Проверьте разделение перед изменением текста.")
-    return dict(moved)
 
 
 def _settings_digest(settings, layers):
@@ -338,30 +321,15 @@ def _changes(pairs: list[tuple[Item, Item]], items: list[Item]) -> list[TextChan
     return rust.text_changes(pairs, items, TextChange, _EXAMPLES, _EXAMPLE_CONTEXT, _EXAMPLE_WIDTH)
 
 
-class LiveAnswer:
+class LiveAnswer(rust.AnswerBuffer):
     """Ответ облака, пока он идёт: фрагменты копятся в памяти, страница получает их событиями сервера."""
 
     def __init__(self) -> None:
-        self._parts: list[str] = []
-        self._size = 0
         self._lock = threading.Lock()
         self.cancel = threading.Event()
         self.reason = ""                                 # почему ответ прерван: остановка, удаление чата, служба
         self._closer: Callable[[], None] | None = None
         self.finished = False
-
-    def append(self, piece: str) -> None:
-        with self._lock:
-            self._parts.append(piece)
-            self._size += len(piece)
-
-    def text(self) -> str:
-        with self._lock:
-            return "".join(self._parts)
-
-    def size(self) -> int:
-        with self._lock:
-            return self._size
 
     def on_open(self, closer: Callable[[], None]) -> None:
         """egress передаёт, чем закрыть соединение: остановка прерывает и ожидание молчащего провайдера."""
@@ -437,10 +405,7 @@ class ChatService:
         self._admission = threading.local()
         self.cloud_send = cloud_send
         self.live = LiveAnswers()
-        self._view_leaks: OrderedDict[bytes, tuple[Leak, ...]] = OrderedDict()
-        self._view_found = 0                    # находок во всех запомненных итогах
-        self._view_leaks_lock = threading.Lock()
-        self._view_stale: OrderedDict[bytes, bool] = OrderedDict()
+        self._view_cache = rust.ViewCache()
 
     def _submit(self, submit: Submit, fn, *args) -> None:
         admission = getattr(self._admission, "current", None)
@@ -453,12 +418,7 @@ class ChatService:
 
         def cancelled(reason):
             try:
-                if kind == "risk":
-                    status = "expired" if reason.startswith("Время ожидания") else (
-                        "cancelled" if reason.startswith("Отменено") else "interrupted")
-                    self.repo.set_item_risk_status(chat_id, item_id, args[3], status, ("queued",))
-                elif self.repo.item(chat_id, item_id) is not None:
-                    self.repo.set_item_status(chat_id, item_id, "failed", reason, cancelled=kind == "text")
+                rust.chat_cancelled(self.repo, chat_id, item_id, kind, args, reason)
                 with self.repo.lock:
                     if self.repo.chat(chat_id) is not None:
                         self.repo.audit("job_cancelled", user_id, chat_id, item_id=item_id)
@@ -498,24 +458,17 @@ class ChatService:
 
     def layers(self, chat_id: str) -> dict[str, bool]:
         """Слои 4 и 5 чата: явное решение пользователя, иначе умолчание администратора."""
-        chosen = self.repo.chat_layers(chat_id)
-        return {name: chosen.get(name, default) for name, default in self.repo.layer_defaults().items()}
+        return rust.chat_layers(self.repo, chat_id)
 
     def _enabled(self, chat_id: str) -> dict[str, bool]:
         return self.layers(chat_id) if self.engines is not None else {name: False for name in LAYERS}
 
     def set_layer(self, chat_id: str, user_id: str, layer: str, enabled: bool) -> None:
-        if layer not in LAYERS:
-            raise EditRefused("отключать можно только слои 4 и 5")
-        self.repo.set_chat_layer(chat_id, layer, enabled)
-        self.repo.audit("layer_changed", user_id, chat_id, layer=layer, enabled=enabled)
+        rust.chat_set_layer(self.repo, chat_id, user_id, layer, enabled, LAYERS)
 
     def _live_layers(self, chat_id: str) -> tuple[Layers, list[str]]:
         """Слои для новой очистки: модели вызываются. Включённый, но недоступный слой — DetectorError (FR-3.7)."""
-        on = self._enabled(chat_id)
-        ner = self.engines.ner() if on["ner"] else None
-        llm = self.engines.llm() if on["llm"] else None
-        return Layers(ner=ner, llm=llm), [name for name in LAYERS if on[name]]
+        return rust.chat_live_layers(self.engines, self._enabled(chat_id), LAYERS, Layers)
 
     # --- входные тексты: очередь и задание (раздел 14) ----------------------------
 
@@ -527,15 +480,13 @@ class ChatService:
     def add_input(self, chat_id: str, user_id: str, text: str, source: str = "paste",
                   *, strict_config: bool = False, validate: Callable[[], None] | None = None) -> Item:
         self._check_length(text)
-        if source not in INPUT_SOURCES:
-            raise EditRefused("неизвестный вид текста")
+
         def check() -> None:
             if validate is not None:
                 validate()
             self.require_no_transfer(chat_id)
 
-        item = self.repo.add_item(chat_id, Item(uuid.uuid4().hex, 0, "input", text, None, source=source, status="queued",
-                                                meta={"strict_config": True} if strict_config else {}), validate=check)
+        item = rust.chat_queue_input(self.repo, chat_id, uuid.uuid4().hex, text, source, strict_config, None, check)
         self._submit(self.submit, self.process, chat_id, item.id, user_id)
         return self.repo.item(chat_id, item.id) or item
 
@@ -545,67 +496,9 @@ class ChatService:
         text = text.replace("\r\n", "\n")
         self._check_length(text)
         with self.current_view(chat_id, item_id) as current:
-            entries = current.items
-            if not entries:
-                raise KeyError(item_id)
-            entry, = entries
-            item = entry.item
-            is_input = isinstance(entry, InputView)
-            editable = ("done", "failed") if is_input else ("done", "partial")
-            previous = item.original if is_input else entry.result.text
-            if item.status not in editable or hashlib.sha256(previous.encode()).hexdigest() != digest:
-                raise EditRefused(_CHANGED)
-            if raw_digest is not None:
-                if is_input or item.source == "local" or hashlib.sha256(item.original.encode()).hexdigest() != raw_digest:
-                    raise EditRefused(_CHANGED)
-            baseline = item.original if raw_digest is not None else previous
-            if text == baseline.replace("\r\n", "\n"):
-                return
-            state, version = self.repo.load_state(chat_id)
-            if is_input:
-                if limit_chat and sum(len(row.original) for row in self.repo.items(chat_id)) - len(previous) + len(text) > self.max_text_chars:
-                    raise TextTooLong("Достигнут предел длины диалога: начните новый")
-                if item_id in state.person_splits:
-                    state.person_splits[item_id] = _move_splits(state.person_splits[item_id], previous, text)
-                meta = {key: value for key, value in item.meta.items()
-                        if key not in ("page_bounds", "layers", "error", "progress")}
-                if item.source == "file":
-                    meta["edited"] = True
-                updated = replace(item, original=text, sanitized=None, spans=[], notices=[], model_spans=[],
-                                  status="queued", meta=meta)
-            else:
-                settings = self.repo.settings()
-                original, restored = item.original, text
-                raw_segments = entry.result.raw_segments
-                meta = item.meta.copy()
-                if raw_digest is not None:
-                    if item.source == STUDIO_MANUAL and "received_raw_digest" not in meta:
-                        meta["received_raw_digest"] = self._received_raw_digest(chat_id, item.original)
-                    original = text
-                    result = restore(state, original, settings, raw_marks=True)
-                    # Смещения в исходнике относятся к новому тексту даже при сохранении ручной редакции.
-                    raw_segments = result.raw_segments
-                    manual = meta.get("manual_restoration", meta.get("restored_edited"))
-                    if manual and result.text != previous and revision not in ("keep", "replace"):
-                        raise ConfirmRevision(previous, result.text)
-                    keep = bool(manual and revision == "keep")
-                    chosen = entry.result if keep else result
-                    restored, segments = chosen.text, chosen.segments
-                    meta["manual_restoration"] = keep
-                    meta["revised_counts"] = chosen.counters
-                else:
-                    meta["manual_restoration"] = True
-                    segments = retained_segments(previous, restored, entry.result.segments)
-                if item.source != "local":
-                    sanitize(state, restored, settings, answer=True)
-                updated = replace(item, original=original, sanitized=restored, meta=meta | {
-                    "restored_edited": True, "unknown": sum(mark.kind == "unknown" for mark in segments),
-                    "received_counts": item.meta.get("received_counts", entry.result.counters),
-                    "edited_labels": sum(1 for _ in labels.WRAPPED.finditer(restored)),
-                    "restored_segments": [asdict(mark) for mark in segments],
-                    "raw_segments": [asdict(mark) for mark in raw_segments],
-                })
-            self.repo.commit_chat(chat_id, state, version, updated_items=[updated])
+            is_input = rust.manual_revision(
+                self, chat_id, item_id, current.items, text, digest, raw_digest, revision, limit_chat,
+            )
         if is_input:
             self._submit(self.submit, self.process, chat_id, item_id, user_id)
 
@@ -629,15 +522,9 @@ class ChatService:
                 estimate.check(self.max_text_chars)
         except ExtractError as exc:
             refused = exc if meta else None     # PDF не открылся — причину скажет само задание, как раньше
-        if csv_raw:
-            meta["csv_raw"] = True
-        if batch:
-            meta.update(batch=batch, position=position)
-        if strict_config:
-            meta["strict_config"] = True
-        item = self.repo.add_item(
-            chat_id, Item(uuid.uuid4().hex, 0, "input", "", None, source="file", status="queued", meta=meta),
-            validate=lambda: self.require_no_transfer(chat_id),
+        item = rust.chat_queue_input(
+            self.repo, chat_id, uuid.uuid4().hex, "", "file", strict_config,
+            (meta, batch, position, csv_raw), lambda: self.require_no_transfer(chat_id),
         )
         if refused is not None:
             self._failed(chat_id, item.id, user_id, refused)
@@ -677,46 +564,19 @@ class ChatService:
 
     def _extract(self, chat_id: str, item: Item, data: bytes, filename: str, ocr_all: bool = False, encoding: str = "") -> Item:
         """Текст из файла записывается сразу: если очистка не удастся, его можно очистить заново без файла."""
-        from cleaner.ingest.extract import ExtractError, detect_kind
+        def progress(done, total):
+            self.repo.set_item_progress(chat_id, item.id, f"{done}/{total}")
 
-        if self.engines is None:
-            raise ExtractError("Разбор файлов не подключён")
-        kind = detect_kind(filename, data)
-        if item.strict_config and kind != "text":
-            raise ExtractError("Для строгой очистки .env нужен текстовый файл")
-        # A character occupies up to four bytes. UTF-8 can also have a BOM and up to three unused trailing bytes.
-        if kind == "text" and len(data) > 4 * self.max_text_chars + 6:
-            raise TextTooLong(f"Файл слишком большой для текста до {self.max_text_chars} знаков")
-        extracted = self.engines.extractor().extract(
-            filename, data, lambda done, total: self.repo.set_item_progress(chat_id, item.id, f"{done}/{total}"),
-            ocr_all=ocr_all, **({"encoding": encoding} if encoding else {}),
-            **({"csv_raw": True} if item.meta.get("csv_raw") or item.strict_config else {}),
-        )
-        # До записи: текст, который всё равно не очистить, не хранится, и повторить нечего (файл не хранится).
-        self._check_length(extracted.text)
-        meta = rust.extraction_meta(item, extracted, ocr_all)
-        self.repo.set_item_original(chat_id, item.id, extracted.text, meta)
-        return replace(item, original=extracted.text, meta=meta)
+        return rust.chat_extract(self, chat_id, item, data, filename, ocr_all, encoding, progress)
 
     def _sanitize_item(self, chat_id: str, item: Item, layers: Layers, ran: list[str]) -> dict[str, object]:
-        report: dict[str, object] = {}
-        cache: tuple[Span, ...] | None = None
+        report, cache = None, None
 
         def work(state: ChatState, items: list[Item], settings: Settings) -> tuple[list[Item], list[Item]]:
-            nonlocal cache
+            nonlocal report, cache
             # Модели — один раз: при повторе на свежем состоянии (StaleState) их находки берутся из первого прогона.
-            result = sanitize(
-                state, item.original, settings, layers if cache is None else Layers(cached=cache),
-                strict_config=item.strict_config, item_id=item.id,
-            )
-            cache = tuple(result.model_spans)
-            report.clear()
-            report.update(rust.sanitize_report(result, state.entities, item, ran))
-            done = replace(
-                item, sanitized=result.sanitized, spans=_spans(result), notices=_notices(result.notices), status="done",
-                meta={k: v for k, v in item.meta.items() if k not in ("error", "progress")} | {"layers": ran} | _patterns(settings),
-                model_spans=_model_spans(result),
-            )
+            enabled = layers if cache is None else Layers(cached=cache)
+            done, cache, report = rust.chat_sanitize_item(state, item, settings, enabled, ran)
             return [], [done]
 
         self._apply(chat_id, work)
@@ -742,15 +602,7 @@ class ChatService:
     @admitted("text")
     def retry(self, chat_id: str, user_id: str, item_id: str) -> None:
         """Очистить заново всеми включёнными слоями: после отказа, перезапуска или включения слоя."""
-        item = self.repo.item(chat_id, item_id)
-        if item is None or item.kind != "input":
-            raise KeyError(item_id)
-        if item.status in ("queued", "running"):
-            raise EditRefused(_IN_PROGRESS)
-        if not item.original:
-            raise EditRefused("текст файла не был извлечён, а сам файл не хранится: загрузите его ещё раз")
-        if not self.repo.queue_item(chat_id, item_id):        # второе нажатие успело прочесть «готово» (m-10)
-            raise EditRefused(_IN_PROGRESS)
+        rust.chat_retry_input(self.repo, chat_id, item_id)
         self._submit(self.submit, self.process, chat_id, item_id, user_id)
 
     # --- проверка остаточного риска (FR-9.3) ------------------------------------------
@@ -758,15 +610,7 @@ class ChatService:
     @admitted("text")
     def resume_previous(self, chat_id: str, user_id: str, item_id: str) -> None:
         def work(state, items, settings):
-            item = next((row for row in items if row.id == item_id), None)
-            if not item or item.status != "failed" or item.sanitized is None or not item.meta.get("retry_cancelled"):
-                raise EditRefused(_CHANGED)
-            layers, _ = _cached_layers(item, self._enabled(chat_id))
-            result = sanitize(state, item.original, settings, layers, strict_config=item.strict_config, item_id=item_id)
-            if result.leaks or result.blocked or result.blocked_surrogates or result.sanitized != item.sanitized:
-                raise EditRefused("Правила изменились. Очистите текст заново.")
-            meta = {k: v for k, v in item.meta.items() if k not in ("error", "retry_cancelled", "pattern_digest")} | _patterns(settings)
-            return [], [replace(item, status="done", meta=meta, spans=_spans(result), notices=_notices(result.notices))]
+            return [], [rust.chat_resume_input(state, items, settings, item_id, self._enabled(chat_id))]
 
         with self.repo.lock:
             self._apply(chat_id, work)
@@ -774,16 +618,7 @@ class ChatService:
 
     @admitted("risk")
     def check_risk(self, chat_id: str, user_id: str, item_id: str) -> None:
-        item = self.repo.item(chat_id, item_id)
-        if item is None or item.kind != "input":
-            raise KeyError(item_id)
-        if item.status != "done":
-            raise EditRefused("текст ещё не очищен")
-        if self.engines is None:
-            raise EditRefused("локальная модель не подключена")
-        job = self.repo.queue_risk(chat_id, item_id, _RISK_IDLE)       # одним UPDATE (m-10)
-        if job is None:
-            raise EditRefused("проверка уже идёт")
+        job = rust.chat_queue_risk(self, chat_id, item_id, _RISK_IDLE)
         self._submit(self.submit, self.run_risk, chat_id, item_id, user_id, job)
 
     def run_risk(self, chat_id: str, item_id: str, user_id: str, job: str) -> None:
@@ -793,13 +628,7 @@ class ChatService:
         не запишутся (set_item_risk), а не окажутся у нового текста. Каждый переход сверяет задание job:
         смена текста стирает его, и конец прежней проверки — догадки или отказ — не ложится на новую."""
         try:
-            if not self.repo.set_item_risk_status(chat_id, item_id, job, "running", ("queued",)):
-                return                                    # проверку отменила смена текста или чат удалён
-            item = self.repo.item(chat_id, item_id)
-            if item is None:
-                return
-            guesses = self.engines.risk()(item.sanitized or "")
-            stored = self.repo.set_item_risk(chat_id, item_id, job, item.sanitized, risk.to_dict(guesses))
+            count = rust.chat_run_risk(self, chat_id, item_id, job, risk.to_dict)
         except Exception as exc:
             if isinstance(exc, KeyError) and self.repo.chat(chat_id) is None:
                 return                                    # чат удалили, пока шла проверка
@@ -807,8 +636,8 @@ class ChatService:
             self.repo.set_item_risk_status(chat_id, item_id, job, "failed", ("running",))
             self.repo.audit("error", user_id, chat_id, kind=type(exc).__name__, stage="risk")
             return
-        if stored:
-            self.repo.audit("risk_check", user_id, chat_id, guesses=len(guesses))
+        if count is not None:
+            self.repo.audit("risk_check", user_id, chat_id, guesses=count)
 
     # --- отметка «проверено пользователем» (аудит интерфейса 21.10.2026) ---------------------
 
@@ -816,91 +645,48 @@ class ChatService:
         """Пользователь отметил очищенный текст проверенным. digest — отпечаток показанного ему текста: изменённый
         после показа текст не отмечается. Подсказка маршрута в чате, а не разрешение: копирование и отправку она не
         открывает и не закрывает. Снимается при смене очищенного текста (commit_chat)."""
-        item = self.repo.item(chat_id, item_id)
-        if item is None or item.kind != "input":
-            raise KeyError(item_id)
-        if not self.repo.mark_reviewed(chat_id, item_id, digest):
-            raise EditRefused("Текст изменился после показа или ещё не очищен: проверьте его ещё раз")
-        self.repo.audit("reviewed", user_id, chat_id, seq=item.seq)
+        rust.chat_mark_reviewed(self.repo, chat_id, user_id, item_id, digest)
 
     # --- ответы модели и вид чата ----------------------------------------------------
 
-    def _manual_snapshot(self, chat_id: str, receipt: str) -> list:
-        try:
-            if not receipt or len(receipt) > 384:
-                raise ValueError
-            raw, _ = crypto.open_receipt(self.repo.chat_secret(chat_id), receipt, f"manual:{chat_id}")
-            data = json.loads(raw)
-            if len(data) not in (2, 3):
-                raise ValueError
-            return data
-        except (ValueError, crypto.CryptoError):
-            raise EditRefused("Не удалось определить состав ручного запроса: откройте перенос заново") from None
-
     def manual_snapshot(self, chat_id: str, receipt: str) -> tuple[str, int]:
-        turn, count, *_ = self._manual_snapshot(chat_id, receipt)
+        turn, count, _ = rust.manual_snapshot(self.repo, chat_id, receipt)
         return turn, count
 
     def remember_card(self, chat_id: str, item_id: str, digest: str) -> str:
         with self.current_view(chat_id, item_id) as current:
-            view = current.items
-            if not view or not isinstance(view[0], InputView) or not view[0].deliverable:
-                raise EditRefused(_CHANGED)
-            item = view[0].item
-            if hashlib.sha256((item.sanitized or "").encode()).hexdigest() != digest:
-                raise EditRefused(_CHANGED)
-            self.repo.remember_request(chat_id, {item.seq: item.sanitized})
-            payload = json.dumps([manual_turn(self.repo.items(chat_id)), len(item.spans)]).encode()
-            return crypto.seal_receipt(self.repo.chat_secret(chat_id), payload, f"manual:{chat_id}")
+            return rust.remember_card(self.repo, chat_id, current.items, digest)
 
     def remember_manual_request(self, chat_id: str, receipt: str) -> None:
         with self.repo.lock:
-            _, _, *digest = self._manual_snapshot(chat_id, receipt)
+            _, _, digest = rust.manual_snapshot(self.repo, chat_id, receipt)
             if not digest:
                 return
             try:
                 preview = self.manual(chat_id, self.repo.excluded_seqs(chat_id))
             except EditRefused:
                 return
-            if preview.manual_receipt and preview.outgoing.context.digest() == digest[0]:
+            if preview.manual_receipt and preview.outgoing.context.digest() == digest:
                 self.repo.remember_request(chat_id, preview.elements)
 
     @admitted("restore")
     def add_answer(self, chat_id: str, user_id: str, text: str, manual_receipt: str = "", *,
                    remembered_receipt: str = "") -> Item:
         self._check_length(text)
-        counters: dict[str, int | str] = {}
         receipt = manual_receipt or remembered_receipt
-        snapshot = self.manual_snapshot(chat_id, receipt) if receipt else None
+        turn, count = self.manual_snapshot(chat_id, receipt) if receipt else (None, 0)
+        counters = None
 
         def work(state: ChatState, items: list[Item], settings: Settings) -> tuple[list[Item], list[Item]]:
-            # Модель вставленного ответа неизвестна: в отчёте «Сохранность меток» — строка «модель не указана».
-            if snapshot is not None and snapshot[0] == manual_turn(items):
-                in_request = snapshot[1]
-            elif manual_receipt:
-                raise EditRefused("В чат уже добавлен ответ после этого переноса: откройте перенос заново")
-            else:
-                in_request = _in_request(items, frozenset(item.seq for item in items if item.excluded))[-1]
-            counters.update(
-                restore(state, text, settings).counters, in_request=in_request, label_style=state.label_style,
+            nonlocal counters
+            item, counters = rust.chat_manual_answer(
+                state, items, settings, uuid.uuid4().hex, text, False, None, count, turn, bool(manual_receipt),
             )
-            sanitize(state, text, settings, answer=True)
-            return [Item(uuid.uuid4().hex, 0, "answer", text, None, source="pasted_answer",
-                         meta={"in_request": in_request})], []
+            return [item], []
 
         [item] = self._apply(chat_id, work)
         self.repo.audit("restore", user_id, chat_id, **counters)
         return item
-
-    def _received_raw_digest(self, chat_id: str, text: str) -> str:
-        # После правки ответа повтор исходного переноса по-прежнему узнаётся по присланному тогда тексту.
-        return self.repo.manual_digest(chat_id, hashlib.sha256(b"received-answer\0" + text.encode()).hexdigest())
-
-    def _same_transfer_answer(self, chat_id: str, item: Item, text: str) -> bool:
-        if item.source != STUDIO_MANUAL:
-            return False
-        digest = item.meta.get("received_raw_digest")
-        return digest == self._received_raw_digest(chat_id, text) if digest else item.original == text
 
     @admitted("restore")
     def restore_transfer(self, chat_id: str, user_id: str, transfer_id: str | None, text: str) -> Item:
@@ -911,32 +697,23 @@ class ChatService:
         replacement_count = 0
         if transfer_id is not None:
             with self.repo.lock:
-                existing = self.repo.item(chat_id, transfer_id)
+                existing = rust.transfer_answer(self.repo, chat_id, transfer_id, text)
                 if existing is not None:
-                    if self._same_transfer_answer(chat_id, existing, text):
-                        return existing
-                    raise EditRefused(stale)
+                    return existing
                 transfer = self.repo.manual_transfer(chat_id)
                 if transfer is None or transfer["id"] != transfer_id:
                     raise EditRefused(stale)
                 snapshot = self.repo.manual_transfer_state(chat_id, transfer)
                 replacement_count = transfer["replacement_count"]
         item_id = transfer_id or uuid.uuid4().hex
-        counters = {}
+        counters = None
 
         def work(state: ChatState, items: list[Item], settings: Settings) -> tuple[list[Item], list[Item]]:
-            used_state = snapshot if snapshot is not None else state
-            in_request = replacement_count if snapshot is not None else _in_request(
-                items, frozenset(item.seq for item in items if item.excluded)
-            )[-1]
-            result = restore(used_state, text, settings, raw_marks=True)
-            counters.update(result.counters, in_request=in_request, label_style=used_state.label_style)
-            sanitize(state, text, settings, answer=True)
-            return [Item(item_id, 0, "answer", text, result.text, source=STUDIO_MANUAL,
-                         meta={"in_request": in_request, "received_counts": result.counters,
-                               "unknown": sum(segment.kind == "unknown" for segment in result.segments),
-                               "restored_segments": [asdict(mark) for mark in result.segments],
-                               "raw_segments": [asdict(mark) for mark in result.raw_segments]})], []
+            nonlocal counters
+            item, counters = rust.chat_manual_answer(
+                state, items, settings, item_id, text, True, snapshot, replacement_count, None, False,
+            )
+            return [item], []
 
         def consume() -> None:
             if not self.repo.consume_manual_transfer(chat_id, item_id):
@@ -947,8 +724,8 @@ class ChatService:
             [item] = self._apply(chat_id, work, validate=consume if transfer_id is not None else None)
         except EditRefused:
             if transfer_id is not None:
-                existing = self.repo.item(chat_id, transfer_id)
-                if existing is not None and self._same_transfer_answer(chat_id, existing, text):
+                existing = rust.transfer_answer(self.repo, chat_id, transfer_id, text)
+                if existing is not None:
                     return existing
             raise
         self.repo.audit("restore", user_id, chat_id, **counters)
@@ -960,45 +737,23 @@ class ChatService:
         зависит только от текста, состояния чата и настроек и запоминается по отпечатку всех троих (inputs — двух
         последних, от view); любое их изменение — другой ключ, и проверка идёт заново. В памяти процесса, давние
         вытесняются (_VIEW_RESULTS, _VIEW_FOUND); в итогах места и id сущностей, текстов нет."""
-        key = inputs + hashlib.sha256(text.encode("utf-8")).digest()
-        with self._view_leaks_lock:
-            found = self._view_leaks.get(key)
-            if found is not None:
-                self._view_leaks.move_to_end(key)
-                return list(found)
-        found = tuple(leakcheck.check(text, state, settings))
-        if len(found) > _VIEW_FOUND:
-            return list(found)                  # не запоминается: вытеснил бы все остальные итоги
-        with self._view_leaks_lock:
-            # Тот же ключ мог успеть записать параллельный запрос: его находки не считаются дважды.
-            self._view_found += len(found) - len(self._view_leaks.pop(key, ()))
-            self._view_leaks[key] = found
-            while len(self._view_leaks) > _VIEW_RESULTS or self._view_found > _VIEW_FOUND:
-                self._view_found -= len(self._view_leaks.popitem(last=False)[1])
-        return list(found)
+        return self._view_cache.check(text, state, settings, inputs, leakcheck.check, Leak, _VIEW_RESULTS, _VIEW_FOUND)
 
     def _stale(self, item: Item, state: ChatState, settings: Settings, inputs: bytes) -> bool:
         if state.cache_lease is not None and not state.cache_lease.active:
             raise KeyError(state.chat_id)
         layers, _ = _cached_layers(item, self._enabled(state.chat_id))
-        key = hashlib.sha256(inputs + pickle.dumps((
-            item.id, item.original, item.sanitized, item.strict_config, layers.cached,
-        ))).digest()
-        with self._view_leaks_lock:
-            if key in self._view_stale:
-                self._view_stale.move_to_end(key)
-                return self._view_stale[key]
-        try:
-            checked = sanitize(copy.deepcopy(state), item.original, settings, layers,
-                               strict_config=item.strict_config, item_id=item.id)
-        except (DetectorError, ValueError):
-            return True
-        stale = checked.sanitized != item.sanitized or bool(checked.blocked or checked.blocked_surrogates)
-        with self._view_leaks_lock:
-            self._view_stale[key] = stale
-            if len(self._view_stale) > _VIEW_RESULTS:
-                self._view_stale.popitem(last=False)
-        return stale
+        key = pickle.dumps((item.id, item.original, item.sanitized, item.strict_config, layers.cached))
+
+        def verify():
+            try:
+                checked = sanitize(copy.deepcopy(state), item.original, settings, layers,
+                                   strict_config=item.strict_config, item_id=item.id)
+            except (DetectorError, ValueError):
+                return None
+            return checked.sanitized != item.sanitized or bool(checked.blocked or checked.blocked_surrogates)
+
+        return self._view_cache.stale(inputs, key, verify, _VIEW_RESULTS)
 
     @contextmanager
     def current_view(self, chat_id: str, item_id: str | None = None):
@@ -1007,10 +762,7 @@ class ChatService:
             version, enabled = self.repo.chat_version(chat_id), self._enabled(chat_id)
         view = self.view(chat_id, item_id)
         with self.repo.lock:
-            rows = self.repo.items(chat_id) if item_id is None else [self.repo.item(chat_id, item_id)]
-            if (version != self.repo.chat_version(chat_id) or enabled != self._enabled(chat_id)
-                    or view.settings != self.repo.settings() or [v.item for v in view.items] != [r for r in rows if r]):
-                raise EditRefused(_CHANGED)
+            rust.validate_chat_view(self, chat_id, item_id, version, enabled, view)
             yield view
 
     def view(self, chat_id: str, item_id: str | None = None) -> ChatView:
@@ -1021,88 +773,30 @@ class ChatService:
         # Отпечаток состояния — его запись в базе (полнота записи проверяется тестом кодека), настроек — pickle:
         # точная запись любых полей, и новых тоже (repr, например, обрезает длинное выражение re.Pattern).
         inputs = hashlib.sha256(state_to_json(state)).digest() + hashlib.sha256(pickle.dumps(settings)).digest()
-        views: list[InputView | AnswerView] = []
-        restore_answer = None
+        denied = {kind for kind, policy in settings.policies.items() if policy is Policy.BLOCK}
+        pattern_digest = _patterns(settings).get("pattern_digest")
 
-        def reconstruct(text: str) -> RestoreResult:
-            nonlocal restore_answer
-            if restore_answer is None:
-                restore_answer = restore_answers(state, settings, raw_marks=True)
-            return restore_answer(text)
+        def check_input(item):
+            leaks = self._view_leak_check(item.sanitized or "", state, settings, inputs)
 
-        if item_id is None:
-            items = self.repo.items(chat_id)
-        else:
-            item = self.repo.item(chat_id, item_id)
-            if item is not None and item.kind == "answer" and "in_request" not in item.meta:
-                items = [previous for previous in self.repo.items(chat_id) if previous.seq <= item.seq]
-            else:
-                items = [item] if item is not None else []
-        for item, in_request in zip(items, _in_request(items)):
-            if item_id is not None and item.id != item_id:
-                continue
-            if item.kind == "input":
-                if item.status != "done":
-                    views.append(InputView(item, [], []))
-                    continue
-                leaks = self._view_leak_check(item.sanitized or "", state, settings, inputs)
-                # По сохранённым данным элемента и нынешним политикам: тип сущности фрагмента, типы находок, скрытых в нём
-                # под другой меткой, и сущности вставленных замен (FR-4.2).
-                policies = settings.policies
-                def rescan():
-                    hits = surrogates.Finder(state, loose=True).finditer(item.original)
-                    return _notices(pasted_notices(state, settings, hits))
+            def rescan():
+                hits = surrogates.Finder(state, loose=True).finditer(item.original)
+                return _notices(pasted_notices(state, settings, hits))
 
-                denied = {kind for kind, policy in policies.items() if policy is Policy.BLOCK}
-                blocked = rust.blocked_input(item, state.entities, denied, EntityType, rescan)
-                stale = False
-                if item.meta.get("pattern_digest") != _patterns(settings).get("pattern_digest"):
-                    stale = self._stale(item, state, settings, inputs)
-                views.append(InputView(item, leaks, blocked, stale))
-            elif item.source == STUDIO_MANUAL or item.meta.get("restored_edited"):
-                # Studio stores the snapshot-restored answer and any subsequent user revision here.
-                counts = item.meta.get("revised_counts", item.meta.get("received_counts", {}))
-                counters = {**counts, "in_request": item.meta.get("in_request", in_request),
-                            "unknown": item.meta.get("unknown", 0)}
-                text = item.sanitized or ""
-                if item.source != "local" and "restored_segments" not in item.meta:
-                    reconstructed = reconstruct(item.original)
-                    segments = retained_segments(reconstructed.text, text, reconstructed.segments)
-                    raw_segments = reconstructed.raw_segments
-                else:
-                    segments = [Segment(**mark) for mark in item.meta.get("restored_segments", ())]
-                    raw_segments = [Segment(**mark) for mark in item.meta.get("raw_segments", ())]
-                views.append(AnswerView(item, RestoreResult(text, segments, counters, raw_segments)))
-            elif item.source == "local":
-                # Локальная модель видела оригиналы: в её ответе нет замен, и «восстанавливать» в нём нечего —
-                # настоящий адрес в выданной подсети иначе приняли бы за выведенный (FR-7.6).
-                views.append(AnswerView(item, RestoreResult(item.original, [], {})))
-            else:
-                result = reconstruct(item.original)
-                result.counters["in_request"] = item.meta.get("in_request", in_request)
-                views.append(AnswerView(item, result))
-        return ChatView(state, settings, views)
+            blocked = rust.blocked_input(item, state.entities, denied, EntityType, rescan)
+            stale = item.meta.get("pattern_digest") != pattern_digest and self._stale(item, state, settings, inputs)
+            return InputView(item, leaks, blocked, stale)
+
+        return rust.chat_view(self.repo, chat_id, item_id, state, settings, check_input)
 
     # --- облачная модель (FR-8) и локальная вместо облачной (FR-9.4) --------------------------
 
     def _connection(self, chat_id: str) -> tuple[Provider, str]:
-        provider_id, model = self.repo.chat_provider(chat_id)
-        provider = self.repo.provider(provider_id) if provider_id else None
-        if provider is None:
-            raise SendRefused("Выберите подключение и модель для этого чата")
-        if not provider.enabled:
-            raise SendRefused(f"Подключение «{provider.name}» выключено администратором")
-        if model not in provider.models:
-            raise SendRefused("Этой модели больше нет в подключении: выберите модель заново")
-        return provider, model
+        return rust.chat_connection(self.repo, chat_id)
 
     def set_provider(self, chat_id: str, provider_id: str | None, model: str) -> None:
         """FR-8.3: подключение и модель чата; None — ручной режим."""
-        if provider_id is not None:
-            provider = self.repo.provider(provider_id)
-            if provider is None or not provider.enabled or model not in provider.models:
-                raise SendRefused("Такого подключения или модели нет")
-        self.repo.set_chat_provider(chat_id, provider_id, model if provider_id else "")
+        rust.chat_set_provider(self.repo, chat_id, provider_id, model)
 
     def _turns(
         self, chat_id: str, items: list[Item], exclude: frozenset[int] = frozenset(),
@@ -1119,23 +813,7 @@ class ChatService:
         """Запрос из элементов чата без исключённых пользователем (exclude). Отпечаток OutgoingContext покрывает все
         тексты, поэтому другой состав — другой отпечаток. Состав, который не собрать (последним остался не вопрос), —
         Preview без запроса: на странице остаётся выбор, чтобы его поправить; без исключений — отказ, как прежде."""
-        turns, seqs, skipped, candidates = self._turns(chat_id, items, exclude)
-        excluded = sorted(exclude & {seq for seq, _, _ in candidates})
-        try:
-            outgoing = build_outgoing(state, turns, settings, provider.id if provider else "", model)
-        except DetectorError as exc:
-            raise SendRefused(str(exc)) from None
-        except NotSendable as exc:
-            if not excluded:
-                raise SendRefused(str(exc)) from None
-            refused = "Последним в запросе должен быть вопрос: включите в запрос последний текст"
-            return Preview(None, provider, sorted(skipped), candidates, excluded, refused)
-        if provider is not None:
-            outgoing.context = replace(outgoing.context, connection_binding=provider.binding())
-        skipped += [(seqs[number], "ответ до первого вопроса") for number in outgoing.skipped]
-        return Preview(outgoing, provider, sorted(skipped), candidates, excluded,
-                       in_request=_in_request(items, exclude, {seqs[n]: v for n, v in outgoing.counts.items()})[-1],
-                   elements={seqs[number]: text for number, text in outgoing.elements.items()})
+        return rust.chat_preview(self, chat_id, state, items, settings, provider, model, exclude)
 
     def outgoing(self, chat_id: str, exclude: frozenset[int] = frozenset()) -> Preview:
         """Экран подтверждения: запрос, как он уйдёт сейчас. Состояние чата не записывается."""
@@ -1151,15 +829,7 @@ class ChatService:
         значениям новые замены (словарь, пополненный после очистки), — stale: метки такого текста не восстановились бы
         во вставленном ответе, и копировать его нельзя, пока тексты чата не очищены заново. В журнал — ничего: скопирован
         ли текст, серверу неизвестно."""
-        state, _ = self.repo.load_state(chat_id)
-        before = state_to_json(state)
-        items = self.repo.items(chat_id)
-        preview = self._build(chat_id, state, items, self.repo.settings(), None, "", exclude)
-        preview.stale = state_to_json(state) != before
-        if preview.outgoing and preview.outgoing.sendable and not preview.stale:
-            payload = json.dumps([manual_turn(items), preview.in_request, preview.outgoing.context.digest()]).encode()
-            preview.manual_receipt = crypto.seal_receipt(self.repo.chat_secret(chat_id), payload, f"manual:{chat_id}")
-        return preview
+        return rust.manual_request(self, chat_id, exclude)
 
     def request_changes(self, chat_id: str, preview: Preview) -> list[tuple[int, str, str, str]] | None:
         if preview.outgoing is None or not preview.outgoing.sendable or preview.stale:
@@ -1171,11 +841,7 @@ class ChatService:
         return rust.request_changes(previous, current)
 
     def _require_active_sender(self, user_id: str) -> None:
-        user = self.repo.user(user_id)
-        if not user or user.disabled or (
-            user.auth_source == "studio" and not self.repo.studio_key_enabled(user_id, self.studio_issuer)
-        ):
-            raise SendRefused("Доступ к отправке отозван")
+        rust.active_sender(self, user_id, None)
 
     def _queued_cloud_guard(self, user_id: str, provider: Provider, model: str, settings: Settings,
                             current: Callable[[], tuple[Provider, str]]) -> Callable[[], None]:
@@ -1183,13 +849,7 @@ class ChatService:
         policies = dict(settings.policies)
 
         def validate() -> None:
-            try:
-                self._require_active_sender(user_id)
-                active, active_model = current()
-            except SendRefused:
-                raise SendRefused("Подключение изменилось: проверьте запрос ещё раз") from None
-            if active.binding() != binding or active_model != model or self.repo.policies() != policies:
-                raise SendRefused("Подключение или политика типов изменились: проверьте запрос ещё раз")
+            rust.check_queued_cloud(self, user_id, current, binding, model, policies)
 
         return validate
 
@@ -1200,30 +860,15 @@ class ChatService:
         self.require_no_transfer(chat_id)
         provider, model = self._connection(chat_id)
         item_id = uuid.uuid4().hex
-        built = {}
-        in_request = excluded = 0
+        preview, sent, validate = None, None, None
 
         def work(state: ChatState, items: list[Item], settings: Settings) -> tuple[list[Item], list[Item]]:
-            nonlocal in_request, excluded
-            if any(i.kind == "answer" and i.source == "api" and i.status in ("queued", "running") for i in items):
-                # Двойное нажатие прошло бы проверку отпечатка: идущий ответ в запрос не входит (оплаченный дубль).
-                raise SendRefused("Предыдущий ответ облака ещё идёт: дождитесь его или остановите")
-            preview = self._build(chat_id, state, items, settings, provider, model, exclude)
-            if preview.outgoing is None:
-                raise SendRefused(preview.refused)
-            outgoing = preview.outgoing
-            if outgoing.context.digest() != digest:
-                raise SendRefused("Запрос изменился после показа: проверьте его ещё раз")
-            if not outgoing.sendable:
-                raise SendRefused("В запросе найден оригинал или фрагмент запрещённого типа: отправка заблокирована")
-            built["context"] = outgoing.context
-            built["elements"] = preview.elements
-            built["validate"] = self._queued_cloud_guard(user_id, provider, model, settings, lambda: self._connection(chat_id))
-            in_request, excluded = preview.in_request, len(preview.excluded)
-            # Число — то, что ушло: вид чата пересчитать его не может, исключённые элементы запрос не хранит (FR-7.5).
-            meta = {"provider": provider.name, "model": model, "in_request": in_request, "included": sorted(preview.elements)}
-            status = "queued" if self.budget is not None else "running"
-            return [Item(item_id, 0, "answer", "", None, source="api", status=status, meta=meta)], []
+            nonlocal preview, sent, validate
+            item, preview, sent = rust.chat_cloud_submission(
+                self, chat_id, item_id, state, items, settings, provider, model, exclude, digest,
+            )
+            validate = self._queued_cloud_guard(user_id, provider, model, settings, lambda: self._connection(chat_id))
+            return [item], []
 
         self.live.start(item_id)
         try:
@@ -1231,13 +876,8 @@ class ChatService:
         except BaseException:
             self.live.finish(item_id)
             raise
-        context = built["context"]
-        sent = {
-            "provider": provider.id, "model": model, "messages": len(context.messages),
-            "chars": sum(len(text) for text in context.texts()), "excluded": excluded,
-        }
-        self._submit(self.send_submit, self.run_send, chat_id, item.id, user_id, context, link(provider), in_request,
-                     None, sent, built["validate"], built["elements"])
+        self._submit(self.send_submit, self.run_send, chat_id, item.id, user_id, preview.outgoing.context,
+                     link(provider), preview.in_request, None, sent, validate, preview.elements)
         return item
 
     def run_send(
@@ -1258,12 +898,7 @@ class ChatService:
 
         def before_send() -> None:
             with self.repo.lock:
-                if validate_cloud is not None:
-                    validate_cloud()
-                if live.cancel.is_set():
-                    raise SendRefused(live.reason or _STOPPED)
-                if sent is not None:
-                    self.repo.audit("cloud_send", user_id, chat_id, **sent)
+                rust.chat_before_send(self.repo, chat_id, user_id, live, sent, validate_cloud, None)
 
         def on_open(close) -> None:
             live.on_open(close)
@@ -1283,28 +918,10 @@ class ChatService:
             else:
                 messages = [{"role": m.role, "content": m.text} for m in context.messages]
                 with self.repo.lock:
-                    if live.cancel.is_set():
-                        raise SendRefused(live.reason or _STOPPED)
-                    local_client = get_local_client()
-                    if sent is not None:
-                        self.repo.audit("local_answer", user_id, chat_id, **sent)
+                    local_client = rust.chat_before_send(self.repo, chat_id, user_id, live, sent, None, get_local_client)
                 stream = local_client.answer_stream(messages, max_tokens=LOCAL_ANSWER_TOKENS, cancel=live.cancel,
                                                     outcome=outcome, on_open=live.on_open)
-            for piece in stream:
-                available = max(0, self.max_text_chars - live.size())
-                live.append(piece[:available])
-                if len(piece) > available:
-                    live.stop(f"Ответ длиннее {self.max_text_chars} знаков: дальше он не читается")
-                    break
-            if live.cancel.is_set():
-                error = live.reason or _STOPPED
-            elif outcome.get("incomplete"):
-                error, aborted = outcome["incomplete"], True
-            elif not live.text().strip():
-                error, aborted = "Провайдер не вернул текст ответа", True
-            elif outcome.get("truncated"):
-                aborted = bool(connection and connection.protocol == "responses")
-                error = "Ответ обрезан пределом длины, заданным в подключении"
+            error, aborted = rust.read_answer(live, stream, self.max_text_chars, outcome, connection)
         except cloud.LeakDetected as exc:
             error = "В исходящем тексте найден оригинал: запрос не отправлен"
             self.repo.audit("leak", user_id, chat_id, count=exc.count, stage="send")
@@ -1323,13 +940,8 @@ class ChatService:
             error = _SEND_INTERNAL
             self.repo.audit("error", user_id, chat_id, kind=type(exc).__name__, stage="send")
         text = live.text()
-        status = "done" if not error else "partial" if text else "failed"
         try:
-            item = self.repo.item(chat_id, item_id)
-            if item is not None:
-                meta = {key: value for key, value in item.meta.items() if key not in ("error", "aborted")}
-                meta |= ({"error": error} if error else {}) | ({"aborted": True} if aborted and text else {})
-                self.repo.finish_answer(chat_id, item_id, text, status, meta)
+            rust.finish_stream(self.repo, chat_id, item_id, text, error, aborted)
         except KeyError:
             pass                                          # чат удалили
         finally:
@@ -1347,14 +959,7 @@ class ChatService:
     def stop(self, chat_id: str, item_id: str) -> None:
         """FR-8.6: остановить потоковый ответ и сохранить полученную часть."""
         with self.repo.lock:
-            item = self.repo.item(chat_id, item_id)
-            if item is None or item.kind != "answer" or item.source not in ("api", "local"):
-                raise KeyError(item_id)
-            live = self.live.get(item_id)
-            if live is None:
-                if local_pending((item,)):
-                    raise SendRefused("Локальный ответ без потока нельзя остановить через этот запрос")
-                raise KeyError(item_id)
+            live = rust.chat_stop_target(self, chat_id, item_id)
         pool = getattr(self.send_submit, "__self__", None)
         if hasattr(pool, "cancel_item") and pool.cancel_item(chat_id, item_id):
             return
@@ -1372,14 +977,10 @@ class ChatService:
         via — откуда удалён (api), для журнала. gold — удалить и примеры эталона из этого чата (по умолчанию): без него
         они остаются в наборе под общим ключом, и удаляет их администратор."""
         with self.repo.lock:
-            chat = self.repo.chat(chat_id)
-            if chat is None:
+            removed = rust.chat_delete_rows(self.repo, chat_id, user_id, via, gold, shown, cleanup_digest)
+            if removed is None:
                 return
-            if (via != "user_deleted" and chat.user_id != user_id
-                    or cleanup_digest is not None and self.repo.studio_manual_owner(chat_id, cleanup_digest) != user_id):
-                raise KeyError(chat_id)
-            answers = self.repo.running_answers(chat_id)
-            count = self.repo.remove_chat_rows(chat_id, gold=gold, shown=shown)
+            answers, count = removed
         self.stop_chat(chat_id, answers)
         for submit in (self.submit, self.file_submit, self.send_submit):
             pool = getattr(submit, "__self__", None)
@@ -1438,20 +1039,15 @@ class ChatService:
         target = local_settings(self.repo)
         if not is_loopback(target.url) and not (confirm_originals and shown):
             raise SendRefused("Подтвердите отправку оригиналов на указанный узел")
-        built: dict[str, list[dict[str, str]]] = {}
+        messages = None
 
         def work(state: ChatState, items: list[Item], settings: Settings) -> tuple[list[Item], list[Item]]:
-            if local_pending(items):
-                # Двойная отправка формы заняла бы оба потока общего пула одной генерацией, а очистка ждала бы.
-                raise SendRefused(LOCAL_PENDING)
-            messages = self._local_messages(state, settings, items)
-            if shown is not None and shown != self._local_digest(target, messages):
-                raise SendRefused(_CHANGED)
-            built["messages"] = messages
-            return [Item(uuid.uuid4().hex, 0, "answer", "", None, source="local", status="queued")], []
+            nonlocal messages
+            item, messages = rust.chat_local_submission(self, uuid.uuid4().hex, state, items, settings, target, shown)
+            return [item], []
 
         [item] = self._apply(chat_id, work, validate=lambda: self.require_no_transfer(chat_id))
-        self._submit(self.submit, self.run_local, chat_id, item.id, user_id, built["messages"], target)
+        self._submit(self.submit, self.run_local, chat_id, item.id, user_id, messages, target)
         return item
 
     def run_local(self, chat_id: str, item_id: str, user_id: str, messages: list[dict[str, str]], target) -> None:
@@ -1466,14 +1062,7 @@ class ChatService:
                 client = self.engines.client()
             self.repo.audit("local_answer", user_id, chat_id, messages=len(messages))
             text, truncated = client.answer(messages, max_tokens=LOCAL_ANSWER_TOKENS)
-            if truncated == "content_filter":
-                self.repo.finish_answer(chat_id, item_id, text, "partial", {
-                    "error": "Ответ ограничен фильтром провайдера", "aborted": True,
-                })
-            elif truncated:
-                self.repo.finish_answer(chat_id, item_id, text, "partial", {"error": "Ответ обрезан пределом длины"})
-            else:
-                self.repo.finish_answer(chat_id, item_id, text, "done", {})
+            rust.finish_local(self.repo, chat_id, item_id, text, truncated)
         except KeyError:
             return                                        # чат удалили, пока ждали модель
         except Exception as exc:
@@ -1488,7 +1077,7 @@ class ChatService:
     # --- правки (FR-6) -------------------------------------------------------------
 
     def _edit(
-        self, chat_id: str, user_id: str, action: str, change: Callable[[ChatState, list[Item]], None],
+        self, chat_id: str, user_id: str, action: str, arguments: tuple,
         version: int | None = None, dry: bool = False, undone: str = "", summary: bool = False,
     ) -> EditPreview | None:
         """Правка состояния и повторная очистка входных текстов чата (FR-6.5, FR-6.8). Модели не вызываются.
@@ -1498,27 +1087,13 @@ class ChatService:
         Правка из UNDOABLE оставляет снимок состояния до себя для отмены (undo), одной глубины; undone — вид
         отменяемой правки, для журнала отмены."""
         version, expected_settings = _edit_version(version)
-        leaks = Counter()
         on = self._enabled(chat_id)
         done: dict[str, Any] = {}
 
         def work(state: ChatState, items: list[Item], settings: Settings) -> tuple[list[Item], list[Item]]:
-            done["settings"] = settings
-            if expected_settings and _settings_digest(settings, on) != expected_settings:
-                raise EditRefused(_CHANGED)
-            before = set(state.rules)
-            if action in UNDOABLE and not dry:
-                done["before"] = state_to_json(state)
-            change(state, items)
-            # Новые правила «скрывать» (выделение, смена типа) и что с ними стало: тип находки, политика которой строже
-            # типа правила, остаётся (5.7, шаг 4), и правка, которая нигде не легла, — отказ с причиной, а не тишина.
-            # Отмена возвращает правила, которые уже прошли эту проверку: ей не отказывают.
-            added = {} if action == "undo" else {
-                normalize(r.value): r.type for r in state.rules if r.action == "mask" and r not in before
-            }
-            held, applied = None, False
-            ruled = resolve.name_rules((r.value, r.type) for r in state.rules if r.action == "mask")
-            leaks.clear()                       # при повторе на свежем состоянии считаем заново
+            added, ruled, ranks = rust.chat_edit(
+                state, items, settings, on, action, arguments, expected_settings, dry, done,
+            )
 
             def replay_input(item):
                 layers, ran = _cached_layers(item, on)
@@ -1532,52 +1107,14 @@ class ChatService:
             def replay_answer(text):
                 sanitize(state, text or "", settings, answer=True)
 
-            ranks = {kind: STRICTNESS.get(policy, 0) for kind, policy in settings.policies.items()}
-            pairs, leaks["count"], refused = rust.replay_edit(
+            pairs, leaks, held = rust.replay_edit(
                 state, items, added, ranks, lambda value: _name_parts(value, added, ruled),
                 labels.SHAPE, _patterns(settings), replay_answer, replay_input, replace,
             )
-            held = EntityType(refused) if refused is not None else None
-            if held is not None and not applied:
-                raise EditRefused(
-                    f"Тип не изменён: значение найдено как {held.value}, и политика этого типа "
-                    f"(«{_STRICT_POLICIES[settings.policies[held]]}») строже выбранного. "
-                    "Открыть значение можно, сняв с него замену"
-                )
-            for old, fresh in pairs:
-                opened = {leak.entity_id for leak in leakcheck.check(old.sanitized or "", state, settings) if leak.entity_id}
-                fresh.exposed = sorted(set(old.exposed) | opened)
-            done["pairs"], done["items"] = pairs, items
-            return [], [fresh for _, fresh in pairs]
+            return [], rust.edit_updates(state, settings, done, pairs, leaks, held, leakcheck.check)
 
         if dry:
-            # Предпросмотр только читает: в журнал не пишется, как и экран подтверждения отправки (outgoing).
-            state, current = self.repo.load_state(chat_id)
-            if version is not None and current != version:
-                raise EditRefused(_CHANGED)
-            items, settings = self.repo.items(chat_id), self.repo.settings()
-            before = restore_answers(state, settings) if action == "restore_value" else None
-            previous = {}
-            fixed = 0
-            if before:
-                for item in items:
-                    if item.kind != "answer" or item.source == "local":
-                        continue
-                    if item.source == STUDIO_MANUAL or item.meta.get("restored_edited"):
-                        fixed += 1
-                    else:
-                        previous[item.id] = before(item.original).text
-            work(state, items, settings)
-            preview = EditPreview(action, f"{current}.{_settings_digest(settings, on)}",
-                                  _changes(done["pairs"], done["items"]), leaks["count"], snapshots=fixed)
-            if previous:
-                after_restore = restore_answers(state, settings)
-                for item in items:
-                    if item.id in previous and (text := after_restore(item.original).text) != previous[item.id]:
-                        preview.answers += 1
-                        if preview.answers <= 3:
-                            preview.examples.append(_example(previous[item.id], text))
-            return preview
+            return rust.preview_edit(self.repo, chat_id, action, version, on, work, done)
 
         def after(committed: int) -> None:
             done["version"] = committed
@@ -1594,18 +1131,17 @@ class ChatService:
 
         self._apply(chat_id, work, expected=version, after=after, validate=validate if version is not None else None)
         # В журнал — вид правки и сколько текстов она изменила, без значений (FR-11.2).
-        changed = sum(1 for old, fresh in done["pairs"] if fresh.sanitized != old.sanitized)
         if action == "undo":
-            self.repo.audit("edit_undo", user_id, chat_id, action=undone, texts=changed)
+            self.repo.audit("edit_undo", user_id, chat_id, action=undone, texts=done["changed"])
         else:
-            self.repo.audit("edit", user_id, chat_id, action=action, texts=changed)
-        if leaks["count"]:
-            self.repo.audit("leak", user_id, chat_id, count=leaks["count"])
-        return EditPreview(action, done["version"], _changes(done["pairs"], done["items"]), leaks["count"]) if summary else None
+            self.repo.audit("edit", user_id, chat_id, action=action, texts=done["changed"])
+        if done["leaks"]:
+            self.repo.audit("leak", user_id, chat_id, count=done["leaks"])
+        return EditPreview(action, done["version"], _changes(done["pairs"], done["items"]), done["leaks"]) if summary else None
 
     @admitted("rule")
     def refresh(self, chat_id: str, user_id: str) -> None:
-        self._edit(chat_id, user_id, "refresh", lambda state, items: None)
+        self._edit(chat_id, user_id, "refresh", ())
 
     @admitted("rule")
     def undo(self, chat_id: str, user_id: str, version: int | str | None = None, dry: bool = False) -> EditPreview | None:
@@ -1613,39 +1149,14 @@ class ChatService:
         за своими сущностями), входные тексты очищаются заново, как при правке. Снимок действует, только пока после
         правки в чате ничего не записано: иначе он не содержит новых сущностей, и отмена отказывает. Уже переданное —
         скопированное, скачанное, отправленное облаку — отмена не возвращает."""
-        snapshot = self.repo.undo_snapshot(chat_id)
-        if snapshot is None:
-            if version is not None and self.repo.chat_version(chat_id) != _edit_version(version)[0]:
-                raise EditRefused(_UNDO_STALE)
-            raise EditRefused(_NOTHING_TO_UNDO)
-        before, kind, made, current = snapshot
-        if made != current:
-            if not dry:
-                self.repo.clear_undo(chat_id, made)
-            raise EditRefused(_UNDO_STALE)
-        if version is not None and _edit_version(version)[0] != made:
-            raise EditRefused(_CHANGED)
-        # Версия — всегда та, что дала правка: запись, успевшая между чтением снимка и отменой, её отклонит.
-        result = self._edit(chat_id, user_id, "undo", lambda state, items: ops.revert(state, before), version if version is not None else made, dry, kind)
-        if result is not None:
-            result.action = kind
-        return result
+        return rust.undo_edit(self, chat_id, user_id, version, dry)
 
     @admitted("rule")
     def mask_value(
         self, chat_id: str, user_id: str, item_id: str, value: str, type_: EntityType,
         version: int | None = None, dry: bool = False, *, summary: bool = False,
     ) -> EditPreview | None:
-        def change(state: ChatState, items: list[Item]) -> None:
-            item = next((i for i in items if i.id == item_id and i.kind == "input" and i.status == "done"), None)
-            cleaned = value.strip()
-            if item is None or not cleaned:
-                raise EditRefused("выделите фрагмент текста")
-            if normalize(cleaned) not in normalize(item.original):
-                raise EditRefused("такого фрагмента в тексте нет")
-            ops.mask(state, cleaned, type_)
-
-        return self._edit(chat_id, user_id, "mask", change, version, dry, summary=summary)
+        return self._edit(chat_id, user_id, "mask", (item_id, value, type_), version, dry, summary=summary)
 
     @admitted("rule")
     def unmask(
@@ -1656,49 +1167,18 @@ class ChatService:
         if not cleaned:
             raise EditRefused("пустое значение")
 
-        def change(state: ChatState, items: list[Item]) -> None:
-            for value in cleaned:
-                ops.unmask(state, value)
-
-        return self._edit(chat_id, user_id, "unmask", change, version, dry, summary=summary)
+        return self._edit(chat_id, user_id, "unmask", tuple(cleaned), version, dry, summary=summary)
 
     @admitted("rule")
     def retype(
         self, chat_id: str, user_id: str, entity_id: str, type_: EntityType, version: int | None = None, dry: bool = False,
     ) -> EditPreview | None:
-        def change(state, items):
-            if state.entities[entity_id].key.startswith("occurrence:"):
-                raise EditRefused("Для отдельного вхождения смена типа недоступна. Сначала отмените разделение или объедините его.")
-            ops.retype(state, entity_id, type_)
-
-        return self._edit(chat_id, user_id, "retype", change, version, dry)
+        return self._edit(chat_id, user_id, "retype", (entity_id, type_), version, dry)
 
     @admitted("rule")
     def split_person(self, chat_id: str, user_id: str, item_id: str, selected: set[str], value: str,
                      version: int | None = None, dry: bool = False) -> EditPreview | None:
-        def change(state: ChatState, items: list[Item]) -> None:
-            if state.written:
-                raise EditRefused(_WRITTEN)
-            item = next((i for i in items if i.id == item_id and i.kind == "input" and i.status == "done"), None)
-            if item is None:
-                raise KeyError(item_id)
-            spans = {f"{span['start']}:{span['end']}": span["entity_id"] for span in item.spans}
-            if not selected or not selected <= spans.keys() or not 1 <= len(value) <= 200:
-                raise EditRefused("Выберите вхождения и укажите имя для восстановления")
-            owners = {spans[key] for key in selected}
-            if len(owners) != 1:
-                raise EditRefused("Выберите вхождения одной замены")
-            entity = state.entities[next(iter(owners))]
-            if entity.type is not EntityType.PERSON and not (
-                entity.type is EntityType.ORG and orgs.legal_forms_differ(entity.forms)
-            ):
-                raise EditRefused("Выберите вхождения человека или организации с разными правовыми формами")
-            count = sum(span["entity_id"] in owners for i in items if i.kind == "input" for span in i.spans)
-            if len(selected) >= count:
-                raise EditRefused("Оставьте хотя бы одно вхождение под прежней заменой")
-            ops.split_person(state, item_id, selected, value, entity.type)
-
-        return self._edit(chat_id, user_id, "split", change, version, dry)
+        return self._edit(chat_id, user_id, "split", (item_id, selected, value), version, dry)
 
     @admitted("rule")
     def merge(
@@ -1707,14 +1187,7 @@ class ChatService:
         if keep_id == drop_id:
             raise EditRefused("выберите две разные сущности")
 
-        def change(state: ChatState, items: list[Item]) -> None:
-            if state.written:
-                raise EditRefused(_WRITTEN)
-            if state.entities[keep_id].type is not state.entities[drop_id].type:
-                raise EditRefused("объединять можно только сущности одного типа")
-            ops.merge_entities(state, keep_id, drop_id)
-
-        return self._edit(chat_id, user_id, "merge", change, version, dry)
+        return self._edit(chat_id, user_id, "merge", (keep_id, drop_id), version, dry)
 
     @admitted("rule")
     def set_restore_value(self, chat_id: str, user_id: str, entity_id: str, value: str,
@@ -1723,70 +1196,21 @@ class ChatService:
         if not cleaned:
             raise EditRefused("пустое значение")
 
-        def change(state: ChatState, items: list[Item]) -> None:
-            if state.written:
-                raise EditRefused(_WRITTEN)
-            ops.set_restore_value(state, entity_id, cleaned)
-
-        return self._edit(chat_id, user_id, "restore_value", change, version, dry)
+        return self._edit(chat_id, user_id, "restore_value", (entity_id, cleaned), version, dry)
 
     # --- эталонный набор (FR-6.10, QA-1) --------------------------------------------------
 
     @staticmethod
     def gold_digest(item: Item, state: ChatState, revision: str) -> str:
-        kinds = [state.entities[span["entity_id"]].type.value for span in item.spans]
-        return hashlib.sha256(json.dumps([item.original, item.spans, kinds, item.strict_config, revision],
-                                         sort_keys=True).encode()).hexdigest()
+        return rust.chat_gold_digest(item, state, revision)
 
     def gold_defaults(self, chat_id: str, item: Item) -> tuple[dict, dict]:
-        previous = {}
-        for gold_id, meta in self.repo.gold_links(chat_id).items():
-            if meta.get("item") == item.id:
-                row = self.repo.gold_annotation(gold_id)
-                if row is None or row[0] != item.original:
-                    previous = meta | {"checks": []}
-                    continue
-                contexts = {(span["start"], span["end"]): span.get("secret_context", "") for span in row[1]}
-                return meta, {sp["entity_id"]: contexts.get((sp["start"], sp["end"]), "") for sp in item.spans}
-        return previous, {}
+        return rust.chat_gold_defaults(self.repo, chat_id, item)
 
     def save_gold(self, chat_id: str, user_id: str, item_id: str, *, scenario: str | None = None,
                   checks: tuple[str, ...] | None = None, purpose: str = "", source: str | None = None,
                   secret_contexts: dict[str, str] | None = None, shown: str | None = None) -> str:
         """Проверенный пользователем текст и итоговая разметка — копией под общим ключом."""
-        from cleaner.eval.coverage import metadata
-
-        state, version = self.repo.load_state(chat_id)
-        item = self.repo.item(chat_id, item_id)
-        if item is None or item.kind != "input":
-            raise KeyError(item_id)
-        if item.status != "done":
-            raise EditRefused("текст ещё не очищен")
-        revision = self.repo.gold_item_revision(chat_id, item_id, item.original) if shown is not None else None
-        if shown is not None and shown != self.gold_digest(item, state, revision):
-            raise EditRefused(_CHANGED)
-        previous, contexts = self.gold_defaults(chat_id, item)
-        try:
-            reviewed = metadata(
-                previous.get("scenario", "") if scenario is None else scenario,
-                previous.get("checks", ()) if checks is None else checks,
-                purpose or previous.get("purpose", ""),
-                (previous.get("source") if source is None else source) or f"chat:{chat_id}",
-            )
-            reviewed["strict_config"] = item.strict_config
-        except ValueError as exc:
-            raise EditRefused(str(exc)) from None
-        secret_contexts = contexts | (secret_contexts or {})
-        if any(value not in ("", "format_key", "free") for value in secret_contexts.values()):
-            raise EditRefused("Неизвестный вид эталонного секрета")
-        spans = rust.gold_spans(item.spans, state.entities, secret_contexts)
-        try:
-            gold_id = self.repo.add_gold(
-                user_id, item.original, spans, reviewed, source_item=(chat_id, item_id, version), shown=revision,
-            )
-        except StaleState:
-            raise EditRefused(_CHANGED) from None
-        except ValueError as exc:
-            raise EditRefused(str(exc)) from None
-        self.repo.audit("gold_added", user_id, chat_id, spans=len(spans))
-        return gold_id
+        return rust.chat_save_gold(
+            self.repo, chat_id, user_id, item_id, scenario, checks, purpose, source, secret_contexts, shown,
+        )

@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import json
 import os
 import threading
 from collections.abc import Callable, Mapping
@@ -21,6 +20,7 @@ from cleaner.core.detect.ner_models import NerModels
 from cleaner.ingest.documents import Docling
 from cleaner.ingest.extract import Extractor
 from cleaner.local_llm import LocalLLM, LocalLLMConfig, check_address
+from cleaner.native import rust
 from cleaner.storage.db import transaction
 from cleaner.storage.repo import Repository
 
@@ -37,27 +37,15 @@ class LocalSettings:
 
 
 def local_settings(repo: Repository) -> LocalSettings:
-    defaults = LocalSettings()
     with repo.lock:
-        trusted = repo.setting("local_llm.trusted")
-        return LocalSettings(
-            url=repo.setting("local_llm.url") or defaults.url,
-            model=repo.setting("local_llm.model") or defaults.model,
-            trusted=frozenset(json.loads(trusted)) if trusted else frozenset(),
-            schema=(repo.setting("local_llm.schema") or "response_format") == "response_format",
-            ocr_model=repo.setting("local_llm.ocr_model") or defaults.ocr_model,
-        )
+        return rust.storage.local_settings(repo, LocalSettings)
 
 
 def save_local_settings(repo: Repository, settings: LocalSettings) -> None:
     """ValueError, если адрес не петлевой, не частный и не доверенный (SEC-12): тогда ничего не записано."""
     check_address(settings.url, settings.trusted)
     with repo.lock, transaction(repo.conn):
-        repo.set_setting("local_llm.url", settings.url)
-        repo.set_setting("local_llm.model", settings.model)
-        repo.set_setting("local_llm.trusted", json.dumps(sorted(settings.trusted)))
-        repo.set_setting("local_llm.schema", "response_format" if settings.schema else "prompt")
-        repo.set_setting("local_llm.ocr_model", settings.ocr_model)
+        rust.storage.save_local_settings(repo, settings)
 
 
 class Engines:

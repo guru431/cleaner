@@ -224,6 +224,9 @@ pub fn convert(
 }
 
 #[cfg(feature = "python")]
+#[path = "annotations_snapshots.rs"]
+mod snapshots;
+#[cfg(feature = "python")]
 pub use python::register;
 #[cfg(feature = "python")]
 mod python {
@@ -252,6 +255,87 @@ mod python {
     fn bio_spans(offsets: Vec<(usize, usize)>, tags: Vec<String>) -> Option<Vec<Detection>> {
         bio(&offsets, &tags)
     }
+    type Annotated = (String, Vec<Detection>);
+
+    #[pyfunction]
+    fn bio_tokens(
+        py: Python<'_>,
+        tokens: Vec<String>,
+        tags: Vec<String>,
+        text: Option<String>,
+    ) -> PyResult<Option<Annotated>> {
+        if tokens.len() != tags.len() {
+            return Ok(None);
+        }
+        let mut offsets = Vec::with_capacity(tokens.len());
+        let mut position = 0;
+        let original = if let Some(original) = text {
+            let chars: Vec<_> = original.chars().collect();
+            let source = PyString::new(py, &original);
+            let re = py.import("re")?;
+            for token in &tokens {
+                let mut start = position;
+                if token.chars().next().is_some_and(|c| !space(c)) {
+                    while start < chars.len() && space(chars[start]) {
+                        start += 1;
+                    }
+                }
+                let end = start + token.chars().count();
+                if end <= chars.len() && chars[start..end].iter().copied().eq(token.chars()) {
+                    offsets.push((start, end));
+                    position = end;
+                } else {
+                    // Preserve CPython's Unicode IGNORECASE equivalences on
+                    // non-literal matches, including dotted and dotless I.
+                    let escaped = re.call_method1("escape", (token,))?;
+                    let regex = re.call_method1("compile", (escaped, re.getattr("IGNORECASE")?))?;
+                    let found = regex.call_method1("search", (&source, position))?;
+                    if found.is_none() {
+                        return Ok(None);
+                    }
+                    let span: (usize, usize) = found.call_method0("span")?.extract()?;
+                    offsets.push(span);
+                    position = span.1;
+                }
+            }
+            original
+        } else {
+            for token in &tokens {
+                let end = position + token.chars().count();
+                offsets.push((position, end));
+                position = end + 1;
+            }
+            tokens.join(" ")
+        };
+        Ok(bio(&offsets, &tags).map(|spans| (original, spans)))
+    }
+
+    #[pyfunction]
+    fn dataset_record<'py>(
+        py: Python<'py>,
+        text: &str,
+        spans: Vec<Detection>,
+        labels: HashMap<String, String>,
+        unmapped: &Bound<'py, PyAny>,
+        limit: usize,
+        gap: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let mut unknown = vec![];
+        let mut mapped = vec![];
+        for (start, end, label) in spans {
+            if let Some(kind) = labels.get(&label) {
+                mapped.push((start, end, kind.clone()));
+            } else {
+                unknown.push(label);
+            }
+        }
+        unmapped.call_method1("update", (unknown,))?;
+        let record = PyDict::new(py);
+        record.set_item("text", text)?;
+        record.set_item("spans", convert_dataset(py, text, mapped, limit, gap)?)?;
+        Ok(record)
+    }
+
     #[pyfunction]
     fn convert_dataset<'py>(
         py: Python<'py>,
@@ -288,6 +372,9 @@ mod python {
         Ok(out)
     }
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        snapshots::register(m)?;
+        m.add_function(wrap_pyfunction!(bio_tokens, m)?)?;
+        m.add_function(wrap_pyfunction!(dataset_record, m)?)?;
         m.add_function(wrap_pyfunction!(join_names, m)?)?;
         m.add_function(wrap_pyfunction!(bio_spans, m)?)?;
         m.add_function(wrap_pyfunction!(convert_dataset, m)?)?;

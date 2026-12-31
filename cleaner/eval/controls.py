@@ -1,12 +1,12 @@
 """Synthetic controls for unnecessary redaction and for the clean–restore cycle."""
-from collections import defaultdict
 from dataclasses import dataclass
 
 from cleaner.core.entities import ops
 from cleaner.core.pipeline import sanitize
 from cleaner.core.restore import restore
-from cleaner.core.types import ChatState, DictEntry, EntityType, Policy, Settings
+from cleaner.core.types import ChatState, EntityType, Policy, Settings
 from cleaner.eval.metrics import Predict
+from cleaner.native import rust
 
 
 _NEGATIVES = {
@@ -42,68 +42,21 @@ _RESTORES = (
 
 
 def negatives(predict: Predict) -> dict[str, dict[str, int]]:
-    result = {}
-    for scenario, texts in _NEGATIVES.items():
-        changed, chars = 0, 0
-        for text in texts:
-            spans = predict(text)
-            changed += bool(spans)
-            chars += sum(end - start for start, end, _ in spans)
-        result[scenario] = {"documents": len(texts), "changed": changed, "chars": chars}
-    return result
+    return rust.eval_negatives(_NEGATIVES, predict)
 
 
 def restoration() -> list[dict]:
-    cycle = defaultdict(lambda: {"cases": 0, "restored": 0, "kept": 0, "unknown": 0, "errors": 0})
-    for case in _RESTORES:
+    def check(case):
         state = ChatState("control", bytes(32))
         clean_settings = Settings(policies={type_: Policy.HIDE for type_ in case.hidden})
         for value, type_ in case.rules:
             ops.mask(state, value, type_)
         cleaned = sanitize(state, case.prompt, clean_settings)
-        result = restore(state, case.answer, clean_settings)
-        group = cycle[case.scenario, case.policy]
-        group["cases"] += 1
-        if (case.issued and case.issued not in cleaned.sanitized or result.text != case.expected or
-                [segment.kind for segment in result.segments if segment.kind] != [case.kind]):
-            group["errors"] += 1
-        else:
-            counter = {"kept_by_policy": "kept", "unknown": "unknown"}.get(case.kind, "restored")
-            group[counter] += 1
-    return [
-        {"scenario": scenario, "policy": policy, **counts} for (scenario, policy), counts in cycle.items()
-    ]
+        return cleaned.sanitized, restore(state, case.answer, clean_settings)
+
+    return rust.eval_restoration(_RESTORES, check)
 
 
 def variants() -> dict:
     """Compare equivalent inputs, including the echo seen by the user."""
-    errors = {}
-    phone = DictEntry(EntityType.PHONE, "123456789")
-    term = DictEntry(EntityType.TERM, "123")
-    for name in ("spacing", "order", "case", "separator", "messages"):
-        mismatches = 0
-        for policy in (Policy.MASK, Policy.HIDE, Policy.BLOCK):
-            for alternate in (False, True):
-                state = ChatState("variants", bytes(32))
-                kind = EntityType.PHONE
-                entries = (term, phone) if alternate and name == "order" else (phone, term)
-                text = "123 456 789" if alternate or name == "order" else "123456789"
-                if name == "separator":
-                    kind, entries, text = EntityType.MAC, (), "00:1A:2B:3C:4D:5E"
-                if name in ("case", "messages"):
-                    kind, entries, text = EntityType.EMAIL, (), "test@example.org"
-                settings = Settings(always=entries, policies={kind: policy})
-                if name == "messages" and alternate:
-                    sanitize(state, text, settings)
-                result = sanitize(state, text, settings)
-                echo = result.sanitized
-                if alternate and name == "case":
-                    echo = echo.lower()
-                if alternate and name == "separator":
-                    echo = echo.replace(":", "-")
-                original = restore(state, echo, settings).text
-                mismatches += (bool(result.blocked or result.leaks) != (policy is Policy.BLOCK) or
-                               result.sanitized == text or (policy is Policy.HIDE and original.lower() != echo.lower()) or
-                               (policy is Policy.MASK and original.lower() != text.lower()))
-        errors[name] = mismatches
-    return errors
+    return rust.eval_variants(sanitize, restore)

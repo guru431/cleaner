@@ -1,7 +1,6 @@
 """Облачная модель и локальная вместо облачной (FR-8, FR-9.4): выбор подключения, экран подтверждения,
 поток ответа событиями сервера, остановка."""
 import asyncio
-import json
 import threading
 from collections.abc import AsyncIterator, Iterable
 from time import monotonic
@@ -198,8 +197,7 @@ def stream(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
     перезагружается и показывает полное восстановление. Только чтение: генерация от соединения не зависит."""
     own_chat(request, chat_id, viewer)
     item = repo_of(request).item(chat_id, item_id)
-    if item is None or item.kind != "answer" or item.source != "api":
-        raise HTTPException(404, "Ответ не найден")
+    progress = rust.AnswerEvents(item, False, monotonic(), MAX_WAIT)
     service = service_of(request)
     live = service.live.get(item_id)
     try:
@@ -209,32 +207,21 @@ def stream(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
     restorer = StreamRestorer(state, repo_of(request).settings())
 
     async def events() -> AsyncIterator[str]:
-        seen = 0
-        waiting = item.status == "queued"
-        deadline = monotonic() + MAX_WAIT
         while True:
             if await request.is_disconnected():
                 return
             if live is not None:
-                if waiting:
+                if progress.waiting:
                     status = await anyio.to_thread.run_sync(repo_of(request).item_status, chat_id, item_id)
-                    waiting = status == "queued"
-                    if status == "running":
-                        yield "event: started\ndata: {}\n\n"
-                    elif not waiting:
-                        yield "event: done\ndata: {}\n\n"
-                        return
-                    elif not live.finished and monotonic() >= deadline:
-                        # Аварийный предел для потерянного задания. Читатель не отменяет отправку.
-                        yield "event: timeout\ndata: {}\n\n"
-                        return
+                    frame = progress.queued(status, live.finished, monotonic())
+                    if frame is not None:
+                        terminal, data = frame
+                        yield data
+                        if terminal:
+                            return
                 text = live.text()
-                if len(text) > seen:
-                    # Восстановление всего показанного префикса — в потоке, не в цикле событий: на длинном ответе
-                    # с большой таблицей оно идёт десятки миллисекунд и остановило бы страницы всех пользователей.
-                    shown = await anyio.to_thread.run_sync(restorer.feed, text[seen:])
-                    seen = len(text)
-                    yield f"data: {json.dumps({'text': shown}, ensure_ascii=False)}\n\n"
+                if len(text) > progress.seen:
+                    yield await anyio.to_thread.run_sync(progress.push, text, restorer)
             if live is None or live.finished:
                 yield "event: done\ndata: {}\n\n"
                 return

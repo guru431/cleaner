@@ -78,11 +78,12 @@ type Changes = (
 );
 type Hit = (usize, String);
 
+#[path = "entities_snapshot.rs"]
+pub(super) mod snapshot;
+
 // Exact-spelling chats can consult the source tables while keeping the
 // current pass's writes private. A lookup never outlives this call.
-#[derive(FromPyObject)]
-#[pyo3(from_item_all)]
-pub(super) struct Written<'py> {
+struct Written<'py> {
     index: Bound<'py, PyDict>,
     entities: Bound<'py, PyDict>,
     issued: Bound<'py, PyDict>,
@@ -183,8 +184,7 @@ struct Resolver<'a, 'py> {
     runs: HashMap<usize, bool>,
 }
 
-#[pyfunction]
-pub(super) fn resolve_entities<'py>(
+fn resolve_entities<'py>(
     text: &str,
     key: &[u8],
     resources: &Bound<'py, PyAny>,
@@ -384,7 +384,7 @@ impl Resolver<'_, '_> {
         let Some(entity) = snapshot.index.get_item((kind, key))? else {
             return Ok(None);
         };
-        let row: Row = self.resources.call_method1("_row", (entity,))?.extract()?;
+        let row = snapshot::entity_row(&entity)?;
         let i = self.rows.len();
         self.ids.insert(row.0.clone(), i);
         self.index
@@ -779,7 +779,18 @@ impl Resolver<'_, '_> {
         } else {
             let (source, prefix) = entity::parse(&key).ok_or_else(invalid)?;
             if self.text_ips.is_none() {
-                self.text_ips = Some(self.resources.call_method0("text_addresses")?.extract()?);
+                // Reserve the same real spellings as the final leak check,
+                // including padded IPv4 octets and escaped separators.
+                let mut tokens = Vec::new();
+                crate::address::addresses(self.text, true, true, true, |a| {
+                    let end = if a.bare.contains(':') {
+                        a.bare_end
+                    } else {
+                        a.end
+                    };
+                    tokens.push(&self.text[a.start..end]);
+                });
+                self.text_ips = Some(entity::addresses(tokens.into_iter(), self.mapped_dotted));
                 self.open_ips = Some(super::addresses(
                     self.open.iter().map(String::as_str),
                     self.mapped_dotted,

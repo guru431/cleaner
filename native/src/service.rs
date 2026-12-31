@@ -8,12 +8,70 @@ use pyo3::{
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+macro_rules! fields {
+    ($py:expr, $($key:expr => $value:expr),+ $(,)?) => {{
+        let fields = PyDict::new($py);
+        $(fields.set_item($key, $value)?;)+
+        fields
+    }};
+}
+pub(crate) use fields;
+
+#[path = "service_delivery.rs"]
+pub(crate) mod delivery;
 #[path = "service_edits.rs"]
 mod edits;
+#[path = "service_gold.rs"]
+mod gold;
+#[path = "service_input.rs"]
+mod input;
+#[path = "service_manual.rs"]
+mod manual;
+#[path = "service_rules.rs"]
+mod rules;
+#[path = "service_view.rs"]
+mod view;
 
 type Obj<'py> = Bound<'py, PyAny>;
 type List<'py> = Bound<'py, PyList>;
 type Dict<'py> = Bound<'py, PyDict>;
+
+fn reject<T>(py: Python<'_>, message: &str) -> PyResult<T> {
+    Err(PyErr::from_value(
+        py.import("cleaner.service")?
+            .getattr("EditRefused")?
+            .call1((message,))?,
+    ))
+}
+
+fn changed<T>(py: Python<'_>) -> PyResult<T> {
+    let service = py.import("cleaner.service")?;
+    reject(py, service.getattr("_CHANGED")?.extract()?)
+}
+
+pub(crate) fn refused<T>(py: Python<'_>, message: &str, code: &str) -> PyResult<T> {
+    let class = py.import("cleaner.service")?.getattr("SendRefused")?;
+    Err(PyErr::from_value(
+        class.call((message,), Some(&fields!(py, "code" => code)))?,
+    ))
+}
+
+fn replace<'py>(row: &Obj<'py>, fields: &Dict<'py>) -> PyResult<Obj<'py>> {
+    row.py()
+        .import("dataclasses")?
+        .getattr("replace")?
+        .call((row,), Some(fields))
+}
+
+fn metadata<'py>(item: &Obj<'py>, omit: &[&str]) -> PyResult<Dict<'py>> {
+    let meta = item.getattr("meta")?.cast::<PyDict>()?.copy()?;
+    for &key in omit {
+        if meta.contains(key)? {
+            meta.del_item(key)?;
+        }
+    }
+    Ok(meta)
+}
 
 fn flag(map: &Dict<'_>, key: &str) -> PyResult<bool> {
     Ok(map
@@ -112,10 +170,14 @@ fn manual_turn(items: &List<'_>) -> PyResult<String> {
 
 #[pyfunction]
 fn local_pending(items: &Obj<'_>) -> PyResult<bool> {
+    pending_answer(items, Some("local"))
+}
+
+pub(crate) fn pending_answer(items: &Obj<'_>, source: Option<&str>) -> PyResult<bool> {
     for item in items.try_iter()? {
         let item = item?;
         if item.getattr("kind")?.eq("answer")?
-            && item.getattr("source")?.eq("local")?
+            && (source.is_none() || item.getattr("source")?.eq(source)?)
             && matches!(
                 item.getattr("status")?.extract::<&str>()?,
                 "queued" | "running"
@@ -592,7 +654,13 @@ fn text_changes<'py>(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    delivery::register(m)?;
     edits::register(m)?;
+    gold::register(m)?;
+    input::register(m)?;
+    manual::register(m)?;
+    rules::register(m)?;
+    view::register(m)?;
     m.add_function(wrap_pyfunction!(request_counts, m)?)?;
     m.add_function(wrap_pyfunction!(last_included, m)?)?;
     m.add_function(wrap_pyfunction!(manual_turn, m)?)?;

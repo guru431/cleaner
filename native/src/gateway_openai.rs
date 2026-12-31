@@ -24,7 +24,8 @@ fn chat_part<'py>(owner: &Obj<'py>, index: &Obj<'py>, delta: &Obj<'py>) -> PyRes
     Ok(out)
 }
 
-fn chat_close<'py>(owner: &Obj<'py>, slot: &Obj<'py>) -> PyResult<Obj<'py>> {
+#[pyfunction(name = "agent_chat_close")]
+fn chat_close<'py>(owner: &Obj<'py>, slot: &Obj<'py>, complete: bool) -> PyResult<Obj<'py>> {
     let py = owner.py();
     let pairs = owner.getattr("pairs")?.cast_into::<PyList>()?;
     let calls = slot.getattr("native")?.call_method1(
@@ -33,7 +34,7 @@ fn chat_close<'py>(owner: &Obj<'py>, slot: &Obj<'py>) -> PyResult<Obj<'py>> {
             owner.getattr("_restore_arguments")?,
             owner.getattr("hold")?,
             owner.getattr("tool_names")?,
-            false,
+            complete,
             &pairs,
         ),
     )?;
@@ -62,7 +63,7 @@ fn agent_chat_finish<'py>(owner: &Obj<'py>, complete: bool) -> PyResult<Bound<'p
             out.append(chat_part(owner, &index, &record!(py,"content"=>rest))?)?;
         }
         let calls = if complete {
-            chat_close(owner, &slot)?
+            chat_close(owner, &slot, false)?
         } else {
             slot.getattr("native")?.call_method0("cut")?
         };
@@ -155,7 +156,7 @@ fn agent_chat_feed<'py>(owner: &Obj<'py>, event: &Dict<'py>) -> PyResult<Bound<'
                 slot.getattr("shown")?.call_method1("append", (&shown,))?;
                 emit("content", &shown)?;
             }
-            emit("tool_calls", &chat_close(owner, &slot)?)?;
+            emit("tool_calls", &chat_close(owner, &slot, false)?)?;
         } else {
             if shown.is_truthy()? {
                 slot.getattr("shown")?.call_method1("append", (&shown,))?;
@@ -294,6 +295,17 @@ fn close_texts<'py>(
         finish_part(owner, out, &key, &part)?;
     }
     Ok(())
+}
+
+#[pyfunction]
+fn agent_responses_close<'py>(
+    owner: &Obj<'py>,
+    item_id: &Obj<'py>,
+    output_index: &Obj<'py>,
+) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(owner.py());
+    close_texts(owner, &out, Some((item_id, output_index)))?;
+    Ok(out)
 }
 
 #[pyfunction]
@@ -635,6 +647,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(
         m,
         agent_chat_feed,
+        chat_close,
+        agent_responses_close,
         agent_chat_finish,
         agent_responses_feed,
         agent_responses_cut,

@@ -6,11 +6,9 @@
 """
 from __future__ import annotations
 
-import hashlib
 import importlib.metadata
 import json
 import os
-import re
 import shutil
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -68,9 +66,8 @@ def _fetch_gliner(target: Path) -> None:
         if not config.get("encoder_config") or not (source / "tokenizer.json").is_file():
             raise ValueError("GLiNER: нет конфигурации основы или токенизатора")
         weights = source / "pytorch_model.bin"
-        with weights.open("rb") as handle:
-            if hashlib.file_digest(handle, "sha256").hexdigest() != "da21d12e61e3da22cb93d2663b8593e752c440479a68a647b061447bcd8f9e42":
-                raise ValueError("GLiNER: неверная контрольная сумма весов")
+        if rust.hash_model_file(weights) != "da21d12e61e3da22cb93d2663b8593e752c440479a68a647b061447bcd8f9e42":
+            raise ValueError("GLiNER: неверная контрольная сумма весов")
         GLiNER.from_pretrained(str(source), local_files_only=True).save_pretrained(target, safe_serialization=True)
         # Файл ONNX quint8 — для ветки B2 задачи 3 (ner_models.GLINER_ONNX): чтобы переключение не требовало загрузки.
         (target / "onnx").mkdir(exist_ok=True)
@@ -103,27 +100,6 @@ def _spec(directory: str, fetch: Callable[[Path], None]) -> ModelSpec:
 
 
 SPECS = (_spec(RUBERT_DIR, _fetch_rubert), _spec(GLINER_DIR, _fetch_gliner), _spec(DOCLING_DIR, _fetch_docling))
-_SHA256 = re.compile(r"[0-9a-f]{64}")
-_REDOWNLOAD = "удалите каталог и выполните models download"
-
-
-def _check_manifest(spec: ModelSpec, files: dict[str, str]) -> None:
-    raw = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
-    if spec.hashes and hashlib.sha256(raw).hexdigest() not in spec.hashes:
-        raise ValueError(f"{spec.directory}: контрольные суммы не совпадают с закреплёнными")
-
-
-def _files(directory: Path) -> dict[str, str]:
-    if directory.is_symlink() or directory.is_junction():
-        raise ValueError("Ссылки в каталоге модели запрещены")
-    result: dict[str, str] = {}
-    for path in sorted(directory.rglob("*")):
-        if path.is_symlink() or path.is_junction():
-            raise ValueError("Ссылки в каталоге модели запрещены")
-        if path.is_file() and path.name != MANIFEST:
-            result[path.relative_to(directory).as_posix()] = rust.hash_model_file(path)
-            continue
-    return result
 
 
 def prepare_download(models_dir: Path) -> Path:
@@ -174,10 +150,7 @@ def install(models_dir: Path, spec: ModelSpec, fetch: Callable[[Path], None] | N
         for cache in sorted(incoming.rglob(".cache"), key=lambda path: len(path.parts), reverse=True):
             if cache.is_dir():
                 shutil.rmtree(cache, ignore_errors=True)
-        files = _files(incoming)
-        _check_manifest(spec, files)
-        if not files or set(spec.required) - files.keys():
-            raise ValueError(f"{spec.directory}: загрузчик не подготовил все обязательные файлы")
+        files = rust.model_installation(incoming, spec.directory, spec.required, spec.hashes)
         manifest = {"source": spec.source, "revision": spec.revision(), "files": files}
         (incoming / MANIFEST).write_text(json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8")
         try:
@@ -194,34 +167,4 @@ def verify(models_dir: Path, spec: ModelSpec) -> list[str]:
     """Каталог — та поставка, которую закрепляет spec: источник и ревизия манифеста, обязательные файлы, sha256
     каждого файла. Самосогласованный каталог прежней ревизии или пустой манифест — тоже провал: это проверка полноты
     и версии поставки. Для штатных моделей корневые хеши закреплены в SPECS."""
-    final = models_dir / spec.directory
-    if final.is_symlink() or final.is_junction() or (final / MANIFEST).is_symlink():
-        return ["Ссылки в каталоге модели запрещены"]
-    if not final.is_dir():
-        return ["нет каталога: выполните models download"]
-    try:
-        manifest = json.loads((final / MANIFEST).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        manifest = None
-    expected = manifest.get("files") if isinstance(manifest, dict) else None
-    if not isinstance(expected, dict) or not all(
-        isinstance(name, str) and isinstance(digest, str) and _SHA256.fullmatch(digest) for name, digest in expected.items()
-    ):
-        return ["нет манифеста или он повреждён"]
-    problems = []
-    if not expected:
-        problems.append(f"в манифесте нет файлов: {_REDOWNLOAD}")
-    if manifest.get("source") != spec.source:
-        problems.append(f"источник {manifest.get('source')} вместо {spec.source}: {_REDOWNLOAD}")
-    if manifest.get("revision") != spec.revision():
-        problems.append(f"ревизия {manifest.get('revision')} вместо закреплённой {spec.revision()}: {_REDOWNLOAD}")
-    problems += [f"в манифесте нет обязательного файла {name}" for name in spec.required if name not in expected]
-    try:
-        _check_manifest(spec, expected)
-        actual = _files(final)
-    except ValueError as exc:
-        return [str(exc)]
-    problems += [f"изменён файл {name}" for name in sorted(expected) if name in actual and actual[name] != expected[name]]
-    problems += [f"нет файла {name}" for name in sorted(set(expected) - set(actual))]
-    problems += [f"лишний файл {name}" for name in sorted(set(actual) - set(expected))]
-    return problems
+    return rust.model_issues(models_dir, spec.directory, spec.source, spec.revision(), spec.required, spec.hashes)

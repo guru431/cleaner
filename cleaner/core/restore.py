@@ -1,27 +1,25 @@
 """Восстановление: обратная подстановка оригиналов в ответ модели."""
 from __future__ import annotations
 
-import bisect
 import functools
 import heapq
 import html
-import ipaddress
 import re
 import unicodedata
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from html.entities import html5 as _ENTITIES
+from types import SimpleNamespace
 
 from cleaner.core import surrogates
 from cleaner.core.detect.base import load_builtin
-from cleaner.core.entities import hostmap, labels, macsid, netmap, ops
+from cleaner.core.entities import hostmap, labels, netmap, ops
 from cleaner.core.entities.names import FIXED_RANK
-from cleaner.core.types import ChatState, EntityType, Policy, Settings, Surrogate
+from cleaner.core.types import ChatState, EntityType, Policy, Settings
 from cleaner.native import rust
 
 Replaced = tuple[str, str]          # текст и вид выделения
 Piece = tuple[str, str | None, str]     # текст, вид выделения (None — кусок ещё не обработан) и его запись в ответе
-Handler = Callable[[re.Match[str]], Replaced | None]
 
 # Начало адреса с хостом — как его разбирает браузер (WHATWG URL). У особых схем (http, https, ws, wss, ftp)
 # после двоеточия пропускается любая череда «/» и «\», даже пустая: «https:\\evil…», «https:/\evil…» и
@@ -115,8 +113,7 @@ _REF_BREAK = r"[ \t]*\r?\n(?:[ \t]*+>)*+"
 # ответа, как в CSS, и адреса в нём проверяются вместе со ссылкой. Каждый шаг атомарен, совпадение есть всегда:
 # «@import/*@import/*…» читается до конца один раз — поиск, который мог бы не найти строку и откатиться,
 # перечитывал бы незакрытый комментарий от каждого @import, и время было бы квадратичным. Нашей ссылка
-# считается, только если наши все адреса в ней при любом прочтении ссылок на знаки (_Restorer._is_own,
-# _readings).
+# считается, только если наши все адреса в ней при любом прочтении ссылок на знаки (restore_links.rs).
 _LINK = re.compile(
     rf"\]\((?P<md>{_MD_DESTINATION}(?=\))|[^\r\n]*)(?:\)|(?=[\r\n]|\Z))"
     r"|(?P<stylesheet><style\b[^>]*>[\s\S]*?(?:</style\s*>|\Z))"
@@ -153,65 +150,7 @@ _URL_HOSTS = re.compile(
     re.IGNORECASE,
 )
 _MAILTO_SCHEME = re.compile(r"(?<![\w+.-])mailto:", re.IGNORECASE)
-_URL_EDGE = "".join(map(chr, range(33)))  # WHATWG: крайние управляющие символы C0 и пробел
-# Ссылка на знак HTML («&#47;», «&#x2F», «&sol;», «&nbsp» без «;») — так же, как её находит html.unescape.
-_CHARREF = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[^\t\n\f <&#;]{1,32};?)")
-# Числовая ссылка, которую раскрывает CommonMark: только с «;», до семи десятичных или шести шестнадцатеричных цифр.
-_MD_NUMERIC = re.compile(r"&#(?:[0-9]{1,7}|[xX][0-9a-fA-F]{1,6});")
-_ASCII_ALNUM = frozenset("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 
-
-# Экранирование CommonMark: «\» перед знаком препинания ASCII — сам этот знак, и в тексте, и в цели ссылки. Ссылку на знак
-# CommonMark раскрывает только с «;» и с именем из букв и цифр или числом; другой «&» — просто знак, и экранирования за ним
-# раскрываются: «&https\:\/\/evil…» — это «&https://evil…» (раньше «&» с 32 знаками за ним читался одной ссылкой на знак).
-_MD_DECODED = re.compile(rf"\\[!-/:-@\[-`{{-~]|{_MD_NUMERIC.pattern}|&[A-Za-z][A-Za-z0-9]{{0,31}};")
-# «\», которая осталась в адресе, Markdown-читатели (cmark-gfm, remark-gfm, marked, markdown-it, mistune) кодируют в
-# «%5C»: она уже не кончает ни имя пользователя, ни хост, и «https://наш\@evil…» ведёт на evil. В таком прочтении
-# вместо «\» стоит этот знак: хост с ним (как с «%5C» и с NUL) браузер отвергает, и адрес никуда не ведёт.
-_ENCODED_BACKSLASH = "\0"
-
-
-@functools.lru_cache(maxsize=1)
-def _readers():
-    return rust.LinkReaders(_ENTITIES, [html.unescape(f"&#{n};") for n in range(160)])
-
-
-def _md(text: str) -> str:
-    """Текст так, как его прочтёт CommonMark: ссылки на знаки по его правилам и экранирования «\\» («https\\:\\/\\/…» —
-    это «https://…»). Одним проходом слева направо, как у него: «\\&colon;» — это «&colon;», а не «:»."""
-    return _readers().md(text, False)[0]
-
-
-def _md_map(text: str) -> tuple[str, list[int]]:
-    """Текст так, как его прочтёт CommonMark (_md), и для каждого его знака — начало его записи в text, а в конце — len(text):
-    отрезок прочтения [a, b) записан в text[where[a]:where[b]]."""
-    return _readers().md(text, True)
-
-
-def _readings(text: str, markdown: bool = False) -> Iterator[str]:
-    """Текст ссылки так, как его прочтут: как есть (CSS в элементе style и в файле, простой текст), в тексте HTML,
-    в значении атрибута HTML и в цели ссылки CommonMark. Ссылки на знаки браузер и CommonMark раскрывают до разбора
-    адреса: «&#47;&#47;evil…» в атрибуте — это «//evil…», «наш&commat;evil…» — «наш@evil…». Где окажется ответ,
-    неизвестно, поэтому ссылка наша, только если наша при каждом прочтении. Одного html.unescape мало: в атрибуте
-    «&#47;&#47;наш&nbspevil…» — один хост с «&nbsp» внутри, а html.unescape раскрыл бы «&nbsp» в пробел, и хост
-    оборвался бы на нашем имени. markdown — цель ссылки Markdown, голый адрес или адрес простого текста для
-    remark-gfm: в них CommonMark раскрывает и экранирования «\\» (_md), а «\\», которая осталась, Markdown-читатели
-    кодируют в «%5C» (_ENCODED_BACKSLASH) — и в раскрытом тексте, и в голом адресе, который они берут из записи как
-    есть; remark-gfm берёт его раскрытым, если хост в записи не подошёл (srv_01\\.evil…). В атрибуте и в CSS «\\»
-    остаётся собой — браузер читает её как «/». Одинаковые прочтения проверяются один раз."""
-    # Callers stop at the first disallowed reading. Decode the remaining variants only on demand.
-    yield text
-    if "&" not in text and not (markdown and "\\" in text):
-        return
-    yield from _readers().variants(text, markdown)
-    return
-
-
-# Слово простого текста и начало адреса, которое в нём ищет remark-gfm (react-markdown — во многих чатах): он
-# раскрывает ссылки на знаки и экранирования «\» и уже в раскрытом тексте делает ссылкой «http://», «https://» и
-# «www.» до пробела, табуляции или перевода строки (mdast-util-gfm-autolink-literal, transformGfmAutolinkLiterals).
-_WORD = re.compile(r"[^ \t\r\n]+")
-_PROSE_START = re.compile(r"https?://|www\.", re.IGNORECASE)
 # Ссылка без схемы и без «www.», которую делает markdown-it с linkify (linkify-it 5, fuzzyLink включён по умолчанию; это
 # markdown-it 14 — предпросмотр VS Code и чаты на нём; linkify-it 6 и markdown-it 15 его выключили): имя с точкой, последняя
 # часть которого — домен верхнего уровня из списка linkify-it без учёта регистра: двухбуквенный из его таблицы, один из
@@ -245,75 +184,24 @@ _FUZZY_TLD = re.compile(
 _FUZZY_NAME = re.compile(
     rf"(?<!{_FUZZY_LETTER})(?<![-.])(?:{_FUZZY_LETTER}|-)*+(?:\.++(?:{_FUZZY_LETTER}|-)++)++\.*+"
 )
-_FUZZY_PREFIXES = "$+=^`|"      # буквы, после которых ссылка linkify-it может начаться, но с которых — нет
 # Путь ссылки — за «/», «?» или «#» сразу после имени или порта; без них ссылка — одно имя. Путь у linkify-it кончается не
 # дальше пробела, управляющего знака, «<», «>» и «｜» — до них он и берётся: знак препинания в конце, который linkify-it
 # в ссылку не берёт, — в сторону ссылки. Но и раньше: на непарной скобке или кавычке («наш/[evil.ru/…», «наш/x"evil.ru/…»),
 # а markdown-it — на выделении и зачёркивании («наш/x*evil.ru/…*», «наш/x~~evil.ru/…~~»), и за ними начинается следующая
 # ссылка. Поэтому имена внутри пути проверяются как начала своих ссылок, как внутри ссылки со схемой.
 _FUZZY_PATH_START = re.compile(r"(?::\d++)?+[/?#]")
-_FUZZY_PATH = re.compile(rf"{_FUZZY_PATH_START.pattern}[^\s<>\uff5c\x00-\x1f\x7f-\x9f]*+")
-# Голый адрес e-mail делают ссылкой mailto cmark-gfm (GitHub), remark-gfm, micromark и marked: имя до «@» из букв и цифр
-# ASCII и «._+-», у cmark-gfm — до прежнего «@» («<EMAIL_1>.boss@evil…» — имя «contoso.ru.boss»), домен из них и «_» через
-# точки, без проверки суффикса, и с точкой впереди («@.evil…»); у cmark-gfm точка бывает и только в имени («<EMAIL_1>@zip»),
-# а marked отступает назад, пока домен не кончится буквой или цифрой без «-» и «_» за ней («evil.dev_» — «evil.de»).
-# cmark-gfm и remark-gfm ищут адрес в тексте после раскрытия экранирований и ссылок на знаки («petrov\@evil…»,
-# «petrov&#64;evil…»). И markdown-it с linkify (linkify-it 5, fuzzyEmail): у него в имени ещё «;:&=$,» и «"», и начинается
-# оно после пробела, начала текста, «"», «(», «<» или «>» («{"a":"petrov","b":"x@evil…» в сжатом JSON — одно имя), но не
-# сразу после прежнего «@» (в «<EMAIL_1>,boss@evil…» его нет); домен — из его букв (и не ASCII) и «-», последняя часть — из
-# его списка (_FUZZY_TLD) или адрес IPv4. _EMAIL_AT — «@», за которым может идти домен хоть одного из них.
-_EMAIL_GFM = _ASCII_ALNUM | frozenset("._+-")
-_EMAIL_NAME = _EMAIL_GFM | frozenset(";:&=$,\"")
-_EMAIL_AT = re.compile(rf"@(?=[-_.]|{_FUZZY_LETTER})")
-_EMAIL_GFM_DOMAIN = re.compile(r"\.?+[A-Za-z0-9_-]++(?:\.[A-Za-z0-9_-]++)*+")
-_EMAIL_MARKED_DOMAIN = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*[A-Za-z0-9])+(?![-_])")
-_EMAIL_FUZZY_DOMAIN = re.compile(rf"(?:{_FUZZY_LETTER}|-)++(?:\.(?:{_FUZZY_LETTER}|-)++)++")
-# Начало другой ссылки посреди домена обрывает его: remark-gfm делает ссылки из «www.» и «https://» после знака
-# препинания раньше адресов («…evil.dev.www.…» — домен «…evil.dev»), markdown-it — ссылку со схемой после не буквы ASCII
-# («…пример.рфhttps://…»). У markdown-it домен обрывает и код: «`» для linkify-it — буква, но кусок текста, где он ищет
-# адрес, кончается перед кодом («…~evil.example.org`;)`»); парная ли кавычка, видно только разбором Markdown. Так же — перед
-# зачёркиванием «~~» («~~<ACCOUNT_1>@пример.рф~~»: «~» для linkify-it — тоже буква).
-_LINK_START = re.compile(r"(?<![A-Za-z0-9])(?:www\.|(?:https?|ftp)://)", re.IGNORECASE)
-# Ссылка linkify-it со схемой или с «//» берёт в имя пользователя знаки только до первого «@» (src_auth: до 50, без пробелов
-# и «@/[]()») и кончается за хостом после него: у браузера хост такой ссылки — за первым «@», а у всего адреса, если в нём
-# дальше, до «/», «?», «#» или пробела, есть ещё «@», — за последним («https://petrova@ivanov@contoso.ru» — ссылка на узел
-# ivanov, «https://ivanov@contoso.rumailto:ivanov@contoso.ru» — на contoso.rumailto). Ищется в восстановленном тексте: «@»
-# бывает и в оригинале (<EMAIL_1>). Хост — до порта, шире, чем у linkify-it, — в сторону ссылки; хост в скобках — до «/» и
-# «@»: незакрытая «[» иначе читалась бы до конца ответа с каждого «//». Каждый просмотр кончается на ближайшей «/».
-_FIRST_AT = re.compile(
-    r"(?:(?:https?|ftp):)?//([^\s@/\[\]()]{1,50})@(\[[^\]\s/@\[]*\]|[^\s/\\:?#@\[\]<>]+)(?=[^/?#\\\s]*@)", re.IGNORECASE,
-)
-_RESTORED = frozenset({"restored", "altered", "derived"})
-_COUNTER = {
-    "restored": "restored", "altered": "altered", "derived": "derived", "unknown": "unknown", "kept_by_policy": "kept",
-    "foreign_link": "foreign_links",
-}
 # Вне тегов HTML — текст до первого «<» и участки от «>» до ближайшего «<» или кавычки, если между «<» и
 # этой «>» кавычек нет. Кавычка оставляет атрибут в теге: «>» могла стоять в значении («<a title="a>b"
 # href=…»). Любой «<», не только «<буква», и любая кавычка — в сторону ссылки; поиск линеен: каждая
 # попытка кончается на ближайшем «<».
 _OUTSIDE_TAGS = re.compile(r"<[^<>\"']*>([^<\"']*)")
-_HOST_TYPES = frozenset({EntityType.IP, EntityType.HOST, EntityType.DOMAIN})
-# Знаки ASCII в конце хоста, которых нет в доменах верхнего уровня и которые браузер не превращает в букву, цифру или
-# точку: без «-», «.» и «%» («%2e» браузер раскрывает в точку до разбора хоста). «/?#\:@» хост и так кончают.
-_UNRESOLVABLE_TAIL = re.compile(r"(?<=[^\W_])[!\"$&'()*+,;<=>^_`{|}~]+$")
-_IPV4 = re.compile(r"(?<![\w.])\d{1,3}(\\{0,2}\.)\d{1,3}\1\d{1,3}\1\d{1,3}(?!\w|\\{0,2}\.\d)")   # и через «\.», «\\.»
 
 
-_PREFIX_AFTER = re.compile(r"/\d")
-_PREFIX_LENGTH = re.compile(r"/(\d{1,2})(?!\d)")
-# Рядом с заменой — точка (или «\.», «\\.») и часть имени или метка: замена — часть имени.
-_PART_BEFORE = re.compile(r"[\w>\]-]\\{0,2}\.$")
-_PART_AFTER = re.compile(r"\\{0,2}\.[^\W_]")
-
-
-def _one_prefix(original: str, type_: EntityType, text: str, end: int) -> str:
-    """Сеть, за заменой которой ответ сам пишет длину префикса, восстанавливается без своей: метка сети и подмена-адрес
-    сети IPv6 и публичной IPv4 в чатах, сохранённых раньше (6.3), длины префикса не несут, и «<IP_1>/64» иначе дало бы
-    «…/64/64». Остаётся длина, которую написал ответ."""
-    if type_ is EntityType.IP and "/" in original and _PREFIX_AFTER.match(text, end):
-        return original.split("/")[0]
-    return original
+def _outside_tags(text: str) -> list[tuple[int, int]]:
+    masked = labels.TOLERANT.sub(lambda m: "x" * len(m[0]), text)
+    masked = labels.SHAPE.sub(lambda m: "x" * len(m[0]), masked)
+    first = masked.find("<")
+    return [(0, len(text) if first < 0 else first), *(m.span(1) for m in _OUTSIDE_TAGS.finditer(masked))]
 
 
 @dataclass(frozen=True)
@@ -340,89 +228,6 @@ def retained_segments(before: str, after: str, segments: list[Segment]) -> list[
     return [replace(segments[i], start=start, end=end) for i, start, end in retained]
 
 
-def _unbracket(host: str) -> str:
-    if host.startswith("[") and host.endswith("]") and not host.startswith("[["):
-        return host[1:-1]
-    return host
-
-
-def _nowhere(token: str) -> bool:
-    """Адрес без схемы («//TODO:…» в коде, «//share/…», «\\\\fs01\\home\\…») после восстановления не ведёт на
-    внешний узел: в нём нет ни точки, ни того, что браузер превратит в точку («%2E», «。»), ни «@», «[» и второго
-    адреса, а хост — не число (браузер читает «//1572395042» как IPv4). Такой хост — одно имя без домена. Точка сразу
-    после «\\» — экранирование регулярного выражения («.*\\\\.host-1\\\\.domain-1…», «\\\\bhost-1\\\\.…» в строке JSON):
-    «\\» кончает хост (WHATWG URL, путь UNC), и за ней начинается путь, а у «\\\\.» в начале хост начинается пустой
-    частью и чужим узлом становится, только если точка есть дальше в нём самом."""
-    text = unicodedata.normalize("NFKC", token)
-    hosts = _URL_HOSTS.findall(text)
-    return (
-        not re.search(r"(?<!\\)\.|[%。@\[]", text) and len(hosts) <= 1
-        and not any(re.fullmatch(r"\d+|0x[0-9a-f]*", host, re.IGNORECASE) for host in hosts)
-    )
-
-
-@functools.lru_cache(maxsize=1)
-def _bare_links():
-    return rust.BareLinks(_FUZZY_LETTER, _FUZZY_TLD.pattern)
-
-
-def _joined(pieces: list[Piece]) -> tuple[str, list[int]]:
-    """Текст кусков и начала кусков в нём с его длиной в конце."""
-    starts = [0]
-    for piece, _, _ in pieces:
-        starts.append(starts[-1] + len(piece))
-    return "".join(piece for piece, _, _ in pieces), starts
-
-
-def _at(starts: list[int], position: int) -> int:
-    """Номер куска, в котором стоит знак position; starts — начала кусков в тексте и его длина в конце."""
-    return bisect.bisect_right(starts, position) - 1
-
-
-def _restored_from(pieces: list[Piece]) -> list[int]:
-    """Для каждого куска — номер первого восстановленного куска не раньше него (len(pieces) — такого нет): есть ли
-    оригинал в отрезке кусков, видно сразу, сколько бы ссылок ни делили один путь."""
-    out = [len(pieces)] * (len(pieces) + 1)
-    for i in range(len(pieces) - 1, -1, -1):
-        out[i] = i if pieces[i][1] in _RESTORED else out[i + 1]
-    return out
-
-
-def _written(pieces: list[Piece], starts: list[int], start: int, end: int) -> str | None:
-    """Запись в ответе того, что восстановление поставило в text[start:end]; None, если граница делит замену."""
-    out = []
-    for i in range(_at(starts, start), _at(starts, end - 1) + 1):
-        text, _, raw = pieces[i]
-        if text == raw:
-            out.append(raw[max(start - starts[i], 0):end - starts[i]])
-        elif start <= starts[i] and starts[i + 1] <= end:
-            out.append(raw)
-        else:
-            return None
-    return "".join(out)
-
-
-def _split(pieces: list[Piece], pattern: re.Pattern[str] | surrogates.Finder, handler: Handler) -> list[Piece]:
-    """Применяет handler к совпадениям pattern в ещё не обработанных кусках."""
-    out: list[Piece] = []
-    for text, kind, raw in pieces:
-        if kind is not None:
-            out.append((text, kind, raw))
-            continue
-        position = 0
-        for m in pattern.finditer(text):
-            replaced = handler(m)
-            if replaced is None:
-                continue
-            if m.start() > position:
-                out.append((text[position:m.start()], None, text[position:m.start()]))
-            out.append((*replaced, m.group()))
-            position = m.end()
-        if position < len(text):
-            out.append((text[position:], None, text[position:]))
-    return out
-
-
 class _Restorer:
     def __init__(self, state: ChatState, settings: Settings, *, allow_code_arguments: bool = True,
                  max_bytes: int | None = None):
@@ -431,9 +236,6 @@ class _Restorer:
         self.settings = settings
         self.exact = surrogates.Finder(state)
         self.issued = set(state.issued.values())      # свои замены сущностей; имени узла целиком среди них нет
-        self.fake_nets: set[int] = set()
-        self._open_addresses: set[str] | None = None     # открытые адреса — при первом адресе в фиктивной подсети
-        self.macs = {}
         self.generic = load_builtin().generic_labels
         self._suffixes = hostmap.active_suffixes()
         self._native_extras = None
@@ -445,51 +247,25 @@ class _Restorer:
         self.counters = dict.fromkeys(
             ("restored", "altered", "derived", "unknown", "kept", "foreign_links"), 0
         )
-        self.tags: tuple[str, list[tuple[int, int]], list[int]] | None = None    # ответ и участки вне тегов
         self.base = False           # в ответе есть <base>: адреса без узла разрешаются против его узла
         self.allow_code_arguments = allow_code_arguments
         self.hold: frozenset[EntityType] = frozenset()      # типы, которые сейчас остаются заменами (SecretGuard)
         self.held = 0
+        self.guarded = _GUARDED
 
     @functools.cached_property
     def _link_hosts(self):
-        """Индекс выданных имён и доменов собирается при первой проверке хоста ссылки."""
-        state = self.state
-        # Имя длиннее 253 знаков чаты, сохранённые до 15.10.2026, хранят целиком; его части выданы и сами, и оно
-        # проверяется по ним (6.4) — иначе дерево ниже было бы глубиной в тысячи частей.
-        own_hosts = {
-            text.lower() for text, surrogate in state.surrogates.items()
-            if surrogate.kind in ("host", "ip", "ip6") and len(surrogate.original or "") <= hostmap.MAX_NAME
-        }
+        """Индекс выданных имён и доменов по снимку суффиксов на начало восстановления."""
         with hostmap.using_suffixes(self._suffixes):
-            domains = labels.domain_labels(state)
-        issued = {fake.lower() for slot, fake in state.issued.items() if slot.endswith("|dns")}
-        marked = [(text, text in domains) for text, s in state.surrogates.items()
-                  if s.kind == "label" and (text in domains or state.entities[s.entity_id].type in _HOST_TYPES)]
-        return rust.LinkHosts(own_hosts, marked, issued, self.generic)
+            domains = labels.domain_labels(self.state)
+        return rust.link_hosts(self.state, domains, self.generic, hostmap.MAX_NAME)
 
-    def run(self, pieces: list[Piece], links: bool, tolerant: bool = True) -> list[Piece]:
-        """tolerant — восстанавливать и искажённые записи меток (FR-7.3); без него — только точные."""
-        if links:
-            pieces = _split(pieces, _LINK, self._link)
-            pieces = _split(pieces, _WORD, self._prose)
-        result = self.exact.native.restore(
-            pieces, tolerant, self.state.label_style == "square", self.state.foreign_labels, self,
-            FIXED_RANK, self.max_bytes,
-        )
-        if result is None:
-            raise RestoreLimit("response_expansion_limit")
-        pieces, counts = result
-        self.held += counts.pop("held", 0)
+    def run(self, text: str, links: bool, tolerant: bool = True, guard: SecretGuard | None = None) -> list[Piece]:
+        """Проверка ссылок, подстановки и проверка появившихся адресов за один вызов."""
+        pieces, counts = rust.restore_answer(self, text, links, tolerant, guard, FIXED_RANK, _grammar())
         for name, count in counts.items():
             self.counters[name] += count
-        if self._native_extras is not None:
-            pieces, counts = self._native_extras.apply(
-                pieces, self.state.net_key, self.settings.policies.get(EntityType.IP, Policy.MASK), self, FIXED_RANK,
-            )
-            for name, count in counts.items():
-                self.counters[name] += count
-        return self._fuzzy(pieces) if links else pieces
+        return pieces
 
     def join(self, pieces: list[Piece]) -> str:
         # Apply the same limit to look-ahead inside links as to the final result.
@@ -498,517 +274,24 @@ class _Restorer:
             raise RestoreLimit("response_expansion_limit")
         return result
 
-    def _inner(self, text: str, exact: bool = False) -> str:
-        """Что получилось бы из text без учёта ссылок; счётчики не трогает."""
-        saved = dict(self.counters)
-        try:
-            return self.join(self.run([(text, None, text)], links=False, tolerant=not exact))
-        finally:
-            self.counters = saved
-
-    def _fuzzy(self, pieces: list[Piece]) -> list[Piece]:
-        """Голые адреса e-mail (_emails) и ссылки linkify-it без схемы и без «www.» (_FUZZY_NAME) — в уже восстановленном
-        тексте: их начало видно только в нём («<ACCOUNT_1>@evil…», «<TERM_1>/?q=…», «host-1.domain-1.example/…» — «.example»
-        нет в списке linkify-it, а «.ru» есть). Внутри чужой ссылки, как у _link, остаётся запись ответа, и вся ссылка
-        помечается foreign_link. Адреса — первыми: метка, оставленная в чужом адресе, открывает ссылку linkify-it сразу
-        за своей «>» («<EMAIL_1>evil.ru/#contoso.ru»), а в ссылке, оставленной записью ответа, нового адреса не бывает."""
-        if not any(kind in _RESTORED for _, kind, _ in pieces):
-            return pieces
-        text, starts = _joined(pieces)
-        if links := self._emails(pieces, starts, text) + self._first_at(pieces, starts, text):
-            pieces = self._foreign_links(pieces, starts, sorted(links))
-            text, starts = _joined(pieces)
-        restored = _restored_from(pieces)
-        links = [(start, end) for start, host_end, end in _bare_links().candidates(text)
-                 if self._fuzzy_foreign(pieces, starts, restored, text, start, host_end, end)]
-        return self._foreign_links(pieces, starts, links) if links else pieces
-
-    def _fuzzy_foreign(
-        self, pieces: list[Piece], starts: list[int], restored: list[int], text: str, start: int, host_end: int, end: int,
-    ) -> bool:
-        """Уйдёт ли оригинал по ссылке linkify-it text[start:end] с путём на чужой узел. Оригинал только в хосте
-        («Петров.md/x», «newbox.contoso.ru» — имя, выведенное из частей, 7, шаг 4) запросом не уходит; ссылка, которую
-        целиком дало одно значение, — запись пользователя. Иначе хост должен быть нашим, как у ссылки со схемой: его
-        запись в ответе проверяет _host_is_ours, а хост, граница которого делит замену, — чужой; хост, который восстановился
-        в имя узла из запроса, — наш, как домен адреса e-mail (_email_foreign). restored — _restored_from."""
-        if _at(starts, start) == _at(starts, end - 1):
-            return False
-        if restored[_at(starts, host_end)] > _at(starts, end - 1):
-            return False
-        if text[start:host_end].lower() in self._original_hosts:
-            return False
-        host = _written(pieces, starts, start, host_end)
-        return host is None or not self._host_is_ours(host)
-
-    def _first_at(self, pieces: list[Piece], starts: list[int], text: str) -> list[tuple[int, int]]:
-        """Ссылки linkify-it с хостом за первым «@» (_FIRST_AT), которые уводят оригинал из имени пользователя на узел не из
-        запроса, — начало и конец каждой в text. У браузера хост всего адреса — за последним «@», и его проверили _LINK и
-        правило узлов из запроса; у ссылки с одним «@» хосты совпадают, и её этот поиск не находит."""
-        found = [m for m in _FIRST_AT.finditer(text) if m.group(2).strip("[]").lower() not in self._original_hosts]
-        if not found:
-            return []
-        restored = _restored_from(pieces)
-        return [(m.start(), m.end(2)) for m in found if restored[_at(starts, m.start(1))] <= _at(starts, m.end(1) - 1)]
-
-    def _emails(self, pieces: list[Piece], starts: list[int], text: str) -> list[tuple[int, int]]:
-        """Голые адреса e-mail, которые уводят оригинал на чужой домен, — начало и конец каждого в text. Кроме самого текста
-        адреса ищутся в его прочтении CommonMark (_md_map), как у cmark-gfm и remark-gfm, но только их видами: markdown-it
-        экранирования и ссылки на знаки отделяет от текста, в котором ищет адреса. В самом тексте адреса проверяются слева
-        направо: чужой адрес оставляет записью ответа и «@» в значении («<EMAIL_1>»), и за ней тогда начинается имя
-        linkify-it следующего адреса (_email_names)."""
-        decoded_links: list[tuple[int, int]] = []
-        if "\\" in text or "&" in text:
-            decoded, where = _md_map(text)
-            if decoded != text:
-                self._native_emails(decoded_links, pieces, starts, decoded, where)
-                decoded_links.sort()
-        links: list[tuple[int, int]] = []
-
-        def reverted(position: int) -> bool:
-            """Оставит ли записью ответа восстановленный знак position уже найденный чужой адрес: обработанный кусок, который
-            адрес задел хоть краем, остаётся записью целиком (_foreign_links) — «<EMAIL_1>», домен которого дотянул прежний
-            адрес до её «@»."""
-            k = _at(starts, position)
-            if pieces[k][1] not in _RESTORED:
-                return False
-            for spans in (decoded_links, links):        # начала адресов — по возрастанию
-                i = bisect.bisect_left(spans, (starts[k + 1],)) - 1
-                if i >= 0 and spans[i][1] > starts[k]:
-                    return True
-            return False
-
-        self._native_emails(links, pieces, starts, text, reverted=reverted)
-        return decoded_links + links
-
-    def _native_emails(
-        self, out: list[tuple[int, int]], pieces: list[Piece], starts: list[int], text: str, where: list[int] | None = None,
-        reverted: Callable[[int], bool] | None = None,
-    ) -> None:
-        mapped = where or range(len(text) + 1)
-        for at, gfm, fuzzy, run, domains in _bare_links().addresses(text):
-            if fuzzy > run and reverted is not None and reverted(run - 1):
-                fuzzy = run
-            name = min(gfm, fuzzy)
-            if name == at or not any(
-                pieces[i][1] in _RESTORED for i in range(_at(starts, mapped[name]), _at(starts, mapped[at] - 1) + 1)
-            ):
-                continue
-            links = []
-            for loose, end, tld in domains:
-                if not loose:
-                    links.append((gfm, end))
-                elif where is None and fuzzy < at and (tld or self._cuttable(pieces, starts, at + 1, end)):
-                    links.append((fuzzy, end))
-            out.extend(self._email_links(pieces, starts, text, mapped, at, links))
-
-    def _email_links(
-        self, pieces: list[Piece], starts: list[int], text: str, mapped: list[int] | range, at: int,
-        links: list[tuple[int, int]],
-    ) -> list[tuple[int, int]]:
-        links = list(dict.fromkeys(links))
-        if any(     # первой чужой ссылки довольно: поиск кончается на ней
-            self._email_foreign(pieces, starts, mapped[start], mapped[at], mapped[at + 1], mapped[end], text[at + 1:end])
-            for start, end in links
-        ):
-            return [(mapped[min(start for start, _ in links)], mapped[max(end for _, end in links)])]
-        return []
-
-    @staticmethod
-    def _cuttable(pieces: list[Piece], starts: list[int], start: int, end: int) -> bool:
-        """Начинается ли внутри text[start:end] восстановленный кусок: если его оставят записью ответа (чужая ссылка рядом),
-        метка в ней («<EMAIL_1>») оборвёт здесь домен, и суффикс домена станет другим."""
-        return any(pieces[i][1] in _RESTORED for i in range(_at(starts, start) + 1, _at(starts, end - 1) + 1))
-
-    def _email_foreign(
-        self, pieces: list[Piece], starts: list[int], start: int, at: int, domain_start: int, end: int, domain: str,
-    ) -> bool:
-        """Уйдёт ли оригинал по ссылке mailto на чужой домен — правило mailto (раздел 7) для голого адреса. В тексте кусков
-        ссылка — [start, end), «@» в at, домен с domain_start; domain — домен так, как его прочтёт читатель. Оригинал только в
-        домене уходит разве что в DNS, как у ссылки linkify-it (_fuzzy_foreign); адрес, который целиком дало одно значение, —
-        запись пользователя, и так же «@» с доменом из одного значения («To:<EMAIL_1>», «"user":"<ACCOUNT_1>","mail":
-        "<EMAIL_1>"»: имя у markdown-it длиннее, а письмо уходит на домен пользователя). Домен без известного суффикса (кроме
-        адреса IPv4) письма не примет: его нет в DNS («<EMAIL_1>.png» — «contoso.ru.png»), если только восстановленный кусок
-        внутри не может его оборвать (_cuttable). Иначе домен должен быть нашим по записи в ответе (_host_is_ours, после
-        раскрытия экранирований), а домен, граница которого делит замену, — чужой."""
-        last = _at(starts, end - 1)
-        if _at(starts, start) == last:
-            return False
-        if not any(pieces[i][1] in _RESTORED for i in range(_at(starts, start), _at(starts, at - 1) + 1)):
-            return False
-        if _at(starts, at) == last and pieces[last][1] in _RESTORED:
-            return False
-        suffix = ".".join(domain.rsplit(".", 2)[-2:])      # известный суффикс виден по двум последним частям («*.ck»)
-        if not (hostmap.has_known_suffix(suffix) or suffix.rpartition(".")[2].isdigit()):
-            if not self._cuttable(pieces, starts, domain_start, end):
-                return False
-        if domain.lower() in self._original_hosts:
-            return False        # узел из запроса, как его ни записали («<SECRET_1>.domain-1.example» — «srv01.contoso.ru»)
-        host = _written(pieces, starts, domain_start, end)
-        return host is None or not self._host_is_ours(_md(host))
-
     @functools.cached_property
-    def _original_hosts(self) -> frozenset[str]:
-        """Имена узлов и адреса из запроса так, как их восстановят: письмо на такой домен и ссылка на такой узел уходят на
-        узел, который назвал сам пользователь, и тогда, когда часть имени сменила тип и записана меткой. Нужны только
-        адресам с оригиналом в имени и ссылкам, чужим по записи в ответе."""
-        return frozenset(
-            self._original(text, surrogate).lower() for text, surrogate in self.state.surrogates.items()
-            if surrogate.kind in ("host", "ip", "ip6")
-        )
-
-    def _foreign_links(self, pieces: list[Piece], starts: list[int], links: list[tuple[int, int]]) -> list[Piece]:
-        """Каждая ссылка links (начало и конец в тексте кусков) — один кусок foreign_link с записью ответа. Обработанный
-        кусок на краю ссылки входит в неё целиком, необработанный делится; ссылки, которые после этого пересеклись,
-        сливаются. Счётчики вошедших кусков возвращаются."""
-        pieces, adjustments = rust.foreign_links(pieces, links)
-        for name, count in adjustments.items():
-            self.counters[name] += count
-        return pieces
-
-    def _hidden(self, type_: EntityType) -> bool:
-        return self.settings.policies.get(type_) is Policy.HIDE
-
-    def _host_is_ours(self, host: str) -> bool:
-        """Хост целиком — выданная подмена или собран только из её частей (host-1.sub-2.domain-1.example).
-
-        Служебные части впереди («www», «mail» — generic_labels.txt) имени, которое кончается выданным доменом или
-        меткой домена (www.host-1.<ORG_1>), его чужим не делают: «www.domain-1.example» пишут и пользователь, и модель,
-        а после восстановления это узел того же домена организации. Только впереди и только перед нашим доменом:
-        «domain-1.example.www» и «www.host-1» — уже не имена под нашим доменом, а неизвестная часть
-        («www.evil.domain-1.example») — чужая.
-
-        Знаки препинания в конце последней части («$» регулярного выражения: remark-gfm делает из
-        «^www\\.host-1\\.domain-1\\.example$» ссылку с хостом «www.host-1.domain-1.example$») к чужому узлу не ведут:
-        в доменах верхнего уровня их не бывает, и такой хост в DNS не найдётся. Наш он, если наше имя перед ними; метка
-        («<IP_1>», «&lt;HOST_1&gt;») сама кончается такими знаками и проверяется как написана.
-        """
-        return self._link_hosts.is_ours(host)
-
-    def _is_own(self, target: str, markdown: bool = False) -> bool:
-        """Не уведёт ли ссылка оригиналы на чужой узел. Наша — если наши все адреса внутри неё:
-        за нашим адресом в том же атрибуте может стоять чужой (srcset, незакрытая кавычка,
-        «?next=https://…»), а совпадение целиком дальше не проверяется. Значение без адреса —
-        не ссылка (data="…" в коде), его восстанавливают как обычный текст. Ссылки на знаки раскрываются до
-        разбора адреса, и цель должна быть нашей при каждом их прочтении (_readings)."""
-        return all(self._is_own_reading(reading) for reading in _readings(target, markdown))
-
-    def _is_own_reading(self, target: str) -> bool:
-        target = re.sub(r"[\t\r\n]", "", target.strip(_URL_EDGE))
-        mailto = _MAILTO_SCHEME.search(target)
-        if mailto and target[mailto.end():] not in self.state.surrogates:
-            return False         # без параметров: в них может быть что угодно
-        hosts = [m.group(1) for m in _URL_HOSTS.finditer(target) if m.group(1) is not None]
-        if not hosts and self.base and not mailto:
-            return False        # с <base href> адрес без узла уходит на узел из base — его не проверить
-        return all(self._host_is_ours(host) for host in hosts if _ENCODED_BACKSLASH not in host)
-
-    def _same_hosts(self, target: str, markdown: bool, *, exact: bool = False, restored: str | None = None) -> bool:
-        """Подстановка, например почты после порта, не должна менять границы хоста."""
-        if restored is None:
-            restored = self._inner(target, exact)
-        if restored == target:
-            return True
-
-        def hosts(text: str, expand: bool) -> set[str]:
-            result = set()
-            for reading in _readings(text, markdown):
-                for match in _URL_HOSTS.finditer(re.sub(r"[\t\r\n]", "", reading)):
-                    host = match[1]
-                    if host and _ENCODED_BACKSLASH not in host:
-                        value = self._inner(host, exact) if expand else host
-                        result.add(value.lower().split(" ", 1)[0])
-            return result
-
-        return (not _MAILTO_SCHEME.search(restored) or bool(_MAILTO_SCHEME.search(target))) and (
-            hosts(restored, False) <= hosts(target, True)
-        )
-
-    def _to_request_hosts(self, restored: str, markdown: bool, css: bool) -> bool:
-        """Ведёт ли восстановленная цель ссылки при каждом прочтении (_readings) только на узлы, которые назвал сам
-        пользователь (_original_hosts), — как домен адреса e-mail (_email_foreign): «https://<SECRET_1>.domain-1.example/…»,
-        когда часть имени сменила тип, — это srv01.contoso.ru из запроса. Пустой хост («https://:8080petrov/…» — порт не
-        число) браузер отвергает, и он никуда не ведёт. Цель без узла, mailto: и CSS с «\\» так нашими не становятся
-        (_is_own, _foreign)."""
-        for reading in _readings(restored, markdown):
-            reading = re.sub(r"[\t\r\n]", "", reading.strip(_URL_EDGE))
-            if _MAILTO_SCHEME.search(reading) or (css and "\\" in reading):
-                return False
-            hosts = [m.group(1) for m in _URL_HOSTS.finditer(reading) if m.group(1) is not None]
-            if not hosts or not all(
-                not host or _ENCODED_BACKSLASH in host or _unbracket(host).lower() in self._original_hosts for host in hosts
-            ):
-                return False
-        return True
-
-    def _outside_tags(self, text: str, position: int) -> bool:
-        if self.tags is None or self.tags[0] is not text:
-            masked = labels.TOLERANT.sub(lambda m: "x" * len(m[0]), text)
-            masked = labels.SHAPE.sub(lambda m: "x" * len(m[0]), masked)
-            first = masked.find("<")
-            spans = [(0, len(text) if first < 0 else first), *(m.span(1) for m in _OUTSIDE_TAGS.finditer(masked))]
-            self.tags = (text, spans, [start for start, _ in spans])
-        _, spans, starts = self.tags
-        i = bisect.bisect_right(starts, position) - 1
-        return i >= 0 and position < spans[i][1]
-
-    def _argument(self, m: re.Match[str]) -> bool:
-        """Не атрибут тега, а именованный аргумент вызова в коде: «post(url, data="…")», «form(action="…")».
-        Всё, что может оказаться атрибутом тега, — по-прежнему ссылка: и «<img alt=a, src=…», и сам по себе
-        «src="…"» в тексте, который вставят в тег."""
-        before = m.string[max(0, m.start() - 64):m.start()].rstrip()
-        return before.endswith(("(", ",")) and self._outside_tags(m.string, m.start())
-
-    def _foreign(self, m: re.Match[str]) -> bool:
-        """Ведёт ли ссылка на чужой узел и есть ли в ней что восстанавливать."""
-        if m.group("stylesheet"):
-            # В SVG ссылки на знаки раскрываются перед разбором CSS.
-            body = m[0][1:]
-            if re.search(r"<style\b", body, re.I):
-                return self._inner(body) != body
-            for reading in _readings(body):
-                for inner in _LINK.finditer(reading):
-                    if inner.group("stylesheet") or self._foreign(inner):
-                        return True
-            return False
-        if self.allow_code_arguments and m.group("attr") is not None and self._argument(m):
-            # Значение аргумента — строка кода: ссылки в нём проверяются как в обычном тексте, а найденная
-            # чужая оставляет метки во всём значении.
-            return any(self._foreign(inner) for inner in _LINK.finditer(m.string, m.start("attr"), m.end("attr")))
-        target = next((
-            m.group(name)
-            for name in (
-                "md", "ref", "dest", "attr", "unquoted", "css", "imp", "cssu", "set", "mailto", "dq", "sq", "url",
-            )
-            if m.group(name)
-        ), "")
-        # Экранирования CSS браузер раскрывает до загрузки — и в имени, и в адресе: «\2f\2f evil…» — это
-        # «//evil…», «наш\40 evil…» — «наш@evil…». Хост, видный в тексте, тогда не тот, что загрузят, поэтому
-        # ссылка CSS (url(), @import, image-set(), src(), атрибут style) с «\» нашей не бывает — и с «\»,
-        # записанной ссылкой на знак: в атрибуте style «&bsol;2f» — это «\2f».
-        css = any(m.group(name) is not None for name in ("css", "imp", "cssu", "set"))
-        css = css or (m.group("name") or "").lower() == "style"
-        if (m.group("name") or "").lower() == "srcdoc":
-            # Вложенный документ iframe: браузер раскрывает ссылки на знаки дважды (атрибут, затем сама страница),
-            # и «&amp;#47;&amp;#47;evil» внутри — это «//evil». Нашим он не бывает.
-            return self._inner(m.group()) != m.group()
-        # Цель ссылки Markdown и голый адрес читают и Markdown-читатели: голый адрес они делают ссылкой (_readings).
-        markdown = any(m.group(name) is not None for name in ("md", "ref", "dest", "url", "dq", "sq"))
-        checked = not (css and any("\\" in reading for reading in _readings(m.group())))
-        if markdown and any(m.group(name) is not None for name in ("md", "ref", "dest")):
-            if _NESTED_HTML.search(target) and (
-                re.search(r"\bsrcdoc\s*=", target, re.I) or any("\\" in s for s in _readings(target))
-            ):
-                return self._inner(m[0]) != m[0]
-        if checked and self._is_own(target, markdown) and self._same_hosts(target, markdown):
-            return False        # ссылка на наш же узел восстанавливается как обычный текст
-        restored = self._inner(m.group())
-        if restored == m.group():
-            return False        # восстанавливать нечего — так у большинства чужих ссылок
-        if checked and self._to_request_hosts(restored if target == m.group() else self._inner(target), markdown, css):
-            return False        # и ссылка, чужая по записи, которая восстанавливается в узел из запроса
-        if (
-            target[:2] in ("//", "/\\", "\\/", "\\\\") and any(m.group("dq", "sq", "url"))
-            and all(_nowhere(reading) for reading in _readings(restored))     # «&#46;» — тоже точка
-        ):
-            return False        # «//TODO:…» в коде: и после восстановления адрес не ведёт на внешний узел
-        return restored != m.group()        # иначе — если в ней есть что восстанавливать
-
-    def _link(self, m: re.Match[str]) -> Replaced | None:
-        if not self._foreign(m):
-            return None
-        self.counters["foreign_links"] += 1
-        return m.group(), "foreign_link"
-
-    def _prose(self, m: re.Match[str]) -> Replaced | None:
-        """Адрес в простом тексте, начало которого видно только после раскрытия ссылок на знаки и экранирований
-        («https&colon;&sol;&sol;evil…», «www&period;evil…», «https\\:\\/\\/evil…»): _LINK его не находит, а remark-gfm
-        делает ссылкой. Ссылкой считается всё слово — и часть перед началом адреса: границ ссылки в исходной записи
-        не видно. Слово проверяется, как ссылка, во всех прочтениях (_is_own)."""
-        word = m.group()
-        if "&" not in word and "\\" not in word:
-            return None
-        if len(_PROSE_START.findall(_md(word))) <= len(_PROSE_START.findall(word)):
-            return None         # начало адреса записано как есть — такой адрес уже проверил _LINK
-        restored = self._inner(word)
-        if (restored == word or self._is_own(word, True) and self._same_hosts(word, True, restored=restored)
-                or self._to_request_hosts(restored, True, False)):
-            return None         # восстанавливать нечего (так чаще всего) или ссылка наша
-        self.counters["foreign_links"] += 1
-        return word, "foreign_link"
-
-    def _fixed(self, surrogate: Surrogate | None) -> str | None:
-        """Значение для восстановления, заданное пользователем (FR-6.4), если оно задано."""
-        entity = self.state.entities[surrogate.entity_id] if surrogate else None
-        return entity.restore_value if entity and entity.restore_rank == FIXED_RANK else None
-
-    def _parts(self, key: str, surrogate: Surrogate) -> list[tuple[str | None, str]]:
-        """Имя узла целиком выдано не своей сущности, а составлено из замен частей: замена каждой части (None — у
-        служебной, «www») и её оригинал. Домен — domain-N.example или метка, если домену дан другой тип
-        (host-1.<ORG_1>). У замены, которая не составное имя, частей нет."""
-        if surrogate.kind != "host" or key in self.issued:
-            return []
-        return rust.host_parts(self.state.surrogates, key, surrogate.original or "")
-
-    def _original(self, key: str, surrogate: Surrogate) -> str:
-        """Оригинал замены. Значение, заданное пользователем, важнее записанного при выдаче. Составное имя узла
-        собирается по частям."""
-        parts = self._parts(key, surrogate)
-        if parts:
-            return ".".join(self._fixed(self.state.surrogates.get(part)) or original for part, original in parts)
-        if surrogate.original is None:
-            return self.state.entities[surrogate.entity_id].restore_value       # метка
-        return self._fixed(surrogate) or surrogate.original
+    def _original_hosts(self) -> set[str]:
+        return rust.original_hosts(self, FIXED_RANK)
 
     @functools.cached_property
     def _held_types(self) -> dict[str, tuple[EntityType, ...] | None]:
         return surrogates.held_types(self.state)
 
-    def _type_of(self, key: str) -> EntityType:
-        return self.state.entities[self.state.surrogates[key].entity_id].type
-
-    def _kept(self, key: str) -> bool:
-        if self._hidden(self._type_of(key)):
-            return True
-        return any(map(self._hidden, self._held_types.get(key) or ()))
-
-    def _held_by_guard(self, key: str) -> bool:
-        hidden = self._held_types.get(key, ())
-        return self._type_of(key) in self.hold or hidden is None or not self.hold.isdisjoint(hidden)
-
     def _exact(self, m: surrogates.Hit) -> Replaced:
-        text = m.group()
-        surrogate = self.state.surrogates[m.key]
-        # Политика каждой части составного имени: часть, которую не восстанавливают, оставляет заменой всё имя —
-        # как отдельная метка остаётся меткой (FR-7.7).
-        keys = [m.key, *(part for part, _ in self._parts(m.key, surrogate) if part)]
-        if any(self._kept(key) for key in keys):
-            self.counters["kept"] += 1
-            return text, "kept_by_policy"
-        if self.hold and any(self._held_by_guard(key) for key in keys):
+        text, kind = rust.restore_hit(self, m, FIXED_RANK)
+        if kind == "held":
             self.held += 1
-            return text, "held"
-        original = _one_prefix(
-            self._original(m.key, surrogate), self.state.entities[surrogate.entity_id].type, m.string, m.end(),
-        )
-        kind = "restored"
-        if surrogate.kind in ("host", "ip"):
-            # Имя и адрес в регулярном выражении (и в строке JSON) — с тем же разделителем, «\.» или «\\.».
-            original = original.replace(".", hostmap.separator(text))
-        if surrogate.kind in ("host", "label"):
-            if surrogate.kind == "host" and text.isupper():
-                original = original.upper()
-            if _PART_BEFORE.search(m.string, max(0, m.start() - 4), m.start()) or _PART_AFTER.match(m.string, m.end()):
-                # Часть имени, которого не было в запросе: имя из запроса нашлось бы целиком. Метка тоже бывает
-                # частью имени (части дан другой тип): «<TERM_1>.evil.com» — то же, что «host-1.evil.com». Ведущая
-                # точка после знака, который не часть имени («*.», «domain=.»), — не стык частей.
-                kind = "derived"
-        self.counters[kind] += 1
-        return original, kind
-
-    def _label(self, m: re.Match[str]) -> Replaced | None:
-        if m.group().upper() in self.state.foreign_labels:
-            return None
-        type_ = EntityType(m.group("type").replace("\\", "").upper())
-        digits = m.group("num")
-        if not digits.isascii():
-            digits = "".join(str(unicodedata.decimal(c)) for c in digits)
-        canonical = labels.format_label(self.state.label_style, type_, digits.lstrip("0") or "0")
-        surrogate = self.state.surrogates.get(canonical)
-        if surrogate is None:
-            if not (m.group("open") or m.group("close")):
-                return None         # просто слово вида TYPE_1 в тексте
-            self.counters["unknown"] += 1
-            return m.group(), "unknown"
-        entity = self.state.entities[surrogate.entity_id]
-        if self._kept(canonical):
-            self.counters["kept"] += 1
-            return canonical, "kept_by_policy"
-        self.counters["altered"] += 1
-        return _one_prefix(entity.restore_value, entity.type, m.string, m.end()), "altered"
+        else:
+            self.counters["kept" if kind == "kept_by_policy" else kind] += 1
+        return text, kind
 
     def _known_host(self, host: str, guard: SecretGuard) -> bool:
-        """Узел адреса известен, если его назвали пользователь или оператор (SecretGuard.trusted): имя есть в их тексте
-        так, как его видела модель, или оно наше — подмена или метка (_host_is_ours), оригинал, адрес в фиктивной подсети
-        (FR-7.6) — и собрано из замен, которые есть в их тексте. Замена, которую Cleaner выдал узлу из результата
-        инструмента, узел известным не делает: враждебная страница сама называет внутренний адрес."""
-        written = _unbracket(host)
-        bare = written.lower()
-        hits = self.exact.finditer(written)
-        if not hits and guard.known(bare):
-            return True
-        entities, hosts, nets = self._trusted(guard)
-        if len(hits) == 1 and hits[0].span() == (0, len(written)):
-            key = hits[0].key
-            return (self.state.surrogates[key].kind in ("host", "ip", "ip6") or self._host_is_ours(host)) and (
-                self._owners(key) <= entities
-            )
-        if bare in hosts:
-            return True
-        if hits and self._host_is_ours(host):
-            return all(self._owners(hit.key) <= entities for hit in hits)
-        try:
-            ip = ipaddress.IPv4Address(hostmap.dotted(bare))
-        except ValueError:
-            return False
-        return netmap.private_bits(ip) is not None and (int(ip) >> 8) in nets
-
-    def _owners(self, key: str) -> set[str]:
-        """Сущности замены key: её и частей составного имени узла."""
-        surrogate = self.state.surrogates[key]
-        return {surrogate.entity_id, *(self.state.surrogates[part].entity_id
-                                      for part, _ in self._parts(key, surrogate) if part)}
-
-    def _trusted(self, guard: SecretGuard) -> tuple[set[str], frozenset[str], set[int]]:
-        """Сущности, замены которых есть в тексте пользователя и оператора, их оригиналы-узлы и фиктивные подсети. Один
-        раз на ответ: снимок чата у всех аргументов один, а текст — вся история запроса."""
-        if guard.sets is None or guard.sets[0] is not self.state:
-            entities = {owner for hit in self.exact.finditer(guard.trusted) for owner in self._owners(hit.key)}
-            ours = [(text, s) for text, s in self.state.surrogates.items()
-                    if s.kind in ("host", "ip", "ip6") and s.entity_id in entities and self._owners(text) <= entities]
-            hosts = frozenset(self._original(text, s).lower() for text, s in ours)
-            ips = (ipaddress.IPv4Address(text.split("/")[0]) for text, s in ours if s.kind == "ip")
-            nets = {int(ip) >> 8 for ip in ips if netmap.private_bits(ip) is not None}
-            guard.sets = (self.state, entities, hosts, nets)
-        return guard.sets[1:]
-
-    def _guarded(self, m: re.Match[str], guard: SecretGuard, *, links: bool) -> Replaced | None:
-        """Адрес в аргументе инструмента: на чужой узел секрет и учётная запись остаются заменой (SecretGuard), прочие
-        замены в нём восстанавливаются, как везде. Адрес без чужого узла или без таких замен — обычным путём."""
-        address = m[0].replace("\t", "").replace('"', "").replace("'", "")
-        if not re.match(_START, address, re.I):
-            address = "//" + address.removeprefix("mailto:")
-        hosts = [found[1] for reading in _readings(address, True)
-                 for found in _URL_HOSTS.finditer(reading) if found[1] is not None]
-        if (hosts and all(self._known_host(host, guard) for host in hosts)
-                and self._same_hosts(address, True, exact=True)):
-            return None
-        held, self.hold = self.held, _GUARDED
-        counters = self.counters.copy()
-        try:
-            pieces = self.run([(m.group(), None, m.group())], links=False, tolerant=False)
-        finally:
-            self.hold = frozenset()
-        if self.held == held:
-            self.counters = counters
-            return None
-        guard.held += self.held - held
-        if links:
-            # В браузере сохраняем всю чужую ссылку, включая несекретные метки рядом с удержанной.
-            self.counters = counters
-            self.counters["foreign_links"] += 1
-            return m.group(), "foreign_link"
-        return self.join(pieces), "held"
-
-    def _mac(self, m: re.Match[str]) -> Replaced | None:
-        key = self.macs.get(macsid.mac_key(m.group()))
-        if key is None:
-            return None
-        surrogate = self.state.surrogates[key]
-        if self._kept(key):
-            self.counters["kept"] += 1
-            return m.group(), "kept_by_policy"
-        self.counters["altered"] += 1
-        return self._original(m.group(), surrogate), "altered"
+        return rust.known_host(self, host, guard, FIXED_RANK, _grammar())
 
 
 # Тег <base> меняет узел всех адресов без узла на странице: «<base href=//evil…><img src=p?q=<EMAIL_1>>»
@@ -1038,13 +321,21 @@ def restore_answers(state: ChatState, settings: Settings, *, raw_marks: bool = F
 def _restore(restorer: _Restorer, answer: str, *, streaming: bool = False, raw_marks: bool = False) -> RestoreResult:
     """Восстановление готовым _Restorer: от прежнего ответа остаются только сведения о таблице чата."""
     restorer.counters = dict.fromkeys(restorer.counters, 0)
-    restorer.tags = None
     restorer.base = streaming or _BASE.search(answer) is not None
-    segments: list[Segment] = []
-    raw_segments: list[Segment] = []
-    pieces = restorer.run([(answer, None, answer)], links=True)
+    pieces = restorer.run(answer, links=True)
     result, segments, raw_segments = rust.restored_text(pieces, answer, restorer.state, Segment, raw_marks)
     return RestoreResult(result, segments, restorer.counters, raw_segments)
+
+
+@functools.lru_cache(maxsize=1)
+def _grammar():
+    # Общие с потоком выражения содержат обратные ссылки и проверки контекста.
+    return SimpleNamespace(
+        link=_LINK, hosts=_URL_HOSTS, mailto=_MAILTO_SCHEME, nested=_NESTED_HTML,
+        address=_ADDRESS, start=re.compile(_START, re.I), arguments=_outside_tags,
+        bare=rust.BareLinks(_FUZZY_LETTER, _FUZZY_TLD.pattern), suffix=hostmap.has_known_suffix,
+        readers=rust.LinkReaders(_ENTITIES, [html.unescape(f"&#{n};") for n in range(160)]), limit=RestoreLimit,
+    )
 
 
 class RestoreLimit(ValueError):
@@ -1069,13 +360,13 @@ class SecretGuard:
     trusted — их текст, как он ушёл провайдеру: сообщения пользователя и системные инструкции агента. Результатов
     инструментов и текста модели в нём нет: враждебная страница, прочитанная агентом, уходит провайдеру результатом
     инструмента, и узел из неё, будь он известен, получил бы настоящий секрет. Сущности чата известны, только если их
-    замены есть в этом тексте (_Restorer._trusted): внутренний адрес со страницы Cleaner тоже скрывает."""
+    замены есть в этом тексте: внутренний адрес со страницы Cleaner тоже скрывает."""
 
     def __init__(self, trusted: str):
         self.trusted = trusted
         self._lower: str | None = None
         self.held = 0
-        self.sets: tuple | None = None      # снимок чата и что в нём известно — _Restorer._trusted
+        self.sets: tuple | None = None      # снимок чата и наборы известных узлов и сущностей
 
     def known(self, host: str) -> bool:
         if not host:
@@ -1096,7 +387,7 @@ def originals(
     guard: SecretGuard | None = None, links: bool = False, link_context: LinkContext | None = None,
 ) -> Callable[[str], str]:
     """Значение с выданными заменами внутри — с их оригиналами, как в ответе, но без проверки ссылок: это значение из
-    текста пользователя, а не ответ модели. Так конвейер узнаёт, какой адрес написан с заменой внутри (pipeline._outside).
+    текста пользователя, а не ответ модели. Так конвейер узнаёт, какой адрес написан с заменой внутри (pipeline._native_outside).
     Восстановление собирается при первом значении, одно на очистку: собранное заново для каждого значения, оно проходило
     бы всю таблицу чата, и тысячи таких адресов в тексте давали бы квадратичное время.
 
@@ -1119,14 +410,10 @@ def originals(
         if restorer is None:
             # У части ответа может не быть начала HTML-тега. Атрибут всегда проверяется целиком.
             restorer = _Restorer(state, settings, allow_code_arguments=not links, max_bytes=max_bytes)
-        pieces = [(value, None, value)]
-        if guard is not None and exact:
-            built = restorer
-            pieces = _split(pieces, _ADDRESS, lambda m: built._guarded(m, guard, links=links))
         if context is not None:
             context.base = context.base or _BASE.search(value) is not None
             restorer.base = context.base
-        pieces = restorer.run(pieces, links=links, tolerant=not exact)
+        pieces = restorer.run(value, links=links, tolerant=not exact, guard=guard)
         return restorer.join(pieces)
 
     # Счётчики восстановления всех значений (FR-11.4: событие restore ответа шлюза) или None — значений не было.
@@ -1242,21 +529,20 @@ class StreamRestorer:
     def __init__(self, state: ChatState, settings: Settings):
         self.state = state
         self.settings = settings
-        self.text = ""
-        self._cut = 0
-        self._shown = ""
+        self._stream = rust.AnswerStream()
         self._restorer: _Restorer | None = None
 
+    @property
+    def text(self) -> str:
+        return self._stream.text
+
+    def _render(self, prefix: str) -> str:
+        if self._restorer is None:
+            self._restorer = _Restorer(self.state, self.settings)
+        return _restore(self._restorer, prefix, streaming=True).text
+
     def feed(self, chunk: str) -> str:
-        self.text += chunk
-        limit = 256
-        cut, raw_end = rust.stream_prefix(self.text, self._cut, limit, link_spans, _OPENER_TAIL)
-        if cut != self._cut:
-            self._cut = cut
-            if self._restorer is None:
-                self._restorer = _Restorer(self.state, self.settings)
-            self._shown = _restore(self._restorer, self.text[:cut], streaming=True).text
-        return self._shown + self.text[cut:raw_end]
+        return self._stream.feed(chunk, link_spans, _OPENER_TAIL, self._render)
 
     def finish(self) -> RestoreResult:
         if self._restorer is None:

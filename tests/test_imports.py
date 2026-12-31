@@ -72,6 +72,27 @@ def test_native_core_does_not_add_a_second_network_client():
     assert not [p.name for p in (root / "src").rglob("*.rs") if sockets.search(p.read_text(encoding="utf-8"))]
 
 
+def test_python_adapters_reference_registered_rust_exports():
+    """A missing export used to surface only after starting a real chat or answer."""
+    from cleaner.native import rust
+
+    missing = []
+    for path in PACKAGE.rglob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        if "from cleaner.native import rust" not in source:
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if not isinstance(node, ast.Attribute):
+                continue
+            owner = node.value
+            storage = isinstance(owner, ast.Attribute) and owner.attr == "storage"
+            if storage:
+                owner = owner.value
+            if isinstance(owner, ast.Name) and owner.id == "rust" and not hasattr(rust.storage if storage else rust, node.attr):
+                missing.append((path.relative_to(PACKAGE), node.lineno, node.attr))
+    assert not missing
+
+
 @pytest.mark.parametrize("constructor", ["OutgoingContext", "AgentOutgoing"])
 def test_egress_input_is_built_only_by_the_pipeline(sources, constructor):
     """SEC-1: модуль выхода принимает только результат сборки ядра."""

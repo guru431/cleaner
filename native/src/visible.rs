@@ -179,6 +179,73 @@ fn visible_runs(
 }
 
 #[pyfunction]
+fn visible_word(
+    doc: &Obj<'_>,
+    run: &Obj<'_>,
+    qn: &Obj<'_>,
+    notes: &Obj<'_>,
+    parse: &Obj<'_>,
+    serialize: &Obj<'_>,
+) -> PyResult<usize> {
+    let py = doc.py();
+    let all = doc.getattr("styles")?;
+    let default = all.call_method1("default", (1,))?;
+    let id = if default.is_none() {
+        py.None().into_bound(py)
+    } else {
+        default.getattr("style_id")?
+    };
+    let tag = |name| qn.call1((name,))?.extract::<String>();
+    let path = ["w:docDefaults", "w:rPrDefault", "w:rPr", "w:vanish"]
+        .into_iter()
+        .map(tag)
+        .collect::<PyResult<Vec<_>>>()?
+        .join("/");
+    let mark = all.getattr("element")?.call_method1("find", (path,))?;
+    let hidden = !mark.is_none()
+        && !matches!(
+            mark.call_method1("get", (tag("w:val")?, "1"))?
+                .extract::<&str>()?,
+            "0" | "false" | "off"
+        );
+    let styles = PyDict::new(py);
+    for style in all.try_iter()? {
+        let style = style?;
+        if style.hasattr("font")? {
+            styles.set_item(style.getattr("style_id")?, style)?;
+        }
+    }
+    let run_tag = tag("w:r")?;
+    let paragraph = tag("w:p")?;
+    let mut total = 0;
+    for part in doc
+        .getattr("part")?
+        .getattr("package")?
+        .getattr("parts")?
+        .try_iter()?
+    {
+        let part = part?;
+        let note = notes.contains(part.getattr("content_type")?)?;
+        let root = if note {
+            parse.call1((part.getattr("blob")?,))?
+        } else if part.hasattr("element")? {
+            part.getattr("element")?
+        } else {
+            continue;
+        };
+        if root.is_none() {
+            continue;
+        }
+        let removed = visible_runs(&root, &styles, run, &run_tag, &paragraph, &id, hidden)?;
+        if removed > 0 && note {
+            part.setattr("_blob", serialize.call1((root,))?)?;
+        }
+        total += removed;
+    }
+    Ok(total)
+}
+
+#[pyfunction]
 fn visible_slides(
     deck: &Obj<'_>,
     tags: HashSet<String>,
@@ -237,9 +304,14 @@ fn visible_slides(
     Ok((omitted, shapes))
 }
 
+#[path = "visible_mail.rs"]
+mod mail;
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    mail::register(m)?;
     m.add_function(wrap_pyfunction!(visible_mail, m)?)?;
     m.add_function(wrap_pyfunction!(visible_runs, m)?)?;
+    m.add_function(wrap_pyfunction!(visible_word, m)?)?;
     m.add_function(wrap_pyfunction!(visible_slides, m)?)?;
     Ok(())
 }

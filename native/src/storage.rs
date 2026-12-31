@@ -129,6 +129,8 @@ mod database;
 mod gold;
 #[path = "storage_items.rs"]
 mod item_rows;
+#[path = "storage_queries.rs"]
+mod queries;
 #[path = "storage_dictionary.rs"]
 mod shared;
 #[path = "storage_verify.rs"]
@@ -353,6 +355,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(enqueue_item, m)?)?;
     m.add_function(wrap_pyfunction!(store_ledger, m)?)?;
     let storage = PyModule::new(m.py(), "storage")?;
+    queries::register(&storage)?;
     item_rows::register(&storage)?;
     audit::register(&storage)?;
     database::register(&storage)?;

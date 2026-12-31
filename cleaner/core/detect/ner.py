@@ -133,11 +133,7 @@ def identifier(text: str, span: Span) -> bool:
 
 def visible(text: str, spans: list[Span]) -> list[Span]:
     """Перед слоем 5 оставляем значения, похожие на пароль, доступными для распознавания."""
-    candidates = [(s.start, s.end) for s in spans if s.type in (EntityType.PERSON, EntityType.ORG)]
-    if not candidates:
-        return spans
-    password = iter(rust.model_passwords(text, candidates))
-    return [s for s in spans if s.type not in (EntityType.PERSON, EntityType.ORG) or not next(password)]
+    return rust.visible_model_hits(text, spans)
 
 
 def _noun(value: str, inanimate: bool) -> bool:
@@ -154,11 +150,8 @@ class NerLayer:
         self.taggers = tuple(taggers)
 
     def detect(self, text: str, ctx: DetectContext | None = None) -> list[Span]:
-        models = []
-        for tagger in self.taggers:
-            results = tagger.tag(text, progress=self.progress) if self.progress else tagger.tag(text)
-            models.append([(f.start, f.end, f.label, f.score) for f in results])
-            continue
+        models = (tagger.tag(text, progress=self.progress) if self.progress else tagger.tag(text)
+                  for tagger in self.taggers)
         lists = (_NOT_ORGANISATIONS, _TABLE_WORDS, _MONTHS)
         hits = rust.detect_ner(text, models, _CATEGORY, THRESHOLD, lists, ADDRESS_GAP_MAX, _noun)
         return [Span(start, end, EntityType(kind), name, score) for start, end, kind, score in hits]

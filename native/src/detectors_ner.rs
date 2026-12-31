@@ -381,9 +381,43 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
 
     #[pyfunction]
+    fn visible_model_hits<'py>(
+        text: &str,
+        spans: &Bound<'py, pyo3::types::PyList>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+        let mut positions = vec![];
+        let mut ranges = vec![];
+        for (i, s) in spans.iter().enumerate() {
+            if matches!(s.getattr("type")?.extract::<&str>()?, "PERSON" | "ORG") {
+                positions.push(i);
+                ranges.push((s.getattr("start")?.extract()?, s.getattr("end")?.extract()?));
+            }
+        }
+        if ranges.is_empty() {
+            return Ok(spans.clone());
+        }
+        let flags = spans
+            .py()
+            .detach(|| passwords(text, &ranges))
+            .ok_or_else(super::invalid)?;
+        let filtered = pyo3::types::PyList::empty(spans.py());
+        let mut skip = positions
+            .into_iter()
+            .zip(flags)
+            .filter_map(|(i, hidden)| hidden.then_some(i))
+            .peekable();
+        for (i, span) in spans.iter().enumerate() {
+            if skip.next_if_eq(&i).is_none() {
+                filtered.append(span)?;
+            }
+        }
+        Ok(filtered)
+    }
+
+    #[pyfunction]
     fn detect_ner(
         text: &str,
-        models: Vec<Vec<Tagged>>,
+        models: &Bound<'_, PyAny>,
         categories: HashMap<String, String>,
         threshold: f64,
         lists: (Words, Words, Words),
@@ -399,13 +433,28 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             months,
             gap,
         };
-        detect(text, &models, &rules, |s, inanimate| {
+        let mut tagged = vec![];
+        for model in models.try_iter()? {
+            let mut rows = vec![];
+            for item in model?.try_iter()? {
+                let item = item?;
+                rows.push((
+                    item.getattr("start")?.extract()?,
+                    item.getattr("end")?.extract()?,
+                    item.getattr("label")?.extract()?,
+                    item.getattr("score")?.extract()?,
+                ));
+            }
+            tagged.push(rows);
+        }
+        detect(text, &tagged, &rules, |s, inanimate| {
             noun.call1((s, inanimate))?.extract()
         })
     }
     m.add_function(wrap_pyfunction!(model_chunks, m)?)?;
     m.add_function(wrap_pyfunction!(model_windows, m)?)?;
     m.add_function(wrap_pyfunction!(model_passwords, m)?)?;
+    m.add_function(wrap_pyfunction!(visible_model_hits, m)?)?;
     m.add_function(wrap_pyfunction!(detect_ner, m)?)?;
     Ok(())
 }

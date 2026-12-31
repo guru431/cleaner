@@ -1,5 +1,4 @@
-//! Server admission state. Callers hold their existing per-instance lock
-//! and supply both limits and time. There is no process-global user state.
+//! Server admission state. Each server owns its limits, usage and clock.
 use crate::text::space;
 use indexmap::IndexMap;
 use std::collections::HashMap;
@@ -35,10 +34,15 @@ impl QueueUsage {
         }
         self.total.0 += cost.0;
         self.total.1 += cost.1;
-        self.used.insert(user, (own.0 + cost.0, own.1 + cost.1));
+        if cost != (0, 0) {
+            self.used.insert(user, (own.0 + cost.0, own.1 + cost.1));
+        }
         None
     }
     pub fn release(&mut self, user: Option<String>, cost: Usage) -> Option<()> {
+        if cost == (0, 0) {
+            return Some(());
+        }
         let current = self.used.get_mut(&user)?;
         *current = (
             current.0.checked_sub(cost.0)?,
@@ -217,6 +221,39 @@ pub fn permits(peer: &str, host: &str, allowed: &[Network]) -> bool {
         })
 }
 
+pub fn change_networks(
+    pool: Vec<Network>,
+    allowed: Vec<Network>,
+    action: &str,
+    network: Network,
+    peer: &str,
+    host: &str,
+) -> Result<Vec<Network>, &'static str> {
+    let invalid = "Адрес или сеть выходит за пределы CLIENTS хоста";
+    if networks(pool, vec![network], "intersection").ok_or(invalid)? != [network] {
+        return Err(invalid);
+    }
+    let operation = match action {
+        "allow" => "union",
+        "revoke" => "exclude",
+        _ => return Err("Неизвестное действие"),
+    };
+    let updated = networks(allowed.clone(), vec![network], operation).ok_or(invalid)?;
+    if updated == allowed {
+        return Err("Это правило уже действует");
+    }
+    if updated.len() > 256 {
+        return Err("Список слишком велик. Объедините адреса в подсети");
+    }
+    if !permits(peer, host, &updated) {
+        return Err("Нельзя закрыть доступ для своего текущего адреса");
+    }
+    Ok(updated)
+}
+
+#[cfg(feature = "python")]
+#[path = "reservations.rs"]
+mod reservations;
 #[cfg(feature = "python")]
 pub use python::register;
 #[cfg(feature = "python")]
@@ -298,12 +335,25 @@ mod python {
     fn client_permitted(peer: &str, host: &str, allowed: Vec<Network>) -> bool {
         permits(peer, host, &allowed)
     }
+    #[pyfunction]
+    fn client_change(
+        pool: Vec<Network>,
+        allowed: Vec<Network>,
+        action: &str,
+        network: Network,
+        peer: &str,
+        host: &str,
+    ) -> PyResult<Vec<Network>> {
+        change_networks(pool, allowed, action, network, peer, host).map_err(PyValueError::new_err)
+    }
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        reservations::register(m)?;
         m.add_class::<QueueUsage>()?;
         m.add_class::<Attempts>()?;
         m.add_function(wrap_pyfunction!(account_name, m)?)?;
         m.add_function(wrap_pyfunction!(client_networks, m)?)?;
         m.add_function(wrap_pyfunction!(client_permitted, m)?)?;
+        m.add_function(wrap_pyfunction!(client_change, m)?)?;
         Ok(())
     }
 }

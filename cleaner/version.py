@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import functools
-import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,18 +28,8 @@ class Build:
 
 def fingerprint(root: Path = PACKAGE) -> Build:
     """Отпечаток исходников и версии ядра не зависит от платформы сборки."""
-    files = sorted(
-        (path.relative_to(root).as_posix(), path)
-        for path in root.rglob("*")
-        if path.is_file() and "__pycache__" not in path.parts and path.relative_to(root).parts[0] != "_native"
-    )
-    digest, newest = hashlib.sha256(), 0.0
-    if root == PACKAGE:
-        digest.update(b"rust\0" + rust.SOURCE_ID.encode("ascii") + b"\0")
-    for name, path in files:
-        digest.update(name.encode("utf-8") + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
-        newest = max(newest, path.stat().st_mtime)
-    return Build(digest.hexdigest(), datetime.fromtimestamp(newest, timezone.utc).date().isoformat())
+    digest, newest = rust.source_fingerprint(root, (), rust.SOURCE_ID if root == PACKAGE else None)
+    return Build(digest, datetime.fromtimestamp(newest, timezone.utc).date().isoformat())
 
 
 @functools.cache

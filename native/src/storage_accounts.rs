@@ -3,7 +3,7 @@
 use super::*;
 
 #[pyfunction]
-fn user<'py>(row: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn user<'py>(row: &Obj<'py>) -> PyResult<Obj<'py>> {
     class(row.py(), "User")?.call1((
         row.get_item("id")?,
         row.get_item("login")?,
@@ -15,13 +15,13 @@ fn user<'py>(row: &Obj<'py>) -> PyResult<Obj<'py>> {
 }
 
 #[pyfunction]
-fn users<'py>(repo: &Obj<'py>) -> PyResult<Vec<Obj<'py>>> {
+pub(super) fn users<'py>(repo: &Obj<'py>) -> PyResult<Vec<Obj<'py>>> {
     let rows = repo.call_method1("_all", ("SELECT * FROM users ORDER BY login",))?;
     rows.try_iter()?.map(|row| user(&row?)).collect()
 }
 
 #[pyfunction]
-fn sessions<'py>(repo: &Obj<'py>, id: &str) -> PyResult<Vec<Obj<'py>>> {
+pub(super) fn sessions<'py>(repo: &Obj<'py>, id: &str) -> PyResult<Vec<Obj<'py>>> {
     let rows = repo.call_method1(
         "_all",
         (
@@ -162,7 +162,7 @@ fn create_session(
 }
 
 #[pyfunction]
-fn session<'py>(row: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn session<'py>(row: &Obj<'py>) -> PyResult<Obj<'py>> {
     class(row.py(), "Session")?.call1((
         row.get_item("token_hash")?,
         row.get_item("user_id")?,

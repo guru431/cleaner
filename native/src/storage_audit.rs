@@ -41,7 +41,7 @@ fn purge_audit(conn: &Obj<'_>, now: &str, before: &str, days: i64) -> PyResult<(
 }
 
 #[pyfunction]
-fn audit_where(
+pub(super) fn audit_where(
     event: Option<String>,
     user: Option<String>,
     since: Option<String>,

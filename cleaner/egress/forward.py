@@ -148,12 +148,7 @@ def _pin(url: str, target: Target) -> tuple[httpx.URL, dict[str, str], dict[str,
     check_url(url)
     parsed = httpx.URL(url)
     port = 443 if parsed.port is None else parsed.port
-    if not 1 <= port <= 65535 or parsed.fragment:
-        raise ValueError("invalid upstream")
-    if parsed.scheme != "https" or parsed.raw_host.decode("ascii").lower() != target.host or port != target.port:
-        raise ValueError("адрес запроса не совпадает с проверенным адресом провайдера")
-    name = f"[{target.host}]" if ":" in target.host else target.host
-    host = name if port == 443 else f"{name}:{port}"
+    host = rust.agent_host_header(target, parsed.scheme, parsed.raw_host.decode("ascii").lower(), port, bool(parsed.fragment))
     return parsed.copy_with(host=target.address), {"Host": host}, {"sni_hostname": target.host}
 
 

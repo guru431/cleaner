@@ -156,10 +156,19 @@ def test_install_and_verify_reject_an_unapproved_file_set(tmp_path):
     assert "контрольные суммы" in models.verify(tmp_path, pinned)[0]
 
 
-def test_verify_rejects_a_link_before_opening_its_target(tmp_path, monkeypatch):
+def test_verify_rejects_a_link_before_opening_its_target(tmp_path):
     folder = models.install(tmp_path, fake_spec())
-    linked = folder / "weights.bin"
-    monkeypatch.setattr(Path, "is_symlink", lambda path: path == linked)
+    # Rust walks the filesystem directly. A link to an empty directory
+    # would not change the manifest if the verifier followed it.
+    target = tmp_path / "empty"
+    target.mkdir()
+    linked = folder / "linked"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(linked))
+    else:
+        linked.symlink_to(target, target_is_directory=True)
     assert "Ссылки" in models.verify(tmp_path, fake_spec())[0]
 
 
