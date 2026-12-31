@@ -41,10 +41,7 @@ class _Tables:
 
     def __init__(self, table: dict[str, Surrogate]):
         self.table = table
-        self.native = rust.Surrogates([
-            (key, s.kind, len(s.original or "") <= hostmap.MAX_NAME) for key, s in table.items()
-        ])
-        return
+        self.native = rust.Surrogates(table, hostmap.MAX_NAME)
 
 
 # Таблицы последней таблицы замен каждого чата (не больше _TABLES чатов): на 20 000 сущностях сборка стоила 10–20 мс, а

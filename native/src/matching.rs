@@ -53,12 +53,25 @@ pub struct Forms {
     entries: Vec<Entry>,
 }
 
+pub type Buckets = HashMap<(String, usize, usize), usize>;
+
 impl Forms {
     pub fn new<'a>(forms: impl IntoIterator<Item = (&'a str, Bounds)>) -> Result<Self, BuildError> {
+        Self::ordered(forms, 0, None).map(|(index, _)| index)
+    }
+
+    // Both automata use the first occurrence of a length in the full list,
+    // even when the spelling that established its priority doesn't match.
+    pub fn ordered<'a>(
+        forms: impl IntoIterator<Item = (&'a str, Bounds)>,
+        offset: usize,
+        prior: Option<&Buckets>,
+    ) -> Result<(Self, Buckets), BuildError> {
         let mut patterns = Vec::new();
         let mut entries = Vec::new();
         let mut buckets = HashMap::new();
-        for (index, (form, mode)) in forms.into_iter().enumerate() {
+        for (i, (form, mode)) in forms.into_iter().enumerate() {
+            let index = i + offset;
             let needle = Folded::new(form).text;
             if needle.trim().is_empty() {
                 continue;
@@ -77,7 +90,10 @@ impl Forms {
                     .take_while(|&c| word(c) && c != '_' && decimal(c) == digits)
                     .collect();
                 let prefix = if length > 64 { (length - 1) / 64 } else { 0 };
-                *buckets.entry((head, prefix, length)).or_insert(index)
+                let bucket = (head, prefix, length);
+                *prior
+                    .and_then(|base| base.get(&bucket))
+                    .unwrap_or_else(|| buckets.entry(bucket).or_insert(index))
             };
             patterns.push(needle);
             entries.push(Entry {
@@ -97,34 +113,39 @@ impl Forms {
                     .build(patterns)?,
             )
         };
-        Ok(Self { automaton, entries })
+        Ok((Self { automaton, entries }, buckets))
     }
 
     pub fn find(&self, text: &str) -> Vec<Hit> {
-        let Some(ac) = &self.automaton else {
+        self.find_with(text, None)
+    }
+
+    pub fn find_with(&self, text: &str, extra: Option<&Self>) -> Vec<Hit> {
+        if self.automaton.is_none() && extra.is_none() {
             return Vec::new();
-        };
+        }
         let text = Folded::new(text);
         let mut hits = Vec::new();
-        for m in ac.find_overlapping_iter(&text.text) {
-            let n = m.pattern().as_usize();
-            let e = &self.entries[n];
-            if bounded(&text.text, m.start(), m.end(), e.mode) {
-                let (start, end) = text.span(m.start(), m.end());
-                hits.push((start, end, n));
+        for index in std::iter::once(self).chain(extra) {
+            let Some(ac) = &index.automaton else {
+                continue;
+            };
+            for m in ac.find_overlapping_iter(&text.text) {
+                let e = &index.entries[m.pattern().as_usize()];
+                if bounded(&text.text, m.start(), m.end(), e.mode) {
+                    let (start, end) = text.span(m.start(), m.end());
+                    hits.push((start, end, e));
+                }
             }
         }
-        hits.sort_by_key(|&(start, _, n)| {
-            let e = &self.entries[n];
+        hits.sort_by_key(|&(start, _, e)| {
             if e.loose {
                 (1, e.index, 0, 0, start)
             } else {
                 (0, start, (e.length - 1) / 64, e.order, e.index)
             }
         });
-        hits.into_iter()
-            .map(|(a, b, n)| (a, b, self.entries[n].index))
-            .collect()
+        hits.into_iter().map(|(a, b, e)| (a, b, e.index)).collect()
     }
 }
 

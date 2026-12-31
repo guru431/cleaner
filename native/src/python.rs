@@ -7,7 +7,11 @@ use crate::{
     matching::{self, Bounds, Hit},
     merge, models, numbers, policy, settings, surrogates, text,
 };
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyBytes, PyDict},
+};
 use std::collections::{HashMap, HashSet};
 
 fn invalid() -> PyErr {
@@ -215,8 +219,22 @@ impl Surrogates {
     }
 
     #[new]
-    fn new(py: Python<'_>, rows: Vec<(String, String, bool)>) -> Self {
-        Self(py.detach(|| surrogates::Table::new(rows)))
+    fn new(py: Python<'_>, table: &Bound<'_, PyDict>, max_name: usize) -> PyResult<Self> {
+        // Avoid allocating a Python tuple for every replacement in a large chat.
+        let mut rows = Vec::with_capacity(table.len());
+        for (key, slot) in table.iter() {
+            let kind = slot
+                .getattr(pyo3::intern!(py, "kind"))?
+                .extract::<String>()?;
+            let short = if kind == "host" {
+                let original = slot.getattr(pyo3::intern!(py, "original"))?;
+                original.is_none() || original.len()? <= max_name
+            } else {
+                false
+            };
+            rows.push((key.extract()?, kind, short));
+        }
+        Ok(Self(py.detach(|| surrogates::Table::new(rows))))
     }
 
     fn find(&self, py: Python<'_>, text: &str, loose: bool) -> Vec<surrogates::Match> {

@@ -50,7 +50,18 @@ def _compiled(forms: _Key, lease=None) -> rust.Dictionary:
             if key == forms:
                 _cache.append(_cache.pop(i))
                 return compiled
-    compiled = rust.Dictionary(*forms, _DIGIT_KINDS)
+        recent = _cache[-1] if allowed and _cache else None
+    compiled = None
+    if recent:
+        key, previous = recent
+        n = previous.base_size
+        # Каждый ход дописывает несколько значений в конец большого словаря.
+        # Для новых чисел нужна общая таблица выбора самого длинного номера.
+        if (n < len(forms[0]) <= 2 * n and all(old[:n] == new[:n] for old, new in zip(key, forms))
+                and not any(label in _DIGIT_KINDS for label in forms[2][n:])):
+            compiled = previous.extended(*(column[n:] for column in forms))
+    if compiled is None:
+        compiled = rust.Dictionary(*forms, _DIGIT_KINDS)
     with _cache_lock:
         if generation != _generation or (lease is not None and not lease.active):
             from cleaner.core.cache import clear_strings

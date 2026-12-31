@@ -343,5 +343,6 @@ mod tests {
         .unwrap();
         assert_eq!(merged[0].kind, "HOST");
         assert!(merged[0].ruled.is_empty());
+        assert!(!merged[0].mail && !merged[0].parted && !merged[0].validated);
     }
 }

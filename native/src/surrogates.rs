@@ -55,7 +55,10 @@ impl Table {
     }
 
     pub fn new(rows: Vec<(String, String, bool)>) -> Self {
-        let mut table = Table::default();
+        let mut table = Table {
+            keys: HashMap::with_capacity(rows.len()),
+            ..Table::default()
+        };
         for (key, kind, short) in rows {
             match kind.as_str() {
                 "host" if short => {

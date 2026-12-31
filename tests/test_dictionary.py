@@ -52,6 +52,24 @@ def test_tables_kept_between_calls_follow_the_known_forms():
     assert spans(longer) == before
 
 
+def test_appended_forms_reuse_the_prefix_without_changing_match_priority():
+    # «узел-1» попадает в группу длины «узел-2», созданную раньше «узел».
+    known = (("узел-2", T.TERM), ("узел", T.PERSON), ("7707083893", T.INN), ("проект", T.TERM))
+    text = "УЗЕЛ-1, узел, 77 07 08 38 93, проект"
+    dictionary.clear_cache()
+    dictionary.detect(text, DetectContext(Settings(), known=known))
+    extended = known + (("узел-1", T.ORG), ("проект", T.ORG))
+    ctx = DetectContext(Settings(), known=extended)
+    hits = dictionary.detect(text, ctx)
+    assert dictionary._cache[-1][1].base_size == len(known)
+    # Другой тип в прежней части меняет результат, даже если все строки совпадают.
+    changed = (("узел-2", T.TERM), ("узел", T.ORG), *extended[2:])
+    other = dictionary.detect(text, DetectContext(Settings(), known=changed))
+    assert other != hits
+    dictionary.clear_cache()
+    assert dictionary.detect(text, ctx) == hits
+
+
 def test_custom_pattern():
     ctx = DetectContext(Settings(patterns=(CustomPattern("инвентарный номер", r"INV-\d{6}", T.TERM),)))
     assert found("Ноутбук INV-004512", ctx) == {(T.TERM, "INV-004512", "dict")}

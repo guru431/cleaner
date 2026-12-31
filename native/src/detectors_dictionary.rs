@@ -1,14 +1,38 @@
-//! One immutable index per dictionary cache entry. Matching the original
-//! spelling and matching alternate digit groups share the same payload IDs.
-use crate::matching::{Bounds, Digits, Forms, Hit, digit_keys};
+//! Dictionary snapshots can share an immutable prefix. Written forms and
+//! alternate digit groups share the same payload IDs.
+use crate::matching::{Bounds, Buckets, Digits, Forms, Hit, digit_keys};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+struct Base {
+    written: Forms,
+    order: Buckets,
+    size: usize,
+    numbers: Digits,
+    digit_labels: Vec<BTreeSet<usize>>,
+}
 
 #[cfg_attr(feature = "python", pyo3::pyclass(frozen))]
 pub struct Dictionary {
-    written: Forms,
+    base: Arc<Base>,
+    extra: Option<Forms>,
     labels: Vec<usize>,
-    numbers: Digits,
-    digit_labels: Vec<BTreeSet<usize>>,
+}
+
+fn spellings<'a>(values: &'a [String], modes: &[String]) -> Option<Vec<(&'a str, Bounds)>> {
+    values
+        .iter()
+        .zip(modes)
+        .map(|(value, mode)| {
+            let bounds = match mode.as_str() {
+                "letters" => Bounds::Letters,
+                "strict" => Bounds::Strict,
+                "none" => Bounds::None,
+                _ => return None,
+            };
+            Some((value.as_str(), bounds))
+        })
+        .collect()
 }
 
 impl Dictionary {
@@ -22,15 +46,7 @@ impl Dictionary {
             return None;
         }
         let mut keys = HashMap::<String, BTreeSet<usize>>::new();
-        let mut forms = Vec::with_capacity(values.len());
-        for ((value, mode), label) in values.iter().zip(modes).zip(&labels) {
-            let bounds = match mode.as_str() {
-                "letters" => Bounds::Letters,
-                "strict" => Bounds::Strict,
-                "none" => Bounds::None,
-                _ => return None,
-            };
-            forms.push((value.as_str(), bounds));
+        for (value, label) in values.iter().zip(&labels) {
             if let Some(kind) = numbers.get(label) {
                 for key in digit_keys(kind, value) {
                     keys.entry(key).or_default().insert(*label);
@@ -38,23 +54,50 @@ impl Dictionary {
             }
         }
         let (digits, digit_labels) = keys.into_iter().unzip();
+        let (written, order) = Forms::ordered(spellings(values, modes)?, 0, None).ok()?;
         Some(Self {
-            written: Forms::new(forms).ok()?,
+            base: Arc::new(Base {
+                written,
+                order,
+                size: labels.len(),
+                numbers: Digits::new(digits),
+                digit_labels,
+            }),
+            extra: None,
             labels,
-            numbers: Digits::new(digits),
-            digit_labels,
+        })
+    }
+
+    /// Replace the previous suffix, never chain indexes across requests.
+    /// Numeric additions require a full build for longest-number matching.
+    pub fn with_text_suffix(
+        &self,
+        values: &[String],
+        modes: &[String],
+        labels: &[usize],
+    ) -> Option<Self> {
+        if values.len() != modes.len() || values.len() != labels.len() {
+            return None;
+        }
+        let base = &self.base;
+        let forms = spellings(values, modes)?;
+        let (extra, _) = Forms::ordered(forms, base.size, Some(&base.order)).ok()?;
+        Some(Self {
+            base: base.clone(),
+            extra: Some(extra),
+            labels: [&self.labels[..base.size], labels].concat(),
         })
     }
 
     pub fn hits(&self, text: &str) -> Vec<Hit> {
-        let mut found = self.written.find(text);
+        let mut found = self.base.written.find_with(text, self.extra.as_ref());
         for hit in &mut found {
             hit.2 = self.labels[hit.2];
         }
-        if !self.digit_labels.is_empty() {
+        if !self.base.digit_labels.is_empty() {
             let seen = found.iter().copied().collect::<HashSet<_>>();
-            for (start, end, key) in self.numbers.find(text) {
-                for &payload in &self.digit_labels[key] {
+            for (start, end, key) in self.base.numbers.find(text) {
+                for &payload in &self.base.digit_labels[key] {
                     let hit = (start, end, payload);
                     if !seen.contains(&hit) {
                         found.push(hit);
@@ -81,6 +124,22 @@ impl Dictionary {
         numbers: HashMap<usize, String>,
     ) -> PyResult<Self> {
         py.detach(|| Self::build(&values, &modes, labels, &numbers))
+            .ok_or_else(super::invalid)
+    }
+
+    #[getter]
+    fn base_size(&self) -> usize {
+        self.base.size
+    }
+
+    fn extended(
+        &self,
+        py: Python<'_>,
+        values: Vec<String>,
+        modes: Vec<String>,
+        labels: Vec<usize>,
+    ) -> PyResult<Self> {
+        py.detach(|| self.with_text_suffix(&values, &modes, &labels))
             .ok_or_else(super::invalid)
     }
 
