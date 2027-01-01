@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import io
-import re
 import zipfile
 import zlib
 from collections.abc import Callable, Sequence
@@ -37,16 +36,8 @@ _LAYER_AREA = 1500
 PdfEstimate = rust.PdfEstimate
 # Непробельные знаки слоя — оценка текста снизу: Markdown Docling добавляет пробелы и разметку.
 _PDF_TOO_LONG = "Документ слишком большой: его текст заведомо длиннее {} знаков. Разделите его на части"
-_WORDS = re.compile(r"\w+")
 _OCR_LIMIT = 20 * 1024 * 1024       # предел ocr-ru на одно изображение
 _OCR_SIDE = 12_000                  # предел ocr-ru по стороне изображения, точек
-_OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"      # контейнер OLE: MSG, старый Office и зашифрованный OOXML
-_ENCRYPTED = "EncryptedPackage".encode("utf-16-le")   # поток зашифрованного OOXML в каталоге OLE
-_RTF = re.compile(rb"\s*\{\\rtf")
-_ZIP = b"PK\x03\x04"
-_JPEG = b"\xff\xd8\xff"
-_TEXT_CONTROLS = b"\t\n\v\f\r\x1b"       # управляющие байты, которые бывают в тексте (ESC — цвета в журналах)
-_LEGACY = frozenset({"doc", "xls", "ppt"})
 _MISMATCH = rust.DOCUMENT_MISMATCH
 _LOCKED = rust.DOCUMENT_LOCKED
 # Пределы до Docling (замеры 15.10.2026 на машине разработки): openpyxl грузит книгу целиком, а Docling создаёт
@@ -61,8 +52,6 @@ _UNPACKED = 256 * 1024 * 1024       # все части документа Offic
 _MARKUP = 32 * 1024 * 1024          # части XML без сжатия: их разбор и даёт рост памяти
 _CELL_CHARS = 3                     # ячейка со значением — не меньше стольких знаков Markdown (замер: от 5,25)
 _SHEET_AREA = 1_000_000             # клеток в областях листов вместе с пустыми: до 0,4 ГБ
-_SHEET_MAX = (1_048_576, 16_384)    # строк и столбцов в листе Excel: край для «A:A» и «1:1»
-_COORD = re.compile(r"\$?([A-Za-z]*)\$?([0-9]*)")
 # Рисунки в каталогах media пакета Office: Docling их не распознаёт (do_ocr=False, заглушки картинок не выводятся).
 _PICTURES = frozenset({"png", "jpg", "jpeg", "jfif", "gif", "bmp", "tif", "tiff", "webp", "emf", "wmf"})
 

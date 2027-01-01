@@ -3,7 +3,6 @@ import ipaddress
 import threading
 from contextlib import ExitStack
 
-import regex
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -231,9 +230,6 @@ def delete_pattern(request: Request, pattern_id: str, form: dict[str, str] = Dep
 
 # --- встроенные списки (FR-10.5) -------------------------------------------------
 
-_SUFFIX =regex.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
-
-
 def stored_suffixes(repo) -> tuple[str, ...]:
     """Внутренние суффиксы, которые добавил администратор."""
     return repo.internal_suffixes()
@@ -404,9 +400,6 @@ def audit(
     filters = (event, user, since, until)
     context = rust.audit_page(request.app.state, filters, request.query_params.get("offset", "0"), AUDIT_PAGE)
     return page(request, "audit.html", viewer, events=EVENTS, **context)
-
-
-_FORMULA = ("=", "+", "-", "@", "\t", "\r")
 
 
 class _AuditExportResponse(StreamingResponse):

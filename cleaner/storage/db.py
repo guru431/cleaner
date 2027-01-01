@@ -1,7 +1,6 @@
 """Соединение с SQLite, схема, нумерованные миграции и транзакции."""
 from __future__ import annotations
 
-import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -10,7 +9,6 @@ from cleaner.native import rust
 
 _SCHEMA = Path(__file__).with_name("schema.sql")          # версия 1
 _MIGRATIONS = Path(__file__).with_name("migrations")       # 0002_*.sql, 0003_*.sql, …
-_NUMBERED = re.compile(r"(\d{4})_[a-z0-9_]+\.sql")
 
 
 def migrations(directory: Path | None = None) -> list[tuple[int, Path]]:
