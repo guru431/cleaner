@@ -128,10 +128,94 @@ fn leak_update<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<CacheLease>()?;
+    m.add_class::<ChatLeases>()?;
     m.add_class::<ChatIndexes>()?;
     m.add_function(wrap_pyfunction!(leak_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(leak_update, m)?)?;
     Ok(())
+}
+
+// All live state copies of a chat share a revocable lease. A lease is
+// never serialized and cannot be reactivated after deletion.
+#[pyclass(weakref, module = "_cleaner_core")]
+struct CacheLease {
+    #[pyo3(get)]
+    active: bool,
+}
+
+#[pymethods]
+impl CacheLease {
+    #[new]
+    fn new() -> Self {
+        Self { active: true }
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'py>(slf: PyRef<'py, Self>, _memo: &Obj<'py>) -> PyRef<'py, Self> {
+        slf
+    }
+}
+
+#[pyclass(frozen, module = "_cleaner_core")]
+struct ChatLeases {
+    entries: Py<PyAny>,
+    lock: Py<PyAny>,
+}
+
+#[pymethods]
+impl ChatLeases {
+    #[new]
+    fn new(py: Python<'_>) -> PyResult<Self> {
+        // CPython removes the weak entry when its last snapshot dies.
+        // The registry itself never keeps a chat ID or a lease alive.
+        Ok(Self {
+            entries: py
+                .import("weakref")?
+                .call_method0("WeakValueDictionary")?
+                .unbind(),
+            lock: py.import("threading")?.call_method0("RLock")?.unbind(),
+        })
+    }
+
+    fn lease_of<'py>(&self, state: &Obj<'py>) -> PyResult<Obj<'py>> {
+        let current = state.getattr("cache_lease")?;
+        if !current.is_none() {
+            return Ok(current);
+        }
+        let py = state.py();
+        let id = state.getattr("chat_id")?;
+        crate::service::managed(self.lock.bind(py).clone(), |_| {
+            let current = state.getattr("cache_lease")?;
+            if !current.is_none() {
+                return Ok(current);
+            }
+            let entries = self.entries.bind(py);
+            let mut lease = entries.call_method1("get", (&id,))?;
+            if lease.is_none() {
+                lease = Bound::new(py, CacheLease::new())?.into_any();
+                entries.set_item(&id, &lease)?;
+            }
+            state.setattr("cache_lease", &lease)?;
+            Ok(lease)
+        })
+    }
+
+    fn revoke(&self, py: Python<'_>, chat_id: &str) -> PyResult<()> {
+        crate::service::managed(self.lock.bind(py).clone(), |_| {
+            let lease = self
+                .entries
+                .bind(py)
+                .call_method1("pop", (chat_id, py.None()))?;
+            if !lease.is_none() {
+                lease.cast::<CacheLease>()?.try_borrow_mut()?.active = false;
+            }
+            Ok(())
+        })
+    }
 }
 
 // Each cache owns at most one snapshot per chat. Never hold a PyO3 borrow

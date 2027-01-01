@@ -92,7 +92,7 @@ fn studio_build<'py>(
 }
 
 #[pyfunction]
-fn studio_provider<'py>(
+pub(crate) fn studio_provider<'py>(
     repo: &Obj<'py>,
     key: &Obj<'py>,
     model: Option<&str>,
@@ -396,11 +396,25 @@ fn studio_send<'py>(
             "receipt_blocked",
         );
     }
-    let dispatch = if local {
-        service.call_method1("_send_local_prepared", (chat, user, payload, &fingerprint))
-    } else {
-        service.call_method1("_send_prepared", (chat, user, key, payload, &fingerprint))
-    };
+    // A replay above does not need another place in the queue.
+    let dispatch = crate::service::admit(
+        service,
+        chat,
+        user,
+        if local { "local" } else { "send" },
+        0,
+        None,
+        || {
+            studio_dispatch(
+                service,
+                chat,
+                user,
+                (!local).then_some(key),
+                &payload,
+                &fingerprint,
+            )
+        },
+    );
     let item = match dispatch {
         Ok(item) => item,
         Err(err) => {
@@ -565,6 +579,22 @@ fn studio_prepare<'py>(
     rules: Vec<Dict<'py>>,
     limit: Option<usize>,
 ) -> PyResult<Dict<'py>> {
+    crate::service::admit(service, chat, user, "text", 0, None, || {
+        prepare_request(service, chat, user, key, messages, model, rules, limit)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_request<'py>(
+    service: &Obj<'py>,
+    chat: &str,
+    user: &str,
+    key: &Obj<'py>,
+    messages: &Bound<'py, PyList>,
+    model: Option<&str>,
+    rules: Vec<Dict<'py>>,
+    limit: Option<usize>,
+) -> PyResult<Dict<'py>> {
     let py = service.py();
     let repo = service.getattr("repo")?;
     studio_input(
@@ -680,7 +710,6 @@ fn before_dispatch(
     Ok(())
 }
 
-#[pyfunction]
 fn studio_dispatch<'py>(
     service: &Obj<'py>,
     chat: &str,
@@ -810,6 +839,5 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(studio_build, m)?)?;
     m.add_function(wrap_pyfunction!(studio_prepare, m)?)?;
     m.add_function(wrap_pyfunction!(studio_send, m)?)?;
-    m.add_function(wrap_pyfunction!(studio_dispatch, m)?)?;
     Ok(())
 }

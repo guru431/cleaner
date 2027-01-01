@@ -220,7 +220,10 @@ fn numbers(form: &Dict<'_>, name: &str) -> PyResult<HashSet<u32>> {
 // A pick updates only checkboxes whose state changed since the page was
 // shown, so an unrelated edit in a second tab survives the rebuild.
 #[pyfunction]
-fn request_selection(form: &Dict<'_>, sending: bool) -> PyResult<(HashSet<u32>, HashSet<u32>)> {
+pub(super) fn request_selection(
+    form: &Dict<'_>,
+    sending: bool,
+) -> PyResult<(HashSet<u32>, HashSet<u32>)> {
     let mut shown = numbers(form, "shown")?;
     let mut excluded = HashSet::new();
     for &seq in &shown {

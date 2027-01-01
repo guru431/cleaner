@@ -10,8 +10,7 @@ use pyo3::{
     types::{PyDict, PyList, PyTuple},
 };
 
-#[pyfunction]
-fn chat_layers<'py>(repo: &Obj<'py>, chat: &str) -> PyResult<Dict<'py>> {
+pub(super) fn chat_layers<'py>(repo: &Obj<'py>, chat: &str) -> PyResult<Dict<'py>> {
     let choice = repo.call_method1("chat_layers", (chat,))?;
     let result = PyDict::new(repo.py());
     for (name, default) in repo
@@ -24,8 +23,7 @@ fn chat_layers<'py>(repo: &Obj<'py>, chat: &str) -> PyResult<Dict<'py>> {
     Ok(result)
 }
 
-#[pyfunction]
-fn chat_set_layer(
+pub(super) fn chat_set_layer(
     repo: &Obj<'_>,
     chat: &str,
     user: &str,
@@ -46,8 +44,7 @@ fn chat_set_layer(
     Ok(())
 }
 
-#[pyfunction]
-fn chat_live_layers<'py>(
+pub(super) fn chat_live_layers<'py>(
     engines: &Obj<'py>,
     enabled: &Dict<'py>,
     names: Vec<String>,
@@ -278,8 +275,7 @@ pub(super) fn input<'py>(repo: &Obj<'py>, chat: &str, id: &str, ready: bool) -> 
     Ok(item)
 }
 
-#[pyfunction]
-fn chat_retry_input(repo: &Obj<'_>, chat: &str, id: &str) -> PyResult<()> {
+pub(super) fn chat_retry_input(repo: &Obj<'_>, chat: &str, id: &str) -> PyResult<()> {
     let item = input(repo, chat, id, false)?;
     let message = "текст ещё обрабатывается";
     if matches!(
@@ -300,8 +296,7 @@ fn chat_retry_input(repo: &Obj<'_>, chat: &str, id: &str) -> PyResult<()> {
     Ok(())
 }
 
-#[pyfunction]
-fn chat_queue_risk<'py>(
+pub(super) fn chat_queue_risk<'py>(
     service: &Obj<'py>,
     chat: &str,
     id: &str,
@@ -319,13 +314,11 @@ fn chat_queue_risk<'py>(
     Ok(job)
 }
 
-#[pyfunction]
 pub(super) fn chat_run_risk(
     service: &Obj<'_>,
     chat: &str,
     id: &str,
     job: &str,
-    serialize: &Obj<'_>,
 ) -> PyResult<Option<usize>> {
     let repo = service.getattr("repo")?;
     if !repo
@@ -348,7 +341,13 @@ pub(super) fn chat_run_risk(
         .call1((text.extract::<Option<&str>>()?.unwrap_or_default(),))?;
     let stored = repo.call_method1(
         "set_item_risk",
-        (chat, id, job, text, serialize.call1((&guesses,))?),
+        (
+            chat,
+            id,
+            job,
+            text,
+            crate::detectors::llm::risk_record(&guesses)?,
+        ),
     )?;
     if stored.is_truthy()? {
         Ok(Some(guesses.len()?))
@@ -357,8 +356,7 @@ pub(super) fn chat_run_risk(
     }
 }
 
-#[pyfunction]
-fn chat_mark_reviewed(
+pub(super) fn chat_mark_reviewed(
     repo: &Obj<'_>,
     chat: &str,
     user: &str,
@@ -410,15 +408,5 @@ pub(super) fn chat_cancelled(
             Some(&fields!(repo.py(), "cancelled" => kind == "text")),
         )?;
     }
-    Ok(())
-}
-
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(chat_layers, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_set_layer, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_live_layers, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_retry_input, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_queue_risk, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_mark_reviewed, m)?)?;
     Ok(())
 }

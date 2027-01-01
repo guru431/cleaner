@@ -81,12 +81,29 @@ fn visible_sheet(
     Ok(Some(parser.py().detach(|| sheet.finish(title))))
 }
 
-// zipfile still verifies the CRC. The reader permits one extra byte beyond
-// the declared size to expose truncated length declarations before parsing.
-#[pyfunction]
+// Both the size preflight and the Expat passes use bounded reads. Let
+// zipfile check the CRC and always close the handle, even on early exit.
+fn stream_part<'py>(
+    package: &Obj<'py>,
+    part: &Obj<'py>,
+    mut consume: impl FnMut(&Obj<'py>) -> PyResult<bool>,
+) -> PyResult<()> {
+    let stream = package.call_method1("open", (part,))?;
+    let result = (|| {
+        loop {
+            let chunk = stream.call_method1("read", (1 << 20,))?;
+            if !chunk.is_truthy()? || !consume(&chunk)? {
+                return Ok(());
+            }
+        }
+    })();
+    stream.call_method0("close")?;
+    result
+}
+
 fn check_package(
     parts: &Bound<'_, PyList>,
-    chunks: &Obj<'_>,
+    package: &Obj<'_>,
     path: &Obj<'_>,
     pictures: HashSet<String>,
     unpacked_limit: u64,
@@ -116,6 +133,7 @@ fn check_package(
         }
     }
     let mut markup_size = 0u64;
+    let copy = package.py().import("copy")?.getattr("copy")?;
     for part in parts {
         if !matches!(part.getattr("compress_type")?.extract::<u16>()?, 0 | 8) {
             return Ok((0, markup, "mismatch"));
@@ -123,8 +141,11 @@ fn check_package(
         let declared = part.getattr("file_size")?.extract::<u64>()?;
         let mut size = 0u64;
         let mut seen = false;
-        for chunk in chunks.call1((&part,))?.try_iter()? {
-            let chunk = chunk?;
+        // Permit one byte beyond the directory entry to expose an
+        // understated length. Do not modify the original ZipInfo.
+        let bounded = copy.call1((&part,))?;
+        bounded.setattr("file_size", declared.saturating_add(1))?;
+        stream_part(package, &bounded, |chunk| {
             let data = chunk.extract::<&[u8]>()?;
             if !seen
                 && let Some(byte) = data.iter().find(|&&c| {
@@ -138,15 +159,13 @@ fn check_package(
                 if *byte == b'<' {
                     markup.insert(part.getattr("filename")?.extract::<String>()?);
                     markup_size = markup_size.saturating_add(declared);
-                    if markup_size > markup_limit {
-                        return Ok((0, markup, "markup"));
-                    }
                 }
             }
             size = size.saturating_add(data.len() as u64);
-            if size > declared {
-                return Ok((0, markup, "mismatch"));
-            }
+            Ok(size <= declared && markup_size <= markup_limit)
+        })?;
+        if markup_size > markup_limit {
+            return Ok((0, markup, "markup"));
         }
         if size != declared {
             return Ok((0, markup, "mismatch"));
@@ -413,7 +432,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pages::register(m)?;
     m.add_function(wrap_pyfunction!(csv_table, m)?)?;
     m.add_function(wrap_pyfunction!(visible_sheet, m)?)?;
-    m.add_function(wrap_pyfunction!(check_package, m)?)?;
     m.add_function(wrap_pyfunction!(hidden_worksheets, m)?)?;
     m.add_class::<NumberStyles>()?;
     m.add_function(wrap_pyfunction!(extract_pdf, m)?)?;

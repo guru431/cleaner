@@ -1,4 +1,6 @@
 import json
+import weakref
+from copy import deepcopy
 from dataclasses import fields
 
 import pytest
@@ -37,6 +39,23 @@ def test_deletion_before_first_cache_lookup_also_invalidates_live_snapshots(stat
     invalidate_chat(state.chat_id)
     assert not lease_of(state).active
     assert not lease_of(snapshot).active
+
+
+def test_chat_lease_does_not_outlive_its_snapshots():
+    from cleaner.core.cache import invalidate_chat
+
+    chat = ChatState("lease-lifetime", bytes(32))
+    snapshot = deepcopy(chat)
+    lease = weakref.ref(chat.cache_lease)
+    assert lease() is snapshot.cache_lease
+    invalidate_chat(chat.chat_id)
+    new = ChatState(chat.chat_id, bytes(32))
+    assert not lease().active and new.cache_lease.active
+    del chat, snapshot
+    assert lease() is None
+    current = weakref.ref(new.cache_lease)
+    del new
+    assert current() is None
 
 
 def test_state_after_sanitizing_survives_the_round_trip(state):

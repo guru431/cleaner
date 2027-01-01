@@ -2,7 +2,7 @@
 use super::*;
 use pyo3::IntoPyObjectExt;
 
-type Filters = (
+pub(super) type Filters = (
     Option<String>,
     Option<String>,
     Option<String>,
@@ -66,8 +66,7 @@ pub(super) fn audit_where(
     (clause, args)
 }
 
-#[pyfunction]
-fn audit_rows<'py>(rows: &Bound<'py, PyList>) -> PyResult<Vec<Obj<'py>>> {
+pub(super) fn audit_rows<'py>(rows: &Bound<'py, PyList>) -> PyResult<Vec<Obj<'py>>> {
     let factory = class(rows.py(), "AuditRow")?;
     rows.iter()
         .map(|row| {
@@ -121,8 +120,7 @@ pub(super) fn audit_events<'py>(
     audit_rows(&rows)
 }
 
-#[pyfunction]
-fn audit_snapshot(conn: &Obj<'_>, snapshot: &Obj<'_>, filters: Filters) -> PyResult<()> {
+pub(super) fn audit_snapshot(conn: &Obj<'_>, snapshot: &Obj<'_>, filters: Filters) -> PyResult<()> {
     let (sql, args) = selection(filters);
     snapshot.call_method1(
         "execute",
@@ -179,9 +177,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         audit_row,
         purge_audit,
         audit_where,
-        audit_rows,
         audit_events,
-        audit_snapshot,
         audit_sums
     );
     Ok(())

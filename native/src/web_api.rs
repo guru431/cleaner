@@ -2,10 +2,13 @@
 //! fragment supplied by the caller. A cleanup token has no ordinary API rights.
 use super::{Dict, Obj, api_chat_allowed, api_grant, token_hash, web_chat_allowed};
 use crate::{
-    api::api_restore,
+    api::{api_entities, api_restore, api_text_result, studio_provider},
+    service::fields,
     storage,
     text::space,
-    web::{admin::http_error, answers::deletion_token},
+    web::{
+        admin::http_error, answers::deletion_token, inspection::input_view, review::surrogate_names,
+    },
 };
 use pyo3::{
     exceptions::PyKeyError,
@@ -337,6 +340,63 @@ fn api_input<'py>(
     body: &Obj<'py>,
     answer: bool,
 ) -> PyResult<Obj<'py>> {
+    let py = state.py();
+    match if_present(py, input(state, chat, caller, body, answer)) {
+        Err(e) if e.matches(py, py.import("cleaner.service")?.getattr("TextTooLong")?)? => {
+            Err(http_error(py, 413, e.value(py).str()?.extract()?)?)
+        }
+        other => other,
+    }
+}
+
+#[pyfunction]
+fn api_item<'py>(service: &Obj<'py>, chat: &str, item: &str) -> PyResult<Dict<'py>> {
+    let view = if_present(service.py(), service.call_method1("view", (chat, item)))?;
+    let input = input_view(&view, item)?;
+    api_text_result(&input, view.getattr("state")?.getattr("entities")?.cast()?)
+}
+
+#[pyfunction]
+fn api_entity_list<'py>(
+    repo: &Obj<'py>,
+    chat: &str,
+    caller: &Obj<'py>,
+) -> PyResult<Bound<'py, PyList>> {
+    let py = repo.py();
+    let (state, items) = {
+        let _lock = storage::lock(repo)?;
+        authorized_chat(repo, chat, caller, false, false, false)?;
+        let state = if_present(py, repo.call_method1("load_state", (chat,)))?.get_item(0)?;
+        let items = if_present(py, repo.call_method1("items", (chat,)))?;
+        (state, items)
+    };
+    let names = surrogate_names(state.getattr("surrogates")?.cast()?)?;
+    api_entities(state.getattr("entities")?.cast()?, names, items.cast()?)
+}
+
+#[pyfunction]
+fn api_models<'py>(repo: &Obj<'py>, key: &Obj<'py>) -> PyResult<Dict<'py>> {
+    let py = repo.py();
+    let (_, models) = match studio_provider(repo, key, None) {
+        Err(e) if e.matches(py, py.import("cleaner.service")?.getattr("SendRefused")?)? => {
+            return Err(http_error(py, 403, e.value(py).str()?.extract()?)?);
+        }
+        other => other?,
+    };
+    let rows = PyList::empty(py);
+    for model in models.try_iter()? {
+        rows.append(fields!(py, "id" => model?))?;
+    }
+    Ok(fields!(py, "data" => rows))
+}
+
+fn input<'py>(
+    state: &Obj<'py>,
+    chat: &str,
+    caller: &Obj<'py>,
+    body: &Obj<'py>,
+    answer: bool,
+) -> PyResult<Obj<'py>> {
     authorized_chat(&state.getattr("repo")?, chat, caller, false, false, true)?;
     let py = state.py();
     let text = body.getattr("text")?;
@@ -454,6 +514,9 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(api_delete, m)?)?;
     m.add_function(wrap_pyfunction!(api_upload, m)?)?;
     m.add_function(wrap_pyfunction!(api_input, m)?)?;
+    m.add_function(wrap_pyfunction!(api_item, m)?)?;
+    m.add_function(wrap_pyfunction!(api_entity_list, m)?)?;
+    m.add_function(wrap_pyfunction!(api_models, m)?)?;
     m.add_function(wrap_pyfunction!(api_preview, m)?)?;
     m.add_function(wrap_pyfunction!(api_send, m)?)
 }

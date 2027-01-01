@@ -362,6 +362,7 @@ pub(super) fn add_api_key(
 
 #[pyfunction]
 fn local_settings<'py>(repo: &Obj<'py>, factory: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let _guard = lock(repo)?;
     let py = repo.py();
     let defaults = factory.call0()?;
     let setting = |key: &str| repo.call_method1("setting", (format!("local_llm.{key}"),));
@@ -393,8 +394,16 @@ fn local_settings<'py>(repo: &Obj<'py>, factory: &Obj<'py>) -> PyResult<Obj<'py>
 }
 
 #[pyfunction]
-fn save_local_settings(repo: &Obj<'_>, settings: &Obj<'_>) -> PyResult<()> {
-    transaction(&repo.getattr("conn")?)?;
+fn save_local_settings(
+    repo: &Obj<'_>,
+    settings: &Obj<'_>,
+    check_address: &Obj<'_>,
+) -> PyResult<()> {
+    check_address.call1((settings.getattr("url")?, settings.getattr("trusted")?))?;
+    write(repo, || store_local_settings(repo, settings))
+}
+
+fn store_local_settings(repo: &Obj<'_>, settings: &Obj<'_>) -> PyResult<()> {
     let trusted = repo
         .py()
         .import("builtins")?

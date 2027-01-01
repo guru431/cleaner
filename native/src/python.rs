@@ -343,41 +343,43 @@ fn new_key(py: Python<'_>) -> PyResult<Bound<'_, PyBytes>> {
 }
 
 macro_rules! wrap_aead {
-    ($name:ident) => {
+    ($name:ident, $key:ident, $input:ident, $decrypt:expr) => {
         #[pyfunction]
         fn $name<'py>(
             py: Python<'py>,
-            key: &[u8],
-            data: &[u8],
+            $key: &[u8],
+            $input: &[u8],
             aad: &str,
         ) -> PyResult<Bound<'py, PyBytes>> {
-            let result = py
-                .detach(|| crypto::$name(key, data, aad.as_bytes()))
-                .map_err(|_| invalid())?;
+            let result = match py.detach(|| crypto::$name($key, $input, aad.as_bytes())) {
+                Ok(bytes) => bytes,
+                Err(_) if $decrypt => return Err(crate::storage::decrypt_error(py)?),
+                Err(_) => return Err(invalid()),
+            };
             Ok(PyBytes::new(py, &zeroize::Zeroizing::new(result)))
         }
     };
 }
-wrap_aead!(seal);
-wrap_aead!(unseal);
-wrap_aead!(seal_token);
-wrap_aead!(unseal_token);
+wrap_aead!(seal, key, data, false);
+wrap_aead!(unseal, key, blob, true);
+wrap_aead!(seal_token, secret, data, false);
+wrap_aead!(unseal_token, secret, blob, true);
 
 #[pyfunction]
-fn seal_receipt(py: Python<'_>, key: &[u8], data: &[u8], context: &str) -> PyResult<String> {
-    py.detach(|| crypto::seal_receipt(key, data, context))
+fn seal_receipt(py: Python<'_>, secret: &[u8], data: &[u8], context: &str) -> PyResult<String> {
+    py.detach(|| crypto::seal_receipt(secret, data, context))
         .map_err(|_| invalid())
 }
 
 #[pyfunction]
 fn open_receipt<'py>(
     py: Python<'py>,
-    key: &[u8],
+    secret: &[u8],
     receipt: &str,
     context: &str,
 ) -> PyResult<(Bound<'py, PyBytes>, String)> {
     let (data, stamp) = py
-        .detach(|| crypto::open_receipt(key, receipt, context))
+        .detach(|| crypto::open_receipt(secret, receipt, context))
         .map_err(|_| invalid())?;
     Ok((PyBytes::new(py, &data), stamp))
 }
@@ -396,9 +398,16 @@ fn import_key<'py>(
     blob: &[u8],
     passphrase: &str,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let key = py
-        .detach(|| crypto::import_key(blob, passphrase.as_bytes()))
-        .map_err(|_| invalid())?;
+    let key = match py.detach(|| crypto::import_key(blob, passphrase.as_bytes())) {
+        Ok(key) => key,
+        Err(_) if !crypto::key_file(blob) => {
+            return Err(PyErr::from_value(
+                py.import("cleaner.storage.crypto")?
+                    .call_method1("CryptoError", ("это не файл ключа Cleaner",))?,
+            ));
+        }
+        Err(_) => return Err(crate::storage::decrypt_error(py)?),
+    };
     Ok(PyBytes::new(py, &zeroize::Zeroizing::new(key)))
 }
 
@@ -453,6 +462,7 @@ fn _cleaner_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(detect_config, m)?)?;
     m.add_function(wrap_pyfunction!(replace, m)?)?;
     m.add_function(wrap_pyfunction!(new_key, m)?)?;
+    m.add("TOKEN_MAGIC", PyBytes::new(m.py(), crypto::TOKEN))?;
     m.add_function(wrap_pyfunction!(seal, m)?)?;
     m.add_function(wrap_pyfunction!(unseal, m)?)?;
     m.add_function(wrap_pyfunction!(seal_token, m)?)?;

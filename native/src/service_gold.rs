@@ -9,8 +9,11 @@ use pyo3::{
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-#[pyfunction]
-fn chat_gold_digest(item: &Obj<'_>, state: &Obj<'_>, revision: &str) -> PyResult<String> {
+pub(super) fn chat_gold_digest(
+    item: &Obj<'_>,
+    state: &Obj<'_>,
+    revision: &str,
+) -> PyResult<String> {
     let py = item.py();
     let entities = state.getattr("entities")?;
     let spans = item.getattr("spans")?;
@@ -45,8 +48,7 @@ fn location(span: &Obj<'_>) -> PyResult<(usize, usize)> {
     ))
 }
 
-#[pyfunction]
-fn chat_gold_defaults<'py>(
+pub(super) fn chat_gold_defaults<'py>(
     repo: &Obj<'py>,
     chat: &str,
     item: &Obj<'py>,
@@ -93,9 +95,8 @@ fn chat_gold_defaults<'py>(
     Ok((previous, result))
 }
 
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn chat_save_gold<'py>(
+pub(super) fn chat_save_gold<'py>(
     repo: &Obj<'py>,
     chat: &str,
     user: &str,
@@ -183,11 +184,4 @@ fn chat_save_gold<'py>(
         Some(&fields!(py, "spans" => spans.len())),
     )?;
     Ok(gold)
-}
-
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(chat_gold_digest, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_gold_defaults, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_save_gold, m)?)?;
-    Ok(())
 }

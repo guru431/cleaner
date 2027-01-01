@@ -8,6 +8,9 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+#[path = "restore_hosts.rs"]
+pub mod hosts;
+
 pub type Piece = (String, Option<String>, String);
 
 pub struct Value {

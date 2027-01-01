@@ -84,10 +84,7 @@ def check_extra_body(extra: object, protocol: str = "") -> None:
 
 def session_headers(base_url: str, seed: str) -> dict[str, str]:
     """Заголовок сессии провайдера (SESSION_HEADERS) со значением из seed; у прочих узлов — ничего."""
-    name = SESSION_HEADERS.get((urlsplit(base_url).hostname or "").lower())
-    if name is None:
-        return {}
-    return {name: rust.agent_session_id(seed)}
+    return rust.agent_session_headers(urlsplit(base_url), seed, SESSION_HEADERS)
 
 
 def _headers(connection: Connection) -> dict[str, str]:
@@ -106,18 +103,18 @@ def _error(response: httpx.Response, key: str) -> ProviderError:
 
 def _lines(chunks: Iterator[bytes]) -> Iterator[str]:
     """Bound decompressed bytes and each SSE line before decoding or parsing JSON."""
-    yield from bounded_lines(chunks, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BYTES)
+    return bounded_lines(chunks, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BYTES)
 
 
 def _events(lines: Iterator[str]) -> Iterator[dict]:
     return events(lines, event_bytes=EVENT_BYTES)
 
 
-def _native_answer(source, protocol, read_text, cancel, outcome, key):
+def _native_answer(source, protocol, cancel, outcome, key):
     """HTTP and cancellation stay on the calling thread. Rust owns the stop and redaction state."""
     answer = rust.ModelAnswer(protocol)
     events_in = iter(source)
-    while (piece := answer.read_from(events_in, DONE, outcome, read_text, key, cancel)) is not None:
+    while (piece := answer.read_from(events_in, DONE, outcome, key, cancel)) is not None:
         yield piece
     return answer.ended
 
@@ -148,10 +145,7 @@ def send(
                     on_open(response.close)
                 if response.status_code >= 300:
                     raise _error(response, key)
-                ended = False
-                read_text = responses.TextStream().text if protocol is responses else protocol.text
-                ended = yield from _native_answer(_events(_lines(response.iter_bytes())), connection.protocol,
-                                                  read_text, cancel, outcome, key)
+                ended = yield from _native_answer(_events(_lines(response.iter_bytes())), protocol, cancel, outcome, key)
                 if not ended:
                     raise ProviderError("поток ответа оборвался до конца")
                 return

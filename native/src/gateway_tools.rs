@@ -112,7 +112,7 @@ impl AgentCalls {
         self.index(part, string(part, "id")?.as_deref())
     }
 
-    fn heads<'py>(
+    pub(super) fn heads<'py>(
         &mut self,
         parts: &Obj<'py>,
         known: &Obj<'py>,
@@ -233,7 +233,7 @@ impl AgentCalls {
         Ok(out)
     }
 
-    fn cut<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+    pub(super) fn cut<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let out = PyList::empty(py);
         for (i, call) in std::mem::take(&mut self.calls) {
             if !call.raw.is_empty() {

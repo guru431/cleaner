@@ -11,6 +11,23 @@ from cleaner.service import ChatService, LiveAnswers
 from cleaner.storage.repo import Item, StaleState
 
 
+def test_failed_preview_closes_its_snapshot_without_issuing_a_receipt(repo, monkeypatch):
+    owner = repo.create_user("test", "hash", "admin")
+    chat = repo.create_chat(owner, "Пример")
+    ChatService(repo).add_input(chat, owner, "test@example.org")
+
+    def interrupt(*args, **kwargs):
+        assert repo._readers == 1
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(settings_impact, "sanitize", interrupt)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        settings_impact.preview(repo, owner, {"kind": "policies", "policies": {"EMAIL": "block"}})
+    assert repo._readers == 0 and not repo.settings_previews
+    assert not repo.audit_events("settings_previewed")
+    assert repo.delete_chat(chat) == "truncated"
+
+
 def test_stale_chat_write_rolls_back_consumption_inside_validation(repo):
     owner = repo.create_user("test", "hash", "user")
     chat = repo.create_chat(owner, "Пример")

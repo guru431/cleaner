@@ -1,5 +1,5 @@
-//! Protocol envelopes and reply metadata. URL parsing, pinning and transport
-//! stay in the application. These functions never open connections.
+//! Protocol envelopes and reply metadata. The Python adapter uses the HTTP
+//! client's URL parser and sends only the resulting request.
 use super::*;
 use crate::text::space;
 use pyo3::exceptions::PyTypeError;
@@ -88,11 +88,10 @@ pub(super) fn agent_chat_options<'py>(
     };
     let names = PyList::empty(py);
     for unit in walk::units(Protocol::Chat, body)? {
-        if unit.kind == "tool_def" {
-            let name = field(&field(&unit.node, "function")?, "name")?;
-            if name.is_instance_of::<PyString>() {
-                names.append(name)?;
-            }
+        if unit.kind == "tool_def"
+            && let Some(name) = walk::agent_function_name(&unit.node)?
+        {
+            names.append(name)?;
         }
     }
     Ok((count, names))
@@ -148,7 +147,7 @@ fn agent_pinned_headers<'py>(headers: &Dict<'py>, host: &Dict<'py>) -> PyResult<
 }
 
 #[pyfunction]
-fn agent_login_values<'py>(headers: &Dict<'py>) -> PyResult<Bound<'py, PyList>> {
+pub(super) fn agent_login_values<'py>(headers: &Dict<'py>) -> PyResult<Bound<'py, PyList>> {
     let values = PyList::empty(headers.py());
     for (name, value) in headers.iter() {
         if label(&name)?.eq_ignore_ascii_case("authorization") {
@@ -159,6 +158,39 @@ fn agent_login_values<'py>(headers: &Dict<'py>) -> PyResult<Bound<'py, PyList>> 
         }
     }
     Ok(values)
+}
+
+// Attach the validated query only after the pin check. Host is always derived
+// from the verified target, even when a caller supplied a differently cased key.
+#[pyfunction]
+fn agent_route<'py>(
+    url: &str,
+    query: &str,
+    headers: &Dict<'py>,
+    target: &Obj<'py>,
+) -> PyResult<(Obj<'py>, Dict<'py>, Dict<'py>)> {
+    let py = headers.py();
+    if target.is_none() {
+        let endpoint = if query.is_empty() {
+            text(py, url)
+        } else {
+            text(py, &format!("{url}?{query}"))
+        };
+        return Ok((endpoint, headers.clone(), PyDict::new(py)));
+    }
+    let (mut endpoint, host, extensions): (Obj<'_>, Dict<'_>, Dict<'_>) = py
+        .import("cleaner.egress.forward")?
+        .call_method1("_pin", (url, target))?
+        .extract()?;
+    if !query.is_empty() {
+        if !query.is_ascii() {
+            return Err(invalid("unsupported_query"));
+        }
+        let options = PyDict::new(py);
+        options.set_item("query", PyBytes::new(py, query.as_bytes()))?;
+        endpoint = endpoint.call_method("copy_with", (), Some(&options))?;
+    }
+    Ok((endpoint, agent_pinned_headers(headers, &host)?, extensions))
 }
 
 #[pyfunction]
@@ -322,7 +354,7 @@ fn cloud_outbound<'py>(
     let name = connection.getattr("protocol")?;
     let extra = PyDict::new(py);
     extra.call_method1("update", (connection.getattr("extra_body")?,))?;
-    if let Err(err) = module.call_method1("check_extra_body", (extra, &name)) {
+    if let Err(err) = module.call_method1("check_extra_body", (&extra, &name)) {
         if err.is_instance_of::<PyValueError>(py) {
             return Err(PyErr::from_value(
                 module.call_method1("ProviderError", (err.value(py).str()?,))?,
@@ -330,10 +362,25 @@ fn cloud_outbound<'py>(
         }
         return Err(err);
     }
-    let protocol = module.getattr("PROTOCOLS")?.get_item(name)?;
-    let (url, headers, body): (Obj<'_>, Dict<'_>, Dict<'_>) = protocol
-        .call_method1("request", (ctx, connection))?
-        .extract()?;
+    let adapter = module.getattr("PROTOCOLS")?.get_item(&name)?;
+    let protocol = name.extract::<&str>()?;
+    let version = if protocol == "anthropic" {
+        adapter.getattr("VERSION")?.extract::<String>()?
+    } else {
+        String::new()
+    };
+    let (url, headers, body) = agent_endpoint(
+        if protocol == "openai" {
+            "chat"
+        } else {
+            protocol
+        },
+        ctx,
+        base.extract()?,
+        &connection.getattr("max_tokens")?,
+        &extra,
+        &version,
+    )?;
     let mut seed = ctx.getattr("chat_id")?;
     if !seed.is_truthy()? {
         seed = module
@@ -464,6 +511,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         agent_endpoint,
         agent_auth,
         agent_pinned_headers,
+        agent_route,
         agent_login_values,
         agent_reply_headers,
         agent_error_details

@@ -1,7 +1,11 @@
 //! Manual Studio API: project only the documented fields and keep the
 //! original and restored versions of a local reply separate.
 use super::{Dict, Obj};
-use crate::api::{api_extraction, api_replacements};
+use crate::{
+    api::{api_extraction, api_replacements},
+    service::fields,
+    storage,
+};
 use pyo3::{
     prelude::*,
     types::{PyDict, PyList},
@@ -207,10 +211,27 @@ fn manual_answer<'py>(
     Ok(result)
 }
 
-/// The caller holds the repository lock and a transaction. Repeating a
-/// create is safe only for the same owner, kind and legacy cleanup grant.
+/// Repeating a create is safe only for the same owner, kind and legacy
+/// cleanup grant. Only a successful new creation produces an audit event.
 #[pyfunction]
 fn create_manual_chat(state: &Obj<'_>, body: &Obj<'_>, caller: &Obj<'_>) -> PyResult<bool> {
+    let repo = state.getattr("repo")?;
+    let created = storage::write(&repo, || insert_manual_chat(state, body, caller))?;
+    if created {
+        repo.call_method(
+            "audit",
+            (
+                "chat_created",
+                caller.getattr("user_id")?,
+                body.getattr("id")?,
+            ),
+            Some(&fields!(state.py(),"via"=>"api")),
+        )?;
+    }
+    Ok(created)
+}
+
+fn insert_manual_chat(state: &Obj<'_>, body: &Obj<'_>, caller: &Obj<'_>) -> PyResult<bool> {
     let py = state.py();
     let repo = state.getattr("repo")?;
     let title = body.getattr("title")?;

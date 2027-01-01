@@ -3,7 +3,7 @@
 //! persisted. The page and the audit receive counters, not example texts.
 use super::{Dict, Obj, admin::http_error};
 use crate::{
-    service::{fields, mutation::uuid},
+    service::{callback, fields, managed, mutation::uuid},
     storage,
 };
 use pyo3::{
@@ -169,20 +169,15 @@ fn measure<'py>(state: &Obj<'py>, layers: &Obj<'py>, runner: &Obj<'py>) -> PyRes
 }
 
 #[pyfunction]
-fn measure_gold<'py>(
-    app: &Obj<'py>,
-    actor: &str,
-    layers: &Obj<'py>,
-    runner: &Obj<'py>,
-    detector_error: &Obj<'py>,
-) -> PyResult<()> {
+fn measure_gold<'py>(app: &Obj<'py>, actor: &str, layers: &Obj<'py>) -> PyResult<()> {
     let py = app.py();
+    let runner = py.import("cleaner.eval.runner")?;
     let state = app.getattr("state")?;
     let repo = state.getattr("repo")?;
     let job = state.getattr("measure")?;
     job.set_item("status", "running")?;
     let info = fields!(py,"dataset"=>runner.getattr("GOLD")?,"layers"=>layers);
-    match measure(&state, layers, runner) {
+    match measure(&state, layers, &runner) {
         Ok(details) => {
             info.update(details.as_mapping())?;
             info.set_item("outcome", "done")?;
@@ -190,7 +185,11 @@ fn measure_gold<'py>(
             job.set_item("status", "done")
         }
         Err(err) => {
-            let detector = err.value(py).is_instance(detector_error)?;
+            let detector = err.matches(
+                py,
+                py.import("cleaner.core.detect.base")?
+                    .getattr("DetectorError")?,
+            )?;
             let failure = if detector {
                 fields!(py,"status"=>"failed","error"=>"Замер не выполнен: {detail}","error_detail"=>err.value(py).to_string())
             } else {
@@ -205,6 +204,51 @@ fn measure_gold<'py>(
 }
 
 #[pyfunction]
+fn cancel_measure(job: &Dict<'_>, reason: &Obj<'_>) -> PyResult<()> {
+    job.update(fields!(job.py(),"status"=>"failed","error"=>reason).as_mapping())
+}
+
+// Keep the check and submission under the same lock. Cancellation must
+// always update the captured job, never a later job in the app state.
+#[pyfunction]
+fn queue_gold(app: &Obj<'_>, actor: &str, runner: &Obj<'_>, lock: &Obj<'_>) -> PyResult<()> {
+    let py = app.py();
+    let state = app.getattr("state")?;
+    let layers = PyList::new(py, check_gold(&state, runner)?)?;
+    managed(lock.clone(), |_| {
+        let current = state.getattr("measure")?.get_item("status")?;
+        if matches!(current.extract::<&str>()?, "queued" | "running") {
+            return Ok(());
+        }
+        let pool = state.getattr("measures")?;
+        let job = fields!(py,"status"=>"queued","layers"=>&layers);
+        let options = fields!(py,"user"=>actor,"kind"=>"measure","cancelled"=>callback!(py,cancel_measure,&job));
+        let worker = wrap_pyfunction!(measure_gold, py)?;
+        state.setattr("measure", &job)?;
+        let result = pool
+            .getattr("budget")?
+            .call_method1("reserve", (actor,))
+            .and_then(|reservation| {
+                let args = (app, actor, &layers);
+                let result = pool.call_method(
+                    "submit_reserved",
+                    (worker, args, &reservation),
+                    Some(&options),
+                );
+                if result.is_err() {
+                    reservation.call_method0("release")?;
+                }
+                result
+            });
+        if let Err(err) = result {
+            job.update(fields!(py,"status"=>"failed","error"=>"Замер не поставлен в очередь: повторите позже").as_mapping())?;
+            return Err(err);
+        }
+        Ok(())
+    })
+}
+
+#[pyfunction]
 fn gold_page<'py>(
     request: &Obj<'py>,
     runner: &Obj<'py>,
@@ -215,11 +259,7 @@ fn gold_page<'py>(
     let py = request.py();
     let state = request.getattr("app")?.getattr("state")?;
     let repo = state.getattr("repo")?;
-    let users = PyDict::new(py);
-    for user in repo.call_method0("users")?.try_iter()? {
-        let user = user?;
-        users.set_item(user.getattr("id")?, user.getattr("login")?)?;
-    }
+    let users = super::audit::logins(&repo.call_method0("users")?)?;
     let purposes = runner.getattr("PARTITIONS")?;
     let valid = PyList::empty(py);
     let mut rows = vec![];
@@ -297,7 +337,7 @@ fn gold_page<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(measure_gold, m)?)?;
+    m.add_function(wrap_pyfunction!(queue_gold, m)?)?;
     m.add_function(wrap_pyfunction!(gold_page, m)?)?;
     m.add_function(wrap_pyfunction!(check_gold, m)?)
 }

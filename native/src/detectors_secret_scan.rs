@@ -1,10 +1,10 @@
 //! Build ordered candidates, apply offline morphology checks and then
 //! collect nonoverlapping provider token matches from detect-secrets.
 use super::{
-    Candidate, Input, Line, Range, TRAILING, Words, detect, library, password_like, russian, space,
+    Input, Line, Range, TRAILING, Words, candidates, detect, library, password_like, russian, space,
 };
 use crate::detectors::{
-    capture::{Obj, group, matches, secret, span},
+    capture::{Obj, matches},
     invalid, keys,
 };
 use indexmap::IndexMap;
@@ -30,65 +30,6 @@ fn dictionary_word(
         .trim_end_matches(TRAILING);
     let lower = word.to_lowercase().replace('ё', "е");
     Ok(!password_like(word) && russian(&lower) && !part.call1((lower,))?.is_none())
-}
-
-fn candidates<'py>(
-    source: &Obj<'py>,
-    patterns: Vec<(String, Obj<'py>)>,
-    part: &Obj<'py>,
-) -> PyResult<Vec<Candidate>> {
-    let mut input = None;
-    let text = source.extract::<&str>()?;
-    let mut out = vec![];
-    for (name, pattern) in patterns {
-        let groups = pattern.getattr("groupindex")?;
-        for m in matches(&pattern, source)? {
-            let m = m?;
-            let value = secret(&m, &groups)?;
-            let mut rule = name.as_str();
-            let key = match rule {
-                "add" => Some(group(&m, "key")?),
-                "xml" => Some(group(&m, "tag")?),
-                "token" => {
-                    if m.get_item("password")?.is_truthy()? {
-                        rule = "password";
-                    }
-                    Some(group(&m, "word")?)
-                }
-                "space" => {
-                    if m.get_item("wifi")?.is_truthy()? {
-                        rule = "wifi";
-                    }
-                    None
-                }
-                "phrase" => {
-                    let start = span(&m)?.0;
-                    let sep = m.get_item("sep")?;
-                    let end = if sep.is_none() {
-                        start
-                    } else {
-                        group(&m, "sep")?.0
-                    };
-                    if sep.is_none()
-                        || (value.2
-                            && sep.extract::<&str>()?.contains(':')
-                            && dictionary_word(
-                                input.get_or_insert_with(|| Input::new(text)),
-                                (value.0, value.1),
-                                (start, end),
-                                part,
-                            )?)
-                    {
-                        rule = "dash";
-                    }
-                    Some((start, end))
-                }
-                _ => None,
-            };
-            out.push((rule.to_owned(), value, key));
-        }
-    }
-    Ok(out)
 }
 
 type Library<'py> = (Vec<(Obj<'py>, bool)>, Obj<'py>, usize);
@@ -164,7 +105,6 @@ fn plugin_rows(
 #[pyfunction]
 pub(super) fn detect_secrets<'py>(
     source: &Obj<'py>,
-    patterns: Vec<(String, Obj<'py>)>,
     lists: (Words, Words, Words),
     span: &Obj<'py>,
     part: &Obj<'py>,
@@ -172,7 +112,19 @@ pub(super) fn detect_secrets<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     let py = source.py();
     let text = source.extract::<&str>()?;
-    let captures = candidates(source, patterns, part)?;
+    let mut captures = py.detach(|| candidates(text));
+    let mut input = None;
+    for (name, (a, b, bare), key) in &mut captures {
+        if name == "phrase" && *bare {
+            let input = input.get_or_insert_with(|| Input::new(text));
+            let key = key.ok_or_else(invalid)?;
+            if input.slice((key.1, *a)).ok_or_else(invalid)?.contains(':')
+                && dictionary_word(input, (*a, *b), key, part)?
+            {
+                *name = "dash".into();
+            }
+        }
+    }
     let (blocked, prose, objects) = lists;
     let (mut own, found) = py.detach(|| {
         (
@@ -188,7 +140,6 @@ pub(super) fn detect_secrets<'py>(
     // Multiple rules may report the same match. Keep their order, but
     // reuse the immutable Python record and the result of morphological analysis.
     let mut rows: HashMap<_, Option<Obj<'py>>> = HashMap::new();
-    let mut input = None;
     for hit @ (a, b, searchable, check) in found {
         let row = match rows.entry(hit) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),

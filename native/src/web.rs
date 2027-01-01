@@ -13,10 +13,14 @@ mod actions;
 mod admin;
 #[path = "web_answers.rs"]
 mod answers;
+#[path = "web_audit.rs"]
+mod audit;
 #[path = "web_chats.rs"]
 mod chats;
 #[path = "web_config.rs"]
 mod config;
+#[path = "web_connections.rs"]
+mod connections;
 #[path = "web_conversation.rs"]
 mod conversation;
 #[path = "web_dashboard.rs"]
@@ -35,6 +39,8 @@ mod extraction;
 mod history;
 #[path = "web_http.rs"]
 mod http;
+#[path = "web_inspection.rs"]
+mod inspection;
 #[path = "web_jobs.rs"]
 mod jobs;
 #[path = "web_ledger.rs"]
@@ -106,8 +112,10 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     actions::register(m)?;
     admin::register(m)?;
     answers::register(m)?;
+    audit::register(m)?;
     chats::register(m)?;
     config::register(m)?;
+    connections::register(m)?;
     conversation::register(m)?;
     dashboard::register(m)?;
     details::register(m)?;
@@ -117,6 +125,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     extraction::register(m)?;
     history::register(m)?;
     http::register(m)?;
+    inspection::register(m)?;
     jobs::register(m)?;
     ledger::register(m)?;
     manual::register(m)?;

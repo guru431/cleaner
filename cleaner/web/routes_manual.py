@@ -2,13 +2,12 @@
 from dataclasses import dataclass
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import Response
 from pydantic import Field
 
 from cleaner.native import rust
-from cleaner.service import EditRefused, InputView, TextTooLong
-from cleaner.storage.db import transaction
+from cleaner.service import InputView
 from cleaner.web import render
 from cleaner.web.deps import bearer_token, display_chat, get_api_caller, repo_of, service_of
 from cleaner.web.i18n import identity
@@ -46,17 +45,7 @@ def history(request: Request, caller: ManualCaller = Depends(_personal)) -> dict
 
 @router.get("/history/{chat_id}")
 def history_view(request: Request, chat_id: str, caller: ManualCaller = Depends(_personal)) -> dict:
-    repo = repo_of(request)
-    with repo.lock:
-        chat = rust.manual_owner(repo, chat_id, caller.user_id, True)
-    try:
-        with service_of(request).current_view(chat_id) as dialogue:
-            entries = rust.manual_entries(dialogue, render, identity)
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
-    except EditRefused as exc:
-        raise HTTPException(409, str(exc)) from None
-    return {"title": display_chat(request, chat).title, "items": entries}
+    return rust.manual_dialogue(request, chat_id, caller.user_id, render, identity, display_chat)
 
 
 class NewChat(StudioBody):
@@ -90,11 +79,7 @@ class Restore(StudioBody):
 
 @router.put("/chats", status_code=204)
 def create(request: Request, body: NewChat, caller: ManualCaller = Depends(_personal)) -> Response:
-    repo = repo_of(request)
-    with repo.lock, transaction(repo.conn):
-        created = rust.create_manual_chat(request.app.state, body, caller)
-    if created:
-        repo.audit("chat_created", caller.user_id, body.id, via="api")
+    rust.create_manual_chat(request.app.state, body, caller)
     return Response(status_code=204)
 
 
@@ -111,13 +96,7 @@ def delete_chat(request: Request, chat_id: str, caller: ManualCaller = Depends(_
 
 @router.get("/chats/{chat_id}")
 def view(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner)) -> dict:
-    try:
-        with service_of(request).current_view(chat_id) as dialogue:
-            return rust.manual_workspace(request, chat_id, dialogue, render, identity, display_chat)
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
-    except EditRefused as exc:
-        raise HTTPException(409, str(exc)) from None
+    return rust.manual_dialogue(request, chat_id, None, render, identity, display_chat)
 
 
 def _input_output(entry: InputView, state) -> dict:
@@ -131,42 +110,19 @@ def _answer_output(item, entry=None) -> dict:
 @router.post("/chats/{chat_id}/items/{item_id}/reviewed", status_code=204)
 def reviewed(request: Request, chat_id: str, item_id: str, body: ConfirmCopy,
              caller: ManualCaller = Depends(_owner)) -> Response:
-    try:
-        service_of(request).mark_reviewed(chat_id, caller.user_id, item_id, body.digest)
-    except EditRefused as exc:
-        raise HTTPException(409, str(exc)) from None
-    except KeyError:
-        raise HTTPException(404, "Текст не найден") from None
+    rust.manual_item(service_of(request), chat_id, caller.user_id, item_id, body, False)
     return Response(status_code=204)
 
 
 @router.post("/chats/{chat_id}/texts", status_code=202)
 def add_text(request: Request, chat_id: str, body: Prompt, caller: ManualCaller = Depends(_owner)) -> dict:
-    if not body.text.strip():
-        raise HTTPException(422, "Пустой текст")
-    try:
-        return rust.manual_prompt(request.app.state, chat_id, caller.user_id, body)
-    except EditRefused as exc:
-        raise HTTPException(409, str(exc)) from None
-    except TextTooLong as exc:
-        raise HTTPException(413, str(exc)) from None
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
+    return rust.manual_prompt(request.app.state, chat_id, caller.user_id, body)
 
 
 @router.patch("/chats/{chat_id}/items/{item_id}", status_code=204)
 def edit_text(request: Request, chat_id: str, item_id: str, body: EditText,
               caller: ManualCaller = Depends(_owner)) -> Response:
-    if not body.text.strip():
-        raise HTTPException(422, "Пустой текст")
-    try:
-        service_of(request).replace_manual_text(chat_id, caller.user_id, item_id, body.text, body.digest, limit_chat=True)
-    except EditRefused as exc:
-        raise HTTPException(409, str(exc)) from None
-    except TextTooLong as exc:
-        raise HTTPException(413, str(exc)) from None
-    except KeyError:
-        raise HTTPException(404, "Текст не найден") from None
+    rust.manual_item(service_of(request), chat_id, caller.user_id, item_id, body, True)
     return Response(status_code=204)
 
 
@@ -177,48 +133,24 @@ def rule(request: Request, chat_id: str, body: RuleIn, caller: ManualCaller = De
 
 @router.post("/chats/{chat_id}/refresh", status_code=204)
 def refresh(request: Request, chat_id: str, item_id: str | None = None, caller: ManualCaller = Depends(_owner)) -> Response:
-    try:
-        rust.manual_refresh(request.app.state, chat_id, caller.user_id, item_id)
-    except EditRefused as exc:
-        raise HTTPException(409, str(exc)) from None
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
+    rust.manual_refresh(request.app.state, chat_id, caller.user_id, item_id)
     return Response(status_code=204)
 
 
 @router.post("/chats/{chat_id}/copy")
 def copy(request: Request, chat_id: str, body: ConfirmCopy, caller: ManualCaller = Depends(_owner)) -> dict:
-    try:
-        return rust.manual_copy(request.app.state, chat_id, body.digest, render)
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
+    return rust.manual_copy(request.app.state, chat_id, body.digest, render)
 
 
 @router.post("/chats/{chat_id}/items/{item_id}/copy")
 def copy_item(request: Request, chat_id: str, item_id: str, body: CopyItem,
               caller: ManualCaller = Depends(_owner)) -> dict:
-    try:
-        with service_of(request).current_view(chat_id, item_id) as current:
-            return rust.manual_copy_item(request.app.state, chat_id, item_id, body, current, render)
-    except KeyError:
-        raise HTTPException(404, "Текст не найден") from None
-    except EditRefused as exc:
-        raise HTTPException(409, str(exc)) from None
+    return rust.manual_copy_item(request.app.state, chat_id, item_id, body, render)
 
 
 @router.post("/chats/{chat_id}/restore")
 def restore(request: Request, chat_id: str, body: Restore, caller: ManualCaller = Depends(_owner)) -> dict:
-    if not body.text.strip():
-        raise HTTPException(422, "Пустой текст")
-    try:
-        item = service_of(request).restore_transfer(chat_id, caller.user_id, body.transfer, body.text)
-    except TextTooLong as exc:
-        raise HTTPException(413, str(exc)) from None
-    except EditRefused as exc:
-        raise HTTPException(409, str(exc)) from None
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
-    return _answer_output(item)
+    return rust.manual_restore(service_of(request), chat_id, caller.user_id, body, render.SEGMENT_NAMES)
 
 
 @router.delete("/chats/{chat_id}/transfer/{transfer}", status_code=204)

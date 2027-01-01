@@ -2,8 +2,9 @@
 //! remain behind the application's serialized inference boundary.
 use indexmap::IndexSet;
 use pyo3::{
-    exceptions::PyValueError,
+    exceptions::{PyException, PyValueError},
     prelude::*,
+    sync::PyOnceLock,
     types::{PyDict, PyFloat, PyInt, PyList, PyTuple},
 };
 
@@ -14,6 +15,78 @@ type List<'py> = Bound<'py, PyList>;
 type Dict<'py> = Bound<'py, PyDict>;
 
 type Windows = (Vec<String>, Vec<(i64, usize)>);
+
+// Publish only a complete pair. A failed initialization is retried on the
+// next request. Waiting threads release the GIL while a loader imports torch.
+#[pyclass(frozen, module = "cleaner.core.detect.ner_models")]
+struct NerModels {
+    #[pyo3(get)]
+    models_dir: Py<PyAny>,
+    cached: PyOnceLock<Py<PyAny>>,
+}
+
+#[pymethods]
+impl NerModels {
+    #[new]
+    fn new(models_dir: Py<PyAny>) -> Self {
+        Self {
+            models_dir,
+            cached: PyOnceLock::new(),
+        }
+    }
+
+    fn layer(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let layer = self.cached.get_or_try_init(py, || self.load(py))?;
+        Ok(layer.clone_ref(py))
+    }
+}
+
+impl NerModels {
+    fn load(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let module = py.import("cleaner.core.detect.ner_models")?;
+        let error = module.getattr("DetectorError")?;
+        let mut missing = vec![];
+        let mut models = vec![];
+        for (dir, factory) in [
+            ("RUBERT_DIR", "RubertTagger"),
+            ("GLINER_DIR", "GlinerTagger"),
+        ] {
+            let name = module.getattr(dir)?;
+            let path = self
+                .models_dir
+                .bind(py)
+                .call_method1("joinpath", (&name,))?;
+            if !path.call_method0("is_dir")?.is_truthy()? {
+                missing.push(name.extract::<String>()?);
+            }
+            models.push((factory, path));
+        }
+        if !missing.is_empty() {
+            let name = missing.join(", ");
+            let message = format!(
+                "Слой 4 недоступен: модели не загружены ({name}); выполните models download"
+            );
+            return Err(PyErr::from_value(error.call1((message,))?));
+        }
+        let taggers = PyList::empty(py);
+        for (factory, path) in models {
+            match module.call_method1(factory, (path,)) {
+                Ok(tagger) => taggers.append(tagger)?,
+                Err(err) if err.is_instance_of::<PyException>(py) => {
+                    let name = err.get_type(py).getattr("__name__")?;
+                    module
+                        .getattr("log")?
+                        .call_method1("error", ("загрузка моделей слоя 4: %s", name))?;
+                    return Err(PyErr::from_value(error.call1((
+                        "Слой 4 недоступен: модели не загружаются; сверьте их командой models verify",
+                    ))?));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(module.call_method1("NerLayer", (taggers,))?.unbind())
+    }
+}
 
 fn report(progress: &Obj<'_>, model: &str, done: usize, total: usize) -> PyResult<()> {
     if progress.is_truthy()? {
@@ -363,6 +436,7 @@ pub(crate) fn model_passes<'py>(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<NerModels>()?;
     m.add_function(wrap_pyfunction!(tag_rubert, m)?)?;
     m.add_function(wrap_pyfunction!(tag_gliner, m)?)?;
     m.add_function(wrap_pyfunction!(unique_windows, m)?)?;

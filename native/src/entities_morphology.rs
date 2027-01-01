@@ -283,11 +283,17 @@ fn forms(parsed: &Obj<'_>, original: &str) -> PyResult<Vec<Option<String>>> {
 }
 
 #[pyfunction]
-fn dictionary_variants(
-    pieces: Vec<String>,
-    person: bool,
-    morph: &Obj<'_>,
-) -> PyResult<Vec<String>> {
+fn dictionary_variants(value: &str, person: bool, morph: &Obj<'_>) -> PyResult<Vec<String>> {
+    // Keep quoted names intact. Outside quotes only words (including
+    // compound names) are inflected. Preserve every separator verbatim.
+    static PIECE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?s)«[^»]*»|“[^”]*”|„[^“”]*[“”]|"[^"]*"|[^\W\d_]+(?:-[^\W\d_]+)*|."#)
+            .unwrap()
+    });
+    let pieces: Vec<_> = PIECE
+        .find_iter(value)
+        .map(|part| part.as_str().to_owned())
+        .collect();
     let mut analyses = HashMap::new();
     let mut tags = vec![];
     for (i, piece) in pieces.iter().enumerate() {

@@ -47,7 +47,7 @@ fn agent_snapshot<'py>(state: &Obj<'py>, replace: &Obj<'py>) -> PyResult<Obj<'py
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn agent_prepare<'py>(
+pub(super) fn agent_prepare<'py>(
     service: &Obj<'py>,
     call: &Obj<'py>,
     proto: &Obj<'py>,
@@ -156,7 +156,7 @@ pub(super) fn leak<T>(
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn agent_clean<'py>(
+pub(super) fn agent_clean<'py>(
     service: &Obj<'py>,
     call: &Obj<'py>,
     proto: &Obj<'py>,

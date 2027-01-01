@@ -74,9 +74,9 @@ fn class<'py>(py: Python<'py>, name: &str) -> PyResult<Obj<'py>> {
 }
 
 #[pyfunction]
-fn encode_key(value: &[u8]) -> String {
+fn encode_key(key: &[u8]) -> String {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    STANDARD.encode(value)
+    STANDARD.encode(key)
 }
 
 #[pyfunction]
@@ -140,19 +140,21 @@ fn seal<'py>(py: Python<'py>, key: &[u8], data: &[u8], aad: &str) -> PyResult<Bo
     Ok(PyBytes::new(py, &encrypted))
 }
 
+pub(crate) fn decrypt_error(py: Python<'_>) -> PyResult<PyErr> {
+    let error = py
+        .import("cleaner.storage.crypto")?
+        .getattr("CryptoError")?;
+    Ok(PyErr::from_value(error.call1((
+        "данные не расшифровываются: другой ключ или повреждение",
+    ))?))
+}
+
 fn unseal(key: &[u8], data: &Obj<'_>, aad: &str) -> PyResult<Zeroizing<Vec<u8>>> {
     let py = data.py();
     let blob = data.cast::<PyBytes>()?.as_bytes();
     match py.detach(|| crypto::unseal(key, blob, aad.as_bytes())) {
         Ok(raw) => Ok(Zeroizing::new(raw)),
-        Err(_) => {
-            let error = py
-                .import("cleaner.storage.crypto")?
-                .getattr("CryptoError")?;
-            Err(PyErr::from_value(error.call1((
-                "данные не расшифровываются: другой ключ или повреждение",
-            ))?))
-        }
+        Err(_) => Err(decrypt_error(py)?),
     }
 }
 
@@ -199,6 +201,8 @@ mod item_rows;
 mod queries;
 #[path = "storage_dictionary.rs"]
 pub(crate) mod shared;
+#[path = "storage_snapshots.rs"]
+pub(crate) mod snapshots;
 #[path = "storage_verify.rs"]
 pub(crate) mod verify;
 

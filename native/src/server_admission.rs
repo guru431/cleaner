@@ -1,8 +1,13 @@
 //! ASGI request accounting. A reservation covers only incoming bytes, a
 //! gateway slot covers the entire exchange including a streaming response.
 use super::{AgentSlots, Dict, Obj};
+use crate::service::callback;
 use crate::web::admin::http_error;
-use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyDict};
+use pyo3::{
+    exceptions::PyRuntimeError,
+    prelude::*,
+    types::{PyDict, PyTuple},
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[pyclass(module = "_cleaner_core")]
@@ -143,6 +148,47 @@ impl PendingWork {
     fn count(&self) -> usize {
         self.0.load(Ordering::SeqCst)
     }
+
+    fn submit<'py>(
+        slf: &Bound<'py, Self>,
+        submit: &Obj<'py>,
+        function: &Obj<'py>,
+        args: &Bound<'py, PyTuple>,
+        kwargs: &Dict<'py>,
+    ) -> PyResult<Obj<'py>> {
+        let call = PyTuple::new(
+            slf.py(),
+            std::iter::once(function.clone())
+                .chain(args.iter())
+                .collect::<Vec<_>>(),
+        )?;
+        slf.get().begin();
+        let future = match submit.call(call, Some(kwargs)) {
+            Ok(future) => future,
+            Err(error) => {
+                slf.get().finish(None)?;
+                return Err(error);
+            }
+        };
+        future.call_method1("add_done_callback", (slf.getattr("finish")?,))?;
+        Ok(future)
+    }
+
+    fn on_done(slf: &Bound<'_, Self>, future: &Obj<'_>, callback: &Obj<'_>) -> PyResult<()> {
+        let done = callback!(slf.py(), follow_up, slf, callback);
+        slf.get().begin();
+        // A completed Future runs the callback synchronously and may
+        // propagate its BaseException. Only follow_up releases this count.
+        future.call_method1("add_done_callback", (done,))?;
+        Ok(())
+    }
+}
+
+#[pyfunction]
+fn follow_up(work: &Bound<'_, PendingWork>, callback: &Obj<'_>, result: &Obj<'_>) -> PyResult<()> {
+    let completed = callback.call1((result,));
+    work.get().finish(None)?;
+    completed.map(|_| ())
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

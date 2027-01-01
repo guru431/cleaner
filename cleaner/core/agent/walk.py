@@ -58,24 +58,21 @@ def text_block(text: str) -> dict:
     return {"type": "text", "text": text}
 
 
-def anthropic_units(body: dict) -> list[Unit]:
-    return [Unit(*row) for row in rust.agent_units("anthropic", body)]
-
-
-def first_user(body: dict) -> object:
-    """Первое сообщение пользователя — для отпечатка разговора (6.3): блоками, без cache_control у каждого."""
-    return rust.agent_first(body, False)
+PROTOCOL = rust.AgentProtocol("anthropic", Unit, rust.AnthropicStream, ledger.REASONS["media"])
+anthropic_units = PROTOCOL.units
+first_user = PROTOCOL.first_user
+structural = PROTOCOL.structural
+contains_media = PROTOCOL.contains_media
+sanitize_unit = PROTOCOL.sanitize_unit
+is_model_block = PROTOCOL.is_model_block
+placeholder = PROTOCOL.placeholder
+add_instruction = PROTOCOL.add_instruction
+rebuild = PROTOCOL.rebuild
 
 
 def strings_of(value: object, *, keys: bool = True) -> Iterator[str]:
     yield from rust.agent_strings(value, keys)
     return
-
-
-def structural(body: dict) -> list[str]:
-    """Служебные строки: модель, имена инструментов (в описаниях и в вызовах истории), параметры запроса. Уходят как
-    есть — проверка утечек их видит (раздел 17, риск 3)."""
-    return rust.agent_structural("anthropic", body)
 
 
 _SCHEMA_TYPES = ("string", "number", "integer", "boolean", "object", "array", "null")
@@ -109,21 +106,7 @@ def strings(value: object, clean: Callable[[str], str], skip: frozenset[str], fi
 
 
 def _fields(kind: str, protocol: str, node: dict) -> set[str] | frozenset[str]:
-    if kind == "tool_use":
-        if protocol == "chat":
-            return {"type", "id", "function"}
-        if protocol == "function":
-            return {"name", "arguments"}
-        if protocol == "responses":
-            return {"type", "id", "status", "call_id", "name", "arguments" if "arguments" in node else "input"}
-        return {"type", "id", "name", "input"}
-    if kind == "tool_result":
-        if protocol == "chat":
-            return {"role", "tool_call_id", "content"}
-        if protocol == "responses":
-            return {"type", "id", "call_id", "status", "output"}
-        return {"type", "tool_use_id", "is_error", "content"}
-    return _UNIT_FIELDS[kind]
+    return rust.agent_unit_fields(kind, protocol, node, _UNIT_FIELDS)
 
 
 def extra_paths(unit: Unit, protocol: str = "anthropic") -> list[Path]:
@@ -132,40 +115,5 @@ def extra_paths(unit: Unit, protocol: str = "anthropic") -> list[Path]:
     return rust.agent_extra_paths(protocol, unit.kind, unit.node)
 
 
-def contains_media(unit: Unit) -> bool:
-    """Изображение или файл в блоке — удержание с причиной media (7.4)."""
-    return rust.agent_contains_media("anthropic", unit.kind, unit.node)
-
-
-def sanitize_unit(unit: Unit, clean: Callable[[str], str]) -> object:
-    """Новый узел с очищенным текстом; строение блока не меняется."""
-    return rust.agent_sanitize("anthropic", unit.kind, unit.node, clean, ledger.placeholder(ledger.REASONS["media"]))
-
-
-def is_model_block(unit: Unit) -> bool:
-    """Блок модели в истории — ищется в журнале out по тому, что шлюз отдал агенту (7.2.2)."""
-    return unit.role == "assistant" and unit.kind in ("text", "tool_use", "reasoning")
-
-
-def placeholder(unit: Unit, reason: str) -> object:
-    """Пометка удержанного блока того же вида (7.4): у результата инструмента — его содержимым."""
-    return rust.agent_placeholder("anthropic", unit.kind, unit.node, ledger.placeholder(reason),
-                                  unit.role == "params", len(unit.path) == 2 and unit.path[0] == "input")
-
-
-def add_instruction(body: dict, text: str) -> dict:
-    """Служебная инструкция — последним блоком system (8.8); строка system дополняется через пустую строку. body — уже
-    новое тело (rebuild)."""
-    return rust.agent_instruction("anthropic", body, text)
-
-
-def parsed_arguments(raw: object) -> object:
-    """Аргументы вызова из истории (строка JSON) разобранными — для отпечатка: агент пишет строку заново. Не объект и не
-    список JSON — строка как есть (очищается как текст)."""
-    return rust.agent_parsed(raw)
-
-
-def rebuild(body: dict, replaced: dict[Path, object], keep: tuple[str, ...] = ("cache_control",)) -> dict:
-    """Новое тело: узлы по путям заменены, у блоков — поля keep из присланного тела (cache_control); строковое
-    содержимое остаётся строкой. Присланное тело не меняется: копируются только контейнеры на путях замен."""
-    return rust.agent_rebuild(body, replaced, keep, False)
+# Отпечаток аргументов строится по объекту, даже если агент заново собрал строку JSON.
+parsed_arguments = rust.agent_parsed

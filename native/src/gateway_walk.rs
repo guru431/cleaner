@@ -220,6 +220,24 @@ fn agent_bare<'py>(node: &Obj<'py>) -> PyResult<Obj<'py>> {
     without(node, &["cache_control"])
 }
 
+#[pyfunction]
+fn agent_call_node<'py>(call: Obj<'py>) -> PyResult<Obj<'py>> {
+    let function = field(&call, "function")?;
+    let Ok(data) = function.cast::<PyDict>() else {
+        return Ok(call);
+    };
+    let node = call.cast::<PyDict>()?.copy()?;
+    let parsed_function = data.copy()?;
+    parsed_function.set_item("arguments", parsed(field(&function, "arguments")?)?)?;
+    node.set_item("function", parsed_function)?;
+    Ok(node.into_any())
+}
+
+#[pyfunction]
+pub(super) fn agent_function_name<'py>(node: &Obj<'py>) -> PyResult<Option<Obj<'py>>> {
+    Ok(member(&field(node, "function")?, "name")?.filter(|v| v.is_instance_of::<PyString>()))
+}
+
 fn extra<'py>(
     out: &mut Vec<Unit<'py>>,
     prefix: &[Step],
@@ -363,16 +381,7 @@ fn item<'py>(
             for (i, call) in rows(&field(&node, "tool_calls")?).enumerate() {
                 let mut here = path.clone();
                 here.extend(["tool_calls".into(), i.into()]);
-                let f = field(&call, "function")?;
-                let value = if let Ok(fun) = f.cast::<PyDict>() {
-                    let value = call.cast::<PyDict>()?.copy()?;
-                    let func = fun.copy()?;
-                    func.set_item("arguments", parsed(field(&f, "arguments")?)?)?;
-                    value.set_item("function", func)?;
-                    value.into_any()
-                } else {
-                    call
-                };
+                let value = agent_call_node(call)?;
                 out.push(Unit::new(here, role, "tool_use", value));
             }
             if let Some(value) = d.get_item("reasoning_content")? {
@@ -456,7 +465,7 @@ fn agent_units<'py>(protocol: &str, body: &Dict<'py>) -> PyResult<Vec<Row<'py>>>
 }
 
 #[pyfunction]
-fn agent_first<'py>(body: &Dict<'py>, responses: bool) -> PyResult<Option<Obj<'py>>> {
+pub(super) fn agent_first<'py>(body: &Dict<'py>, responses: bool) -> PyResult<Option<Obj<'py>>> {
     let py = body.py();
     let input = field(body, if responses { "input" } else { "messages" })?;
     if responses && input.is_instance_of::<PyString>() {
@@ -542,7 +551,7 @@ pub(super) fn agent_instruction<'py>(
 }
 
 #[pyfunction]
-fn agent_rebuild<'py>(
+pub(super) fn agent_rebuild<'py>(
     body: &Dict<'py>,
     replaced: &Dict<'py>,
     keep: Vec<String>,
@@ -603,6 +612,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(
         m,
         agent_units,
+        agent_call_node,
+        agent_function_name,
         agent_part,
         agent_bare,
         parsed,

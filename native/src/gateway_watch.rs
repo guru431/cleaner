@@ -3,7 +3,7 @@
 //! never authorize a connection. Request-specific pins are never cached here.
 use super::request::under;
 use super::*;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use pyo3::exceptions::{PyAttributeError, PyException};
 use pyo3::types::PyByteArray;
 use std::collections::{HashMap, HashSet};
@@ -87,6 +87,55 @@ fn agent_dns_pin(watch: &Obj<'_>, host: &Obj<'_>, address: &Obj<'_>) -> PyResult
         scoped(watch, "addresses")?.call_method1("add", (ip,))?;
     }
     Ok(())
+}
+
+// Never publish a request-scoped DNS answer to the process-wide cache.
+// Check the host before inspecting answers, even for the wrapped resolver.
+#[pyfunction]
+fn agent_dns_observe(
+    watch: &Obj<'_>,
+    host: &Obj<'_>,
+    records: &Obj<'_>,
+    limit: usize,
+) -> PyResult<()> {
+    let name = agent_dns_host(host)?;
+    if !agent_dns_name(&name, scoped(watch, "name")?.extract()?) {
+        return Ok(());
+    }
+    let mut found = IndexSet::new();
+    for info in records.try_iter()? {
+        found.insert(info?.get_item(4)?.get_item(0)?.str()?.extract::<String>()?);
+    }
+    under(watch.getattr("_lock")?, || {
+        let now = watch.call_method0("_now")?.extract()?;
+        watch
+            .getattr("_resolved")?
+            .cast::<AgentDns>()?
+            .try_borrow_mut()?
+            .remember(name, found.into_iter().collect(), now, limit);
+        Ok(())
+    })
+}
+
+#[pyfunction]
+fn agent_watch_origin(mut frame: Obj<'_>, plumbing: Vec<String>) -> PyResult<String> {
+    while !frame.is_none() {
+        let name = frame
+            .getattr("f_globals")?
+            .call_method1("get", ("__name__", ""))?
+            .str()?;
+        let name = name.to_str()?;
+        if !name.is_empty()
+            && !plumbing.iter().any(|prefix| {
+                name.strip_prefix(prefix)
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with('.'))
+            })
+        {
+            return Ok(name.to_owned());
+        }
+        frame = frame.getattr("f_back")?;
+    }
+    Ok("?".to_owned())
 }
 
 // DNS resolution calls back into the hook. Do not borrow the cache or hold
@@ -271,6 +320,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         agent_dns_local,
         agent_dns_name,
         agent_dns_host,
+        agent_dns_observe,
+        agent_watch_origin,
         agent_dns_pin,
         agent_watch,
         agent_watch_refuse

@@ -579,7 +579,7 @@ fn structural<'py>(proto: Protocol, body: &Dict<'py>) -> PyResult<Strings<'py>> 
 }
 
 #[pyfunction]
-fn agent_structural<'py>(protocol: &str, body: &Dict<'py>) -> PyResult<Strings<'py>> {
+pub(super) fn agent_structural<'py>(protocol: &str, body: &Dict<'py>) -> PyResult<Strings<'py>> {
     structural(Protocol::parse(protocol)?, body)
 }
 

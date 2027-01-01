@@ -292,12 +292,16 @@ mod openai;
 mod pool;
 #[path = "gateway_prepare.rs"]
 mod prepare;
+#[path = "gateway_protocol.rs"]
+mod protocol;
 #[path = "gateway_receipts.rs"]
 mod receipts;
 #[path = "gateway_request.rs"]
 mod request;
 #[path = "gateway_restoration.rs"]
 mod restoration;
+#[path = "gateway_service.rs"]
+mod service;
 #[path = "gateway_session.rs"]
 mod session;
 #[path = "gateway_tools.rs"]
@@ -369,9 +373,11 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     session::register(m)?;
     check::register(m)?;
     prepare::register(m)?;
+    protocol::register(m)?;
     receipts::register(m)?;
     request::register(m)?;
     restoration::register(m)?;
+    service::register(m)?;
     m.add_class::<pool::AgentPool>()?;
     endpoints::register(m)?;
     watch::register(m)?;

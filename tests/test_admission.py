@@ -270,6 +270,18 @@ def test_upload_admission_refuses_before_streaming_raw_bytes(app):
         asyncio.run(deps._read_upload(request, None, "owner"))
 
 
+def test_keyword_admission_precedes_materializing_a_rule(repo):
+    service = ChatService(repo, budget=Budget(user_jobs=0))
+
+    def values():
+        pytest.fail("the rule was read without admission")
+        yield "synthetic"
+
+    with pytest.raises(QueueFull):
+        service.unmask(values=values(), user_id="user", chat_id="chat")
+    assert service.budget.usage() == (0, 0)
+
+
 def test_admission_precedes_database_write_and_cancel_frees_raw_arguments(repo, clock, engines):
     user = repo.create_user("owner", "hash", "user")
     chat = repo.create_chat(user, "Чат")

@@ -39,5 +39,4 @@ def conversation_secret(global_key: bytes) -> bytes:
     return rust.ledger_key(global_key, True)
 
 
-def placeholder(reason: str) -> str:
-    return f"[Cleaner: блок не передан — {reason}]"
+placeholder = rust.agent_marker

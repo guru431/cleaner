@@ -191,12 +191,28 @@ fn record_model(versions: &Dict<'_>, layers: &Obj<'_>) -> PyResult<()> {
     Ok(())
 }
 
+const LAYER_SETS: [&str; 3] = ["1-3", "1-4", "1-5"];
+
+#[pyfunction]
+fn eval_layers<'py>(name: &str, engines: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let py = engines.py();
+    let layers = py.import("cleaner.core.pipeline")?.getattr("Layers")?;
+    let args = PyDict::new(py);
+    if name != "1-3" {
+        args.set_item("ner", engines.call_method0("ner")?)?;
+        if name != "1-4" {
+            args.set_item("llm", engines.call_method0("llm")?)?;
+        }
+    }
+    layers.call((), Some(&args))
+}
+
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn eval_run<'py>(
     examples: &Obj<'py>,
     settings: &Obj<'py>,
-    layers: Vec<String>,
+    requested: &Obj<'py>,
     engines: &Obj<'py>,
     transitions: Option<&Bound<'py, PyList>>,
     versions: Option<&Dict<'py>>,
@@ -206,94 +222,104 @@ fn eval_run<'py>(
     predictions: Option<&Dict<'py>>,
 ) -> PyResult<Dict<'py>> {
     let py = examples.py();
-    let runner = py.import("cleaner.eval.runner")?;
-    let metrics = py.import("cleaner.eval.metrics")?;
-    let rules = parse_rules(metrics.getattr("class_table")?.call0()?.extract()?)?;
-    let candidates = metrics.getattr("_candidates")?;
-    let factory = runner.getattr("predictor")?;
-    let results = PyDict::new(py);
-    let mut previous = Vec::<bool>::new();
-    let mut preceding: Option<String> = None;
-    for name in layers {
-        let active = if let Some(prepared) = prepared
-            && !prepared.is_empty()
-        {
-            prepared.as_any().get_item(&name)?
-        } else {
-            runner.getattr("layers_for")?.call1((&name, engines))?
-        };
-        if let Some(versions) = versions
-            && name == "1-5"
-        {
-            record_model(versions, &active)?;
-        }
-        let predict = factory.call1((settings, &active))?;
-        let cached = |text: &Obj<'py>, strict: bool| -> PyResult<Obj<'py>> {
-            let key = (&name, strict, text);
-            if let Some(cache) = predictions
-                && let Some(hits) = cache.get_item(key)?
+    // Apply each requested layer set once, in the order used by QA-5.
+    let suffixes = py
+        .import("cleaner.core.entities.hostmap")?
+        .call_method1("using_suffixes", (settings.getattr("internal_suffixes")?,))?;
+    crate::service::managed(suffixes, |_| {
+        let runner = py.import("cleaner.eval.runner")?;
+        let metrics = py.import("cleaner.eval.metrics")?;
+        let rules = parse_rules(metrics.getattr("class_table")?.call0()?.extract()?)?;
+        let candidates = metrics.getattr("_candidates")?;
+        let factory = runner.getattr("predictor")?;
+        let results = PyDict::new(py);
+        let mut previous = Vec::<bool>::new();
+        let mut preceding: Option<String> = None;
+        for layer in LAYER_SETS {
+            if !requested.contains(layer)? {
+                continue;
+            }
+            let name = layer.to_owned();
+            let active = if let Some(prepared) = prepared
+                && !prepared.is_empty()
             {
-                return Ok(hits);
-            }
-            let predictor = if strict {
-                factory.call((settings, &active), Some(&fields!(py, "strict" => true)))?
+                prepared.as_any().get_item(&name)?
             } else {
-                predict.clone()
+                runner.getattr("layers_for")?.call1((&name, engines))?
             };
-            let hits = predictor.call1((text,))?;
-            if let Some(cache) = predictions {
-                cache.set_item(key, &hits)?;
+            if let Some(versions) = versions
+                && name == "1-5"
+            {
+                record_model(versions, &active)?;
             }
-            Ok(hits)
-        };
-        let mut changes = IndexMap::<String, [usize; 2]>::new();
-        let mut current = vec![];
-        let scores = evaluate_rows(
-            examples,
-            &rules,
-            identifiers,
-            &candidates,
-            cached,
-            transitions.is_some(),
-            |classes, hidden| {
-                if preceding.is_some() {
-                    let &was = previous
-                        .get(current.len())
-                        .ok_or_else(|| PyValueError::new_err("unaligned evaluation"))?;
-                    for title in classes {
-                        let [gained, lost] = changes.entry(title).or_default();
-                        *gained += usize::from(!was && hidden);
-                        *lost += usize::from(was && !hidden);
-                    }
+            let predict = factory.call1((settings, &active))?;
+            let cached = |text: &Obj<'py>, strict: bool| -> PyResult<Obj<'py>> {
+                let key = (&name, strict, text);
+                if let Some(cache) = predictions
+                    && let Some(hits) = cache.get_item(key)?
+                {
+                    return Ok(hits);
                 }
-                current.push(hidden);
-                Ok(())
-            },
-        )?;
-        let report = metrics.getattr("Report")?.call0()?;
-        publish(scores, &report, &metrics.getattr("EntityType")?)?;
-        results.set_item(&name, report)?;
-        if let Some(negative) = negative {
-            negative.set_item(
-                &name,
-                runner
-                    .getattr("controls")?
-                    .call_method1("negatives", (predict,))?,
+                let predictor = if strict {
+                    factory.call((settings, &active), Some(&fields!(py, "strict" => true)))?
+                } else {
+                    predict.clone()
+                };
+                let hits = predictor.call1((text,))?;
+                if let Some(cache) = predictions {
+                    cache.set_item(key, &hits)?;
+                }
+                Ok(hits)
+            };
+            let mut changes = IndexMap::<String, [usize; 2]>::new();
+            let mut current = vec![];
+            let scores = evaluate_rows(
+                examples,
+                &rules,
+                identifiers,
+                &candidates,
+                cached,
+                transitions.is_some(),
+                |classes, hidden| {
+                    if preceding.is_some() {
+                        let &was = previous
+                            .get(current.len())
+                            .ok_or_else(|| PyValueError::new_err("unaligned evaluation"))?;
+                        for title in classes {
+                            let [gained, lost] = changes.entry(title).or_default();
+                            *gained += usize::from(!was && hidden);
+                            *lost += usize::from(was && !hidden);
+                        }
+                    }
+                    current.push(hidden);
+                    Ok(())
+                },
             )?;
-        }
-        if let (Some(transitions), Some(previous_name)) = (transitions, preceding) {
-            let classes = PyDict::new(py);
-            for (title, [gained, lost]) in changes {
-                classes.set_item(title, fields!(py, "gained" => gained, "lost" => lost))?;
+            let report = metrics.getattr("Report")?.call0()?;
+            publish(scores, &report, &metrics.getattr("EntityType")?)?;
+            results.set_item(&name, report)?;
+            if let Some(negative) = negative {
+                negative.set_item(
+                    &name,
+                    runner
+                        .getattr("controls")?
+                        .call_method1("negatives", (predict,))?,
+                )?;
             }
-            transitions.append(
-                fields!(py, "from" => previous_name, "to" => &name, "classes" => classes),
-            )?;
+            if let (Some(transitions), Some(previous_name)) = (transitions, preceding) {
+                let classes = PyDict::new(py);
+                for (title, [gained, lost]) in changes {
+                    classes.set_item(title, fields!(py, "gained" => gained, "lost" => lost))?;
+                }
+                transitions.append(
+                    fields!(py, "from" => previous_name, "to" => &name, "classes" => classes),
+                )?;
+            }
+            previous = current;
+            preceding = Some(name);
         }
-        previous = current;
-        preceding = Some(name);
-    }
-    Ok(results)
+        Ok(results)
+    })
 }
 
 #[pyfunction]
@@ -326,6 +352,8 @@ fn eval_predict<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("LAYER_SETS", PyTuple::new(m.py(), LAYER_SETS)?)?;
+    m.add_function(wrap_pyfunction!(eval_layers, m)?)?;
     m.add_function(wrap_pyfunction!(eval_predict, m)?)?;
     m.add_function(wrap_pyfunction!(eval_candidates, m)?)?;
     m.add_function(wrap_pyfunction!(eval_covered, m)?)?;

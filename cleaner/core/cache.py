@@ -1,34 +1,17 @@
 """Вытеснение производных оригиналов при удалении чата. Таблицы без владельца очищаются целиком."""
-import threading
-from weakref import WeakValueDictionary
-
 from cleaner.core import leakcheck, surrogates
 from cleaner.core.detect import dictionary
 from cleaner.core.entities import hostmap, labels, names, netmap
-from cleaner.core.types import CacheLease, ChatState
+from cleaner.native import rust
 
-_leases: WeakValueDictionary[str, CacheLease] = WeakValueDictionary()
-_leases_lock = threading.Lock()
-
-
-def lease_of(state: ChatState) -> CacheLease:
-    if state.cache_lease is None:
-        with _leases_lock:
-            lease = _leases.get(state.chat_id)
-            if lease is None:
-                lease = CacheLease()
-                _leases[state.chat_id] = lease
-            state.cache_lease = lease
-    return state.cache_lease
+_leases = rust.ChatLeases()
+lease_of = _leases.lease_of
 
 
 def invalidate_chat(chat_id: str) -> None:
     """Все ещё живые состояния и их снимки после удаления больше не заполняют кэши. Оригиналов и списка удалённых
     чатов здесь нет: слабая ссылка исчезает, когда заканчивается работа с последним состоянием."""
-    with _leases_lock:
-        lease = _leases.pop(chat_id, None)
-        if lease is not None:
-            lease.active = False
+    _leases.revoke(chat_id)
     forget_chat(chat_id)
 
 

@@ -1,6 +1,7 @@
 //! Parse form and protocol fields before entering the FastAPI authorization
 //! and resource reservation paths. This module has no repository access.
 use super::{Dict, Obj, access::sessions::same_secret, admin::http_error};
+use crate::service::fields;
 use crate::text::space;
 use indexmap::{IndexMap, IndexSet};
 use pyo3::{
@@ -170,6 +171,120 @@ impl UploadBudget {
     }
 }
 
+// The parser owns the only live reference besides the async reader.
+// Neither the declared length nor a newly discovered file may bypass a
+// reservation. Grow it before handing each chunk to the multipart parser.
+#[pyclass(module = "_cleaner_core")]
+struct IncomingUpload {
+    plan: UploadBudget,
+    ticket: Py<PyAny>,
+    received: u64,
+    too_large: String,
+    over_budget: String,
+}
+
+impl UploadBudget {
+    fn charge(
+        &self,
+        py: Python<'_>,
+        bytes: u64,
+        files: u64,
+        large: &str,
+        full: &str,
+    ) -> PyResult<u64> {
+        match self.cost(bytes, files) {
+            (_, Some(size)) => Ok(size),
+            (exceeds, _) => Err(http_error(py, 413, if exceeds { large } else { full })?),
+        }
+    }
+}
+
+#[pymethods]
+impl IncomingUpload {
+    #[new]
+    fn new(request: &Obj<'_>, user: &str, overhead: u64, translate: &Obj<'_>) -> PyResult<Self> {
+        let py = request.py();
+        let state = request.getattr("app")?.getattr("state")?;
+        let limit: u64 = state.getattr("max_file_bytes")?.extract()?;
+        let chars: u64 = state
+            .getattr("service")?
+            .getattr("max_text_chars")?
+            .extract()?;
+        let budget = state.getattr("jobs")?.getattr("budget")?;
+        let capacity = budget
+            .getattr("max_bytes")?
+            .extract::<u64>()?
+            .min(budget.getattr("user_bytes")?.extract()?);
+        let length = request
+            .getattr("headers")?
+            .call_method1("get", ("content-length", "0"))?;
+        let plan = match UploadBudget::new(
+            length.extract()?,
+            limit,
+            overhead,
+            chars.saturating_mul(8),
+            capacity,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => return Err(http_error(py, 400, error.value(py).str()?.extract()?)?),
+        };
+        let too_large: String = translate
+            .call(
+                ("Файл больше {limit} МБ",),
+                Some(&fields!(py, "limit" => limit / (1024 * 1024))),
+            )?
+            .extract()?;
+        let over_budget: String = translate
+            .call1(("Размер загрузки превышает бюджет памяти обработки",))?
+            .extract()?;
+        let size = plan.charge(py, 0, 1, &too_large, &over_budget)?;
+        let ticket = budget.call_method1("reserve", (user, size))?.unbind();
+        Ok(Self {
+            plan,
+            ticket,
+            received: 0,
+            too_large,
+            over_budget,
+        })
+    }
+
+    fn grow(&self, py: Python<'_>, parts: u64) -> PyResult<()> {
+        let size =
+            self.plan
+                .charge(py, self.received, parts, &self.too_large, &self.over_budget)?;
+        self.ticket.call_method1(py, "grow", (size, parts))?;
+        Ok(())
+    }
+
+    fn receive(&mut self, chunk: &Obj<'_>) -> PyResult<()> {
+        let py = chunk.py();
+        self.received = self.received.saturating_add(chunk.len()? as u64);
+        self.grow(py, self.ticket.bind(py).getattr("count")?.extract()?)
+    }
+
+    fn unpack<'py>(
+        &self,
+        form: &Obj<'py>,
+        csrf: Option<&str>,
+        upload: &Obj<'py>,
+        memory: &Obj<'py>,
+    ) -> PyResult<Vec<Obj<'py>>> {
+        self.plan.unpack(
+            form,
+            csrf,
+            self.ticket.bind(form.py()),
+            &self.too_large,
+            upload,
+            memory,
+        )
+    }
+
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.ticket.call_method0(py, "release")?;
+        Ok(())
+    }
+}
+
 #[pyfunction]
 fn form_strings<'py>(form: &Obj<'py>, csrf: Option<&str>) -> PyResult<Dict<'py>> {
     let py = form.py();
@@ -231,8 +346,7 @@ pub(super) fn studio_flow(raw: &[u8], code: &str) -> PyResult<(String, String, S
     Ok((state, nonce, verifier, expiry))
 }
 
-#[pyfunction]
-fn session_rows<'py>(
+pub(super) fn session_rows<'py>(
     sessions: &Obj<'py>,
     current: &str,
     parse: &Obj<'py>,
@@ -317,9 +431,9 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bearer_token, m)?)?;
     m.add_function(wrap_pyfunction!(presented_key, m)?)?;
     m.add_function(wrap_pyfunction!(upload_options, m)?)?;
-    m.add_function(wrap_pyfunction!(session_rows, m)?)?;
     m.add_function(wrap_pyfunction!(provider_fields, m)?)?;
     m.add_function(wrap_pyfunction!(studio_flow, m)?)?;
     m.add_class::<UploadBudget>()?;
+    m.add_class::<IncomingUpload>()?;
     Ok(())
 }

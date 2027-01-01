@@ -16,7 +16,7 @@ use pyo3::{
 };
 
 #[pyfunction]
-fn new_token() -> PyResult<String> {
+pub(super) fn new_token() -> PyResult<String> {
     let bytes =
         crypto::random::<32>().map_err(|_| PyRuntimeError::new_err("Token generation failed"))?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
@@ -107,7 +107,6 @@ fn change_own_password(
 }
 
 type Flow = (String, String, String, String);
-#[pyfunction]
 fn begin_studio_flow(key: &[u8], aad: &str, expiry: &Obj<'_>) -> PyResult<Flow> {
     let (state, nonce, verifier) = (new_token()?, new_token()?, new_token()?);
     let flow = serde_json::to_vec(&[&state, &nonce, &verifier, &seconds(expiry)?])
@@ -117,7 +116,6 @@ fn begin_studio_flow(key: &[u8], aad: &str, expiry: &Obj<'_>) -> PyResult<Flow> 
     Ok((state, nonce, verifier, URL_SAFE.encode(sealed)))
 }
 
-#[pyfunction]
 fn open_studio_flow(
     request: &Obj<'_>,
     name: &str,
@@ -183,7 +181,6 @@ fn validated_name(name: &Obj<'_>) -> PyResult<String> {
     name.extract()
 }
 
-#[pyfunction]
 fn complete_studio_flow(
     state: &Obj<'_>,
     issuer: &str,
@@ -223,6 +220,70 @@ fn complete_studio_flow(
     drop_expired(state, limits)?;
     login_event(&repo, &user)?;
     Ok(Some(token))
+}
+
+#[pyfunction]
+fn studio_aad(oidc: &Obj<'_>) -> PyResult<String> {
+    Ok(format!(
+        "studio_login:{}:{}",
+        oidc.getattr("issuer")?,
+        oidc.getattr("redirect_uri")?
+    ))
+}
+
+#[pyfunction]
+fn studio_login<'py>(
+    state: &Obj<'py>,
+    oidc: &Obj<'py>,
+    lifetime: &Obj<'py>,
+) -> PyResult<(Obj<'py>, String)> {
+    let key = state.getattr("repo")?.getattr("global_key")?;
+    let expiry = state
+        .getattr("clock")?
+        .call_method0("now")?
+        .call_method1("__add__", (lifetime,))?;
+    let (flow, nonce, verifier, cookie) =
+        begin_studio_flow(key.extract()?, &studio_aad(oidc)?, &expiry)?;
+    Ok((
+        oidc.call_method1("authorize", (flow, nonce, verifier))?,
+        cookie,
+    ))
+}
+
+#[pyfunction]
+fn studio_callback(
+    request: &Obj<'_>,
+    oidc: &Obj<'_>,
+    cookie: &str,
+    limits: (Obj<'_>, Obj<'_>),
+) -> PyResult<Option<String>> {
+    let py = request.py();
+    let state = request.getattr("app")?.getattr("state")?;
+    let now = state.getattr("clock")?.call_method0("now")?;
+    let key = state.getattr("repo")?.getattr("global_key")?;
+    let (code, flow, nonce, verifier, expiry) =
+        match open_studio_flow(request, cookie, key.extract()?, &studio_aad(oidc)?, &now) {
+            Err(e)
+                if e.is_instance_of::<PyValueError>(py)
+                    || e.is_instance_of::<pyo3::exceptions::PyTypeError>(py) =>
+            {
+                return Err(PyErr::from_value(
+                    py.import("cleaner.egress.studio_oidc")?
+                        .call_method0("Refused")?,
+                ));
+            }
+            other => other?,
+        };
+    // The injected OIDC adapter owns the HTTPS connection and signature verification.
+    let identity = oidc.call_method1("exchange", (code, verifier, nonce, now))?;
+    complete_studio_flow(
+        &state,
+        oidc.getattr("issuer")?.extract()?,
+        &identity,
+        &flow,
+        &expiry,
+        limits,
+    )
 }
 
 #[pyfunction]
@@ -527,9 +588,9 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(drop_expired, m)?)?;
     m.add_function(wrap_pyfunction!(end_sessions, m)?)?;
     m.add_function(wrap_pyfunction!(change_own_password, m)?)?;
-    m.add_function(wrap_pyfunction!(begin_studio_flow, m)?)?;
-    m.add_function(wrap_pyfunction!(open_studio_flow, m)?)?;
-    m.add_function(wrap_pyfunction!(complete_studio_flow, m)?)?;
+    m.add_function(wrap_pyfunction!(studio_aad, m)?)?;
+    m.add_function(wrap_pyfunction!(studio_login, m)?)?;
+    m.add_function(wrap_pyfunction!(studio_callback, m)?)?;
     m.add_function(wrap_pyfunction!(manual_access, m)?)?;
     m.add_function(wrap_pyfunction!(workspace_login, m)?)?;
     m.add_function(wrap_pyfunction!(change_studio_access, m)?)

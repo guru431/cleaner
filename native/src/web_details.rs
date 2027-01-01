@@ -32,7 +32,7 @@ type SourceLabels = IndexMap<String, (String, String)>;
 type TypeLabels<'py> = HashMap<String, (String, Obj<'py>, String)>;
 
 #[pyfunction]
-fn review_reasons<'py>(
+pub(super) fn review_reasons<'py>(
     item: &Obj<'py>,
     entities: &Dict<'py>,
     types: TypeLabels<'py>,
@@ -147,7 +147,7 @@ type Labels = Vec<(String, String)>;
 type Split = (String, String, String, usize);
 
 #[pyfunction]
-fn review_suggestions(
+pub(super) fn review_suggestions(
     item: &Obj<'_>,
     state: &Obj<'_>,
     names: &Dict<'_>,
@@ -231,7 +231,11 @@ fn review_suggestions(
 }
 
 #[pyfunction]
-fn unchecked_items<'py>(items: &Obj<'py>, current: &str, seq: usize) -> PyResult<Vec<Obj<'py>>> {
+pub(super) fn unchecked_items<'py>(
+    items: &Obj<'py>,
+    current: &str,
+    seq: usize,
+) -> PyResult<Vec<Obj<'py>>> {
     let (mut following, mut previous) = (vec![], vec![]);
     for item in items.try_iter()? {
         let item = item?;

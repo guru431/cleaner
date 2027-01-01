@@ -72,22 +72,5 @@ class GlinerTagger:
         return rust.tag_gliner(self._model, text, _RUN, GLINER_LABELS, THRESHOLD, progress, Found)
 
 
-class NerModels:
-    def __init__(self, models_dir: Path):
-        self.models_dir = models_dir
-        self._layer: NerLayer | None = None
-        self._lock = threading.Lock()
-
-    def layer(self) -> NerLayer:
-        with self._lock:
-            if self._layer is None:
-                missing = [name for name in (RUBERT_DIR, GLINER_DIR) if not (self.models_dir / name).is_dir()]
-                if missing:
-                    raise DetectorError(f"Слой 4 недоступен: модели не загружены ({', '.join(missing)}); выполните models download")
-                try:
-                    taggers = [RubertTagger(self.models_dir / RUBERT_DIR), GlinerTagger(self.models_dir / GLINER_DIR)]
-                except Exception as exc:
-                    log.error("загрузка моделей слоя 4: %s", type(exc).__name__)
-                    raise DetectorError("Слой 4 недоступен: модели не загружаются; сверьте их командой models verify") from None
-                self._layer = NerLayer(taggers)
-            return self._layer
+# Оба адаптера загружаются при первом обращении и публикуются вместе.
+NerModels = rust.NerModels

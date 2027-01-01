@@ -160,7 +160,7 @@ impl AgentBody {
 }
 
 #[pyfunction]
-fn agent_body<'py>(
+pub(super) fn agent_body<'py>(
     chunks: &Obj<'py>,
     limit: usize,
     strict: bool,
@@ -174,6 +174,82 @@ fn agent_body<'py>(
         }
     }
     body.finish(py)
+}
+
+#[pyfunction]
+fn agent_check_status(py: Python<'_>, status: u16, sent: bool) -> PyResult<()> {
+    if (300..400).contains(&status) {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("status", status)?;
+        if sent {
+            kwargs.set_item("delivery", "responded")?;
+        }
+        return Err(PyErr::from_value(
+            py.import("cleaner.egress")?.call_method(
+                "ProviderError",
+                ("провайдер ответил переадресацией — она не выполняется",),
+                Some(&kwargs),
+            )?,
+        ));
+    }
+    Ok(())
+}
+
+// Keep the exception taxonomy of the active client without forwarding its
+// message or request object, which may contain a subscription credential.
+#[pyfunction]
+fn agent_forward_error<'py>(error: &Obj<'py>, classes: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let py = error.py();
+    let module = py.import("cleaner.egress.forward")?;
+    let is = |name| error.is_instance(&classes.getattr(name)?);
+    let timeout = is("TimeoutException")?;
+    let uncertain = if timeout {
+        is("ReadTimeout")? || is("WriteTimeout")?
+    } else {
+        is("ReadError")? || is("WriteError")? || is("RemoteProtocolError")?
+    };
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("delivery", if uncertain { "unknown" } else { "not_sent" })?;
+    if timeout {
+        module.call_method("ProviderTimeout", (), Some(&kwargs))
+    } else {
+        module.call_method(
+            "ProviderError",
+            ("соединение с провайдером не удалось",),
+            Some(&kwargs),
+        )
+    }
+}
+
+#[pyfunction]
+fn agent_models_response<'py>(
+    response: &Obj<'py>,
+    headers: &Dict<'py>,
+    passed: Vec<String>,
+    limit: usize,
+) -> PyResult<(u16, Dict<'py>, Bound<'py, PyBytes>)> {
+    let py = response.py();
+    let status = response.getattr("status_code")?.extract()?;
+    agent_check_status(py, status, false)?;
+    let secrets = agent_secrets(py, wire::agent_login_values(headers)?.extract()?)?
+        .into_iter()
+        .map(Bound::unbind)
+        .collect::<Vec<_>>();
+    let filtered = agent_passed_headers(
+        &response.getattr("headers")?,
+        passed,
+        secrets.iter().map(|s| s.clone_ref(py)).collect(),
+    )?;
+    let body = match agent_body(&response.call_method0("iter_bytes")?, limit, true, secrets) {
+        Err(err) if err.is_instance_of::<PyOverflowError>(py) => {
+            return Err(PyErr::from_value(
+                py.import("cleaner.egress.forward")?
+                    .call_method0("ProviderLimit")?,
+            ));
+        }
+        result => result?,
+    };
+    Ok((status, filtered, body))
 }
 
 #[pyclass(module = "_cleaner_core")]
@@ -218,6 +294,126 @@ impl AgentEvents {
         // SSE discards pending data at EOF. The caller still verifies a
         // protocol-level stop event before marking a response complete.
         Ok(None)
+    }
+}
+
+enum Decoder {
+    Lines(AgentLines),
+    Events {
+        parser: AgentEvents,
+        marker: Py<PyAny>,
+        error: Py<PyAny>,
+    },
+}
+
+// Holding the source only while a read can still succeed lets close(), an
+// exception or [DONE] release the decoder buffers and upstream iterator at once.
+#[pyclass(module = "_cleaner_core")]
+pub(super) struct AgentReader(Option<(Py<PyIterator>, Decoder)>);
+
+impl AgentReader {
+    pub(super) fn upstream(upstream: &Obj<'_>) -> PyResult<Self> {
+        let module = upstream.py().import("cleaner.egress.streaming")?;
+        Self::events(
+            &upstream.call_method0("lines")?,
+            module.getattr("EVENT_BYTES")?.extract()?,
+        )
+    }
+
+    pub(super) fn read<'py>(
+        &mut self,
+        py: Python<'py>,
+        internal: bool,
+    ) -> PyResult<Option<Obj<'py>>> {
+        let Some((source, decoder)) = &mut self.0 else {
+            return Ok(None);
+        };
+        let source = source.bind(py);
+        let mut stop = false;
+        let mut lines = false;
+        let result = match decoder {
+            Decoder::Lines(parser) => {
+                lines = true;
+                parser
+                    .read_from(source)
+                    .map(|piece| piece.map(Bound::into_any))
+            }
+            Decoder::Events {
+                parser,
+                marker,
+                error,
+            } => {
+                let marker = marker.bind(py);
+                let value = parser.read_from(source, marker, error.bind(py));
+                if matches!(&value, Ok(Some(event)) if event.is(marker)) {
+                    stop = true;
+                    if internal {
+                        Ok(Some(py.None().into_bound(py)))
+                    } else {
+                        value
+                    }
+                } else {
+                    value
+                }
+            }
+        };
+        if stop || !matches!(result, Ok(Some(_))) {
+            self.close();
+        }
+        match result {
+            Err(error) if error.is_instance_of::<PyOverflowError>(py) => Err(PyErr::from_value(
+                py.import("cleaner.egress.streaming")?
+                    .call_method0("ResponseLimit")?,
+            )),
+            Err(error) if lines && error.is_instance_of::<PyUnicodeError>(py) => Err(
+                PyErr::from_value(py.import("cleaner.egress")?.call_method1(
+                    "ProviderError",
+                    ("неверная кодировка события потока ответа",),
+                )?),
+            ),
+            other => other,
+        }
+    }
+}
+
+#[pymethods]
+impl AgentReader {
+    #[staticmethod]
+    fn lines(
+        chunks: &Obj<'_>,
+        total: usize,
+        event: usize,
+        max_lines: Option<usize>,
+        secrets: Vec<Py<PyBytes>>,
+    ) -> PyResult<Self> {
+        let reader = AgentLines::new(total, event, max_lines, secrets);
+        Ok(Self(Some((
+            chunks.try_iter()?.unbind(),
+            Decoder::Lines(reader),
+        ))))
+    }
+
+    #[staticmethod]
+    fn events(lines: &Obj<'_>, event_bytes: usize) -> PyResult<Self> {
+        let module = lines.py().import("cleaner.egress.streaming")?;
+        let reader = Decoder::Events {
+            parser: AgentEvents::new(event_bytes),
+            marker: module.getattr("DONE")?.unbind(),
+            error: module.getattr("ProviderError")?.unbind(),
+        };
+        Ok(Self(Some((lines.try_iter()?.unbind(), reader))))
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Obj<'py>>> {
+        self.read(py, false)
+    }
+
+    fn close(&mut self) {
+        self.0 = None;
     }
 }
 
@@ -402,10 +598,14 @@ fn agent_redact<'py>(
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AgentLines>()?;
     m.add_class::<AgentEvents>()?;
+    m.add_class::<AgentReader>()?;
     m.add_class::<AgentBody>()?;
     export!(
         m,
         agent_body,
+        agent_check_status,
+        agent_forward_error,
+        agent_models_response,
         agent_safe_cut,
         agent_cut,
         agent_redact_piece,

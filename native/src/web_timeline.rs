@@ -8,13 +8,13 @@ use pyo3::{
 };
 use sha2::{Digest, Sha256};
 
-fn digest(text: &Obj<'_>) -> PyResult<String> {
+pub(super) fn digest(text: &Obj<'_>) -> PyResult<String> {
     Ok(format!(
         "{:x}",
         Sha256::digest(text.extract::<&str>()?.as_bytes())
     ))
 }
-fn clean<'py>(item: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn clean<'py>(item: &Obj<'py>) -> PyResult<Obj<'py>> {
     let sanitized = item.getattr("sanitized")?;
     if sanitized.is_none() {
         Ok(PyString::new(item.py(), "").into_any())
@@ -24,7 +24,7 @@ fn clean<'py>(item: &Obj<'py>) -> PyResult<Obj<'py>> {
 }
 
 #[pyfunction]
-fn can_retry(item: &Obj<'_>) -> PyResult<bool> {
+pub(super) fn can_retry(item: &Obj<'_>) -> PyResult<bool> {
     Ok(item.getattr("kind")?.eq("input")?
         && matches!(
             item.getattr("status")?.extract::<&str>()?,
@@ -34,7 +34,7 @@ fn can_retry(item: &Obj<'_>) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn layers_ran(item: &Obj<'_>) -> PyResult<String> {
+pub(super) fn layers_ran(item: &Obj<'_>) -> PyResult<String> {
     let layers = item.getattr("meta")?.call_method1("get", ("layers",))?;
     let mut ran = vec!["1–3"];
     if layers.is_truthy()? {

@@ -169,13 +169,6 @@ impl SecretGuard {
     }
 }
 
-fn base(api: &Bound<'_, PyModule>, answer: &Obj<'_>) -> PyResult<bool> {
-    Ok(!api
-        .getattr("_BASE")?
-        .call_method1("search", (answer,))?
-        .is_none())
-}
-
 fn engine<'py>(restorer: &Obj<'py>, api: &Bound<'py, PyModule>) -> PyResult<Engine<'py>> {
     Engine::new(
         restorer,
@@ -196,7 +189,10 @@ fn restore_result<'py>(
     let counts = counters(py)?;
     restorer.setattr("counters", &counts)?;
     // A later <base> tag can redirect an earlier relative URL in a preview.
-    restorer.setattr("base", streaming || base(&api, answer)?)?;
+    restorer.setattr(
+        "base",
+        streaming || crate::restore::hosts::has_base(answer.extract()?),
+    )?;
     let (pieces, delta) = engine(restorer, &api)?.run(answer.extract()?, true, true, None)?;
     accumulate(restorer, delta)?;
     let (text, segments, raw) = super::super::restored_text(
@@ -340,7 +336,8 @@ impl Originals {
         let restorer = self.table.get(py, !links, self.limit)?;
         if let Some(context) = &self.context {
             let context = context.bind(py);
-            let active = context.getattr("base")?.is_truthy()? || base(&api, value)?;
+            let active = context.getattr("base")?.is_truthy()?
+                || crate::restore::hosts::has_base(value.extract()?);
             context.setattr("base", active)?;
             restorer.setattr("base", active)?;
         }

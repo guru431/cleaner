@@ -135,19 +135,129 @@ pub struct Candidates {
     pub commands: Vec<Command>,
 }
 
+fn candidates(input: &Input<'_>, commands: Vec<Command>) -> Candidates {
+    let text = input.text;
+    // Match the suffix of a login assignment. keyed() checks the prefix
+    // (DB_USER, dbUser, ...) without retrying from every character.
+    let key = re!(
+        r#"(?i)(user(?:[ _.-]?(?:name|[iİı]d))?|u[iİı]d|log[iİı]n|логин)(["']?)[ \t]*([:=])[ \t]*"#
+    );
+    let keys = key
+        .captures_iter(text)
+        .map(|caps| {
+            (
+                input.range(caps.get(1).unwrap()),
+                !caps[2].is_empty(),
+                &caps[3] == "=",
+                input.position(caps.get(0).unwrap().end()),
+            )
+        })
+        .collect();
+    let mut words = vec![];
+    let login = re!(r"(?i)логин(?:а|у|ом|е|ы)?(?:[ \t]*[—–][ \t]*|[ \t]+(?:-[ \t]+)?)");
+    for m in login.find_iter(text) {
+        if !text[..m.start()].ends_with(word) {
+            words.push(input.position(m.end()));
+        }
+    }
+
+    // Windows event labels are paired within the context window in detect().
+    // A multiword value like NT AUTHORITY is not a login.
+    let mut events = vec![];
+    let label = re!(r"Account (Name|Domain):|(Имя|Домен) уч[её]тной записи:");
+    let field = re!(r"^[ \t]*([^\s\x1c-\x1f]+)[ \t]*(?:\r?\n|\z)");
+    for caps in label.captures_iter(text) {
+        let m = caps.get(0).unwrap();
+        if caps.get(1).is_some() && text[..m.start()].ends_with(word) {
+            continue;
+        }
+        let name = m.as_str().starts_with("Account Name:") || m.as_str().starts_with("Имя ");
+        let value = field.captures(&text[m.end()..]).map(|c| {
+            let value = c.get(1).unwrap();
+            (
+                input.position(m.end() + value.start()),
+                input.position(m.end() + value.end()),
+            )
+        });
+        events.push((input.position(m.start()), name, value));
+    }
+    let mut sshd = vec![];
+    input.scan(re!(concat!(
+        r"(?:(?:Failed|Accepted) [\p{L}\p{N}_/-]+ for (?:invalid user )?|Invalid user )([^\s\x1c-\x1f(]+) from ",
+        r"|session (?:opened|closed) for user ([^\s\x1c-\x1f(]+)"
+    )), |caps| {
+        let m = caps.get(0)?;
+        if text[..m.start()].ends_with(word) {
+            return None;
+        }
+        sshd.push(input.range(caps.get(1).or_else(|| caps.get(2))?));
+        Some(m.end())
+    });
+
+    let mut pairs = vec![];
+    let prefix = re!(concat!(
+        r"(?i)доступ(?:ами|ам|ах|а|у|ом|е|ы|ов)?|уч[её]тк(?:а|и|у|ой|е)?",
+        r"|кред(?:ы|ов|ами|ах|ам)?|creds"
+    ));
+    let pair = re!(concat!(
+        r"^(?:[ \t]*[:—–=][ \t]*|[ \t]+)([A-Za-z0-9][\p{L}\p{N}_.-]*)",
+        r"(?:[ \t]*/[ \t]*|:)([^\s\x1c-\x1f/\\:]+)(?:[\s\x1c-\x1f]|\z)"
+    ));
+    input.scan(prefix, |caps| {
+        let m = caps.get(0)?;
+        if text[..m.start()].ends_with(word) || text[m.end()..].starts_with(word) {
+            return None;
+        }
+        let mut pos = m.end();
+        // Try the closest pair first. Do not split words already skipped.
+        for _ in 0..=3 {
+            let tail = &text[pos..];
+            if let Some(fields) = pair.captures(tail) {
+                let login = fields.get(1)?;
+                let password = fields.get(2)?;
+                if login.as_str().chars().count() <= 64 && password.as_str().chars().count() <= 128
+                {
+                    let range = |m: regex::Match<'_>| {
+                        (
+                            input.position(pos + m.start()),
+                            input.position(pos + m.end()),
+                        )
+                    };
+                    pairs.push((range(login), range(password)));
+                    return Some(pos + password.end());
+                }
+            }
+            pos += re!(r"^[ \t]+[^\s\x1c-\x1f:/]+").find(tail)?.end();
+        }
+        None
+    });
+    Candidates {
+        keys,
+        words,
+        events,
+        sshd,
+        pairs,
+        commands,
+    }
+}
+
 pub fn detect(text: &str, c: &Candidates, rules: &Logins) -> Option<Vec<Account>> {
     let input = Input::new(text);
+    classify(&input, c, rules)
+}
+
+fn classify(input: &Input<'_>, c: &Candidates, rules: &Logins) -> Option<Vec<Account>> {
     let mut out = vec![];
     for &key @ (kw, _, _, end) in &c.keys {
         input.slice(kw)?;
         input.slice((kw.1, end))?;
-        if let Some(item) = keyed(&input, rules, key) {
+        if let Some(item) = keyed(input, rules, key) {
             out.push(item);
         }
     }
     for &pos in &c.words {
         input.byte(pos)?;
-        if let Some((a, b, _)) = value_at(&input, pos) {
+        if let Some((a, b, _)) = value_at(input, pos) {
             let login = input.slice((a, b))?;
             if rules.accepts(login, true) {
                 out.push(account(a, login));
@@ -214,100 +324,21 @@ pub fn detect(text: &str, c: &Candidates, rules: &Logins) -> Option<Vec<Account>
     Some(out)
 }
 
-#[cfg(feature = "python")]
-use pyo3::prelude::*;
+pub fn scan(text: &str, rules: &Logins) -> Option<Vec<Account>> {
+    let input = Input::new(text);
+    let mut commands = super::commands::pairs(&input, false);
+    commands.extend(super::commands::pairs(&input, true));
+    classify(&input, &candidates(&input, commands), rules)
+}
 
 #[cfg(feature = "python")]
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    use super::capture::{Obj, first, group, matches, secret, span};
+pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
+    use pyo3::prelude::*;
     type Lists = (Words, Words, Words, Words, Words, Words, Words);
 
-    #[derive(FromPyObject)]
-    struct Patterns<'py> {
-        key: Obj<'py>,
-        word: Obj<'py>,
-        event: Obj<'py>,
-        value: Obj<'py>,
-        sshd: Obj<'py>,
-        pair: Obj<'py>,
-        curl: Obj<'py>,
-        net: Obj<'py>,
-    }
-
     #[pyfunction]
-    fn detect_credentials<'py>(
-        source: &Obj<'py>,
-        patterns: Patterns<'py>,
-        lists: Lists,
-    ) -> PyResult<Vec<Account>> {
-        let mut keys = vec![];
-        for hit in matches(&patterns.key, source)? {
-            let hit = hit?;
-            keys.push((
-                group(&hit, "word")?,
-                hit.get_item("quote")?.is_truthy()?,
-                hit.get_item("sep")?.eq("=")?,
-                span(&hit)?.1,
-            ));
-        }
-        let mut words = vec![];
-        for hit in matches(&patterns.word, source)? {
-            words.push(span(&hit?)?.1);
-        }
-        let mut events = vec![];
-        for hit in matches(&patterns.event, source)? {
-            let hit = hit?;
-            let (start, end) = span(&hit)?;
-            let is_name = hit.get_item("en")?.eq("Name")? || hit.get_item("ru")?.eq("Имя")?;
-            let value = patterns.value.call_method1("match", (source, end))?;
-            events.push((
-                start,
-                is_name,
-                if value.is_none() {
-                    None
-                } else {
-                    Some(group(&value, "value")?)
-                },
-            ));
-        }
-        let mut sshd = vec![];
-        for hit in matches(&patterns.sshd, source)? {
-            sshd.push(first(&hit?, &["login", "session"])?);
-        }
-        let mut pairs = vec![];
-        for hit in matches(&patterns.pair, source)? {
-            let hit = hit?;
-            pairs.push((group(&hit, "login")?, group(&hit, "password")?));
-        }
-        let mut commands = vec![];
-        for (regex, names, net) in [
-            (&patterns.curl, &["dlogin", "slogin", "blogin"][..], false),
-            (&patterns.net, &["qlogin", "login"][..], true),
-        ] {
-            let groups = regex.getattr("groupindex")?;
-            for hit in matches(regex, source)? {
-                let hit = hit?;
-                commands.push((first(&hit, names)?, secret(&hit, &groups)?, net));
-            }
-        }
-        if keys.is_empty()
-            && words.is_empty()
-            && events.is_empty()
-            && sshd.is_empty()
-            && pairs.is_empty()
-            && commands.is_empty()
-        {
-            return Ok(vec![]);
-        }
+    fn detect_credentials(py: Python<'_>, text: &str, lists: Lists) -> PyResult<Vec<Account>> {
         let (excluded, accounts, builtin, objects, service, blocked, prose) = lists;
-        let captures = Candidates {
-            keys,
-            words,
-            events,
-            sshd,
-            pairs,
-            commands,
-        };
         let rules = Logins {
             excluded,
             accounts,
@@ -317,12 +348,24 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             blocked,
             prose,
         };
-        let text = source.extract::<&str>()?;
-        source
-            .py()
-            .detach(|| detect(text, &captures, &rules))
-            .ok_or_else(super::invalid)
+        py.detach(|| scan(text, &rules)).ok_or_else(super::invalid)
     }
     m.add_function(wrap_pyfunction!(detect_credentials, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_sources_keep_codepoint_offsets() {
+        let text = "🌿 DB_USER=op01\nAccount Name: ivanov\nAccount Domain: CORP\nInvalid user foo22 from host\nДоступ к БД: petrov/abc123";
+        let input = Input::new(text);
+        let c = candidates(&input, vec![]);
+        assert_eq!(input.slice(c.keys[0].0), Some("USER"));
+        assert_eq!(input.slice(c.events[1].2.unwrap()), Some("CORP"));
+        assert_eq!(input.slice(c.sshd[0]), Some("foo22"));
+        assert_eq!(input.slice(c.pairs[0].1), Some("abc123"));
+    }
 }

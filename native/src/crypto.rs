@@ -8,7 +8,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-const TOKEN: &[u8] = b"CLRTOK2\0";
+pub(crate) const TOKEN: &[u8] = b"CLRTOK2\0";
 const NONCE: usize = 12;
 const EXPORT: &[u8] = b"CLEANERKEY2";
 const LEGACY: &[u8] = b"CLEANERKEY1";
@@ -96,13 +96,21 @@ pub fn export_key(key: &[u8], passphrase: &[u8]) -> Result<Vec<u8>, CryptoError>
     Ok([EXPORT, &salt, &wrapped].concat())
 }
 
+pub(crate) fn key_file(blob: &[u8]) -> bool {
+    (blob.starts_with(LEGACY) || blob.starts_with(EXPORT))
+        && blob.len() == EXPORT.len() + SALT + NONCE + 32 + 16
+}
+
 pub fn import_key(blob: &[u8], passphrase: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    let offset = EXPORT.len() + SALT;
-    let legacy = blob.starts_with(LEGACY);
-    if (!legacy && !blob.starts_with(EXPORT)) || blob.len() != offset + NONCE + 32 + 16 {
+    if !key_file(blob) {
         return Err(CryptoError);
     }
-    let key = derive(passphrase, &blob[EXPORT.len()..offset], legacy)?;
+    let offset = EXPORT.len() + SALT;
+    let key = derive(
+        passphrase,
+        &blob[EXPORT.len()..offset],
+        blob.starts_with(LEGACY),
+    )?;
     unseal(&*key, &blob[offset..], b"key-export")
 }
 

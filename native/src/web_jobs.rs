@@ -111,7 +111,40 @@ fn job_status<'py>(batches: &Dict<'py>) -> PyResult<Dict<'py>> {
     Ok(result)
 }
 
+/// Polls expose aggregate counts. Only build a replacement HTML fragment
+/// when the client reports an older version of the list.
+#[pyfunction]
+fn jobs_update<'py>(
+    request: &Obj<'py>,
+    viewer: &Obj<'py>,
+    snapshot: &Dict<'py>,
+    render: &Obj<'py>,
+) -> PyResult<()> {
+    let owner = viewer.getattr("user")?.getattr("id")?;
+    let pools = request
+        .getattr("app")?
+        .getattr("state")?
+        .getattr("job_pools")?;
+    snapshot.set_item("queued_jobs", queued_jobs(&pools, owner.extract()?)?)?;
+    let batches = snapshot
+        .as_any()
+        .get_item("batches")?
+        .cast_into::<PyDict>()?;
+    snapshot.set_item("batches", job_status(&batches)?)?;
+    let since = request
+        .getattr("query_params")?
+        .call_method1("get", ("since",))?;
+    if since.is_truthy()? && !since.eq(snapshot.as_any().get_item("version")?)? {
+        let fields =
+            fields!(request.py(),"jobs"=>snapshot.as_any().get_item("jobs")?,"batches"=>batches);
+        let response = render.call((request, "_job_list.html", viewer), Some(&fields))?;
+        snapshot.set_item("html", response.getattr("body")?.call_method0("decode")?)?;
+    }
+    Ok(())
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(jobs_update, m)?)?;
     m.add_function(wrap_pyfunction!(queued_jobs, m)?)?;
     m.add_function(wrap_pyfunction!(cancel_job, m)?)?;
     m.add_function(wrap_pyfunction!(jobs_snapshot, m)?)?;

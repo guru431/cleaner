@@ -5,8 +5,36 @@ from types import SimpleNamespace
 
 import pytest
 
-from cleaner.ingest.extract import Extractor
+from cleaner.ingest.extract import ExtractError, Extractor
 from cleaner.native import rust
+
+
+def test_office_xml_stream_closes_on_skip_limit_and_invalid_coordinates():
+    class Stream:
+        def __init__(self, value):
+            self.value = value
+            self.reads = 0
+            self.closed = False
+
+        def read(self, size):
+            assert size == 1 << 20 and self.reads == 0
+            self.reads += 1
+            return self.value
+
+        def close(self):
+            self.closed = True
+
+    package = SimpleNamespace(open=lambda part: part)
+    reader = rust.OfficeReader("xlsx", (2, 3, 100))
+    for data in (b"<styles>", b"<worksheet><sheetData><row><c><v>1</v></c>"):
+        part = Stream(data)
+        reader.read(package, part)
+        assert part.closed and part.reads == 1
+    reader = rust.OfficeReader("xlsx", (100, 3, 100))
+    invalid = Stream(b"<worksheet><sheetData><row><c r='?'>")
+    with pytest.raises(ExtractError, match="повреждён"):
+        reader.read(package, invalid)
+    assert invalid.closed
 
 
 def test_pdf_export_splits_only_spans_touching_recognition():

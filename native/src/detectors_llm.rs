@@ -243,6 +243,21 @@ impl RiskGuesses {
 }
 
 #[cfg(feature = "python")]
+#[pyfunction]
+pub(crate) fn risk_record<'py>(guesses: &Obj<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    use crate::service::fields;
+    use pyo3::types::{PyDict, PyList};
+    let py = guesses.py();
+    let rows = PyList::empty(py);
+    for guess in guesses.try_iter()? {
+        let guess = guess?;
+        rows.append(fields!(py, "kind" => guess.getattr("kind")?, "guess" => guess.getattr("guess")?, "clue" => guess.getattr("clue")?))?;
+    }
+    let partial = guesses.hasattr("partial")? && guesses.getattr("partial")?.is_truthy()?;
+    Ok(fields!(py, "guesses" => rows, "partial" => partial))
+}
+
+#[cfg(feature = "python")]
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[pyfunction]
     fn assess_risk<'py>(
@@ -250,11 +265,17 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         kinds: Words,
         limits: (usize, usize, usize),
         request: (Obj<'py>, Obj<'py>, usize, Obj<'py>),
-        classes: (Obj<'py>, Obj<'py>, Obj<'py>),
+        classes: (Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>),
     ) -> PyResult<Obj<'py>> {
         let (client, prompt, tokens, schema) = request;
         let ask = Completion::new(client, prompt, tokens, schema)?;
-        let (guess, collection, error) = classes;
+        let (guess, collection, error, unavailable) = classes;
+        let py = error.py();
+        let invalid = || -> PyResult<PyErr> {
+            Ok(PyErr::from_value(error.call1((
+                "Проверка остаточного риска: ответ локальной модели не разбирается",
+            ))?))
+        };
         let (size, overlap, maximum) = limits;
         let mut guesses = RiskGuesses::new(kinds, maximum);
         let offsets = sanitized
@@ -266,12 +287,23 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             super::ner::chunks(offsets.len() - 1, size, overlap).ok_or_else(super::invalid)?
         {
             let chunk = &sanitized[offsets[start]..offsets[end]];
-            let response = ask.ask(chunk)?;
-            let raw = response.extract::<&str>()?;
-            response
-                .py()
-                .detach(|| guesses.ingest(chunk, raw))
-                .ok_or_else(super::invalid)?;
+            let response = match ask.ask(chunk) {
+                Err(e) if e.is_instance(py, &unavailable) => {
+                    return Err(PyErr::from_value(
+                        error.call1((format!("Проверка остаточного риска: {}", e.value(py)),))?,
+                    ));
+                }
+                Err(e) if e.is_instance_of::<pyo3::exceptions::PyValueError>(py) => {
+                    return Err(invalid()?);
+                }
+                other => other?,
+            };
+            let Ok(raw) = response.extract::<&str>() else {
+                return Err(invalid()?);
+            };
+            if py.detach(|| guesses.ingest(chunk, raw)).is_none() {
+                return Err(invalid()?);
+            }
         }
         if guesses.partial && guesses.found.is_empty() {
             return Err(PyErr::from_value(error.call1((
@@ -342,6 +374,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(model_payload, m)?)?;
     m.add_function(wrap_pyfunction!(assess_risk, m)?)?;
+    m.add_function(wrap_pyfunction!(risk_record, m)?)?;
     m.add_function(wrap_pyfunction!(model_items, m)?)?;
     m.add_function(wrap_pyfunction!(second_model, m)?)?;
     m.add_class::<RiskGuesses>()?;

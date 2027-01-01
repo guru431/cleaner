@@ -13,6 +13,7 @@ from cleaner.native import rust
 
 LANGUAGE_COOKIE = "cleaner_language"
 WORKSPACE_LANGUAGE_COOKIE = "__Host-cleaner_workspace_language"
+LANGUAGE_COOKIES = (LANGUAGE_COOKIE, WORKSPACE_LANGUAGE_COOKIE)
 _COOKIE_AGE = 365 * 24 * 60 * 60
 
 Translation = Callable[..., str]
@@ -88,27 +89,8 @@ def requested_language(request: Request) -> str | None:
     return rust.requested_language(request.method, request.query_params.getlist("lang"))
 
 
-def language_cookie(request: Request, workspace: bool) -> str:
-    name = WORKSPACE_LANGUAGE_COOKIE if workspace else LANGUAGE_COOKIE
-    return request.cookies.get(name, "ru")
-
-
-def language_for(request: Request, workspace: bool = False) -> str:
-    language = requested_language(request) or language_cookie(request, workspace)
-    return "en" if language == "en" else "ru"
-
-
-def translator(language: str) -> Translation:
-    return english if language == "en" else identity
-
-
 def for_request(request: Request) -> Translation:
-    from cleaner.web.deps import is_workspace
-
-    path = request.scope.get("path")
-    if path is None or path.startswith(("/api/", "/agent/")):
-        return identity
-    return translator(language_for(request, is_workspace(request)))
+    return english if rust.english_request(request, LANGUAGE_COOKIES) else identity
 
 
 @pass_context
@@ -134,8 +116,6 @@ def switch_url(request: Request, template: str, language: str, back: object) -> 
 
 
 def remember_language(request: Request, response: Response, language: str, workspace: bool) -> None:
-    if requested_language(request) is None or language_cookie(request, workspace) == language:
-        return
     if workspace:
         # The service also runs on Python 3.12, where SimpleCookie cannot emit Partitioned.
         response.headers.append(

@@ -316,6 +316,7 @@ fn visible_slides(
 
 #[path = "visible_mail.rs"]
 mod mail;
+pub(crate) use mail::extract_mail;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     mail::register(m)?;

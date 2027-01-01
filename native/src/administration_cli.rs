@@ -2,25 +2,12 @@
 //! platform ACL, fsync and process lock implementations, as well as the
 //! SQLite and model adapters. CLI contexts always propagate errors.
 use super::Obj;
-use crate::service::fields;
+use crate::service::{fields, managed};
 use pyo3::{
     exceptions::{PyFileExistsError, PyOSError, PyValueError},
     prelude::*,
     types::{PyBytes, PyDict},
 };
-
-fn managed<'py, T>(context: Obj<'py>, run: impl FnOnce(Obj<'py>) -> PyResult<T>) -> PyResult<T> {
-    let py = context.py();
-    let resource = context.call_method0("__enter__")?;
-    let result = run(resource);
-    match &result {
-        Ok(_) => context.call_method1("__exit__", (py.None(), py.None(), py.None()))?,
-        Err(e) => {
-            context.call_method1("__exit__", (e.get_type(py), e.value(py), e.traceback(py)))?
-        }
-    };
-    result
-}
 
 fn print(py: Python<'_>, message: &str, error: bool) -> PyResult<()> {
     let options = PyDict::new(py);
@@ -38,6 +25,109 @@ fn exists(path: &Obj<'_>) -> PyResult<bool> {
         path.call_method0("exists")?.is_truthy()?
             || path.call_method0("is_symlink")?.is_truthy()?,
     )
+}
+
+// Read the configuration on each invocation, after argument parsing. A
+// specific command-line path wins over the environment even in scripts.
+fn config<'py>(cli: &Obj<'py>, args: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let mut path = args.getattr("config")?;
+    if !path.is_truthy()? {
+        path = cli
+            .getattr("os")?
+            .getattr("environ")?
+            .call_method1("get", (cli.getattr("CONFIG_ENV")?,))?;
+    }
+    if !path.is_truthy()? {
+        return cli.call_method0("Config");
+    }
+    cli.getattr("config")?
+        .call_method1("load", (cli.call_method1("Path", (path,))?,))
+}
+
+fn closing<'py, T>(conn: Obj<'py>, run: impl FnOnce(Obj<'py>) -> PyResult<T>) -> PyResult<T> {
+    managed(
+        conn.py()
+            .import("contextlib")?
+            .call_method1("closing", (conn,))?,
+        run,
+    )
+}
+
+// Probe the existing schema and unwrap the global key on a read-only
+// connection. No writable handle is opened until both checks succeed.
+fn with_repository<'py, T>(
+    cli: &Obj<'py>,
+    cfg: &Obj<'py>,
+    master: Option<&Obj<'py>>,
+    create: bool,
+    run: impl FnOnce(Obj<'py>) -> PyResult<T>,
+) -> PyResult<T> {
+    let py = cli.py();
+    let path = cfg.getattr("db_path")?;
+    if !create && !path.call_method0("exists")?.is_truthy()? {
+        return Err(PyValueError::new_err(format!(
+            "базы нет: {path}; сначала выполните init"
+        )));
+    }
+    let key = match master {
+        Some(key) => key.clone(),
+        None => cli.getattr("crypto")?.call_method0("master_key_from_env")?,
+    };
+    let clock = cli.call_method0("SystemClock")?;
+    let db = cli.getattr("db")?;
+    let repository = cli.getattr("Repository")?;
+    let global = if create {
+        None
+    } else {
+        let options = fields!(py,"read_only"=>true);
+        let existing = db.call_method("connect", (&path,), Some(&options))?;
+        Some(closing(existing, |conn| {
+            if db.call_method1("schema_version", (&conn,))?.eq(0)? {
+                let message =
+                    "база пуста или не инициализирована; проверьте путь или восстановите копию";
+                return Err(PyErr::from_value(
+                    db.call_method1("SchemaError", (message,))?,
+                ));
+            }
+            repository
+                .call((conn, &key, &clock), Some(&options))?
+                .getattr("global_key")
+        })?)
+    };
+    closing(db.call_method1("connect", (path,))?, |conn| {
+        db.call_method("migrate", (&conn,), Some(&fields!(py,"global_key"=>global)))?;
+        let repo = repository.call((conn, key, clock), Some(&fields!(py,"create_key"=>create)))?;
+        run(repo)
+    })
+}
+
+// Backup files are standalone and immutable. Live databases may have
+// committed rows in WAL, so SQLite must inspect the journal normally.
+fn read_database<'py, T>(
+    path: &Obj<'py>,
+    immutable: bool,
+    run: impl FnOnce(Obj<'py>) -> PyResult<T>,
+) -> PyResult<T> {
+    let py = path.py();
+    let uri = path.call_method0("resolve")?.call_method0("as_uri")?;
+    let mode = if immutable {
+        "?mode=ro&immutable=1"
+    } else {
+        "?mode=ro"
+    };
+    let conn = py.import("sqlite3")?.call_method(
+        "connect",
+        (format!("{uri}{mode}"),),
+        Some(&fields!(py,"uri"=>true)),
+    )?;
+    closing(conn, run)
+}
+
+fn check_live_database(path: &Obj<'_>, master: &Obj<'_>) -> PyResult<usize> {
+    read_database(path, false, |conn| {
+        conn.call_method1("execute", ("BEGIN",))?;
+        crate::storage::verify::check_database_key(&conn, master.extract()?)
+    })
 }
 
 fn sidecars<'py>(path: &Obj<'py>) -> PyResult<Vec<Obj<'py>>> {
@@ -74,7 +164,7 @@ fn write_env(cli: &Obj<'_>, file: &Obj<'_>, key: &Obj<'_>) -> PyResult<()> {
 #[pyfunction]
 fn init_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     let py = cli.py();
-    let cfg = cli.call_method1("_config", (args,))?;
+    let cfg = config(cli, args)?;
     let db = cfg.getattr("db_path")?;
     let env = cli.call_method1("Path", (args.getattr("env_file")?,))?;
     if db.call_method0("exists")?.is_truthy()? {
@@ -113,18 +203,15 @@ fn init_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
         write_env(cli, &env, &key)?;
         created.extend(files.iter().cloned());
         created.push(env.clone());
-        managed(
-            cli.call_method1("_repository", (&cfg, key, true))?,
-            |repo| {
-                let uid = repo.call_method1("create_local_user", (login, hash, "admin"))?;
-                repo.call_method(
-                    "audit",
-                    ("user_created",),
-                    Some(&fields!(py, "target" => uid, "role" => "admin", "by" => "init")),
-                )?;
-                Ok(())
-            },
-        )
+        with_repository(cli, &cfg, Some(&key), true, |repo| {
+            let uid = repo.call_method1("create_local_user", (login, hash, "admin"))?;
+            repo.call_method(
+                "audit",
+                ("user_created",),
+                Some(&fields!(py, "target" => uid, "role" => "admin", "by" => "init")),
+            )?;
+            Ok(())
+        })
     };
     if let Err(error) = initialize() {
         for file in created {
@@ -156,7 +243,7 @@ fn rotate(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
         ));
     }
     let env = cli.call_method1("Path", (env,))?;
-    let cfg = cli.call_method1("_config", (args,))?;
+    let cfg = config(cli, args)?;
     let busy = "служба работает: остановите её (systemctl stop cleaner.service) — она держит прежний ключ в памяти";
     let sqlite_error = py.import("sqlite3")?.getattr("Error")?;
     let crypto = cli.getattr("crypto")?;
@@ -166,7 +253,7 @@ fn rotate(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
             let old = crypto.call_method0("master_key_from_env")?;
             let mut written = false;
             let mut committed = false;
-            let result = managed(cli.call_method1("_repository", (&cfg, &old))?, |repo| {
+            let result = with_repository(cli, &cfg, Some(&old), false, |repo| {
                 write_env(cli, &env, &key)?;
                 written = true;
                 let chats = repo.call_method1("rotate_master", (key,))?;
@@ -188,8 +275,7 @@ fn rotate(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
             if result.is_err() && written && !committed {
                 // An interrupt can land after COMMIT. Check persisted wrappers
                 // on a new connection before considering removal of the new key.
-                let check = cli
-                    .call_method1("_check_live_database_key", (cfg.getattr("db_path")?, old))
+                let check = check_live_database(&cfg.getattr("db_path")?, &old)
                     .and_then(|_| env.call_method0("unlink"));
                 if let Err(e) = check
                     && !e.is_instance_of::<PyOSError>(py)
@@ -248,11 +334,8 @@ fn master_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     match action.as_str() {
         "rotate" => return rotate(cli, args),
         "check" => {
-            let path = cli.call_method1("_config", (args,))?.getattr("db_path")?;
-            let count = cli.call_method1(
-                "_check_live_database_key",
-                (path, crypto.call_method0("master_key_from_env")?),
-            )?;
+            let path = config(cli, args)?.getattr("db_path")?;
+            let count = check_live_database(&path, &crypto.call_method0("master_key_from_env")?)?;
             print(
                 py,
                 &format!("Главный ключ проверен: обёрток ключей чатов {count}."),
@@ -260,14 +343,14 @@ fn master_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
             )?;
         }
         "checkpoint" => {
-            let cfg = cli.call_method1("_config", (args,))?;
+            let cfg = config(cli, args)?;
             managed(
                 cli.call_method1(
                     "_service_lock",
                     (&cfg, "остановите службу перед обслуживанием WAL"),
                 )?,
                 |_| {
-                    managed(cli.call_method1("_repository", (&cfg,))?, |repo| {
+                    with_repository(cli, &cfg, None, false, |repo| {
                         if repo.call_method0("truncate_wal")?.ne("truncated")? {
                             return Err(PyValueError::new_err(
                                 "журнал WAL занят: закройте другие соединения с базой",
@@ -352,8 +435,7 @@ fn backup_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
         |directory| {
             let staged = cli.call_method1("Path", (directory, "backup.db"))?;
             cli.call_method1("_write_private", (&staged, PyBytes::new(py, b"")))?;
-            let source = cli
-                .call_method1("_config", (args,))?
+            let source = config(cli, args)?
                 .getattr("db_path")?
                 .call_method0("resolve")?;
             if !source.call_method0("is_file")?.is_truthy()? {
@@ -361,8 +443,10 @@ fn backup_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
                     "базы нет: {source}; сначала выполните init"
                 )));
             }
-            cli.call_method1("_copy_live_database", (source, &staged))?;
-            let verified = managed(cli.call_method1("_open_backup", (&staged,))?, |conn| {
+            read_database(&source, false, |conn| {
+                cli.getattr("db")?.call_method1("backup", (conn, &staged))
+            })?;
+            let verified = read_database(&staged, true, |conn| {
                 crate::storage::verify::check_database_key(&conn, key.extract()?)
             });
             if let Err(e) = verified {
@@ -417,7 +501,7 @@ fn verify_backup_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     checks.set_item("key_file", true)?;
     let latest = cli.getattr("db")?.getattr("SCHEMA_VERSION")?.extract()?;
     let full = args.getattr("full")?.is_truthy()?;
-    let (version, chats, rows) = managed(cli.call_method1("_open_backup", (target,))?, |conn| {
+    let (version, chats, rows) = read_database(&target, true, |conn| {
         crate::storage::verify::verify_backup(&conn, key.extract()?, latest, &checks, full)
     })?;
     let mut fields = rows.unwrap_or_default();
@@ -451,6 +535,32 @@ fn verify_backup_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
 
 #[pyfunction]
 fn serve_command(
+    cli: &Obj<'_>,
+    args: &Obj<'_>,
+    studio: &Obj<'_>,
+    engines: &Obj<'_>,
+    create_app: &Obj<'_>,
+    run: &Obj<'_>,
+) -> PyResult<i32> {
+    let cfg = config(cli, args)?;
+    cli.getattr("config")?
+        .call_method1("check_transport", (&cfg,))?;
+    let oidc = studio.call_method0("from_env")?;
+    if !oidc.is_none() && !cfg.getattr("tls_cert")?.is_truthy()? {
+        return Err(PyValueError::new_err(
+            "для входа через Студию включите HTTPS в Cleaner",
+        ));
+    }
+    let busy = "база занята: работает другая служба или смена главного ключа (key rotate)";
+    managed(cli.call_method1("_service_lock", (&cfg, busy))?, |_| {
+        with_repository(cli, &cfg, None, false, |repo| {
+            serve(cli, &cfg, &repo, &oidc, engines, create_app, run)
+        })
+    })?;
+    Ok(0)
+}
+
+fn serve(
     cli: &Obj<'_>,
     cfg: &Obj<'_>,
     repo: &Obj<'_>,
@@ -510,8 +620,62 @@ fn serve_command(
 }
 
 #[pyfunction]
-fn models_command(args: &Obj<'_>, directory: &Obj<'_>, models: &Obj<'_>) -> PyResult<i32> {
+fn cli_user(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
+    let cfg = config(cli, args)?;
+    with_repository(cli, &cfg, None, false, |repo| {
+        super::user_command(&repo, args, &cli.getattr("auth")?, &cli.getattr("_secret")?)
+    })?;
+    Ok(0)
+}
+
+#[pyfunction]
+fn cli_apikey(cli: &Obj<'_>, args: &Obj<'_>, access: &Obj<'_>, output: &Obj<'_>) -> PyResult<i32> {
+    let cfg = config(cli, args)?;
+    with_repository(cli, &cfg, None, false, |repo| {
+        for line in super::key_command(&repo, args, &cli.getattr("auth")?, access)? {
+            output.call1((line,))?;
+        }
+        Ok(0)
+    })
+}
+
+#[pyfunction]
+fn cli_eval(
+    cli: &Obj<'_>,
+    args: &Obj<'_>,
+    engines: &Obj<'_>,
+    output: &Obj<'_>,
+    stderr: &Obj<'_>,
+) -> PyResult<u8> {
+    let cfg = config(cli, args)?;
+    if args.getattr("require_targets")?.is_truthy()?
+        && (args.getattr("jsonl")?.is_truthy()? || args.getattr("partition")?.ne("control")?)
+    {
+        return Err(PyValueError::new_err(
+            "--require-targets требует --partition control",
+        ));
+    }
+    with_repository(cli, &cfg, None, false, |repo| {
+        cli.getattr("rust")?
+            .call_method1(
+                "eval_command",
+                (
+                    args,
+                    repo,
+                    cfg.getattr("models_dir")?,
+                    engines,
+                    output,
+                    stderr,
+                ),
+            )?
+            .extract()
+    })
+}
+
+#[pyfunction]
+fn models_command(cli: &Obj<'_>, args: &Obj<'_>, models: &Obj<'_>) -> PyResult<i32> {
     let py = args.py();
+    let directory = &config(cli, args)?.getattr("models_dir")?;
     let only = args.getattr("only")?;
     let mut specs = vec![];
     for spec in models.getattr("SPECS")?.try_iter()? {
@@ -560,6 +724,9 @@ fn models_command(args: &Obj<'_>, directory: &Obj<'_>, models: &Obj<'_>) -> PyRe
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(cli_user, m)?)?;
+    m.add_function(wrap_pyfunction!(cli_apikey, m)?)?;
+    m.add_function(wrap_pyfunction!(cli_eval, m)?)?;
     m.add_function(wrap_pyfunction!(init_command, m)?)?;
     m.add_function(wrap_pyfunction!(master_command, m)?)?;
     m.add_function(wrap_pyfunction!(backup_command, m)?)?;

@@ -13,6 +13,64 @@ use std::net::{IpAddr, Ipv6Addr};
 pub type V4 = (usize, Range);
 pub type Login = (Range, Range);
 
+#[path = "detectors_accounts.rs"]
+mod account_fields;
+#[path = "detectors_domains.rs"]
+mod domains;
+#[path = "detectors_named.rs"]
+mod named;
+
+pub struct Candidates {
+    pub networks: Vec<Detected>,
+    pub hosts: Vec<Host>,
+    pub logins: Vec<Login>,
+    pub profiles: Vec<Range>,
+    pub sites: Vec<(Range, String)>,
+    pub identifiers: Vec<Detected>,
+}
+
+pub fn candidates(text: &str) -> Option<Candidates> {
+    use super::{hosts, network};
+    let input = Input::new(text);
+    let v4 = network::ipv4(text);
+    let v6 = network::ipv6(text);
+    let macs = network::macs(text);
+    let networks = if v4.is_empty() && v6.is_empty() && macs.is_empty() {
+        vec![]
+    } else {
+        addresses(text, &v4, &v6, &macs)?
+    };
+    let mut hosts = named::named(&input);
+    hosts.extend(hosts::host_candidates(text));
+    domains::collect(&input, &mut hosts);
+    let logins = account_fields::logins(&input);
+    let profiles = account_fields::profiles(&input);
+    let sites = hosts::personal_sites(text);
+    let mut identifiers = vec![];
+    if text.contains("S-1-5-21-") {
+        let part = |c| word(c) || c == '-';
+        for hit in re!(r"S-1-5-21-\d+-\d+-\d+(?:-\d+)?").find_iter(text) {
+            if !text[..hit.start()].ends_with(part) && !text[hit.end()..].starts_with(part) {
+                let (a, b) = input.range(hit);
+                identifiers.push((a, b, "SID", true));
+            }
+        }
+    }
+    identifiers.extend(
+        account_fields::distinguished(&input)
+            .into_iter()
+            .map(|(a, b)| (a, b, "DN", false)),
+    );
+    Some(Candidates {
+        networks,
+        hosts,
+        logins,
+        profiles,
+        sites,
+        identifiers,
+    })
+}
+
 pub fn addresses(text: &str, four: &[V4], six: &[Range], macs: &[Range]) -> Option<Vec<Detected>> {
     let input = Input::new(text);
     let mut out = vec![];

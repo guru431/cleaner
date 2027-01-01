@@ -11,7 +11,7 @@ use crate::{service::fields, storage, text::space};
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
-    types::{PyBytes, PyDict, PyTuple},
+    types::{PyBytes, PyDict, PyList, PyTuple},
 };
 use std::collections::HashSet;
 
@@ -197,7 +197,7 @@ fn change_suffix(
 }
 
 #[pyfunction]
-fn save_provider(
+pub(super) fn save_provider(
     repo: &Obj<'_>,
     actor: &str,
     id: &str,
@@ -276,12 +276,61 @@ fn save_provider(
     Ok(())
 }
 
+// Use the very same regex dialect and timeout as the detector. A timeout
+// may come from the first call or from any step of the lazy iterator.
+fn trial_matches<'py>(
+    expression: &str,
+    sample: &Obj<'py>,
+    tr: &Obj<'py>,
+) -> PyResult<(Bound<'py, PyList>, usize)> {
+    let py = sample.py();
+    let regex = py.import("regex")?;
+    let compiled = match regex.call_method1("compile", (expression,)) {
+        Err(e) if e.is_instance(py, &regex.getattr("error")?) => {
+            let reason = super::message(
+                tr,
+                "Выражение не разбирается: {detail}",
+                [("detail", e.value(py).str()?)],
+            )?;
+            return Err(http_error(py, 400, &reason)?);
+        }
+        other => other?,
+    };
+    if !compiled.call_method1("match", ("",))?.is_none() {
+        return Err(http_error(py, 400, "Шаблон находит пустую строку")?);
+    }
+    let timeout = py
+        .import("cleaner.core.detect.dictionary")?
+        .getattr("PATTERN_TIMEOUT")?;
+    let scan = || {
+        let hits =
+            compiled.call_method("finditer", (sample,), Some(&fields!(py,"timeout"=>timeout)))?;
+        let matches = PyList::empty(py);
+        let mut empty = 0;
+        for hit in hits.try_iter()? {
+            let hit = hit?;
+            if hit.call_method0("start")?.eq(hit.call_method0("end")?)? {
+                empty += 1;
+            } else {
+                matches.append(hit.call_method0("group")?)?;
+            }
+        }
+        Ok::<_, PyErr>((matches, empty))
+    };
+    match scan() {
+        Err(e) if e.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) => {
+            Err(http_error(py, 400, "Шаблон ищет слишком долго")?)
+        }
+        result => result,
+    }
+}
+
 #[pyfunction]
 fn pattern_change<'py>(
     request: &Obj<'py>,
     actor: &str,
     form: &Dict<'py>,
-    test: &Obj<'py>,
+    tr: &Obj<'py>,
     sanitize: &Obj<'py>,
 ) -> PyResult<Option<Dict<'py>>> {
     let py = form.py();
@@ -293,10 +342,10 @@ fn pattern_change<'py>(
     }
     let kind = entity(py, &field(form, "type")?)?;
     let sample = form.call_method1("get", ("sample", ""))?;
-    let (matches, empty): (Obj, usize) = test.call1((request, &expression, &sample))?.extract()?;
+    let (matches, empty) = trial_matches(&expression, &sample, tr)?;
     let repo = request.getattr("app")?.getattr("state")?.getattr("repo")?;
     if field(form, "action")? == "save" {
-        if empty > 0 && matches.is_empty()? {
+        if empty > 0 && matches.is_empty() {
             return Err(http_error(
                 py,
                 400,
@@ -360,7 +409,51 @@ fn pattern_change<'py>(
     ))
 }
 
+#[pyfunction]
+fn builtin_page<'py>(
+    repo: &Obj<'py>,
+    builtin: &Obj<'py>,
+    internal: &Obj<'py>,
+) -> PyResult<Dict<'py>> {
+    let py = repo.py();
+    let mut groups = Vec::new();
+    for (name, values) in [
+        (
+            "Общеизвестные домены",
+            builtin.getattr("well_known_domains")?,
+        ),
+        (
+            "Суффиксы арендатора под общеизвестными доменами",
+            builtin.getattr("tenant_suffixes")?,
+        ),
+        ("Служебные имена узлов", builtin.getattr("generic_labels")?),
+        (
+            "Стандартные учётные записи",
+            builtin.getattr("builtin_accounts")?,
+        ),
+        ("Внутренние суффиксы", internal.clone()),
+    ] {
+        let mut rows = values
+            .try_iter()?
+            .map(|v| v?.extract::<String>())
+            .collect::<PyResult<Vec<_>>>()?;
+        rows.sort_unstable();
+        groups.push((name, rows));
+    }
+    let mut never = Vec::new();
+    for row in repo.call_method0("dictionary")?.try_iter()? {
+        let row = row?;
+        if row.getattr("list")?.eq("never")? {
+            never.push(row);
+        }
+    }
+    Ok(
+        fields!(py,"lists"=>groups,"never"=>never,"suffixes"=>repo.call_method0("internal_suffixes")?),
+    )
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(builtin_page, m)?)?;
     m.add_function(wrap_pyfunction!(admin_create, m)?)?;
     m.add_function(wrap_pyfunction!(change_networks, m)?)?;
     m.add_function(wrap_pyfunction!(default_layers, m)?)?;

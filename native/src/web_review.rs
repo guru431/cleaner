@@ -400,7 +400,7 @@ fn search_token(raw: &str) -> bool {
 }
 
 #[pyfunction]
-fn entities_query(kind: &str, page: usize, search: &str) -> String {
+pub(super) fn entities_query(kind: &str, page: usize, search: &str) -> String {
     let mut url = String::from("?");
     if !kind.is_empty() {
         super::http::parameter(&mut url, "type", kind);
@@ -451,7 +451,7 @@ fn entity_search(repo: &Obj<'_>, chat: &str, form: &Dict<'_>) -> PyResult<String
 }
 
 #[pyfunction]
-fn entity_filter<'py>(
+pub(super) fn entity_filter<'py>(
     repo: &Obj<'py>,
     chat: &str,
     code: &str,
@@ -481,7 +481,12 @@ fn entity_filter<'py>(
 /// Only accept an item id, the manual view, or known entity-list filters.
 /// The returned redirect never uses a supplied scheme, path or fragment.
 #[pyfunction]
-fn review_return(chat: &str, item: &str, back: &str, types: &Obj<'_>) -> PyResult<String> {
+pub(super) fn review_return(
+    chat: &str,
+    item: &str,
+    back: &str,
+    types: &Obj<'_>,
+) -> PyResult<String> {
     if item.len() == 32
         && item
             .bytes()
@@ -786,7 +791,7 @@ fn mark_opened(index: &Forms, text: &str, marks: &mut Vec<Mark>, title: &str) ->
 }
 
 #[pyfunction]
-fn review_content<'py>(
+pub(super) fn review_content<'py>(
     entry: &Obj<'py>,
     state: &Obj<'py>,
     why: &Dict<'py>,
@@ -866,7 +871,7 @@ fn review_content<'py>(
 }
 
 #[pyfunction]
-fn review_clues(item: &Obj<'_>, risk: &Obj<'_>) -> PyResult<Clues> {
+pub(super) fn review_clues(item: &Obj<'_>, risk: &Obj<'_>) -> PyResult<Clues> {
     let mut clues = vec![];
     if !risk.is_truthy()? {
         return Ok(Clues::new());

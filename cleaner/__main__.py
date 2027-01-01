@@ -9,27 +9,21 @@ import os
 import sqlite3
 import sys
 from collections.abc import Iterator
-from contextlib import closing, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory as TemporaryDirectory
 
-from cleaner import config, version
+from cleaner import config as config, version
 from cleaner.agent_service import gateway_access
-from cleaner.clock import SystemClock
+from cleaner.clock import SystemClock as SystemClock
 from cleaner.config import Config
 from cleaner.core.detect.base import DetectorError
 from cleaner.native import rust
 from cleaner.storage import crypto, db
 from cleaner.storage.repo import Repository
-from cleaner.web import auth
+from cleaner.web import auth as auth
 
 CONFIG_ENV = "CLEANER_CONFIG"
-
-
-def _config(args: argparse.Namespace) -> Config:
-    """--config, иначе $CLEANER_CONFIG, иначе настройки по умолчанию (разработка: 127.0.0.1, каталог data)."""
-    path = args.config or os.environ.get(CONFIG_ENV)
-    return config.load(Path(path)) if path else Config()
 
 
 def _windows_private(path: Path) -> int:
@@ -102,26 +96,6 @@ def _secret(path: str | None, prompt: str) -> str:
     if getpass.getpass("Ещё раз: ") != first:
         raise ValueError("пароли не совпадают")
     return first
-
-
-@contextmanager
-def _repository(cfg: Config, master: bytes | None = None, create: bool = False) -> Iterator[Repository]:
-    if not create and not cfg.db_path.exists():
-        raise ValueError(f"базы нет: {cfg.db_path}; сначала выполните init")
-    key = master if master is not None else crypto.master_key_from_env()
-    clock = SystemClock()
-    global_key = None
-    if not create:
-        with closing(db.connect(cfg.db_path, read_only=True)) as existing:
-            if db.schema_version(existing) == 0:
-                raise db.SchemaError("база пуста или не инициализирована; проверьте путь или восстановите копию")
-            global_key = Repository(existing, key, clock, read_only=True).global_key
-    conn = db.connect(cfg.db_path)
-    try:
-        db.migrate(conn, global_key=global_key)
-        yield Repository(conn, key, clock, create_key=create)
-    finally:
-        conn.close()
 
 
 @contextmanager
@@ -224,21 +198,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from cleaner.engines import Engines
     from cleaner.web.app import create_app
 
-    cfg = _config(args)
-    config.check_transport(cfg)
-    studio_oidc = StudioOIDC.from_env()
-    if studio_oidc is not None and not cfg.tls_cert:
-        raise ValueError("для входа через Студию включите HTTPS в Cleaner")
-    busy = "база занята: работает другая служба или смена главного ключа (key rotate)"
-    with _service_lock(cfg, busy), _repository(cfg) as repo:
-        rust.serve_command(sys.modules[__name__], cfg, repo, studio_oidc, Engines, create_app, uvicorn.run)
-    return 0
+    return rust.serve_command(sys.modules[__name__], args, StudioOIDC, Engines, create_app, uvicorn.run)
 
 
 def cmd_user(args: argparse.Namespace) -> int:
-    with _repository(_config(args)) as repo:
-        rust.user_command(repo, args, auth, _secret)
-    return 0
+    return rust.cli_user(sys.modules[__name__], args)
 
 
 def cmd_apikey(args: argparse.Namespace) -> int:
@@ -247,29 +211,11 @@ def cmd_apikey(args: argparse.Namespace) -> int:
     подписке, --client — ключ Studio с адресом провайдера в запросе (оба — только администратору), с теми же
     проверками, что у страницы «Ключи». list — строка на ключ: id, логин, имя, последние четыре знака,
     active | disabled, доступ (provider:<id>, claude-subscription, chatgpt-subscription, client или -)."""
-    with _repository(_config(args)) as repo:
-        for line in rust.key_command(repo, args, auth, gateway_access):
-            print(line)
-    return 0
-
-
-def _check_database_key(conn: sqlite3.Connection, master: bytes) -> int:
-    return rust.storage.check_database_key(conn, master)
-
-
-def _check_live_database_key(path: Path, master: bytes) -> int:
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-        conn.execute("BEGIN")
-        return _check_database_key(conn, master)
+    return rust.cli_apikey(sys.modules[__name__], args, gateway_access, print)
 
 
 def cmd_key(args: argparse.Namespace) -> int:
     return rust.master_command(sys.modules[__name__], args)
-
-
-def _copy_live_database(source: Path, staged: Path) -> None:
-    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as origin:
-        db.backup(origin, staged)
 
 
 def _publish_backup(staged: Path, target: Path) -> None:
@@ -278,10 +224,6 @@ def _publish_backup(staged: Path, target: Path) -> None:
         staged.rename(target)
     else:
         os.link(staged, target)
-
-
-def _open_backup(path: Path):
-    return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True))
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
@@ -295,7 +237,7 @@ def cmd_backup_verify(args: argparse.Namespace) -> int:
 def cmd_models(args: argparse.Namespace) -> int:
     from cleaner import models
 
-    return rust.models_command(args, _config(args).models_dir, models)
+    return rust.models_command(sys.modules[__name__], args, models)
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
@@ -305,11 +247,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     _offline()
     from cleaner.engines import Engines
 
-    cfg = _config(args)
-    if args.require_targets and (args.jsonl or args.partition != "control"):
-        raise ValueError("--require-targets требует --partition control")
-    with _repository(cfg) as repo:
-        return rust.eval_command(args, repo, cfg.models_dir, Engines, print, sys.stderr)
+    return rust.cli_eval(sys.modules[__name__], args, Engines, print, sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:

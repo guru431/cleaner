@@ -41,6 +41,9 @@ mod jobs;
 mod manual;
 #[path = "service_mutation.rs"]
 pub(crate) mod mutation;
+#[path = "service_operations.rs"]
+mod operations;
+pub(crate) use operations::admit;
 #[path = "service_rules.rs"]
 mod rules;
 #[path = "service_view.rs"]
@@ -49,6 +52,32 @@ mod view;
 type Obj<'py> = Bound<'py, PyAny>;
 type List<'py> = Bound<'py, PyList>;
 type Dict<'py> = Bound<'py, PyDict>;
+
+// Internal context managers release their resources and propagate errors.
+pub(crate) fn managed<'py, T>(
+    context: Obj<'py>,
+    run: impl FnOnce(Obj<'py>) -> PyResult<T>,
+) -> PyResult<T> {
+    let py = context.py();
+    let resource = context.call_method0("__enter__")?;
+    let result = run(resource);
+    match &result {
+        Ok(_) => context.call_method1("__exit__", (py.None(), py.None(), py.None()))?,
+        Err(e) => {
+            context.call_method1("__exit__", (e.get_type(py), e.value(py), e.traceback(py)))?
+        }
+    };
+    result
+}
+
+pub(crate) fn with_current_view<'py, T>(
+    service: &Obj<'py>,
+    chat: &str,
+    item: Option<&str>,
+    run: impl FnOnce(Obj<'py>) -> PyResult<T>,
+) -> PyResult<T> {
+    managed(service.call_method1("current_view", (chat, item))?, run)
+}
 
 fn reject<T>(py: Python<'_>, message: &str) -> PyResult<T> {
     Err(PyErr::from_value(
@@ -240,7 +269,7 @@ fn cached_layers<'py>(
     Ok((PyTuple::new(item.py(), cached)?, ran))
 }
 
-fn cached<'py>(item: &Obj<'py>, on: &Dict<'py>) -> PyResult<(Obj<'py>, Vec<String>)> {
+pub(crate) fn cached<'py>(item: &Obj<'py>, on: &Dict<'py>) -> PyResult<(Obj<'py>, Vec<String>)> {
     let py = item.py();
     let service = py.import("cleaner.service")?;
     let (hits, ran) = cached_layers(
@@ -327,7 +356,6 @@ fn cloud_turns<'py>(
     Ok((turns, seqs, skipped, candidates))
 }
 
-#[pyfunction]
 fn local_messages<'py>(
     items: &List<'py>,
     require_question: bool,
@@ -367,7 +395,6 @@ fn local_messages<'py>(
     Ok(Some(messages))
 }
 
-#[pyfunction]
 fn preview_changes<'py>(
     repo: &Obj<'py>,
     chat: &str,
@@ -726,12 +753,8 @@ fn text_changes<'py>(
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     delivery::register(m)?;
-    dispatch::register(m)?;
-    gold::register(m)?;
-    input::register(m)?;
     jobs::register(m)?;
-    manual::register(m)?;
-    rules::register(m)?;
+    m.add_class::<operations::ChatOperations>()?;
     view::register(m)?;
     m.add_function(wrap_pyfunction!(request_counts, m)?)?;
     m.add_function(wrap_pyfunction!(last_included, m)?)?;
@@ -739,8 +762,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(local_pending, m)?)?;
     m.add_function(wrap_pyfunction!(cached_layers, m)?)?;
     m.add_function(wrap_pyfunction!(cloud_turns, m)?)?;
-    m.add_function(wrap_pyfunction!(local_messages, m)?)?;
-    m.add_function(wrap_pyfunction!(preview_changes, m)?)?;
     m.add_function(wrap_pyfunction!(extraction_meta, m)?)?;
     m.add_function(wrap_pyfunction!(record_spans, m)?)?;
     m.add_function(wrap_pyfunction!(record_models, m)?)?;

@@ -59,13 +59,7 @@ _name = rust.agent_dns_host
 
 
 def _origin() -> str:
-    frame = sys._getframe(1)
-    while frame is not None:
-        module = str(frame.f_globals.get("__name__", ""))
-        if module and not any(module == part or module.startswith(part + ".") for part in _PLUMBING):
-            return module
-        frame = frame.f_back
-    return "?"
+    return rust.agent_watch_origin(sys._getframe(1), _PLUMBING)
 
 
 class Watch:
@@ -106,13 +100,12 @@ class Watch:
             return
         self._inside.active = True
         try:
-            found = {str(info[4][0]) for info in self._resolve(name, 443 if port is None else port,
-                                                               proto=socket.IPPROTO_TCP)}
+            infos = self._resolve(name, 443 if port is None else port, proto=socket.IPPROTO_TCP)
         except OSError:
             return              # имя не разрешилось — не разрешится и у вызывающего, он получит свою ошибку
         finally:
             self._inside.active = False
-        self._remember(name, found)
+        rust.agent_dns_observe(self, name, infos, _KEEP_ADDRESSES)
 
     def _remember(self, name: str, found: set[str]) -> None:
         """Сверх предела вытесняются самые старые адреса, а не все: иначе ответ соседнему потоку стёр бы адрес, к
@@ -128,9 +121,7 @@ class Watch:
         имени из request_scope не запоминается: его адрес пускает только pin после проверки."""
         def guarded(host, port, *args, **kwargs):
             infos = getaddrinfo(host, port, *args, **kwargs)
-            name = _name(host)
-            if rust.agent_dns_name(name, getattr(self._scope, "name", None)):
-                self._remember(name, {str(info[4][0]) for info in infos})
+            rust.agent_dns_observe(self, host, infos, _KEEP_ADDRESSES)
             return infos
 
         return guarded

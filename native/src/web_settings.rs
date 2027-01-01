@@ -17,7 +17,7 @@ type Counts = HashMap<String, usize>;
 type DictionaryPage<'py> = (Vec<Obj<'py>>, Counts, Counts, usize, usize, usize);
 
 #[pyfunction]
-fn dictionary_page<'py>(
+pub(super) fn dictionary_page<'py>(
     rows: &Bound<'py, PyList>,
     list: &str,
     kind: &str,
@@ -290,8 +290,10 @@ struct Totals {
     counts: [i128; 5],
 }
 
+pub(super) const LABEL_COUNTERS: [&str; 5] = ["restored", "altered", "derived", "unknown", "kept"];
+
 #[pyfunction]
-fn label_report<'py>(
+pub(super) fn label_report<'py>(
     rows: &Bound<'py, PyList>,
     source: &str,
     names: HashMap<String, String>,
@@ -300,7 +302,6 @@ fn label_report<'py>(
     minimum: i128,
     threshold: f64,
 ) -> PyResult<Vec<Dict<'py>>> {
-    const FIELDS: [&str; 5] = ["restored", "altered", "derived", "unknown", "kept"];
     let mut groups = IndexMap::<(String, String, String), Totals>::new();
     for row in rows {
         let field = |key| -> PyResult<String> {
@@ -321,7 +322,7 @@ fn label_report<'py>(
             .or_default();
         group.answers += row.get_item("events")?.extract::<i64>()? as i128;
         group.origins.insert(origin);
-        for (counter, key) in group.counts.iter_mut().zip(FIELDS) {
+        for (counter, key) in group.counts.iter_mut().zip(LABEL_COUNTERS) {
             *counter += row.get_item(key)?.extract::<Option<i64>>()?.unwrap_or(0) as i128;
         }
     }
@@ -356,7 +357,7 @@ fn label_report<'py>(
             .collect::<Vec<_>>()
             .join(", ");
         row.set_item("sources", sources)?;
-        for (key, n) in FIELDS.into_iter().zip(group.counts) {
+        for (key, n) in LABEL_COUNTERS.into_iter().zip(group.counts) {
             row.set_item(key, n)?;
         }
         row.set_item("labels", labels)?;

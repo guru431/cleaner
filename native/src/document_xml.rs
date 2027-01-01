@@ -4,6 +4,7 @@
 use super::{
     Dict, NumberStyles, Obj, check_package,
     office::{office_hidden, office_parts},
+    stream_part,
 };
 use crate::{office::OfficeScan, service::fields};
 use pyo3::{
@@ -33,6 +34,51 @@ fn parser(py: Python<'_>, namespaces: bool) -> PyResult<Obj<'_>> {
     } else {
         expat.call_method0("ParserCreate")
     }
+}
+
+// This pass only estimates size and structure. An unrelated or unreadable
+// part ends its own scan. ExtractError (e.g. invalid worksheet bounds) and
+// unexpected failures must still abort the upload.
+fn parse(
+    package: &Obj<'_>,
+    part: &Obj<'_>,
+    xml: &Obj<'_>,
+    full: impl Fn() -> bool,
+) -> PyResult<()> {
+    use pyo3::exceptions::{
+        PyEOFError, PyNotImplementedError, PyOverflowError, PyRuntimeError, PyValueError,
+    };
+
+    if full() {
+        return Ok(());
+    }
+    let py = package.py();
+    let result = stream_part(package, part, |chunk| {
+        xml.call_method1("Parse", (chunk, false))?;
+        Ok(!full())
+    });
+    if let Err(err) = result {
+        if err.is_instance_of::<PyValueError>(py)
+            || err.is_instance_of::<PyOverflowError>(py)
+            || err.is_instance_of::<PyEOFError>(py)
+            || err.is_instance_of::<PyNotImplementedError>(py)
+            || err.is_instance_of::<PyRuntimeError>(py)
+        {
+            return Ok(());
+        }
+        for (module, name) in [
+            ("cleaner.ingest.extract", "_OtherPart"),
+            ("xml.parsers.expat", "ExpatError"),
+            ("zipfile", "BadZipFile"),
+            ("zlib", "error"),
+        ] {
+            if err.is_instance(py, &py.import(module)?.getattr(name)?) {
+                return Ok(());
+            }
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[pymethods]
@@ -96,9 +142,7 @@ impl OfficeReader {
         xml.setattr("StartElementHandler", slf.getattr("start")?)?;
         xml.setattr("EndElementHandler", scan.getattr("on_end")?)?;
         xml.setattr("CharacterDataHandler", scan.getattr("on_text")?)?;
-        py.import("cleaner.ingest.extract")?
-            .call_method1("_parse", (package, part, xml, slf.getattr("full")?))?;
-        Ok(())
+        parse(package, part, &xml, || reader.full(py))
     }
 }
 
@@ -133,8 +177,7 @@ fn read_tags<'py>(package: &Obj<'py>, file: &str, tag: String) -> PyResult<Bound
         let xml = parser(py, true)?;
         xml.setattr("StartElementHandler", tags.getattr("start")?)?;
         let part = package.call_method1("getinfo", (file,))?;
-        py.import("cleaner.ingest.extract")?
-            .call_method1("_parse", (package, part, xml))?;
+        parse(package, &part, &xml, || false)?;
     }
     Ok(rows)
 }
@@ -172,8 +215,7 @@ fn styles(package: &Obj<'_>) -> PyResult<HashSet<String>> {
     let xml = parser(py, false)?;
     xml.setattr("StartElementHandler", scan.getattr("start")?)?;
     xml.setattr("EndElementHandler", scan.getattr("end")?)?;
-    py.import("cleaner.ingest.extract")?
-        .call_method1("_parse", (package, part, xml))?;
+    parse(package, &part, &xml, || false)?;
     Ok(scan.borrow().changed())
 }
 
@@ -183,7 +225,6 @@ type Stats<'py> = (usize, usize, usize, Bound<'py, PyTuple>);
 fn office_preflight<'py>(
     package: &Obj<'py>,
     kind: &str,
-    chunks: &Obj<'py>,
     path: &Obj<'py>,
     pictures: HashSet<String>,
     sizes: (u64, u64),
@@ -199,7 +240,7 @@ fn office_preflight<'py>(
         ));
     }
     let (size, xml) = sizes;
-    let (images, markup, failure) = check_package(&parts, chunks, path, pictures, size, xml)?;
+    let (images, markup, failure) = check_package(&parts, package, path, pictures, size, xml)?;
     if !failure.is_empty() {
         let reason = match failure {
             "size" => format!(

@@ -564,7 +564,124 @@ fn settings_cards<'py>(
     Ok(cards)
 }
 
+fn since(state: &Obj<'_>, days: usize) -> PyResult<String> {
+    let py = state.py();
+    let delta = py.import("datetime")?.call_method1("timedelta", (days,))?;
+    let start = state
+        .getattr("clock")?
+        .call_method0("now")?
+        .call_method1("__sub__", (delta,))?;
+    start
+        .call_method("isoformat", (), Some(&fields!(py,"timespec"=>"seconds")))?
+        .extract()
+}
+
+fn checkpoints<'py>(state: &Obj<'py>, days: usize) -> PyResult<(usize, Obj<'py>, usize)> {
+    let py = state.py();
+    let repo = state.getattr("repo")?;
+    let criteria = fields!(py,"since"=>since(state,days)?,"kind"=>"CheckpointBusy");
+    let count = repo
+        .call_method("audit_count", ("error",), Some(&criteria))?
+        .extract::<usize>()?;
+    if count > 0 {
+        criteria.set_item("limit", 1)?;
+        let last = repo.call_method("audit_events", ("error",), Some(&criteria))?;
+        if !last.is_empty()? {
+            return Ok((count, last.get_item(0)?.getattr("ts")?, days));
+        }
+    }
+    Ok((count, pyo3::types::PyString::new(py, "").into_any(), days))
+}
+
+fn gold_overview<'py>(state: &Obj<'py>, tr: &Obj<'py>, target: usize) -> PyResult<Dict<'py>> {
+    let py = state.py();
+    let repo = state.getattr("repo")?;
+    let runner = py.import("cleaner.eval.runner")?;
+    let saved = runner
+        .call_method1("passport", (&repo,))?
+        .call_method1("get", (runner.getattr("GOLD")?,))?;
+    let measured = if saved.is_truthy()? {
+        let english = tr.is(py.import("cleaner.web.i18n")?.getattr("english")?);
+        let stamp = saved.get_item("measured_at")?;
+        Some(
+            py.import("cleaner.web.deps")?
+                .call_method1(
+                    "_local",
+                    (
+                        stamp,
+                        state.getattr("tz")?,
+                        if english { "en" } else { "ru" },
+                    ),
+                )?
+                .extract::<String>()?,
+        )
+    } else {
+        None
+    };
+    gold_card(
+        repo.call_method0("gold_overview")?.extract()?,
+        target,
+        measured.as_deref(),
+        tr,
+    )
+}
+
+// The polled fragment and the full page share the same service panel.
+// Neither path probes a provider, loads models or reads chat contents.
+#[pyfunction]
+fn settings_overview<'py>(state: &Obj<'py>, tr: &Obj<'py>, full: bool) -> PyResult<Dict<'py>> {
+    let py = state.py();
+    let repo = state.getattr("repo")?;
+    let ui = py.import("cleaner.web.routes_settings")?;
+    let engines = py.import("cleaner.engines")?;
+    let gold = gold_overview(state, tr, ui.getattr("GOLD_TARGET")?.extract()?)?;
+    let page = PyDict::new(py);
+    if full {
+        let days = ui.getattr("LABEL_DAYS")?.extract()?;
+        let (start, end) = super::audit::label_dates(state, days)?;
+        let rows = super::audit::dated_labels(
+            state,
+            &start,
+            &end,
+            "",
+            &py.import("cleaner.web.i18n")?.getattr("identity")?,
+        )?;
+        let labels = labels_card(&rows, &start, &end, days, tr)?.into_pyobject(py)?;
+        let defaults = py
+            .import("cleaner.core.types")?
+            .call_method0("default_policies")?;
+        let cards = settings_cards(
+            state,
+            defaults.cast()?,
+            &since(state, 1)?,
+            engines.getattr("GATEWAY_KEY_ENV")?.extract()?,
+            &gold,
+            &labels,
+            tr,
+        )?;
+        page.set_item("cards", cards)?;
+    }
+    let checkpoint = checkpoints(state, ui.getattr("CHECKPOINT_DAYS")?.extract()?)?;
+    let sizes = {
+        let _lock = crate::storage::lock(&repo)?;
+        database_size(&repo.getattr("conn")?)?
+    };
+    let local = engines.call_method1("local_settings", (&repo,))?;
+    let panel = service_panel(
+        state,
+        sizes,
+        &gold,
+        &local,
+        tr,
+        ui.getattr("POOL_NAMES")?.extract()?,
+        checkpoint,
+    )?;
+    page.set_item("service", panel)?;
+    Ok(page)
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(settings_overview, m)?)?;
     m.add_function(wrap_pyfunction!(settings_cards, m)?)?;
     m.add_function(wrap_pyfunction!(labels_card, m)?)?;
     m.add_function(wrap_pyfunction!(gold_card, m)?)?;

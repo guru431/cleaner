@@ -5,9 +5,12 @@ use super::{
     Dict, Obj,
     admin::{field, http_error},
     casefold, index,
-    settings::dictionary_csv,
+    settings::{dictionary_csv, dictionary_page},
 };
-use crate::{service::fields, text::space};
+use crate::{
+    service::{callback, fields},
+    text::space,
+};
 use indexmap::IndexMap;
 use pyo3::{
     exceptions::PyValueError,
@@ -35,6 +38,94 @@ pub(super) fn entity<'py>(py: Python<'py>, value: &str) -> PyResult<Obj<'py>> {
     }
 }
 
+fn checked_filter<'py>(py: Python<'py>, group: &str, code: &str) -> PyResult<Option<Obj<'py>>> {
+    if !group.is_empty() {
+        list(py, group)?;
+    }
+    if code.is_empty() {
+        Ok(None)
+    } else {
+        entity(py, code).map(Some)
+    }
+}
+
+// Only validated filter codes and a page number are safe for the URL.
+// The search text and row focus are carried only by the submitted form.
+#[pyfunction]
+fn dictionary_query(group: &str, code: &str, page: usize) -> String {
+    use super::http::parameter;
+    let mut query = String::from("?");
+    if !group.is_empty() {
+        parameter(&mut query, "list", group);
+    }
+    if !code.is_empty() {
+        parameter(&mut query, "type", code);
+    }
+    if page > 1 {
+        parameter(&mut query, "page", &page.to_string());
+    }
+    if query.len() == 1 {
+        query.clear();
+    }
+    query
+}
+
+#[pyfunction]
+fn dictionary_search_target(form: &Dict<'_>) -> PyResult<Option<String>> {
+    if !field(form, "q")?.trim_matches(space).is_empty() {
+        return Ok(None);
+    }
+    let group = field(form, "list")?;
+    let kind = field(form, "type")?;
+    checked_filter(form.py(), &group, &kind)?;
+    let page = index(&field(form, "page")?).unwrap_or(1);
+    Ok(Some(format!(
+        "/settings/dictionary{}",
+        dictionary_query(&group, &kind, page)
+    )))
+}
+
+#[pyfunction]
+fn dictionary_view<'py>(
+    repo: &Obj<'py>,
+    filters: (&str, &str, &str, &str, &str),
+) -> PyResult<Dict<'py>> {
+    let py = repo.py();
+    let (group, code, raw, search, focus) = filters;
+    let kind = checked_filter(py, group, code)?;
+    let ui = py.import("cleaner.web.routes_settings")?;
+    let size = ui.getattr("DICTIONARY_PAGE")?.extract()?;
+    let names = py.import("cleaner.web.render")?.getattr("TYPE_NAMES")?;
+    let inflected = py
+        .import("cleaner.core.detect.dictionary")?
+        .getattr("INFLECTED_TYPES")?;
+    let rows = repo.call_method0("dictionary")?;
+    let (shown, mut lists, counts, chosen, number, pages) =
+        dictionary_page(rows.cast()?, group, code, search, focus, raw, size)?;
+    for name in ["always", "never"] {
+        lists.entry(name.to_owned()).or_default();
+    }
+    let mut present = vec![];
+    for t in py
+        .import("cleaner.core.types")?
+        .getattr("EntityType")?
+        .try_iter()?
+    {
+        let t = t?;
+        if let Some(&count) = counts.get(t.extract::<&str>()?) {
+            let label = names.get_item(&t)?;
+            present.push((t, label, count));
+        }
+    }
+    Ok(
+        fields!(py,"rows"=>shown,"total"=>rows.len()?,"chosen"=>chosen,
+        "types"=>names,"lists"=>ui.getattr("LIST_NAMES")?,"inflected"=>inflected,
+        "by_list"=>lists,"present"=>present,"shown_list"=>group,"shown_type"=>kind,
+        "q"=>search.trim_matches(space),"first"=>(number-1)*size+1,
+        "number"=>number,"pages"=>pages,"query"=>callback!(py,dictionary_query,group,code),"focus"=>focus),
+    )
+}
+
 fn return_to<'py>(form: &Dict<'py>, id: &str) -> PyResult<Option<Dict<'py>>> {
     let py = form.py();
     if field(form, "return_to")? == "builtin" || field(form, "back")? == "builtin" {
@@ -44,13 +135,8 @@ fn return_to<'py>(form: &Dict<'py>, id: &str) -> PyResult<Option<Dict<'py>>> {
         return Ok(None);
     }
     let group = field(form, "return_list")?;
-    if !group.is_empty() {
-        list(py, &group)?;
-    }
     let kind = field(form, "return_type")?;
-    if !kind.is_empty() {
-        entity(py, &kind)?;
-    }
+    checked_filter(py, &group, &kind)?;
     let focus = if id.is_empty() {
         field(form, "return_nearby")?
     } else {
@@ -338,7 +424,235 @@ fn dictionary_import<'py>(
     ))
 }
 
+// A global dictionary write can succeed before reprocessing this chat
+// fails. Offer to retry only the refresh, without replaying the write or
+// reflecting the submitted dictionary contents in the recovery form.
+#[pyfunction]
+fn review_dictionary<'py>(
+    state: &Obj<'py>,
+    chat: &str,
+    actor: &str,
+    form: &Dict<'py>,
+    tr: &Obj<'py>,
+) -> PyResult<Option<Dict<'py>>> {
+    let py = state.py();
+    dictionary_change(&state.getattr("repo")?, actor, form, "add", "", Some(chat))?;
+    let result = state
+        .getattr("service")?
+        .call_method1("refresh", (chat, actor));
+    match result {
+        Err(err) if err.is_instance(py, &py.import("cleaner.service")?.getattr("EditRefused")?) => {
+            let detail = py
+                .import("cleaner.web.i18n")?
+                .call_method1("error_text", (tr, err.value(py).str()?))?;
+            let message = super::message(
+                tr,
+                "Запись добавлена в общий словарь. Чат не обновлён. {detail}",
+                [("detail", detail)],
+            )?;
+            let retry = PyDict::new(py);
+            for key in ["item_id", "back"] {
+                if let Some(value) = form.get_item(key)? {
+                    retry.set_item(key, value)?;
+                }
+            }
+            let members = py
+                .import("cleaner.core.types")?
+                .getattr("EntityType")?
+                .getattr("__members__")?;
+            let back = super::review::review_return(
+                chat,
+                &field(form, "item_id")?,
+                &field(form, "back")?,
+                &members,
+            )?;
+            Ok(Some(
+                fields!(py,"code"=>409,"message"=>message,"back"=>(back,"К чату"),
+                "action"=>format!("/chats/{chat}/refresh"),"action_title"=>"Повторить обновление чата","action_fields"=>retry),
+            ))
+        }
+        Err(err) if err.is_instance_of::<pyo3::exceptions::PyKeyError>(py) => {
+            Err(http_error(py, 404, super::actions::MISSING_CHAT)?)
+        }
+        Err(err) => Err(err),
+        Ok(_) => Ok(None),
+    }
+}
+
+type Action<'py> = (&'static str, Option<Dict<'py>>);
+
+fn enum_titles<'py>(names: &Dict<'py>) -> PyResult<Dict<'py>> {
+    let pairs = PyDict::new(names.py());
+    for (kind, name) in names.iter() {
+        pairs.set_item(kind.getattr("value")?, name)?;
+    }
+    Ok(pairs)
+}
+
+fn impact_page<'py>(
+    repo: &Obj<'py>,
+    actor: &str,
+    operation: &Dict<'py>,
+    forms: Option<Vec<String>>,
+) -> PyResult<Action<'py>> {
+    let py = repo.py();
+    let ui = py.import("cleaner.web.routes_settings")?;
+    let preview = py
+        .import("cleaner.settings_impact")?
+        .call_method1("preview", (repo, actor, operation));
+    let page = match preview {
+        Err(e)
+            if e.is_instance(
+                py,
+                &py.import("cleaner.core.detect.base")?
+                    .getattr("DetectorError")?,
+            ) =>
+        {
+            return Err(http_error(
+                py,
+                409,
+                "Не удалось выполнить оценку. Проверьте шаблоны.",
+            )?);
+        }
+        Err(e) if e.is_instance_of::<PyValueError>(py) => {
+            return Err(http_error(py, 409, e.value(py).str()?.extract()?)?);
+        }
+        other => other?.cast_into::<PyDict>()?,
+    };
+    let section = if let Some(target) = operation.get_item("return")?
+        && target.is_truthy()?
+        && target.call_method1("get", ("builtin",))?.is_truthy()?
+    {
+        "builtin"
+    } else if matches!(field(operation, "kind")?.as_str(), "policies" | "undo") {
+        "policies"
+    } else {
+        "dictionary"
+    };
+    if let Some(forms) = forms {
+        page.set_item("inflected_forms", forms)?;
+    }
+    page.set_item("cancel_url", ui.getattr("PAGES")?.get_item(section)?)?;
+    page.set_item("lists", ui.getattr("LIST_NAMES")?)?;
+    page.set_item("shown_rows", ui.getattr("_SHOWN")?)?;
+    page.set_item(
+        "type_names",
+        enum_titles(
+            py.import("cleaner.web.render")?
+                .getattr("TYPE_NAMES")?
+                .cast()?,
+        )?,
+    )?;
+    page.set_item(
+        "policy_names",
+        enum_titles(ui.getattr("POLICY_NAMES")?.cast()?)?,
+    )?;
+    Ok(("settings_impact.html", Some(page)))
+}
+
+// Keep the receipt and all dictionary rows in the POST response. Redirects
+// contain only fixed paths, never the entered value or the search term.
+#[pyfunction]
+fn settings_action<'py>(
+    repo: &Obj<'py>,
+    actor: &str,
+    form: &Dict<'py>,
+    action: &str,
+    id: &str,
+) -> PyResult<Action<'py>> {
+    let py = repo.py();
+    let ui = py.import("cleaner.web.routes_settings")?;
+    match action {
+        "undo" => impact_page(repo, actor, &fields!(py,"kind"=>"undo"), None),
+        "apply" => {
+            let result = py
+                .import("cleaner.settings_impact")?
+                .call_method1("apply", (repo, actor, field(form, "receipt")?));
+            let target = match result {
+                Err(e) if e.is_instance_of::<PyValueError>(py) => {
+                    return Err(http_error(py, 409, e.value(py).str()?.extract()?)?);
+                }
+                other => other?,
+            };
+            if !target.is_truthy()? {
+                return Ok(("/settings/policies", None));
+            }
+            if target.call_method1("get", ("builtin",))?.is_truthy()? {
+                return Ok(("/settings/builtin", None));
+            }
+            let page = dictionary_view(
+                repo,
+                (
+                    target.get_item("list")?.extract()?,
+                    target.get_item("type")?.extract()?,
+                    target.get_item("page")?.extract()?,
+                    target.get_item("q")?.extract()?,
+                    target.get_item("focus")?.extract()?,
+                ),
+            )?;
+            Ok(("dictionary.html", Some(page)))
+        }
+        "policies" => {
+            let types = py.import("cleaner.core.types")?;
+            let defaults = types.call_method0("default_policies")?;
+            let changes = super::admin::policy_form(
+                repo,
+                actor,
+                form,
+                defaults.cast()?,
+                &types.getattr("Policy")?,
+            )?;
+            match changes {
+                None => Ok(("/settings/policies", None)),
+                Some(rules) => impact_page(
+                    repo,
+                    actor,
+                    &fields!(py,"kind"=>"policies","policies"=>rules),
+                    None,
+                ),
+            }
+        }
+        "add" | "edit" | "delete" => {
+            match dictionary_change(repo, actor, form, action, id, None)? {
+                Some((op, forms)) => {
+                    impact_page(repo, actor, &op, (action != "delete").then_some(forms))
+                }
+                None if action == "add" && field(form, "back")? == "builtin" => {
+                    Ok(("/settings/builtin", None))
+                }
+                None => Ok(("/settings/dictionary", None)),
+            }
+        }
+        "import" => {
+            let limit = py
+                .import("csv")?
+                .call_method0("field_size_limit")?
+                .extract()?;
+            let result = dictionary_import(
+                repo,
+                actor,
+                form,
+                ui.getattr("DELIMITERS")?.cast()?,
+                limit,
+                ui.getattr("_SHOWN")?.extract()?,
+            )?;
+            match result {
+                None => Ok(("/settings/dictionary", None)),
+                Some(op) if op.call_method1("get", ("import",))?.is_truthy()? => {
+                    impact_page(repo, actor, &op, None)
+                }
+                Some(page) => Ok(("import_preview.html", Some(page))),
+            }
+        }
+        _ => Err(PyValueError::new_err("unknown settings action")),
+    }
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(settings_action, m)?)?;
+    m.add_function(wrap_pyfunction!(review_dictionary, m)?)?;
+    m.add_function(wrap_pyfunction!(dictionary_view, m)?)?;
+    m.add_function(wrap_pyfunction!(dictionary_search_target, m)?)?;
     m.add_function(wrap_pyfunction!(dictionary_change, m)?)?;
     m.add_function(wrap_pyfunction!(dictionary_import, m)?)
 }

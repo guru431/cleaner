@@ -1,4 +1,4 @@
-//! LRU of clients pinned to a single origin and resolved address. A client
+//! Shared clients by origin and an independent LRU for pinned IPs. A client
 //! evicted while in use closes on the final release, outside the pool lock.
 use super::*;
 use indexmap::IndexMap;
@@ -39,22 +39,51 @@ impl Release {
 }
 
 #[pyclass(module = "_cleaner_core")]
-#[derive(Default)]
-pub(super) struct AgentPool(IndexMap<String, Py<Lease>>);
+pub(super) struct AgentPool {
+    pinned: IndexMap<String, Py<Lease>>,
+    #[pyo3(get)]
+    shared: Py<PyDict>,
+}
+
+fn origin(parts: &Obj<'_>) -> PyResult<(String, String)> {
+    let scheme = parts.getattr("scheme")?.extract::<String>()?;
+    let host = parts.getattr("hostname")?;
+    let port = parts
+        .getattr("port")?
+        .extract::<Option<u16>>()?
+        .filter(|&p| p != 0)
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let origin = format!("{scheme}://{host}:{port}");
+    Ok((scheme, origin))
+}
 
 #[pymethods]
 impl AgentPool {
     #[new]
-    fn new() -> Self {
-        Self::default()
+    fn new(py: Python<'_>) -> Self {
+        Self {
+            pinned: IndexMap::new(),
+            shared: PyDict::new(py).unbind(),
+        }
+    }
+
+    fn client<'py>(&self, parts: &Obj<'py>, make: &Obj<'py>) -> PyResult<Obj<'py>> {
+        let (scheme, key) = origin(parts)?;
+        let clients = self.shared.bind(parts.py());
+        if let Some(client) = clients.get_item(&key)? {
+            return Ok(client);
+        }
+        let client = make.call1((scheme,))?;
+        clients.set_item(key, &client)?;
+        Ok(client)
     }
 
     fn __len__(&self) -> usize {
-        self.0.len()
+        self.pinned.len()
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<Lease>> {
-        self.0
+        self.pinned
             .get(key)
             .map(|lease| lease.clone_ref(py))
             .ok_or_else(|| PyKeyError::new_err(key.to_owned()))
@@ -62,19 +91,18 @@ impl AgentPool {
 
     // The adapter holds the same lock used by Release. The constructor only
     // creates an HTTP client and never sends requests under that lock.
-    #[allow(clippy::too_many_arguments)]
     fn acquire<'py>(
         &mut self,
-        py: Python<'py>,
-        origin: &str,
+        parts: &Obj<'py>,
         address: &str,
-        scheme: &str,
         make: &Obj<'py>,
         lock: Py<PyAny>,
         capacity: usize,
     ) -> PyResult<Obj<'py>> {
+        let py = parts.py();
+        let (scheme, origin) = origin(parts)?;
         let key = format!("{origin}@{address}");
-        let lease = match self.0.shift_remove(&key) {
+        let lease = match self.pinned.shift_remove(&key) {
             Some(lease) => lease,
             None => Py::new(
                 py,
@@ -90,10 +118,10 @@ impl AgentPool {
             entry.users += 1;
             entry.client.bind(py).clone()
         };
-        self.0.insert(key, lease.clone_ref(py));
+        self.pinned.insert(key, lease.clone_ref(py));
         let idle = PyList::empty(py);
-        while self.0.len() > capacity {
-            if let Some((_, old)) = self.0.shift_remove_index(0) {
+        while self.pinned.len() > capacity {
+            if let Some((_, old)) = self.pinned.shift_remove_index(0) {
                 let mut old = old.borrow_mut(py);
                 old.evicted = true;
                 if old.users == 0 {
@@ -113,9 +141,14 @@ impl AgentPool {
     }
 
     fn drain(&mut self, py: Python<'_>) -> Vec<Py<PyAny>> {
-        self.0
-            .drain(..)
-            .map(|(_, lease)| lease.borrow(py).client.clone_ref(py))
-            .collect()
+        let clients = self.shared.bind(py);
+        let mut removed: Vec<_> = clients.iter().map(|(_, client)| client.unbind()).collect();
+        clients.clear();
+        removed.extend(
+            self.pinned
+                .drain(..)
+                .map(|(_, lease)| lease.borrow(py).client.clone_ref(py)),
+        );
+        removed
     }
 }

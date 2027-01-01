@@ -4,8 +4,7 @@ OpenAI — base_url https://<cleaner>:5464/agent/openai/v1. Открываетс
 ошибки — в виде протокола (обработчики — app.py)."""
 import asyncio
 import functools
-import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from concurrent.futures import Executor, Future
 
 from fastapi import APIRouter, Depends, Request
@@ -13,23 +12,15 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Receive, Scope, Send
 
-from cleaner.agent_service import CLIENT, AgentCall, AgentRefused, AgentReply, AgentService
+from cleaner.agent_service import CLIENT, AgentRefused, AgentReply, AgentService
 from cleaner.native import rust
-from cleaner.storage.repo import API_KEY_PREFIX
 from cleaner.web.deps import AGENT_BODY_BYTES, ApiCaller, get_api_caller, repo_of
-from cleaner.web.drain import AgentExecutor
 
 router = APIRouter(prefix="/agent/anthropic")
 openai_router = APIRouter(prefix="/agent/openai")
 MAX_BODY = AGENT_BODY_BYTES         # и после распаковки (8.2)
 MAX_DEPTH = 64                      # обходы очистки рекурсивны: тело у предела разбора JSON уронило бы их (500)
 _END = object()
-log = logging.getLogger(__name__)
-
-
-def _refused(status: int, message: str) -> AgentRefused:
-    kind = "request_too_large" if status == 413 else "invalid_request_error"
-    return AgentRefused(status, kind, f"Cleaner: {message}", reason="body")
 
 
 def _inflate(raw: bytes, encoding: str) -> bytes:
@@ -50,8 +41,8 @@ async def _body(request: Request) -> dict:
     except StarletteHTTPException as exc:
         if exc.status_code != 413:
             raise
-        raise _refused(413, f"тело запроса больше {MAX_BODY // (1024 * 1024)} МиБ") from None     # отказ по телу (12)
-    encoding = request.headers.get("content-encoding", "").strip().lower()
+        raise rust.agent_body_limit(MAX_BODY) from None
+    encoding = request.headers.get("content-encoding", "")
     return await asyncio.get_running_loop().run_in_executor(request.app.state.agent_pool, _decode_body, raw, encoding)
 
 
@@ -59,20 +50,12 @@ def _agent(request: Request) -> AgentService:
     return request.app.state.agent
 
 
-def _on_done(pool: Executor, future: Future, callback) -> None:
-    if isinstance(pool, AgentExecutor):
-        pool.on_done(future, callback)
-    else:
-        future.add_done_callback(callback)
-
-
 class _Stream(StreamingResponse):
     """Поток ответа агенту. Агент ушёл раньше первого чтения (Starlette отменил отправку, пока шлюз очищал запрос или ждал
     заголовков провайдера): _in_pool не начинался, и поток закрывается здесь — в пуле, ждать в finally нельзя."""
 
     def __init__(self, pool: Executor, reply: AgentReply):
-        self._pool, self._events, self._stop = pool, reply.events, reply.stop
-        self._close: Callable[[], None] = reply.close or reply.events.close
+        self._pool, self._reply = pool, reply
         self._taken = False                     # закрытие взял на себя _in_pool
         super().__init__(self._in_pool(), status_code=reply.status, headers=reply.headers)
 
@@ -81,32 +64,7 @@ class _Stream(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             if not self._taken:
-                self._schedule_close()
-
-    def _close_safely(self) -> None:
-        try:
-            self._close()
-        except Exception as exc:
-            log.error("Agent stream close failed: kind=%s", type(exc).__name__)
-
-    def _close_if_cancelled(self, closing: Future) -> None:
-        if closing.cancelled():
-            self._close_safely()
-
-    def _schedule_close(self) -> None:
-        try:
-            closing = self._pool.submit(self._close_safely)
-        except RuntimeError:                     # пул уже остановлен, чтения в этот момент нет
-            self._close_safely()
-        else:
-            _on_done(self._pool, closing, self._close_if_cancelled)
-
-    def _close_after_read(self, reading: Future) -> None:
-        if reading.cancelled():
-            # shutdown(cancel_futures=True) отменяет задания под замком пула.
-            self._close_safely()
-        else:
-            self._schedule_close()
+                rust.agent_disconnect(self._pool, self._reply, None)
 
     async def _in_pool(self) -> AsyncIterator[bytes]:
         """Поток ответа читается в пуле шлюза, а не в общем; агент закрыл соединение — поток закрывается там же, и журнал
@@ -117,7 +75,7 @@ class _Stream(StreamingResponse):
         и закрывать генератор нельзя. Очередь учитывает закрытие при подготовке обновления.
         Ждать в finally нельзя: Starlette отменяет чтение областью anyio, и любой await там отменяется сразу."""
         self._taken = True
-        pool, events = self._pool, self._events
+        pool, events = self._pool, self._reply.events
         reading: Future | None = None
         exhausted = False
         try:
@@ -132,14 +90,8 @@ class _Stream(StreamingResponse):
                     return
                 yield chunk
         finally:
-            if reading is not None and not reading.done():
-                try:
-                    if self._stop is not None:
-                        self._stop()
-                finally:
-                    _on_done(self._pool, reading, self._close_after_read)
-            elif not exhausted:
-                self._schedule_close()
+            if not exhausted:
+                rust.agent_disconnect(pool, self._reply, reading)
 
 
 async def _handle(request: Request, caller: ApiCaller, path: str, protocol: str = "anthropic") -> Response:
@@ -151,22 +103,14 @@ async def _handle(request: Request, caller: ApiCaller, path: str, protocol: str 
         audit = functools.partial(repo_of(request).audit, "agent_refused", caller.user.id, key=caller.key.id, reason=exc.reason)
         await asyncio.get_running_loop().run_in_executor(None, audit)
         raise
-    call = AgentCall(
-        caller.key, caller.user, protocol, path, request.url.query, dict(request.headers.items()), body,
-    )
+    call = rust.agent_call(request, caller, protocol, path, body)
     pool = request.app.state.agent_pool
     future = pool.submit(_agent(request).handle, call)
-
-    def close_unused(done: Future) -> None:
-        if not done.cancelled() and done.exception() is None:
-            unused = done.result()
-            if unused.events is not None:
-                _Stream(pool, unused)._schedule_close()
 
     try:
         reply: AgentReply = await asyncio.wrap_future(future)
     except BaseException:
-        _on_done(pool, future, close_unused)
+        rust.agent_abandoned(pool, future)
         raise
     if reply.events is not None:
         return _Stream(pool, reply)
@@ -199,12 +143,7 @@ def models(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Res
 def _check(request: Request, caller: ApiCaller, family: str) -> Response:
     """Самопроверка агента (раздел 14): ключ, доступ, протокол, модель (?model=…), слои, TLS и доступность провайдера —
     без текста пользователя. Вход подписки — Authorization, если это не сам ключ Cleaner."""
-    authorization = request.headers.get("authorization", "").strip()
-    result = _agent(request).check(
-        caller.key, caller.user, family, model=request.query_params.get("model", "")[:200],
-        tls=request.url.scheme == "https", login=rust.agent_has_login(authorization, API_KEY_PREFIX),
-        upstream=request.headers.get("x-cleaner-upstream", "").strip(), authorization=authorization,
-    )
+    result = rust.agent_http_check(_agent(request), request, caller, family)
     return JSONResponse(result, headers={"cache-control": "no-store"})
 
 
@@ -252,7 +191,7 @@ def client_sent(request: Request, chat_id: str, request_id: str, caller: ApiCall
 @openai_router.get("/v1/models")
 def openai_models(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     if caller.key.upstream == CLIENT:      # список провайдера из X-Cleaner-Upstream, как есть
-        call = AgentCall(caller.key, caller.user, "chat", "/models", "", dict(request.headers.items()), {})
+        call = rust.agent_call(request, caller, "chat", "/models", None)
         reply = _agent(request).client_models(call)
         return Response(reply.body or b"", status_code=reply.status, headers=reply.headers)
     names = _model_names(request, caller)

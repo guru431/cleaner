@@ -34,8 +34,7 @@ fn seal(
         .map_err(|_| PyValueError::new_err(INVALID))
 }
 
-#[pyfunction]
-fn manual_snapshot(
+pub(super) fn manual_snapshot(
     repo: &Obj<'_>,
     chat: &str,
     receipt: &str,
@@ -58,8 +57,11 @@ fn manual_snapshot(
     reject(repo.py(), INVALID)
 }
 
-#[pyfunction]
-fn manual_request<'py>(service: &Obj<'py>, chat: &str, exclude: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn manual_request<'py>(
+    service: &Obj<'py>,
+    chat: &str,
+    exclude: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
     let py = service.py();
     let repo = service.getattr("repo")?;
     let state = repo.call_method1("load_state", (chat,))?.get_item(0)?;
@@ -105,8 +107,12 @@ fn digest(text: &Obj<'_>) -> PyResult<String> {
     ))
 }
 
-#[pyfunction]
-fn remember_card(repo: &Obj<'_>, chat: &str, views: &List<'_>, shown: &str) -> PyResult<String> {
+pub(super) fn remember_card(
+    repo: &Obj<'_>,
+    chat: &str,
+    views: &List<'_>,
+    shown: &str,
+) -> PyResult<String> {
     let py = repo.py();
     if views.is_empty() {
         return changed(py);
@@ -253,8 +259,7 @@ fn chat_manual_answer<'py>(
     Ok((item, audit))
 }
 
-#[pyfunction]
-fn remember_manual(service: &Obj<'_>, chat: &str, receipt: &str) -> PyResult<()> {
+pub(super) fn remember_manual(service: &Obj<'_>, chat: &str, receipt: &str) -> PyResult<()> {
     let py = service.py();
     let repo = service.getattr("repo")?;
     let _lock = lock(&repo)?;
@@ -294,9 +299,8 @@ fn consume(repo: &Obj<'_>, chat: &str, transfer: &str) -> PyResult<()> {
     Ok(())
 }
 
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn add_manual_answer<'py>(
+pub(super) fn add_manual_answer<'py>(
     service: &Obj<'py>,
     chat: &str,
     user: &str,
@@ -490,9 +494,8 @@ fn revise_answer<'py>(
     )
 }
 
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn manual_revision<'py>(
+pub(super) fn manual_revision<'py>(
     service: &Obj<'py>,
     chat: &str,
     id: &str,
@@ -567,14 +570,4 @@ fn manual_revision<'py>(
         Some(&fields!(py, "updated_items" => vec![updated])),
     )?;
     Ok(input)
-}
-
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(manual_snapshot, m)?)?;
-    m.add_function(wrap_pyfunction!(manual_request, m)?)?;
-    m.add_function(wrap_pyfunction!(remember_card, m)?)?;
-    m.add_function(wrap_pyfunction!(remember_manual, m)?)?;
-    m.add_function(wrap_pyfunction!(add_manual_answer, m)?)?;
-    m.add_function(wrap_pyfunction!(manual_revision, m)?)?;
-    Ok(())
 }

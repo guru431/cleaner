@@ -4,21 +4,18 @@ from __future__ import annotations
 import sqlite3
 import threading
 import weakref
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime as datetime, timedelta
-from pathlib import Path
+from datetime import datetime as datetime
 
 from cleaner.clock import Clock
-from cleaner.core.agent import ledger
 from cleaner.core.detect import dictionary as dictionary
 from cleaner.core.types import ChatState, EntityType, Settings as Settings
 from cleaner.core.types import Policy as Policy
 # Нативный репозиторий загружает эти имена из данного модуля.
 from cleaner.core.types import CustomPattern as CustomPattern
 from cleaner.core.types import default_policies as default_policies
-from cleaner.storage import crypto, db
 from cleaner.native import rust
 from cleaner.storage.codec import state_from_json as state_from_json
 from cleaner.storage.codec import state_to_json as state_to_json
@@ -239,7 +236,7 @@ class ApiKey:
 
 
 class Repository(rust.storage.RepositoryQueries):
-    """Соединение для Rust RepositoryQueries и адаптеры Python для снимков, каталогов и выгрузок."""
+    """Соединение и блокировка общие для Python и Rust. Запросами и транзакциями управляет RepositoryQueries."""
 
     def __init__(
         self, conn: sqlite3.Connection, master_key: bytes, clock: Clock, *, read_only: bool = False,
@@ -259,15 +256,7 @@ class Repository(rust.storage.RepositoryQueries):
         if not read_only:
             self._protect_manual_digests()
 
-    # --- служебное ---------------------------------------------------------
-
-    @staticmethod
-    def _enc(key: bytes, text: str, aad: str) -> bytes:
-        return crypto.seal(key, text.encode("utf-8"), aad)
-
-    @staticmethod
-    def _dec(key: bytes, blob: bytes, aad: str) -> str:
-        return crypto.unseal(key, blob, aad).decode("utf-8")
+    _audit_where = staticmethod(rust.storage.audit_where)
 
     @contextmanager
     def reading(self) -> Iterator[None]:
@@ -280,92 +269,3 @@ class Repository(rust.storage.RepositoryQueries):
             yield
         finally:
             self._finish_reading()
-
-    # --- чаты и их элементы --------------------------------------------------
-
-    def on_chat_deleted(self, callback: Callable[[str], None]) -> None:
-        """Подписка живой службы на удаление; хранилище не продлевает жизнь службы и её кэшей."""
-        with self.lock:
-            self._chat_delete_hooks.append(weakref.WeakMethod(callback))
-
-    def delete_chat(self, chat_id: str) -> str:
-        """Строки чата и его ключ удаляются (элементы — каскадом схемы: items.chat_id ON DELETE CASCADE, foreign_keys
-        включает db.connect); secure_delete перезаписывает их на диске (FR-1.4).
-
-        Копии страниц с ключом чата остаются в файле журнала WAL до контрольной точки, а соединение
-        службы живёт долго: контрольная точка с усечением журнала выполняется сразу (truncate_wal).
-        Возвращает truncated или deferred — усечение отложено до закрытия снимка оценки этого процесса.
-        Не вышло — CheckpointBusy: чат удалён, а молчать о копиях в журнале нельзя.
-        """
-        return self.delete_chat_with_gold(chat_id, gold=None)[0]
-
-    def chat_secret(self, chat_id: str) -> bytes:
-        """Ключ отпечатков блоков журнала отправленного — выведен из ключа чата (спецификация 2026-10-28, 7.2)."""
-        return ledger.chat_secret(self._dek(chat_id))
-
-    def _item(self, row: sqlite3.Row, key: bytes) -> Item:
-        return rust.storage.item(key, row)
-
-    def commit_chat(
-        self, chat_id: str, state: ChatState, version: int,
-        new_items: Iterable[Item] = (), updated_items: Iterable[Item] = (), ledger: Iterable[LedgerEntry] = (),
-        *, validate: Callable[[], None] | None = None,
-    ) -> None:
-        """Состояние, элементы и записи журнала отправленного — одной транзакцией. StaleState, если чат успели изменить.
-
-        Если очищенный текст элемента изменился, догадки проверки риска стираются, а идущая проверка
-        отменяется вместе с её заданием: они о прежнем тексте (FR-9.3). Так же снимается отметка
-        «проверено пользователем»: проверяли прежний текст. Сравнение — здесь, а не у вызывающего:
-        так его не обойти.
-        """
-        self._commit_chat(chat_id, state, version, new_items, updated_items, ledger, validate)
-
-    def _ledger_cutoff(self):
-        return (self.clock.now() - timedelta(days=LEDGER_DAYS)).isoformat(timespec="seconds")
-
-    @staticmethod
-    def gold_links_digest(examples: dict[str, dict]) -> str:
-        return rust.storage.links_digest(examples)
-
-    def chat_gold(self, chat_id: str) -> list[str]:
-        return list(self.gold_links(chat_id))
-
-    # --- словарь, шаблоны, политики -------------------------------------------
-
-    def dictionary_timestamps(self) -> Iterator[str]:
-        """Следующие отметки в порядке вставки внутри одной транзакции импорта."""
-        step = timedelta(microseconds=1)
-        stamp = rust.storage.dictionary_start(self, step)
-        while True:
-            yield stamp.isoformat(timespec="microseconds")
-            stamp += step
-
-    # --- журнал и копия --------------------------------------------------------
-
-    _audit_where = staticmethod(rust.storage.audit_where)
-
-    @contextmanager
-    def audit_export(self, event, user_id, since, before) -> Iterator[tuple[int, Iterator[list[AuditRow]]]]:
-        """Freeze the selected audit rows, then read the snapshot in batches outside the repository lock."""
-        with closing(sqlite3.connect("", check_same_thread=False)) as snapshot:
-            with self.lock:
-                self._purge_audit(self.clock.now())
-                rust.storage.audit_snapshot(self.conn, snapshot, (event, user_id, since, before, None))
-
-            def batches():
-                with closing(rust.storage.audit_cursor(snapshot)) as rows:
-                    while chunk := rows.fetchmany(256):
-                        yield rust.storage.audit_rows(chunk)
-
-            with closing(batches()) as pages:
-                yield snapshot.total_changes, pages
-
-    def backup(self, target: Path) -> None:
-        """Копия базы средствами SQLite, без остановки службы. Ключ в копию не входит."""
-        path = rust.storage.database_path(self)
-        if not path:
-            with self.lock:
-                db.backup(self.conn, target)
-            return
-        with self.reading(), closing(db.connect(path, read_only=True)) as source:
-            db.backup(source, target)

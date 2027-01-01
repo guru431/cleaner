@@ -1,8 +1,15 @@
 //! Translation catalogs and localized defaults. A custom title is never
 //! rewritten, even when it starts like a generated title.
-use crate::web::{Dict, Obj};
+use crate::{
+    service::fields,
+    web::{Dict, Obj, access::workspace_request, http::language_link},
+};
 use indexmap::IndexMap;
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyDict, PyTuple},
+};
 use serde::de::{Deserializer, MapAccess, Visitor};
 use std::path::PathBuf;
 
@@ -71,6 +78,128 @@ fn requested_language(method: &str, values: Vec<String>) -> Option<String> {
     }
 }
 
+struct Language {
+    code: &'static str,
+    workspace: bool,
+    save: bool,
+}
+
+fn language(request: &Obj<'_>, names: (&str, &str)) -> PyResult<Language> {
+    let workspace = workspace_request(request)?;
+    let stored = request
+        .getattr("cookies")?
+        .call_method1("get", (if workspace { names.1 } else { names.0 }, "ru"))?;
+    let explicit = requested_language(
+        request.getattr("method")?.extract()?,
+        request
+            .getattr("query_params")?
+            .call_method1("getlist", ("lang",))?
+            .extract()?,
+    );
+    let english = match explicit.as_deref() {
+        Some(code) => code == "en",
+        None => stored.eq("en")?,
+    };
+    let code = if english { "en" } else { "ru" };
+    Ok(Language {
+        code,
+        workspace,
+        save: explicit.is_some() && stored.ne(code)?,
+    })
+}
+
+#[pyfunction]
+fn english_request(request: &Obj<'_>, names: (&str, &str)) -> PyResult<bool> {
+    let path = request.getattr("scope")?.call_method1("get", ("path",))?;
+    if path.is_none() {
+        return Ok(false);
+    }
+    let path: &str = path.extract()?;
+    Ok(!path.starts_with("/api/")
+        && !path.starts_with("/agent/")
+        && language(request, names)?.code == "en")
+}
+
+type Page<'py> = (Dict<'py>, &'static str, bool, bool);
+
+#[pyfunction]
+fn page_context<'py>(
+    request: &Obj<'py>,
+    name: &str,
+    viewer: &Obj<'py>,
+    context: &Dict<'py>,
+    i18n: &Obj<'py>,
+) -> PyResult<Page<'py>> {
+    let py = request.py();
+    let names = i18n.getattr("LANGUAGE_COOKIES")?;
+    let Language {
+        code,
+        workspace,
+        save,
+    } = language(request, names.extract()?)?;
+    let state = request.getattr("app")?.getattr("state")?;
+    let csrf = if viewer.is_none() {
+        String::new()
+    } else {
+        viewer.getattr("session")?.getattr("csrf")?.extract()?
+    };
+    let origin = if workspace && !viewer.is_none() {
+        state
+            .getattr("studio_oidc")?
+            .getattr("issuer")?
+            .extract::<String>()?
+    } else {
+        String::new()
+    };
+    let back = match context.get_item("back")? {
+        Some(value) if value.is_instance_of::<PyTuple>() && !value.is_empty()? => {
+            Some(value.get_item(0)?.str()?.to_string())
+        }
+        _ => None,
+    };
+    let url = language_link(
+        request.getattr("method")?.extract()?,
+        request.getattr("url")?.getattr("path")?.extract()?,
+        name,
+        code,
+        request
+            .getattr("query_params")?
+            .call_method0("multi_items")?
+            .extract()?,
+        back.as_deref(),
+    );
+    let messages = if code == "en" {
+        i18n.getattr("CLIENT_MESSAGES")?
+    } else {
+        PyDict::new(py).into_any()
+    };
+    let result = fields!(py, "viewer" => viewer, "csrf" => csrf, "tz" => state.getattr("tz")?,
+        "workspace_origin" => origin, "language" => code, "translate" => i18n.getattr(if code == "en" { "english" } else { "identity" })?,
+        "language_url" => url, "client_messages" => messages);
+    result.update(context.as_mapping())?;
+    Ok((result, code, workspace, save))
+}
+
+fn date_pattern(english: bool) -> &'static str {
+    if english {
+        "%Y-%m-%d %H:%M"
+    } else {
+        "%d.%m.%Y %H:%M"
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature=(iso, tz, language="ru"))]
+fn local_date(iso: &str, tz: &Obj<'_>, language: &str) -> PyResult<String> {
+    tz.py()
+        .import("datetime")?
+        .getattr("datetime")?
+        .call_method1("fromisoformat", (iso,))?
+        .call_method1("astimezone", (tz,))?
+        .call_method1("strftime", (date_pattern(language == "en"),))?
+        .extract()
+}
+
 #[pyfunction]
 fn progress_text<'py>(meta: &Dict<'py>, translate: &Obj<'py>, english: bool) -> PyResult<Obj<'py>> {
     let progress = meta.call_method1("get", ("progress", ""))?;
@@ -111,11 +240,7 @@ fn display_chat<'py>(
     };
     let fields = PyDict::new(py);
     let values = PyDict::new(py);
-    let date_pattern = if english {
-        "%Y-%m-%d %H:%M"
-    } else {
-        "%d.%m.%Y %H:%M"
-    };
+    let date_pattern = date_pattern(english);
     let default = |local: &Obj<'py>| -> PyResult<()> {
         values.set_item("date", local.call_method1("strftime", (date_pattern,))?)?;
         fields.set_item("title", tr.call(("Чат от {date}",), Some(&values))?)
@@ -162,6 +287,9 @@ fn display_chat<'py>(
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(locale_catalog, m)?)?;
     m.add_function(wrap_pyfunction!(requested_language, m)?)?;
+    m.add_function(wrap_pyfunction!(english_request, m)?)?;
+    m.add_function(wrap_pyfunction!(page_context, m)?)?;
+    m.add_function(wrap_pyfunction!(local_date, m)?)?;
     m.add_function(wrap_pyfunction!(progress_text, m)?)?;
     m.add_function(wrap_pyfunction!(display_chat, m)?)
 }

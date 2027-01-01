@@ -1,5 +1,5 @@
 //! Public response shapes for agent endpoints and safe query construction.
-use super::Dict;
+use super::{Dict, Obj};
 use indexmap::IndexMap;
 use pyo3::{
     exceptions::PyValueError,
@@ -77,7 +77,7 @@ pub(super) fn parameter(url: &mut String, key: &str, value: &str) {
 }
 
 #[pyfunction]
-fn language_link(
+pub(super) fn language_link(
     method: &str,
     path: &str,
     template: &str,
@@ -114,7 +114,7 @@ fn language_link(
 }
 
 #[pyfunction]
-fn audit_links(
+pub(super) fn audit_links(
     filters: IndexMap<String, String>,
     offset: usize,
     size: usize,
@@ -229,14 +229,15 @@ impl ErrorMessages {
     }
 }
 
-type Navigation = (String, &'static str, Option<String>);
 #[pyfunction]
 fn error_navigation(
-    method: &str,
-    path: &str,
-    admin: bool,
+    request: &Obj<'_>,
+    viewer: &Obj<'_>,
     pages: &Dict<'_>,
-) -> PyResult<Option<Navigation>> {
+) -> PyResult<Option<(String, &'static str)>> {
+    let path = request.getattr("url")?.getattr("path")?;
+    let path: &str = path.extract()?;
+    let admin = viewer.getattr("is_admin")?.is_truthy()?;
     let mut parts = path.trim_matches('/').split('/');
     let root = parts.next().unwrap_or_default();
     let section = parts.next();
@@ -257,7 +258,21 @@ fn error_navigation(
         ("account", Some(id)) => (format!("/account/{id}"), "Вернуться", None),
         _ => return Ok(None),
     };
-    Ok((method != "GET" || path != target).then_some((target, label, chat)))
+    if path == target && request.getattr("method")?.eq("GET")? {
+        return Ok(None);
+    }
+    if let Some(id) = chat {
+        let repo = request.getattr("app")?.getattr("state")?.getattr("repo")?;
+        let chat = repo.call_method1("chat", (id,))?;
+        if chat.is_none()
+            || chat
+                .getattr("user_id")?
+                .ne(viewer.getattr("user")?.getattr("id")?)?
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some((target, label)))
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

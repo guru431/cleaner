@@ -74,7 +74,7 @@ pub(super) fn agent_hold_media<'py>(
 }
 
 #[pyfunction]
-fn agent_contains_media(protocol: &str, kind: &str, node: &Obj<'_>) -> PyResult<bool> {
+pub(super) fn agent_contains_media(protocol: &str, kind: &str, node: &Obj<'_>) -> PyResult<bool> {
     let proto = Protocol::parse(protocol)?;
     if kind == "tool_result" {
         for part in rows(&field(node, proto.result_field())?) {
@@ -190,6 +190,28 @@ fn fields(proto: Protocol, kind: &str, node: &Obj<'_>) -> PyResult<&'static [&'s
         (Protocol::Anthropic, "tool_result") => &["type", "tool_use_id", "is_error", "content"],
         _ => &[],
     })
+}
+
+#[pyfunction]
+fn agent_unit_fields<'py>(
+    kind: &str,
+    protocol: &str,
+    node: &Obj<'py>,
+    defaults: &Dict<'py>,
+) -> PyResult<Obj<'py>> {
+    if !matches!(kind, "tool_use" | "tool_result") {
+        return defaults.as_any().get_item(kind);
+    }
+    let keys = if protocol == "function" && kind == "tool_use" {
+        &["name", "arguments"][..]
+    } else {
+        fields(
+            Protocol::parse(protocol).unwrap_or(Protocol::Anthropic),
+            kind,
+            node,
+        )?
+    };
+    Ok(pyo3::types::PySet::new(node.py(), keys)?.into_any())
 }
 
 fn extra<'py>(node: &Obj<'py>, keys: &[&str], clean: &Obj<'py>) -> PyResult<Dict<'py>> {
@@ -403,7 +425,7 @@ fn tool_use<'py>(proto: Protocol, node: &Obj<'py>, clean: &Obj<'py>) -> PyResult
 }
 
 #[pyfunction]
-fn agent_sanitize<'py>(
+pub(super) fn agent_sanitize<'py>(
     protocol: &str,
     kind: &str,
     node: &Obj<'py>,
@@ -470,7 +492,7 @@ fn service<'py>(node: &Obj<'py>, proto: Protocol) -> PyResult<Dict<'py>> {
 }
 
 #[pyfunction]
-fn agent_placeholder<'py>(
+pub(super) fn agent_placeholder<'py>(
     protocol: &str,
     kind: &str,
     node: &Obj<'py>,
@@ -561,6 +583,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m,
         agent_sanitize,
         agent_map,
+        agent_unit_fields,
         agent_clean_strings,
         agent_placeholder,
         agent_extra_paths,

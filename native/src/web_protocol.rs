@@ -1,11 +1,11 @@
 //! Uniform errors for the browser, Cleaner API and both agent protocols.
 //! Neither validation inputs nor exception descriptions are serialized here.
-use super::Dict;
+use super::{Dict, Obj, admin::http_error};
 use pyo3::{
     prelude::*,
     types::{PyBytes, PyDict},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 #[path = "web_locale.rs"]
 mod locale;
@@ -215,6 +215,23 @@ fn public_certificates<'py>(py: Python<'py>, pem: &[u8]) -> Bound<'py, PyBytes> 
 }
 
 #[pyfunction]
+fn certificate_file(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, PyBytes>> {
+    let missing = || http_error(py, 404, "Not Found");
+    if path.as_os_str().is_empty() {
+        return Err(missing()?);
+    }
+    let pem = match py.detach(|| std::fs::read(path)) {
+        Ok(bytes) => zeroize::Zeroizing::new(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(missing()?),
+        Err(_) => return Err(http_error(py, 503, "Service Unavailable")?),
+    };
+    let certs = public_certificates(py, &pem);
+    if certs.as_bytes().is_empty() {
+        return Err(missing()?);
+    }
+    Ok(certs)
+}
+
 fn update_gate(method: &str, path: &str, starting: bool, draining: bool) -> &'static str {
     if starting && (method, path) != ("GET", "/login") {
         "busy"
@@ -227,11 +244,74 @@ fn update_gate(method: &str, path: &str, starting: bool, draining: bool) -> &'st
     }
 }
 
+// Installer and HTTP handlers share one ASGI event loop. There is no
+// suspension between checking the gates and recording the active request.
+#[pyclass(module = "_cleaner_core")]
+#[derive(Default)]
+struct UpdateGate {
+    requests: usize,
+}
+
+#[pymethods]
+impl UpdateGate {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn enter(
+        &mut self,
+        scope: &Dict<'_>,
+        startup: Option<PathBuf>,
+        draining: bool,
+    ) -> PyResult<&'static str> {
+        let app = scope.as_any().get_item("app")?;
+        let access = app.getattr("state")?.getattr("network_access")?;
+        if !access.is_none() {
+            let host = match scope.get_item("client")? {
+                Some(pair) if pair.is_truthy()? => pair.get_item(0)?.extract::<String>()?,
+                _ => String::new(),
+            };
+            if !access.call_method1("permits", (host,))?.is_truthy()? {
+                return Ok("forbidden");
+            }
+        }
+        let gate = update_gate(
+            scope.as_any().get_item("method")?.extract()?,
+            scope.as_any().get_item("path")?.extract()?,
+            startup.is_some_and(|path| path.exists()),
+            draining,
+        );
+        if gate == "admit" {
+            self.requests += 1;
+        }
+        Ok(gate)
+    }
+
+    fn leave(&mut self) -> PyResult<()> {
+        self.requests = self
+            .requests
+            .checked_sub(1)
+            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("No active HTTP request"))?;
+        Ok(())
+    }
+
+    fn count(&self, budget: &Obj<'_>, agents: &Obj<'_>) -> PyResult<usize> {
+        let jobs = budget
+            .call_method0("usage")?
+            .get_item(0)?
+            .extract::<usize>()?;
+        let detached = agents.call_method0("pending")?.extract::<usize>()?;
+        Ok(self.requests + jobs + detached)
+    }
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     locale::register(m)?;
     m.add("HSTS", HSTS)?;
     m.add_function(wrap_pyfunction!(http_failure, m)?)?;
     m.add_function(wrap_pyfunction!(response_headers, m)?)?;
     m.add_function(wrap_pyfunction!(public_certificates, m)?)?;
-    m.add_function(wrap_pyfunction!(update_gate, m)?)
+    m.add_function(wrap_pyfunction!(certificate_file, m)?)?;
+    m.add_class::<UpdateGate>()
 }

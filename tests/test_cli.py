@@ -78,6 +78,29 @@ def test_init_creates_the_database_the_key_and_the_admin(home, clock):
     assert main(again) == 1 and not (home / "other.env").exists()
 
 
+def test_cli_checks_existing_key_before_any_writable_open(home, monkeypatch, clock):
+    monkeypatch.setattr(cli, "SystemClock", lambda: clock)
+    key = init(home)
+    connect = db.connect
+    connections = []
+
+    def tracked(path, *, read_only=False):
+        conn = connect(path, read_only=read_only)
+        connections.append((read_only, conn))
+        return conn
+
+    monkeypatch.setattr(db, "connect", tracked)
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, crypto.key_line(bytes(range(32))).split("=", 1)[1])
+    assert main(["apikey", "list"]) == 1
+    assert [mode for mode, _ in connections] == [True]
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, key)
+    assert main(["apikey", "list"]) == 0
+    assert [mode for mode, _ in connections] == [True, True, False]
+    for _, conn in connections:
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+
+
 def test_init_flushes_the_key_before_opening_sqlite(home, monkeypatch):
     fsync, connect = os.fsync, db.connect
     order = []
@@ -144,9 +167,6 @@ def test_parallel_init_reserves_the_database_across_distinct_key_paths(home, mon
 
 @pytest.mark.integration
 def test_users_key_export_import_and_backup(home, monkeypatch, clock, capsys):
-    # Repeated verification of the same synthetic export need not run scrypt again.
-    from functools import lru_cache
-    monkeypatch.setattr(crypto, "_from_passphrase", lru_cache(maxsize=4)(crypto._from_passphrase))
     key = init(home)
     secret = str(home / "secret.txt")
     assert main(["user", "add", "ivan", "--password-file", secret]) == 1          # ключа в окружении нет

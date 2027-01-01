@@ -95,8 +95,7 @@ pub(crate) fn verify_backup(
     let keys = PyDict::new(py);
     let (global, count) = wrapped_keys(conn, master, Some(&keys))?;
     checks.set_item("keys", true)?;
-    let tables = py.import("cleaner.storage.backup")?.getattr("_TABLES")?;
-    let fields = database::verify_content(conn, version, &global, &keys, &tables)?;
+    let fields = database::verify_content(conn, version, &global, &keys)?;
     Ok((version, count, Some(fields)))
 }
 

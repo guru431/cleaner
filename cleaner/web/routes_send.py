@@ -1,69 +1,37 @@
 """Облачная модель и локальная вместо облачной (FR-8, FR-9.4): выбор подключения, экран подтверждения,
 поток ответа событиями сервера, остановка."""
-import asyncio
-import threading
-from collections.abc import AsyncIterator
-from time import monotonic
-
-import anyio
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import RedirectResponse, Response, StreamingResponse
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import RedirectResponse, Response
 
 from cleaner.core.restore import StreamRestorer
 from cleaner.native import rust
-from cleaner.service import EditRefused, Preview, SendRefused, _example
+from cleaner.service import Preview
 from cleaner.web import render
+from cleaner.web.answers import answer_stream
 from cleaner.web.deps import Viewer, get_form, get_viewer, own_chat, page, repo_of, service_of, writable_chat
-from cleaner.web.i18n import error_text, for_request, identity
+from cleaner.web.i18n import for_request, identity
+from cleaner.web.routes_chats import _LISTED_PAGES
 from cleaner.web.jobs import MAX_WAIT
 
 router = APIRouter()
 _TICK = 1.0           # как часто поток ответа показывает новые фрагменты, секунды: каждый показ — восстановление префикса
 
 
-class ManualCopies:
-    """Последний явно скопированный запрос чата в этой сессии. В памяти только шифрованная квитанция."""
-
-    def __init__(self, clock):
-        self.clock = clock
-        self.lock = threading.Lock()
-        self.copies = rust.ManualCopies()
-
-    def remember(self, session: str, chat_id: str, receipt: str) -> None:
-        with self.lock:
-            self.copies.remember(self.clock.now().timestamp(), session, chat_id, receipt)
-            return
-
-    def receipt(self, session: str, chat_id: str) -> str:
-        with self.lock:
-            return self.copies.receipt(self.clock.now().timestamp(), session, chat_id)
+# В памяти хранится только зашифрованная квитанция, привязанная к чату и сессии.
+ManualCopies = rust.ManualCopies
 
 
 @router.post("/chats/{chat_id}/provider")
 def choose(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     """FR-8.3: подключение и модель чата; пустой выбор — ручной режим."""
     writable_chat(request, chat_id, viewer)
-    provider_id, _, model = form.get("choice", "").partition("|")
-    try:
-        service_of(request).set_provider(chat_id, provider_id or None, model)
-    except EditRefused as exc:
-        raise HTTPException(400, str(exc)) from None
+    rust.choose_provider(service_of(request), chat_id, form)
     return RedirectResponse(f"/chats/{chat_id}/advanced", status_code=303)
-
-
-def _exclude(request: Request, chat_id: str) -> frozenset[int]:
-    """Исключённые пользователем элементы — запомненные в чате (раздел 10.1): отметку ставят «Состав запроса»
-    и переключатель в ленте, и она действует на следующих ходах, пока её не снимут. Новые элементы входят."""
-    return repo_of(request).excluded_seqs(chat_id)
 
 
 def _request(preview: Preview, items, *, tr=identity, manual: bool = False) -> dict[str, object]:
     """Общее экранам отправки и переноса вручную: выбор состава, исключённое, итоговый объём и сам запрос."""
-    from cleaner.web.routes_chats import _LISTED_PAGES
-    shown = rust.request_page(preview, items, render.ROLE_NAMES, tr, _LISTED_PAGES, manual)
-    shown["change_example"] = _example
-    shown["refused"] = error_text(tr, preview.refused).rstrip(".")
-    return shown
+    return rust.request_page(preview, items, render.ROLE_NAMES, tr, _LISTED_PAGES, manual)
 
 
 @router.get("/chats/{chat_id}/send")
@@ -71,15 +39,8 @@ def confirm(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)
     """FR-8.4: экран подтверждения показывает ровно то, что уйдёт, и что в запрос не вошло. Состав можно сократить
     (раздел 10.1): отправка — только кнопкой после пересборки, с отпечатком этого состава."""
     chat = writable_chat(request, chat_id, viewer)
-    try:
-        preview = service_of(request).outgoing(chat_id, _exclude(request, chat_id))
-    except EditRefused as exc:
-        raise HTTPException(409, str(exc)) from None
-    shown = _request(preview, repo_of(request).items(chat_id), tr=for_request(request))
-    return page(
-        request, "send.html", viewer, chat=chat, provider=preview.provider,
-        back="send", request_changes=service_of(request).request_changes(chat_id, preview), **shown,
-    )
+    shown = rust.transfer_page(request.app.state, chat_id, render.ROLE_NAMES, for_request(request), _LISTED_PAGES, False)
+    return page(request, "send.html", viewer, chat=chat, **shown)
 
 
 @router.get("/chats/{chat_id}/manual")
@@ -88,31 +49,15 @@ def manual(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer))
     запрос и та же проверка утечек, что у отправки по API (SEC-2). При находке или блокировке копирования нет; нет его
     и когда сборка выдала бы новые замены (stale): страница предлагает очистить тексты чата заново."""
     chat = writable_chat(request, chat_id, viewer)
-    try:
-        preview = service_of(request).manual(chat_id, _exclude(request, chat_id))
-    except EditRefused as exc:
-        # Собрать нечего (последним стоит ответ, текст ещё очищается): страница с причиной, а не «Ошибка 409».
-        preview = Preview(None, None, [], refused=str(exc))
-    shown = _request(preview, repo_of(request).items(chat_id), tr=for_request(request), manual=True)
-    return page(
-        request, "manual.html", viewer, chat=chat, stale=preview.stale, back="manual",
-        manual_receipt=preview.manual_receipt, request_changes=service_of(request).request_changes(chat_id, preview), **shown,
-    )
+    shown = rust.transfer_page(request.app.state, chat_id, render.ROLE_NAMES, for_request(request), _LISTED_PAGES, True)
+    return page(request, "manual.html", viewer, chat=chat, **shown)
 
 
 @router.post("/chats/{chat_id}/manual/copied", status_code=204)
 def manual_copied(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form),
                   viewer: Viewer = Depends(get_viewer)) -> Response:
     writable_chat(request, chat_id, viewer)
-    receipt = form.get("receipt", "")
-    try:
-        if form.get("card"):
-            receipt = service_of(request).remember_card(chat_id, form["card"], form.get("digest", ""))
-        else:
-            service_of(request).remember_manual_request(chat_id, receipt)
-    except EditRefused as exc:
-        raise HTTPException(409, str(exc)) from None
-    request.app.state.manual_copies.remember(viewer.session.token_hash, chat_id, receipt)
+    rust.remember_copy(request.app.state, viewer.session.token_hash, chat_id, form)
     return Response(status_code=204)
 
 
@@ -121,36 +66,21 @@ def pick(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form
     """«Пересобрать» в «Составе запроса» (раздел 10.1): выбор запоминается в чате, затем та же страница собирает запрос
     заново. shown — номера показанных элементов, in-N — отмеченные (номера не данные). Отправки и копирования здесь нет."""
     writable_chat(request, chat_id, viewer)
-    shown, excluded = rust.request_selection(form, False)
-    repo_of(request).set_excluded(chat_id, shown, excluded)
-    back = "manual" if form.get("back") == "manual" else "send"
-    return RedirectResponse(f"/chats/{chat_id}/{back}", status_code=303)
+    return RedirectResponse(rust.select_items(repo_of(request), chat_id, form, None), status_code=303)
 
 
 @router.post("/chats/{chat_id}/items/{item_id}/request")
 def toggle(request: Request, chat_id: str, item_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     """Переключатель в ленте: элемент не входит в запросы (excluded=yes) или снова входит."""
     writable_chat(request, chat_id, viewer)
-    if not repo_of(request).set_item_excluded(chat_id, item_id, form.get("excluded") == "yes"):
-        raise HTTPException(404, "Элемент не найден")
-    mode = "" if form.get("back") == "conversation" else "/advanced"
-    return RedirectResponse(f"/chats/{chat_id}{mode}#item-{item_id}", status_code=303)
+    return RedirectResponse(rust.select_items(repo_of(request), chat_id, form, item_id), status_code=303)
 
 
 @router.post("/chats/{chat_id}/send")
 def send(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     writable_chat(request, chat_id, viewer)
-    # Исключённое после показа (переключатель в ленте в другой вкладке) тоже не уходит: состав меняется, отпечаток
-    # не совпадает — отказ «Запрос изменился после показа» вместо отправки помеченного элемента облаку.
-    _, confirmed = rust.request_selection(form, True)
-    exclude = _exclude(request, chat_id) | confirmed
-    try:
-        item = service_of(request).send(chat_id, viewer.user.id, form.get("digest", ""), exclude)
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
-    except EditRefused as exc:
-        raise HTTPException(400, str(exc)) from None
-    return RedirectResponse(f"/chats/{chat_id}/advanced#item-{item.id}", status_code=303)
+    target = rust.send_message(request.app.state, chat_id, viewer.user.id, form, False)
+    return RedirectResponse(target, status_code=303)
 
 
 @router.get("/chats/{chat_id}/items/{item_id}/stream")
@@ -158,52 +88,14 @@ def stream(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depend
     """События сервера (раздел 14): весь восстановленный к этому моменту текст, затем «done» — страница
     перезагружается и показывает полное восстановление. Только чтение: генерация от соединения не зависит."""
     own_chat(request, chat_id, viewer)
-    item = repo_of(request).item(chat_id, item_id)
-    progress = rust.AnswerEvents(item, False, monotonic(), MAX_WAIT)
-    service = service_of(request)
-    live = service.live.get(item_id)
-    try:
-        state, _ = repo_of(request).load_state(chat_id)
-    except KeyError:
-        raise HTTPException(404, "Ответ не найден") from None
-    restorer = StreamRestorer(state, repo_of(request).settings())
-
-    async def events() -> AsyncIterator[str]:
-        while True:
-            if await request.is_disconnected():
-                return
-            if live is not None:
-                if progress.waiting:
-                    status = await anyio.to_thread.run_sync(repo_of(request).item_status, chat_id, item_id)
-                    frame = progress.queued(status, live.finished, monotonic())
-                    if frame is not None:
-                        terminal, data = frame
-                        yield data
-                        if terminal:
-                            return
-                text = live.text()
-                if len(text) > progress.seen:
-                    yield await anyio.to_thread.run_sync(progress.push, text, restorer)
-            if live is None or live.finished:
-                yield "event: done\ndata: {}\n\n"
-                return
-            yield ": keepalive\n\n"
-            await asyncio.sleep(_TICK)
-
-    return StreamingResponse(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+    return answer_stream(request, chat_id, item_id, MAX_WAIT, _TICK, StreamRestorer)
 
 
 @router.post("/chats/{chat_id}/items/{item_id}/stop")
 def stop(request: Request, chat_id: str, item_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     """FR-8.6: генерацию можно остановить; полученная часть сохраняется неполной."""
     own_chat(request, chat_id, viewer)
-    try:
-        service_of(request).stop(chat_id, item_id)
-    except SendRefused as exc:
-        raise HTTPException(409, str(exc)) from None
-    except KeyError:
-        raise HTTPException(404, "Ответ уже получен или не найден") from None
-    return RedirectResponse(f"/chats/{chat_id}/advanced#item-{item_id}", status_code=303)
+    return RedirectResponse(rust.stop_message(service_of(request), chat_id, item_id), status_code=303)
 
 
 @router.post("/chats/{chat_id}/ask-local")
@@ -211,11 +103,5 @@ def ask_local(request: Request, chat_id: str, form: dict[str, str] = Depends(get
     """FR-9.4: вопрос локальной модели вместо облачной — без очистки: оригиналы уходят только по адресу локальной модели
     (петлевой, частный или доверенный, SEC-12), не облаку."""
     writable_chat(request, chat_id, viewer)
-    try:
-        item = service_of(request).ask_local(chat_id, viewer.user.id, form.get("selection"),
-                                             confirm_originals=form.get("confirm_originals") == "yes")
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
-    except EditRefused as exc:
-        raise HTTPException(400, str(exc)) from None
-    return RedirectResponse(f"/chats/{chat_id}/advanced#item-{item.id}", status_code=303)
+    target = rust.send_message(request.app.state, chat_id, viewer.user.id, form, True)
+    return RedirectResponse(target, status_code=303)

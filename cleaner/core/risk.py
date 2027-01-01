@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CHUNK, OVERLAP, CompletionError, Completer
@@ -48,14 +48,8 @@ class Guesses(list[Guess]):
 
 def check(completer: Completer, sanitized: str, send_schema: bool = True) -> list[Guess]:
     request = (completer, PROMPT, MAX_TOKENS, SCHEMA if send_schema else None)
-    try:
-        return rust.assess_risk(sanitized, set(KINDS), (CHUNK, OVERLAP, MAX_GUESSES),
-                                request, (Guess, Guesses, DetectorError))
-    except CompletionError as exc:
-        raise DetectorError(f"Проверка остаточного риска: {exc}") from None
-    except ValueError:
-        raise DetectorError("Проверка остаточного риска: ответ локальной модели не разбирается") from None
+    return rust.assess_risk(sanitized, set(KINDS), (CHUNK, OVERLAP, MAX_GUESSES),
+                            request, (Guess, Guesses, DetectorError, CompletionError))
 
 
-def to_dict(guesses: list[Guess]) -> dict:
-    return {"guesses": [asdict(guess) for guess in guesses], "partial": getattr(guesses, "partial", False)}
+to_dict = rust.risk_record

@@ -1,5 +1,5 @@
 """Вход в отдельную учётную запись Cleaner через подтверждение личности в Studio."""
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -43,16 +43,13 @@ def workspace_session(request: Request, body: WorkspaceGrant) -> Response:
     return response
 
 
-def _aad(oidc: studio_oidc.StudioOIDC) -> str:
-    return f"studio_login:{oidc.issuer}:{oidc.redirect_uri}"
+_aad = rust.studio_aad
 
 
 @router.get("/login/studio")
 def login(request: Request) -> Response:
-    oidc = _provider(request)
-    state, nonce, verifier, cookie = rust.begin_studio_flow(
-        repo_of(request).global_key, _aad(oidc), request.app.state.clock.now() + _FLOW_TIME)
-    response = RedirectResponse(oidc.authorize(state, nonce, verifier), status_code=303)
+    target, cookie = rust.studio_login(request.app.state, _provider(request), _FLOW_TIME)
+    response = RedirectResponse(target, status_code=303)
     response.set_cookie(_FLOW_COOKIE, cookie,
                         max_age=int(_FLOW_TIME.total_seconds()), httponly=True, samesite="lax", secure=True,
                         path="/")
@@ -63,18 +60,8 @@ def _failed(request: Request, status: int, message: str) -> Response:
     return routes_auth._login_page(request, auth.new_token(), status, message)
 
 
-def _unpack(request: Request, oidc: studio_oidc.StudioOIDC, now: datetime) -> tuple[str, str, str, str, str]:
-    try:
-        return rust.open_studio_flow(request, _FLOW_COOKIE, repo_of(request).global_key, _aad(oidc), now)
-    except (ValueError, TypeError):
-        raise studio_oidc.Refused() from None
-
-
 def _finish(request: Request, oidc: studio_oidc.StudioOIDC) -> Response:
-    now = request.app.state.clock.now()
-    code, state, nonce, verifier, expiry = _unpack(request, oidc, now)
-    identity = oidc.exchange(code, verifier, nonce, now)
-    token = rust.complete_studio_flow(request.app.state, oidc.issuer, identity, state, expiry, SESSION_LIMITS)
+    token = rust.studio_callback(request, oidc, _FLOW_COOKIE, SESSION_LIMITS)
     if token is None:
         return _failed(request, 403, "Доступ к Cleaner для этой учётной записи Студии отключён.")
     # Новый документ завершает переход с другого сайта. После него браузер отправит строгую cookie Cleaner.

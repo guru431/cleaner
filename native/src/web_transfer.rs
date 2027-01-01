@@ -1,13 +1,16 @@
 //! Manual Studio operations. Revalidate each preview while the repository
 //! is locked and persist its snapshot, consumption and receipt atomically.
 use super::{
-    Dict, Obj, check_prompt, digest, manual_candidate, manual_entries, manual_transfer_id,
-    manual_view,
+    Dict, Obj, check_prompt, digest, manual_answer, manual_candidate, manual_entries,
+    manual_transfer_id, manual_view,
 };
 use crate::{
-    service::{callback, fields, last_included},
+    service::{callback, fields, last_included, with_current_view},
     storage,
-    web::admin::http_error,
+    web::{
+        actions::{MISSING_CHAT, MISSING_ITEM, service_result},
+        admin::http_error,
+    },
 };
 use pyo3::{
     exceptions::PyKeyError,
@@ -111,6 +114,35 @@ fn preview<'py>(
     )
 }
 
+#[pyfunction]
+fn manual_dialogue<'py>(
+    request: &Obj<'py>,
+    chat: &str,
+    history_owner: Option<&str>,
+    render: &Obj<'py>,
+    tr: &Obj<'py>,
+    display: &Obj<'py>,
+) -> PyResult<Dict<'py>> {
+    let state = request.getattr("app")?.getattr("state")?;
+    let repo = state.getattr("repo")?;
+    let history = if let Some(user) = history_owner {
+        let _lock = storage::lock(&repo)?;
+        Some(manual_owner(&repo, chat, user, true)?)
+    } else {
+        None
+    };
+    let result = with_current_view(&state.getattr("service")?, chat, None, |dialogue| {
+        if let Some(record) = history {
+            let entries = manual_entries(&dialogue, render, tr)?;
+            let title = display.call1((request, record))?.getattr("title")?;
+            Ok(fields!(request.py(),"title"=>title,"items"=>entries))
+        } else {
+            manual_workspace(request, chat, &dialogue, render, tr, display)
+        }
+    });
+    service_result(request.py(), result, 409, MISSING_CHAT)
+}
+
 // Called inside ChatService.current_view, after version and policies have
 // been checked. The API response cannot contain the internal receipt.
 #[pyfunction]
@@ -177,6 +209,20 @@ fn manual_copy<'py>(
     digest: &str,
     render: &Obj<'py>,
 ) -> PyResult<Dict<'py>> {
+    service_result(
+        state.py(),
+        copy_current(state, chat, digest, render),
+        409,
+        MISSING_CHAT,
+    )
+}
+
+fn copy_current<'py>(
+    state: &Obj<'py>,
+    chat: &str,
+    digest: &str,
+    render: &Obj<'py>,
+) -> PyResult<Dict<'py>> {
     let repo = state.getattr("repo")?;
     let _lock = storage::lock(&repo)?;
     let items = repo.call_method1("items", (chat,))?;
@@ -191,6 +237,19 @@ fn manual_copy<'py>(
 
 #[pyfunction]
 fn manual_copy_item<'py>(
+    state: &Obj<'py>,
+    chat: &str,
+    item: &str,
+    body: &Obj<'py>,
+    render: &Obj<'py>,
+) -> PyResult<Dict<'py>> {
+    let result = with_current_view(&state.getattr("service")?, chat, Some(item), |current| {
+        copy_current_item(state, chat, item, body, &current, render)
+    });
+    service_result(state.py(), result, 409, MISSING_ITEM)
+}
+
+fn copy_current_item<'py>(
     state: &Obj<'py>,
     chat: &str,
     item: &str,
@@ -250,12 +309,79 @@ fn consume(repo: &Obj<'_>, chat: &str, transfer: &str) -> PyResult<()> {
     Ok(())
 }
 
+fn required_text<'py>(body: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let text = body.getattr("text")?;
+    if text
+        .extract::<&str>()?
+        .trim_matches(crate::text::space)
+        .is_empty()
+    {
+        return Err(http_error(body.py(), 422, "Пустой текст")?);
+    }
+    Ok(text)
+}
+
+#[pyfunction]
+fn manual_item(
+    service: &Obj<'_>,
+    chat: &str,
+    user: &str,
+    item: &str,
+    body: &Obj<'_>,
+    edit: bool,
+) -> PyResult<()> {
+    let digest = body.getattr("digest")?;
+    let result = if edit {
+        service.call_method(
+            "replace_manual_text",
+            (chat, user, item, required_text(body)?, digest),
+            Some(&fields!(service.py(),"limit_chat"=>true)),
+        )
+    } else {
+        service.call_method1("mark_reviewed", (chat, user, item, digest))
+    };
+    service_result(service.py(), result, 409, MISSING_ITEM)?;
+    Ok(())
+}
+
+#[pyfunction]
+fn manual_restore<'py>(
+    service: &Obj<'py>,
+    chat: &str,
+    user: &str,
+    body: &Obj<'py>,
+    titles: &Dict<'py>,
+) -> PyResult<Dict<'py>> {
+    let result = service.call_method1(
+        "restore_transfer",
+        (chat, user, body.getattr("transfer")?, required_text(body)?),
+    );
+    let item = service_result(service.py(), result, 409, MISSING_CHAT)?;
+    manual_answer(&item, titles, None)
+}
+
 #[pyfunction]
 fn manual_prompt<'py>(
     state: &Obj<'py>,
     chat: &str,
     owner: &str,
     body: &Obj<'py>,
+) -> PyResult<Dict<'py>> {
+    let text = required_text(body)?;
+    service_result(
+        state.py(),
+        add_prompt(state, chat, owner, body, &text),
+        409,
+        MISSING_CHAT,
+    )
+}
+
+fn add_prompt<'py>(
+    state: &Obj<'py>,
+    chat: &str,
+    owner: &str,
+    body: &Obj<'py>,
+    text: &Obj<'py>,
 ) -> PyResult<Dict<'py>> {
     let py = state.py();
     let repo = state.getattr("repo")?;
@@ -274,7 +400,7 @@ fn manual_prompt<'py>(
     };
     let item = state.getattr("service")?.call_method(
         "add_input",
-        (chat, owner, body.getattr("text")?, "program"),
+        (chat, owner, text, "program"),
         Some(&fields!(py, "validate" => validate)),
     )?;
     Ok(fields!(py, "item_id" => item.getattr("id")?))
@@ -282,6 +408,15 @@ fn manual_prompt<'py>(
 
 #[pyfunction]
 fn manual_refresh(state: &Obj<'_>, chat: &str, user: &str, item: Option<&str>) -> PyResult<()> {
+    service_result(
+        state.py(),
+        refresh(state, chat, user, item),
+        409,
+        MISSING_CHAT,
+    )
+}
+
+fn refresh(state: &Obj<'_>, chat: &str, user: &str, item: Option<&str>) -> PyResult<()> {
     let service = state.getattr("service")?;
     if let Some(item) = item {
         service.call_method1("retry", (chat, user, item))?;
@@ -315,6 +450,9 @@ fn manual_refresh(state: &Obj<'_>, chat: &str, user: &str, item: Option<&str>) -
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(manual_item, m)?)?;
+    m.add_function(wrap_pyfunction!(manual_restore, m)?)?;
+    m.add_function(wrap_pyfunction!(manual_dialogue, m)?)?;
     m.add_function(wrap_pyfunction!(manual_owner, m)?)?;
     m.add_function(wrap_pyfunction!(manual_chats, m)?)?;
     m.add_function(wrap_pyfunction!(manual_workspace, m)?)?;

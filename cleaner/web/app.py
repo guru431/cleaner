@@ -27,10 +27,10 @@ from cleaner.web import (
     auth, i18n, routes_agent, routes_api, routes_auth, routes_chats, routes_keys, routes_manual, routes_review, routes_send,
     routes_settings, routes_studio,
 )
-from cleaner.web.deps import AGENT_BODY_BYTES, MAX_BODY_BYTES, LoginRequired, Viewer, cached_viewer, is_workspace, page
+from cleaner.web.deps import AGENT_BODY_BYTES, MAX_BODY_BYTES, LoginRequired, cached_viewer, is_workspace, page
 from cleaner.web.drain import AgentExecutor, UpdateDrain
 from cleaner.web.network_access import NetworkAccess
-from cleaner.web.jobs import FILE_INTERRUPTED, INTERRUPTED, Jobs, shutdown
+from cleaner.web.jobs import Jobs
 
 log = logging.getLogger("cleaner.web")
 
@@ -128,47 +128,15 @@ def _failure(request: Request, status: int, detail: str = "", *, event: str = ""
     return response
 
 
-def _signed_in(request: Request) -> Viewer | None:
-    """Вошедший — для шапки страницы ошибки (меню, тема, выход). Нет сессии или её не прочитать (ошибка могла случиться
-    в самой базе) — страница без шапки, как вход."""
-    try:
-        return cached_viewer(request)
-    except Exception:
-        return None
-
-
-# Разделы настроек со своей страницей: ошибка формы раздела возвращает к нему.
-
-
-def _back(request: Request, viewer: Viewer | None) -> tuple[str, str] | None:
-    """Куда вернуться со страницы ошибки, кроме списка чатов. Адреса, откуда пришли, браузер не присылает
-    (Referrer-Policy: no-referrer), поэтому — по пути запроса: свой чат, раздел настроек, ключи, своя страница.
-    Та же страница, что открывалась (GET), — не ссылка: там та же ошибка."""
-    if viewer is None:
-        return None
-    path = request.url.path
-    navigation = rust.error_navigation(request.method, path, viewer.is_admin, routes_settings.PAGES)
-    if navigation is None:
-        return None
-    target, label, chat_id = navigation
-    if chat_id is not None:
-        chat = request.app.state.repo.chat(chat_id)
-        if chat is None or chat.user_id != viewer.user.id:
-            return None
-    return target, label
-
-
 def _error_page(request: Request, status: int, message: str) -> Response:
-    """Страница ошибки с шапкой вошедшего. Не собралась шапка (внутренняя ошибка могла быть в ней) — без шапки."""
+    """Если чтение сессии или сборка шапки не удались, покажем ошибку без меню."""
     message = i18n.error_text(i18n.for_request(request), message)
-    viewer = _signed_in(request)
-    if viewer is not None:
-        try:
-            return page(request, "error.html", viewer, status_code=status, code=status, message=message,
-                        back=_back(request, viewer))
-        except Exception:
-            pass
-    return page(request, "error.html", None, status_code=status, code=status, message=message, back=None)
+    try:
+        viewer = cached_viewer(request)
+        back = rust.error_navigation(request, viewer, routes_settings.PAGES)
+        return page(request, "error.html", viewer, status_code=status, code=status, message=message, back=back)
+    except Exception:
+        return page(request, "error.html", None, status_code=status, code=status, message=message, back=None)
 
 
 def _queue_error(request: Request, exc: QueueFull) -> Response:
@@ -192,14 +160,11 @@ class UpdateAdmission:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        access = scope["app"].state.network_access
-        client = scope.get("client")
-        if access is not None and not access.permits(client[0] if client else ""):
+        gate = self.drain.gate.enter(scope, self.startup_gate, self.drain.client is not None)
+        if gate == "forbidden":
             headers = rust.response_headers(self.secure, None)
             await Response(status_code=403, headers=headers)(scope, receive, send)
             return
-        gate = rust.update_gate(scope["method"], scope["path"],
-                                self.startup_gate is not None and self.startup_gate.exists(), self.drain.client is not None)
         if gate == "static":
             await self.app(scope, receive, send)
             return
@@ -210,18 +175,10 @@ class UpdateAdmission:
             response.headers["Retry-After"] = "5"
             await response(scope, receive, send)
             return
-        self.drain.requests += 1
         try:
             await self.app(scope, receive, send)
         finally:
-            self.drain.requests -= 1
-
-
-def _interrupt(repo: Repository) -> None:
-    """Всё, что осталось в очереди или в работе, — отказ «прервано» с кнопкой повтора (NFR-6)."""
-    interrupted = repo.fail_interrupted(INTERRUPTED, FILE_INTERRUPTED)
-    if interrupted:
-        repo.audit("jobs_interrupted", count=interrupted)
+            self.drain.gate.leave()
 
 
 def create_app(
@@ -239,7 +196,8 @@ def create_app(
     files = files or Jobs(ThreadPoolExecutor(max_workers=FILE_WORKERS, thread_name_prefix="cleaner-file"))
     # Замер эталонного набора идёт минуты и в общем пуле занял бы поток очистки текстов пользователей.
     measures = measures or Jobs(ThreadPoolExecutor(max_workers=1, thread_name_prefix="cleaner-eval"))
-    for pool in (jobs, sends, files, measures):
+    pools = (jobs, sends, files, measures)
+    for pool in pools:
         pool.budget = jobs.budget
         pool.now = clock.now
     service = ChatService(
@@ -263,23 +221,18 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        async with update.listen():
-            stopping = asyncio.Event()
-            retention = asyncio.create_task(prune_agent_until(stopping))
-            try:
-                yield
-            finally:
-                stopping.set()
-                await retention
-        agent_pool.shutdown(wait=False, cancel_futures=True)       # ответы агентам рвутся с остановкой; агент повторит
-        forward.close_clients()                                     # соединения с провайдерами
-        # Остановка: соединение с базой закрывается после этого (__main__). Недождавшиеся задания помечаются
-        # здесь, пока оно открыто, — а не случайной ошибкой записи в закрытую базу и пометкой при следующем старте.
-        # Их потоки процесс не ждёт: по SIGTERM uvicorn сразу после этого повторяет сигнал, и процесс кончается,
-        # а если uvicorn.run вернулся (Ctrl+C), serve выходит по unfinished_jobs, сохраняя соединение до выхода (раздел 14).
-        service.live.cancel_all()            # идущие ответы облака сохраняются неполными
-        app.state.unfinished_jobs = shutdown(jobs, sends, files, measures) + agent_pool.pending()
-        _interrupt(repo)
+        try:
+            async with update.listen():
+                stopping = asyncio.Event()
+                retention = asyncio.create_task(prune_agent_until(stopping))
+                try:
+                    yield
+                finally:
+                    stopping.set()
+                    await retention
+        finally:
+            # Завершить ответы и пометить прерванные задания до закрытия базы в CLI.
+            rust.stop_server(app.state, pools, forward.close_clients)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.repo = repo
@@ -306,7 +259,7 @@ def create_app(
     app.state.studio_oidc = studio_oidc
     app.state.tz = tz
     app.state.cert_file = cert_file                  # сертификат TLS службы; пусто — без TLS
-    _interrupt(repo)            # служба одна, очередь в памяти: всё «в работе» прервано (остановка без lifespan, сбой)
+    rust.interrupt_jobs(repo)  # после аварийной остановки очередь в памяти утрачена
     routes_settings.apply_suffixes(repo)        # внутренние суффиксы, добавленные на странице встроенных списков
     app.mount("/static", StaticFiles(directory=Path(__file__).with_name("static")), name="static")
     # FastAPI собирает зависимости заново для каждого приложения, поэтому в маршрутах типы заданы напрямую.
@@ -328,18 +281,8 @@ def create_app(
         """Сертификат службы для агентов (план 5Г) — без входа: то же, что любой клиент получает при TLS-соединении
         (второе исключение AC-1.11). Только блоки сертификата: ключ TLS не отдаётся, даже если он с сертификатом в одном
         файле."""
-        if not app.state.cert_file:
-            raise StarletteHTTPException(404)
-        try:
-            blocks = rust.public_certificates(Path(app.state.cert_file).read_bytes())
-        except FileNotFoundError:
-            raise StarletteHTTPException(404) from None
-        except OSError:
-            raise StarletteHTTPException(503) from None
-        if not blocks:
-            raise StarletteHTTPException(404)
         return Response(
-            blocks, media_type="application/x-pem-file",
+            rust.certificate_file(app.state.cert_file), media_type="application/x-pem-file",
             headers={"content-disposition": 'attachment; filename="cleaner-cert.pem"'},
         )
 

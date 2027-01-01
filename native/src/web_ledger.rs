@@ -49,7 +49,7 @@ fn label(code: &str, names: &Dict<'_>, tr: &Obj<'_>) -> PyResult<String> {
 }
 
 #[pyfunction]
-fn ledger_page<'py>(
+pub(super) fn ledger_page<'py>(
     repo: &Obj<'py>,
     chat: &Obj<'py>,
     query: &Obj<'py>,
@@ -169,7 +169,7 @@ fn ledger_page<'py>(
 }
 
 #[pyfunction]
-fn client_totals<'py>(
+pub(super) fn client_totals<'py>(
     repo: &Obj<'py>,
     chat: &str,
     query: &Obj<'py>,

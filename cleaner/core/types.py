@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import NamedTuple
 
+from cleaner.native import rust
+
 
 class EntityType(str, Enum):
     PERSON = "PERSON"
@@ -97,17 +99,7 @@ class ChatRule:
     bounds: str = "none"           # none — где угодно (выделение); strict | letters — как написания сущности (смена типа)
 
 
-class CacheLease:
-    """Право живых снимков чата сохранять производные таблицы в памяти процесса."""
-
-    def __init__(self) -> None:
-        self.active = True
-
-    def __copy__(self):
-        return self
-
-    def __deepcopy__(self, memo):
-        return self
+CacheLease = rust.CacheLease
 
 
 @dataclass

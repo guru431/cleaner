@@ -31,19 +31,12 @@ EVENT_LINES = 32_768
 
 # Соединения с провайдером переиспользуются (замер 30.10.2026: установка TLS — 0,19–0,43 с на ход агента). Клиент — на
 # источник scheme://host:port, общий для потоков пула шлюза. Вход агента по подписке — заголовок запроса, не клиента.
-_clients: dict[str, httpx.Client] = {}
+_pinned = rust.AgentPool()
+_clients: dict[str, httpx.Client] = _pinned.shared
 _clients_lock = threading.Lock()
 # Клиенты проверенных адресов ключа client — отдельно и с пределом: адрес выбирает пользователь Studio, и каждое новое
 # имя или IP (wildcard DNS, сеть доставки) иначе добавляло бы клиент со своим SSL-контекстом навсегда.
 PINNED_CLIENTS = 64
-
-
-_pinned = rust.AgentPool()
-
-
-def _origin(url: str) -> tuple[str, str]:
-    parts = urlsplit(url)
-    return parts.scheme, f"{parts.scheme}://{parts.hostname}:{parts.port or (443 if parts.scheme == 'https' else 80)}"
 
 
 def _new_client(scheme: str) -> httpx.Client:
@@ -56,12 +49,9 @@ def _new_client(scheme: str) -> httpx.Client:
 
 
 def _client(url: str) -> httpx.Client:
-    scheme, origin = _origin(url)
+    parts = urlsplit(url)
     with _clients_lock:
-        client = _clients.get(origin)
-        if client is None:
-            client = _clients[origin] = _new_client(scheme)
-        return client
+        return _pinned.client(parts, _new_client)
 
 
 def _lease(url: str, address: str) -> tuple[httpx.Client, Callable[[], None]]:
@@ -69,9 +59,9 @@ def _lease(url: str, address: str) -> tuple[httpx.Client, Callable[[], None]]:
     соединения по адресу запроса, а он тогда — IP, поэтому клиент — на имя и адрес: соединение с SNI одного имени не
     достаётся другому, смена адреса не берёт старое. Сверх PINNED_CLIENTS вытесняется давно не нужный: свободный
     закрывается сразу, занятый — своим последним release (close оборвал бы идущий поток)."""
-    scheme, origin = _origin(url)
+    parts = urlsplit(url)
     with _clients_lock:
-        client, release, idle = _pinned.acquire(origin, address, scheme, _new_client, _clients_lock, PINNED_CLIENTS)
+        client, release, idle = _pinned.acquire(parts, address, _new_client, _clients_lock, PINNED_CLIENTS)
     for old in idle:
         old.close()
     return client, release
@@ -80,8 +70,7 @@ def _lease(url: str, address: str) -> tuple[httpx.Client, Callable[[], None]]:
 def close_clients() -> None:
     """Закрыть клиенты пула — при остановке службы (после пула шлюза) и в тестах."""
     with _clients_lock:
-        clients = [*_clients.values(), *_pinned.drain()]
-        _clients.clear()
+        clients = _pinned.drain()
     for client in clients:
         client.close()
 
@@ -112,10 +101,23 @@ def _pin(url: str, target: Target) -> tuple[httpx.URL, dict[str, str], dict[str,
     """Адрес запроса → тот же адрес с проверенным IP, заголовок Host и SNI — имя. Имя или порт не те, что проверены, —
     ValueError: запрос иначе ушёл бы на адрес, проверенный для другого имени."""
     check_url(url)
-    parsed = httpx.URL(url)
-    port = 443 if parsed.port is None else parsed.port
-    host = rust.agent_host_header(target, parsed.scheme, parsed.raw_host.decode("ascii").lower(), port, bool(parsed.fragment))
-    return parsed.copy_with(host=target.address), {"Host": host}, {"sni_hostname": target.host}
+    return rust.agent_pin(httpx.URL(url), target)
+
+
+def abort_response(response: httpx.Response) -> None:
+    """Прерывает чтение в другом потоке, пока соединение принадлежит этому ответу."""
+    if response.is_closed:
+        return
+    stream = response.extensions.get("network_stream")
+    sock = stream.get_extra_info("socket") if stream is not None else None
+    if sock is None or sys.platform == "win32":
+        response.close()
+        return
+    try:
+        # Метод socket, а не SSLSocket: тот обнулил бы _sslobj под читающим потоком.
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
 class Upstream:
@@ -171,18 +173,8 @@ class Upstream:
         из чужого потока не трогается. Windows: shutdown не будит select, будит только закрытие сокета — response.close,
         как «Остановить» в cloud.send; сокет там закрывается последним, после отметок httpx о закрытии."""
         with self._lock:
-            if self._closed or self._response.is_closed:
-                return
-            stream = self._response.extensions.get("network_stream")
-            sock = stream.get_extra_info("socket") if stream is not None else None
-            if sock is None or sys.platform == "win32":        # без сокета — transport тестов
-                self._response.close()
-                return
-            try:
-                # Метод socket, а не SSLSocket: тот обнулил бы _sslobj под читающим потоком.
-                socket.socket.shutdown(sock, socket.SHUT_RDWR)
-            except OSError:
-                pass
+            if not self._closed:
+                abort_response(self._response)
 
     def close(self) -> None:
         with self._lock:
@@ -229,23 +221,15 @@ def get(
     """GET без потока по проверенному адресу (pinned.Target) — список моделей и самопроверка ключа client. Ответ — код,
     разрешённые заголовки и тело до limit байт (больше — ProviderLimit); Authorization клиента, если провайдер его
     повторил, — прочь. Переадресации не выполняются."""
-    pinned, host, extensions = _pin(url, target)
+    pinned, sent, extensions = rust.agent_route(url, "", headers, target)
     client, release = _pinned_client(url, target, transport)
     try:
-        secrets = _wire_secrets(tuple(rust.agent_login_values(headers)))
-        sent = rust.agent_pinned_headers(headers, host)
         request = client.build_request("GET", pinned, headers=sent, extensions=extensions, timeout=_REACH_TIMEOUT)
         response = client.send(request, stream=True)
         try:
-            if 300 <= response.status_code < 400:
-                raise ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code)
-            try:
-                raw = native_body(response.iter_bytes(), limit, secrets=secrets)
-            except OverflowError:
-                raise ProviderLimit() from None
+            return rust.agent_models_response(response, headers, _PASSED, limit)
         finally:
             response.close()
-        return response.status_code, _passed_headers(response, _PASSED, secrets), raw
     except httpx.TimeoutException:
         raise ProviderTimeout() from None
     except (httpx.HTTPError, httpx.StreamError):
@@ -261,43 +245,29 @@ def forward(
     """passed — заголовки ответа провайдера, которые уходят агенту (по протоколу). target — проверенный адрес провайдера,
     присланного клиентом (pinned.public_target): соединение — с его IP, SNI и Host — имя из адреса подключения."""
     url, query, headers, secrets = rust.agent_outbound(out, connection, state, settings)
-    extensions: dict[str, str] = {}
+    pinned, headers, extensions = rust.agent_route(url, query, headers, target)
     release: Callable[[], None] | None = None
     if target is not None:
-        pinned, host, extensions = _pin(url, target)
-        if query:
-            pinned = pinned.copy_with(query=query.encode("ascii"))
-        headers = rust.agent_pinned_headers(headers, host)
         client, release = _pinned_client(url, target, transport)
+    elif transport is not None:
+        client = httpx.Client(transport=transport, trust_env=False, follow_redirects=False, timeout=_TIMEOUT,
+                              verify=urlsplit(url).scheme != "http")
+        release = client.close
     else:
-        pinned = url + (f"?{query}" if query else "")
-        if transport is not None:
-            client = httpx.Client(transport=transport, trust_env=False, follow_redirects=False, timeout=_TIMEOUT,
-                                 verify=urlsplit(url).scheme != "http")
-            release = client.close
-        else:
-            client = _client(url)
+        client = _client(url)
     try:
-        request = client.build_request("POST", pinned, content=out.body, headers=headers, extensions=extensions)
-        response = client.send(request, stream=True)
-    except httpx.TimeoutException as exc:
-        if release is not None:
-            release()
-        delivery = "unknown" if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout)) else "not_sent"
-        raise ProviderTimeout(delivery=delivery) from None
-    except httpx.HTTPError as exc:
-        if release is not None:
-            release()
-        delivery = "unknown" if isinstance(exc, (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)) else "not_sent"
-        raise ProviderError("соединение с провайдером не удалось", delivery=delivery) from None
+        try:
+            request = client.build_request("POST", pinned, content=out.body, headers=headers, extensions=extensions)
+            response = client.send(request, stream=True)
+        except httpx.HTTPError as exc:
+            raise rust.agent_forward_error(exc, httpx) from None
+        try:
+            rust.agent_check_status(response.status_code, True)
+            return Upstream(client, response, secrets, passed, owns_client=False, release=release)
+        except BaseException:
+            response.close()
+            raise
     except BaseException:
         if release is not None:
             release()
         raise
-    if 300 <= response.status_code < 400:
-        response.close()
-        if release is not None:
-            release()
-        raise ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code,
-                            delivery="responded")
-    return Upstream(client, response, secrets, passed, owns_client=False, release=release)

@@ -118,6 +118,25 @@ def test_shutdown_waits_for_a_running_job():
     assert jobs.shutdown() == 0 and seen == ["done"]
 
 
+def test_shutdown_accounts_for_work_before_submit_returns_its_future(clock):
+    class InlineExecutor:
+        def submit(self, fn):
+            future = Future()
+            future.set_result(fn())
+            return future
+
+        def shutdown(self, **kwargs):
+            pass
+
+    pool = Jobs(InlineExecutor(), stop_wait=0, now=clock.now)
+    unfinished = []
+    pool.submit(lambda: unfinished.append(pool.shutdown()))
+    assert unfinished == [1]
+    assert pool.shutdown() == 0
+    assert pool.budget.usage() == (0, 0)
+    assert not pool.owned("")
+
+
 def test_shutdown_drops_queued_jobs_refuses_new_ones_and_counts_the_unfinished():
     executor = ThreadPoolExecutor(max_workers=1)
     jobs = Jobs(executor, stop_wait=0)

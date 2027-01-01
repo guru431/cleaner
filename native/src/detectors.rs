@@ -59,6 +59,25 @@ impl<'a> Input<'a> {
             self.bytes.partition_point(|&b| b < byte)
         }
     }
+
+    fn range(&self, m: regex::Match<'_>) -> Range {
+        (self.position(m.start()), self.position(m.end()))
+    }
+
+    // Rust regex has no lookbehind. A rejected candidate must not consume
+    // another valid start, while success resumes after the whole field.
+    fn scan(
+        &self,
+        pattern: &regex::Regex,
+        mut accept: impl FnMut(&regex::Captures<'_>) -> Option<usize>,
+    ) {
+        let mut from = 0;
+        while let Some(caps) = pattern.captures_at(self.text, from) {
+            let m = caps.get(0).unwrap();
+            from = accept(&caps)
+                .unwrap_or_else(|| m.start() + m.as_str().chars().next().unwrap().len_utf8());
+        }
+    }
 }
 
 #[cfg(feature = "python")]
@@ -67,13 +86,14 @@ mod capture;
 #[cfg(any(feature = "python", test))]
 #[path = "detectors_merge.rs"]
 mod combine;
+#[path = "detectors_commands.rs"]
+mod commands;
 #[path = "detectors_composed.rs"]
 pub mod composed;
 #[path = "detectors_credentials.rs"]
 pub mod credentials;
 #[path = "detectors_dictionary.rs"]
 pub mod dictionary;
-#[cfg(any(feature = "python", test))]
 #[path = "detectors_hosts.rs"]
 mod hosts;
 #[path = "detectors_infra.rs"]

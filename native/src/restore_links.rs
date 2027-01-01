@@ -1,6 +1,7 @@
 //! Evaluate explicit links before substitution. The regexes with look-around,
 //! backreferences and nested CSS/Markdown syntax are shared with stream framing.
 use super::{Counts, Engine, Obj, Piece, merge, plain, unbracket};
+use crate::restore::hosts::{begins, hosts, mailto};
 use crate::text::{decimal, space};
 use pyo3::{prelude::*, types::PySlice};
 use regex::Regex;
@@ -75,47 +76,21 @@ impl<'py> Engine<'py> {
         )
     }
 
-    fn hosts(&self, text: &str) -> PyResult<Vec<String>> {
-        let mut hosts = vec![];
-        for found in self
-            .grammar
-            .hosts
-            .call_method1("finditer", (text,))?
-            .try_iter()?
-        {
-            if let Some(host) = found?.get_item(1)?.extract::<Option<String>>()? {
-                hosts.push(host);
-            }
-        }
-        Ok(hosts)
-    }
-
-    fn mailto(&self, text: &str) -> PyResult<Option<usize>> {
-        let found = self.grammar.mailto.call_method1("search", (text,))?;
-        if found.is_none() {
-            return Ok(None);
-        }
-        let end = found.call_method0("end")?.extract::<usize>()?;
-        Ok(Some(
-            text.char_indices().nth(end).map_or(text.len(), |(i, _)| i),
-        ))
-    }
-
     fn all_ours(&self, text: &str, markdown: bool) -> PyResult<bool> {
         for reading in self.readings(text, markdown) {
             let address = target(&reading);
-            let mailto = self.mailto(&address)?;
+            let mailto = mailto(&address);
             if let Some(end) = mailto
                 && !self.lookup.table.contains(&address[end..])?
             {
                 return Ok(false);
             }
-            let hosts = self.hosts(&address)?;
-            if hosts.is_empty() && self.base && mailto.is_none() {
+            let hosts = hosts(&address);
+            if hosts.iter().all(Option::is_none) && self.base && mailto.is_none() {
                 return Ok(false);
             }
-            for host in hosts {
-                if !host.contains('\0') && !self.own(&host)? {
+            for host in hosts.into_iter().flatten() {
+                if !host.contains('\0') && !self.own(host)? {
                     return Ok(false);
                 }
             }
@@ -134,12 +109,15 @@ impl<'py> Engine<'py> {
     ) -> PyResult<HashSet<String>> {
         let mut out = HashSet::new();
         for reading in self.readings(text, markdown) {
-            for host in self.hosts(&reading.replace(['\t', '\r', '\n'], ""))? {
+            for host in hosts(&reading.replace(['\t', '\r', '\n'], ""))
+                .into_iter()
+                .flatten()
+            {
                 if !host.is_empty() && !host.contains('\0') {
                     let value = if expand {
-                        self.inner(&host, exact)?
+                        self.inner(host, exact)?
                     } else {
-                        host
+                        host.to_owned()
                     };
                     out.insert(value.to_lowercase().split(' ').next().unwrap().to_owned());
                 }
@@ -152,7 +130,7 @@ impl<'py> Engine<'py> {
         if text == restored {
             return Ok(true);
         }
-        if self.mailto(restored)?.is_some() && self.mailto(text)?.is_none() {
+        if mailto(restored).is_some() && mailto(text).is_none() {
             return Ok(false);
         }
         let after = self.destinations(restored, markdown, exact, false)?;
@@ -162,17 +140,17 @@ impl<'py> Engine<'py> {
     fn request_hosts(&self, restored: &str, markdown: bool, css: bool) -> PyResult<bool> {
         for reading in self.readings(restored, markdown) {
             let address = target(&reading);
-            if self.mailto(&address)?.is_some() || css && address.contains('\\') {
+            if mailto(&address).is_some() || css && address.contains('\\') {
                 return Ok(false);
             }
-            let hosts = self.hosts(&address)?;
-            if hosts.is_empty() {
+            let hosts = hosts(&address);
+            if hosts.iter().all(Option::is_none) {
                 return Ok(false);
             }
-            for host in hosts {
+            for host in hosts.into_iter().flatten() {
                 if !host.is_empty()
                     && !host.contains('\0')
-                    && !self.original(&unbracket(&host).to_lowercase())?
+                    && !self.original(&unbracket(host).to_lowercase())?
                 {
                     return Ok(false);
                 }
@@ -192,13 +170,9 @@ impl<'py> Engine<'py> {
         {
             return Ok(false);
         }
-        let hosts = self
-            .grammar
-            .hosts
-            .call_method1("findall", (text,))?
-            .extract::<Vec<String>>()?;
+        let hosts = hosts(&text);
         Ok(hosts.len() <= 1
-            && !hosts.iter().any(|host| {
+            && !hosts.into_iter().flatten().any(|host| {
                 (!host.is_empty() && host.chars().all(decimal))
                     || host
                         .strip_prefix("0x")
@@ -420,20 +394,15 @@ impl<'py> Engine<'py> {
     ) -> PyResult<Vec<Piece>> {
         split(pieces, &self.grammar.address, |_, raw| {
             let mut address = raw.replace(['\t', '"', '\''], "");
-            if self
-                .grammar
-                .start
-                .call_method1("match", (&address,))?
-                .is_none()
-            {
+            if !begins(&address) {
                 address = format!("//{}", address.strip_prefix("mailto:").unwrap_or(&address));
             }
             let mut any = false;
             let mut known = true;
             'readings: for reading in self.readings(&address, true) {
-                for host in self.hosts(&reading)? {
+                for host in hosts(&reading).into_iter().flatten() {
                     any = true;
-                    if !self.known(&host, guard)? {
+                    if !self.known(host, guard)? {
                         known = false;
                         break 'readings;
                     }

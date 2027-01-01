@@ -17,25 +17,9 @@ def native_body(chunks, limit, strict=True, secrets=()):
 
 
 def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BYTES, max_lines=None, secrets=()):
-    decoder = rust.AgentLines(response_bytes, event_bytes, max_lines, secrets)
-    source = iter(chunks)
-    try:
-        while (line := decoder.read_from(source)) is not None:
-            yield line
-    except OverflowError:
-        raise ResponseLimit() from None
-    except UnicodeError:
-        raise ProviderError("неверная кодировка события потока ответа") from None
+    return rust.AgentReader.lines(chunks, response_bytes, event_bytes, max_lines, secrets)
 
 
 def events(lines, *, event_bytes=EVENT_BYTES):
     """Assemble data fields at SSE event boundaries and reject damaged payloads."""
-    decoder = rust.AgentEvents(event_bytes)
-    source = iter(lines)
-    try:
-        while (event := decoder.read_from(source, DONE, ProviderError)) is not None:
-            yield event
-            if event is DONE:
-                return
-    except OverflowError:
-        raise ResponseLimit() from None
+    return rust.AgentReader.events(lines, event_bytes)

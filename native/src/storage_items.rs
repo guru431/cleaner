@@ -48,8 +48,7 @@ fn decode<'py>(factory: &Obj<'py>, key: &[u8], row: &Obj<'py>) -> PyResult<Obj<'
     factory.call((), Some(&fields))
 }
 
-#[pyfunction]
-fn item<'py>(key: &[u8], row: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn item<'py>(key: &[u8], row: &Obj<'py>) -> PyResult<Obj<'py>> {
     decode(&class(row.py(), "Item")?, key, row)
 }
 
@@ -374,7 +373,6 @@ pub(super) fn set_excluded(
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(
         m,
-        item,
         items,
         item_states,
         item_risk,

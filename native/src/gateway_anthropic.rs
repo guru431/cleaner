@@ -1,7 +1,47 @@
-//! Anthropic content-block state machine. Python owns the block dictionary and
-//! its delta restorers so callback references remain visible to the GC.
+//! Content blocks buffer raw/visible text and tool input independently. An
+//! interrupted block flushes its tail without creating a history entry.
+use super::restoration::{AgentStream, TextPart};
 use super::tools::{agent_anthropic_input, loads};
 use super::*;
+
+#[pyclass(extends=AgentStream, module="_cleaner_core")]
+struct AnthropicStream {
+    #[pyo3(get)]
+    blocks: Py<PyDict>,
+}
+
+#[pymethods]
+impl AnthropicStream {
+    #[new]
+    fn new(py: Python<'_>, state: Py<PyAny>, settings: Py<PyAny>) -> PyResult<(Self, AgentStream)> {
+        let stream = Self {
+            blocks: PyDict::new(py).unbind(),
+        };
+        Ok((stream, AgentStream::new(py, state, settings)?))
+    }
+
+    #[staticmethod]
+    fn finished(event: &Obj<'_>) -> PyResult<bool> {
+        tag(event)?.eq("message_stop")
+    }
+
+    fn feed<'py>(slf: &Bound<'py, Self>, event: &Dict<'py>) -> PyResult<Bound<'py, PyList>> {
+        agent_anthropic_feed(event, slf.as_any())
+    }
+
+    fn cut<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyList>> {
+        agent_anthropic_cut(slf.as_any())
+    }
+
+    fn complete<'py>(slf: &Bound<'py, Self>, message: &Dict<'py>) -> PyResult<Dict<'py>> {
+        agent_anthropic_complete(
+            message,
+            &slf.getattr("_restore_text")?,
+            &slf.getattr("_restore_exact")?,
+            slf.getattr("pairs")?.cast()?,
+        )
+    }
+}
 
 fn opaque(kind: &str) -> bool {
     matches!(
@@ -17,7 +57,6 @@ fn text_pair<'py>(pairs: &Bound<'py, PyList>, shown: &Obj<'py>, raw: &Obj<'py>) 
 fn delta<'py>(
     out: &Bound<'py, PyList>,
     index: &Obj<'py>,
-    opened: &Obj<'py>,
     value: &Obj<'py>,
     tool: bool,
 ) -> PyResult<()> {
@@ -28,49 +67,74 @@ fn delta<'py>(
         if !value.is_truthy()? {
             return Ok(());
         }
-        opened.getattr("shown")?.call_method1("append", (value,))?;
         record!(py,"type"=>"text_delta","text"=>value)
     };
     out.append(record!(py,"type"=>"content_block_delta","index"=>index,"delta"=>data))
 }
 
-fn join<'py>(opened: &Obj<'py>, name: &str) -> PyResult<Obj<'py>> {
-    text(opened.py(), "").call_method1("join", (opened.getattr(name)?,))
+enum Content {
+    Text(TextPart),
+    Tool {
+        start: Py<PyDict>,
+        raw: String,
+    },
+    Opaque {
+        start: Py<PyDict>,
+        raw: String,
+        thinking: String,
+        signature: String,
+    },
 }
+
+#[pyclass(module = "_cleaner_core")]
+struct OpenBlock(Content);
 
 fn close<'py>(
     out: &Bound<'py, PyList>,
+    owner: &Obj<'py>,
     opened: &Obj<'py>,
     index: &Obj<'py>,
-    restore: Option<&Obj<'py>>,
-    pairs: &Bound<'py, PyList>,
+    complete: bool,
 ) -> PyResult<()> {
-    let start = opened.getattr("start")?.cast_into::<PyDict>()?;
-    let has_parts = opened.getattr("parts")?.is_truthy()?;
-    match opened.getattr("kind")?.extract::<&str>()? {
-        "text" => {
-            let tail = opened.getattr("restorer")?.call_method0("finish")?;
-            delta(out, index, opened, &tail, false)?;
-            if restore.is_some() {
-                text_pair(pairs, &join(opened, "shown")?, &join(opened, "parts")?)?
+    let py = out.py();
+    let pairs = owner.getattr("pairs")?.cast_into::<PyList>()?;
+    let mut entry = opened.cast::<OpenBlock>()?.try_borrow_mut()?;
+    match &mut entry.0 {
+        Content::Text(part) => {
+            let tail = part.restore(owner, None)?;
+            delta(out, index, &text(py, &tail), false)?;
+            if complete {
+                text_pair(&pairs, &text(py, &part.shown), &text(py, &part.raw))?
             }
         }
-        "tool_use" => {
-            let raw = join(opened, "parts")?;
-            if let Some(callback) = restore {
-                if let Some(v) = agent_anthropic_input(&start, raw.extract()?, callback, pairs)? {
-                    delta(out, index, opened, &v, true)?
+        Content::Tool { start, raw } => {
+            if complete {
+                let restore = owner.getattr("_restore_exact")?;
+                if let Some(v) = agent_anthropic_input(start.bind(py), raw, &restore, &pairs)? {
+                    delta(out, index, &v, true)?
                 }
-            } else if has_parts {
-                delta(out, index, opened, &raw, true)?;
+            } else if !raw.is_empty() {
+                delta(out, index, &text(py, raw), true)?;
             }
         }
-        "opaque" if restore.is_some() => {
-            if has_parts {
-                let Some(args) = loads(out.py(), join(opened, "parts")?.extract()?)? else {
+        Content::Opaque {
+            start,
+            raw,
+            thinking,
+            signature,
+        } if complete => {
+            let start = start.bind(py);
+            if !raw.is_empty() {
+                let Some(args) = loads(py, raw)? else {
                     return Ok(());
                 };
                 start.set_item("input", args)?;
+            }
+            for (name, value) in [("thinking", thinking), ("signature", signature)] {
+                if !value.is_empty() {
+                    let prefix = start.get_item(name)?.unwrap_or_else(|| text(py, ""));
+                    start.set_item(name, prefix.add(value.as_str())?)?;
+                }
             }
             pairs.append((start.copy()?, start.copy()?))?;
         }
@@ -80,25 +144,11 @@ fn close<'py>(
 }
 
 #[pyfunction]
-fn agent_anthropic_close<'py>(
-    opened: &Obj<'py>,
-    index: &Obj<'py>,
-    restore: &Obj<'py>,
-    pairs: &Bound<'py, PyList>,
-) -> PyResult<Bound<'py, PyList>> {
-    let out = PyList::empty(opened.py());
-    close(&out, opened, index, Some(restore), pairs)?;
-    Ok(out)
-}
-
-#[pyfunction]
-fn agent_anthropic_cut<'py>(
-    blocks: &Dict<'py>,
-    pairs: &Bound<'py, PyList>,
-) -> PyResult<Bound<'py, PyList>> {
+fn agent_anthropic_cut<'py>(owner: &Obj<'py>) -> PyResult<Bound<'py, PyList>> {
+    let blocks = owner.getattr("blocks")?.cast_into::<PyDict>()?;
     let out = PyList::empty(blocks.py());
     for (index, opened) in blocks.iter() {
-        close(&out, &opened, &index, None, pairs)?
+        close(&out, owner, &opened, &index, false)?
     }
     blocks.clear();
     Ok(out)
@@ -121,23 +171,14 @@ fn initial<'py>(
 fn agent_anthropic_feed<'py>(event: &Dict<'py>, owner: &Obj<'py>) -> PyResult<Bound<'py, PyList>> {
     let py = event.py();
     let blocks = &owner.getattr("blocks")?.cast_into::<PyDict>()?;
-    let pairs = &owner.getattr("pairs")?.cast_into::<PyList>()?;
-    let restore = &owner.getattr("_restore_exact")?;
-    let make = |kind: &str, start: &Obj<'py>| {
-        let options = PyDict::new(py);
-        if kind == "text" {
-            options.set_item("restorer", restoration::delta(owner)?)?;
-        }
-        py.import("cleaner.core.agent.stream")?
-            .call_method("_Block", (kind, start), Some(&options))
-    };
+    let make = |entry| Bound::new(py, OpenBlock(entry));
     let name = event_name(event)?;
     let index = field(event, "index")?;
     let out = PyList::empty(py);
     match name.as_str() {
         "message_stop" if !blocks.is_empty() => return Err(invalid("unfinished block")),
         "error" => {
-            let result = agent_anthropic_cut(blocks, pairs)?;
+            let result = agent_anthropic_cut(owner)?;
             result.append(event)?;
             return Ok(result);
         }
@@ -146,8 +187,7 @@ fn agent_anthropic_feed<'py>(event: &Dict<'py>, owner: &Obj<'py>) -> PyResult<Bo
             let kind = tag(&start)?;
             let kind = label(&kind)?;
             if kind == "text" {
-                let opened = make("text", &start)?;
-                blocks.set_item(&index, &opened)?;
+                let mut part = TextPart::new(owner)?;
                 let value = member(&start, "text")?.unwrap_or_else(|| text(py, ""));
                 if !value.is_instance_of::<PyString>() {
                     return Err(invalid("text block"));
@@ -157,13 +197,19 @@ fn agent_anthropic_feed<'py>(event: &Dict<'py>, owner: &Obj<'py>) -> PyResult<Bo
                 } else {
                     out.append(event)?
                 }
-                opened.getattr("parts")?.call_method1("append", (&value,))?;
-                let shown = opened.getattr("restorer")?.call_method1("feed", (value,))?;
-                delta(&out, &index, &opened, &shown, false)?;
+                let shown = part.restore(owner, Some(value.extract()?))?;
+                blocks.set_item(&index, make(Content::Text(part))?)?;
+                delta(&out, &index, &text(py, &shown), false)?;
                 return Ok(out);
             }
             if kind == "tool_use" {
-                blocks.set_item(&index, make("tool_use", &start)?)?;
+                blocks.set_item(
+                    &index,
+                    make(Content::Tool {
+                        start: start.cast::<PyDict>()?.clone().unbind(),
+                        raw: String::new(),
+                    })?,
+                )?;
                 if field(&start, "input")?.is_truthy()? {
                     out.append(initial(
                         event,
@@ -176,14 +222,19 @@ fn agent_anthropic_feed<'py>(event: &Dict<'py>, owner: &Obj<'py>) -> PyResult<Bo
             } else if opaque(kind) {
                 blocks.set_item(
                     &index,
-                    make("opaque", start.cast::<PyDict>()?.copy()?.as_any())?,
+                    make(Content::Opaque {
+                        start: start.cast::<PyDict>()?.copy()?.unbind(),
+                        raw: String::new(),
+                        thinking: String::new(),
+                        signature: String::new(),
+                    })?,
                 )?;
             }
         }
         "content_block_stop" => {
             if let Some(opened) = blocks.get_item(&index)? {
                 blocks.del_item(&index)?;
-                close(&out, &opened, &index, Some(restore), pairs)?;
+                close(&out, owner, &opened, &index, true)?;
             }
         }
         "content_block_delta" => {
@@ -191,40 +242,36 @@ fn agent_anthropic_feed<'py>(event: &Dict<'py>, owner: &Obj<'py>) -> PyResult<Bo
                 let d = field(event, "delta")?;
                 let key = tag(&d)?;
                 let key = label(&key)?;
-                let parts = opened.getattr("parts")?;
-                match opened.getattr("kind")?.extract::<&str>()? {
-                    "opaque" => {
-                        let head = opened.getattr("start")?;
-                        for name in ["thinking", "signature"] {
-                            let s = field(&d, name)?;
-                            if s.is_instance_of::<PyString>() {
-                                let previous = member(&head, name)?.unwrap_or_else(|| text(py, ""));
-                                head.set_item(name, previous.add(&s)?)?;
-                            }
-                        }
-                        if key == "input_json_delta" && label(&tag(&head)?)? == "server_tool_use" {
-                            let value = field(&d, "partial_json")?;
-                            if value.is_instance_of::<PyString>() {
-                                parts.call_method1("append", (value,))?;
-                            }
+                let mut entry = opened.cast::<OpenBlock>()?.try_borrow_mut()?;
+                match &mut entry.0 {
+                    Content::Opaque {
+                        start,
+                        raw,
+                        thinking,
+                        signature,
+                    } => {
+                        thinking.push_str(label(&field(&d, "thinking")?)?);
+                        signature.push_str(label(&field(&d, "signature")?)?);
+                        if key == "input_json_delta"
+                            && label(&tag(start.bind(py))?)? == "server_tool_use"
+                        {
+                            raw.push_str(label(&field(&d, "partial_json")?)?);
                         }
                     }
-                    "text" if key == "text_delta" => {
+                    Content::Text(part) if key == "text_delta" => {
                         let value = field(&d, "text")?;
-                        if !value.is_instance_of::<PyString>() {
-                            return Err(invalid("text delta"));
-                        }
-                        parts.call_method1("append", (&value,))?;
-                        let shown = opened.getattr("restorer")?.call_method1("feed", (value,))?;
-                        delta(&out, &index, &opened, &shown, false)?;
+                        let chunk = value.extract::<&str>().map_err(|_| invalid("text delta"))?;
+                        let shown = part.restore(owner, Some(chunk))?;
+                        delta(&out, &index, &text(py, &shown), false)?;
                         return Ok(out);
                     }
-                    "tool_use" if key == "input_json_delta" => {
+                    Content::Tool { raw, .. } if key == "input_json_delta" => {
                         let value = field(&d, "partial_json")?;
-                        if !value.is_instance_of::<PyString>() {
-                            return Err(invalid("partial_json"));
-                        }
-                        parts.call_method1("append", (value,))?;
+                        raw.push_str(
+                            value
+                                .extract::<&str>()
+                                .map_err(|_| invalid("partial_json"))?,
+                        );
                         return Ok(out);
                     }
                     _ => {}
@@ -294,11 +341,11 @@ fn agent_anthropic_complete<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<AnthropicStream>()?;
     export!(
         m,
         agent_anthropic_feed,
         agent_anthropic_cut,
-        agent_anthropic_close,
         agent_anthropic_complete
     );
     Ok(())

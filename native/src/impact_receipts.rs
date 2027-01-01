@@ -170,6 +170,17 @@ type Preview<'py> = (Dict<'py>, Dict<'py>, Dict<'py>, String);
 
 #[pyfunction]
 fn impact_preview<'py>(
+    repo: &Obj<'py>,
+    user_id: &str,
+    operation: &Dict<'py>,
+) -> PyResult<Dict<'py>> {
+    let preview =
+        storage::snapshots::read(repo, |snap| compare_settings(snap, user_id, operation))?;
+    // Release the snapshot before writing the audit entry or a receipt.
+    impact_finish(repo, user_id, operation, preview)
+}
+
+fn compare_settings<'py>(
     snap: &Obj<'py>,
     user: &str,
     operation: &Dict<'py>,
@@ -190,24 +201,20 @@ fn impact_preview<'py>(
         user,
         &before,
         &after,
-        &module.getattr("_trial_for")?,
         &module.getattr("restore")?,
         module.getattr("MIN_OWNERS")?.extract()?,
     )?;
     let examples = runner.call_method1("gold_examples", (snap, "tuning"))?;
     let comparable = PyList::empty(py);
     let state = py.import("cleaner.core.types")?.getattr("ChatState")?;
-    let trial = module.getattr("_trial")?;
     'cases: for example in examples.try_iter()? {
         let example = example?;
         if example.getattr("strict_config")?.is_truthy()? {
             for settings in [&before, &after] {
                 let synthetic = state.call1(("eval", PyBytes::new(py, &[0; 32])))?;
-                let result = trial.call(
-                    (synthetic, example.getattr("text")?, settings),
-                    Some(&fields!(py, "strict_config" => true)),
-                )?;
-                if result.get_item(0)?.is_none() {
+                let result =
+                    super::super::trial(&synthetic, &example.getattr("text")?, settings, None)?;
+                if result.0.is_none() {
                     continue 'cases;
                 }
             }
@@ -231,7 +238,6 @@ fn impact_preview<'py>(
     Ok((totals, config, proposed, digest))
 }
 
-#[pyfunction]
 fn impact_finish<'py>(
     repo: &Obj<'py>,
     user: &str,
@@ -315,7 +321,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(impact_conflicts, m)?)?;
     m.add_function(wrap_pyfunction!(impact_changed, m)?)?;
     m.add_function(wrap_pyfunction!(impact_preview, m)?)?;
-    m.add_function(wrap_pyfunction!(impact_finish, m)?)?;
     m.add_function(wrap_pyfunction!(impact_confirm, m)?)?;
     Ok(())
 }

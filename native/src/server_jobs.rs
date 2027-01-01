@@ -1,7 +1,10 @@
 //! The queue owns the metadata. The Python subclass holds executor callbacks
 //! and synchronization primitives so cycles through Future remain GC-visible.
 use super::{Dict, Obj};
+use crate::service::fields;
+use crate::storage::lock;
 use pyo3::{
+    exceptions::PyException,
     prelude::*,
     types::{PyDict, PyTuple},
 };
@@ -119,40 +122,243 @@ impl Job {
         Ok(())
     }
 
-    fn settle(slf: &Bound<'_, Self>, interrupted: &str, file_interrupted: &str) -> PyResult<()> {
-        let (cancelling, file) = {
-            let job = slf.try_borrow()?;
-            (job.phase == Phase::Cancelled, job.kind == "file")
+    fn run(slf: &Bound<'_, Self>) -> PyResult<()> {
+        let py = slf.py();
+        let work = {
+            let _guard = lock(slf)?;
+            let now = py.import("time")?.call_method0("monotonic")?.extract()?;
+            Self::claim(slf, Some(now))?
         };
-        if slf
-            .getattr("future")?
-            .call_method0("cancelled")?
-            .is_truthy()?
+        let Some((function, args)) = work else {
+            return Ok(());
+        };
+        if slf.try_borrow()?.phase == Phase::Cancelled {
+            return cancelled(slf, &jobs(py)?.getattr("EXPIRED")?, function, args);
+        }
+        let result = function.call1(args.cast::<PyTuple>()?);
+        if let Err(error) = result {
+            if !error.is_instance_of::<PyException>(py) {
+                return Err(error);
+            }
+            // Never log arguments or exception messages (SEC-11).
+            let name = function
+                .getattr("__name__")
+                .unwrap_or_else(|_| pyo3::types::PyString::new(py, "?").into_any());
+            jobs(py)?.getattr("log")?.call_method1(
+                "error",
+                ("фоновое задание %s: %s", name, error.get_type(py).name()?),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn cancel(slf: &Bound<'_, Self>, reason: &Obj<'_>) -> PyResult<bool> {
+        let work = {
+            let _guard = lock(slf)?;
+            Self::claim(slf, None)?
+        };
+        if let Some((callback, future)) = work {
+            cancelled(slf, reason, callback, future)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn finished(slf: &Bound<'_, Self>, _future: &Obj<'_>) -> PyResult<()> {
+        let result = settle(slf);
+        let pool = slf.getattr("pool")?;
+        forget(&pool, slf)?;
+        slf.setattr("pool", slf.py().None())?;
+        result
+    }
+}
+
+fn jobs(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    py.import("cleaner.web.jobs")
+}
+
+// Neither a cancellation callback nor Future.cancel (which may call
+// finished synchronously) may run under a task or pool lock.
+fn cancelled(
+    task: &Bound<'_, Job>,
+    reason: &Obj<'_>,
+    callback: Obj<'_>,
+    future: Obj<'_>,
+) -> PyResult<()> {
+    let py = task.py();
+    let notify = || -> PyResult<()> {
+        if !callback.is_none()
+            && let Err(error) = callback.call1((reason,))
         {
-            let reason = if file { file_interrupted } else { interrupted };
-            slf.call_method1("cancel", (reason,))?;
-        } else if !cancelling {
-            slf.getattr("reservation")?.call_method0("release")?;
+            if !error.is_instance_of::<PyException>(py) {
+                return Err(error);
+            }
+            jobs(py)?
+                .getattr("log")?
+                .call_method1("error", ("отмена задания: %s", error.get_type(py).name()?))?;
         }
-        if cancelling {
-            // The worker can finish while the cancellation handler is still
-            // saving the failure. Shutdown must wait for that write too.
-            slf.getattr("cancellation_done")?.call_method0("wait")?;
+        Ok(())
+    };
+    let result = notify();
+    task.getattr("reservation")?.call_method0("release")?;
+    task.getattr("cancellation_done")?.call_method0("set")?;
+    if !future.is_none() {
+        future.call_method0("cancel")?;
+    }
+    result
+}
+
+fn settle(slf: &Bound<'_, Job>) -> PyResult<()> {
+    let (cancelling, file) = {
+        let job = slf.try_borrow()?;
+        (job.phase == Phase::Cancelled, job.kind == "file")
+    };
+    if slf
+        .getattr("future")?
+        .call_method0("cancelled")?
+        .is_truthy()?
+    {
+        let reason = if file {
+            "FILE_INTERRUPTED"
+        } else {
+            "INTERRUPTED"
+        };
+        Job::cancel(slf, &jobs(slf.py())?.getattr(reason)?)?;
+    } else if !cancelling {
+        slf.getattr("reservation")?.call_method0("release")?;
+    }
+    if cancelling {
+        // The worker can finish while the cancellation handler is still
+        // saving the failure. Shutdown must wait for that write too.
+        slf.getattr("cancellation_done")?.call_method0("wait")?;
+    }
+    let timer = slf.getattr("timer")?;
+    if !timer.is_none() {
+        timer.call_method0("cancel")?;
+    }
+    Ok(())
+}
+
+fn forget(pool: &Obj<'_>, task: &Obj<'_>) -> PyResult<()> {
+    let done = task.getattr("settled")?;
+    {
+        let _guard = lock(pool)?;
+        pool.getattr("_tasks")?.del_item(task.getattr("id")?)?;
+    }
+    done.call_method1("set_result", (pool.py().None(),))?;
+    pool.getattr("_pending")?.call_method1("discard", (done,))?;
+    Ok(())
+}
+
+fn cancel_task(task: &Obj<'_>) -> PyResult<bool> {
+    let job = task.cast::<Job>()?;
+    let reason = if job.try_borrow()?.kind == "file" {
+        "FILE_CANCELLED"
+    } else {
+        "CANCELLED"
+    };
+    Job::cancel(job, &jobs(task.py())?.getattr(reason)?)
+}
+
+#[pyclass(subclass, module = "_cleaner_core")]
+struct JobPool;
+
+#[pymethods]
+impl JobPool {
+    #[new]
+    #[pyo3(signature = (*_args, **_kwargs))]
+    fn new(_args: &Bound<'_, PyTuple>, _kwargs: Option<&Dict<'_>>) -> Self {
+        Self
+    }
+
+    fn enqueue(slf: &Bound<'_, Self>, task: &Bound<'_, Job>, timer: &Obj<'_>) -> PyResult<()> {
+        let reservation = task.getattr("reservation")?;
+        reservation.setattr("attached", true)?;
+        task.setattr("pool", slf)?;
+        {
+            let _guard = lock(slf)?;
+            // Make shutdown wait even for a synchronous executor that has
+            // started running the job but hasn't returned its Future yet.
+            slf.getattr("_pending")?
+                .call_method1("add", (task.getattr("settled")?,))?;
+            slf.getattr("_tasks")?.set_item(task.getattr("id")?, task)?;
         }
-        let timer = slf.getattr("timer")?;
-        if !timer.is_none() {
-            timer.call_method0("cancel")?;
+        let future = match slf
+            .getattr("_executor")?
+            .call_method1("submit", (task.getattr("run")?,))
+        {
+            Ok(future) => future,
+            Err(error) => {
+                reservation.call_method0("release")?;
+                forget(slf, task)?;
+                return Err(error);
+            }
+        };
+        task.setattr("future", &future)?;
+        future.call_method1("add_done_callback", (task.getattr("finished")?,))?;
+        let _guard = lock(task)?;
+        Job::arm(
+            task,
+            timer,
+            slf.getattr("max_wait")?.extract()?,
+            &jobs(slf.py())?.getattr("EXPIRED")?.extract::<String>()?,
+        )
+    }
+
+    fn owned<'py>(slf: &Bound<'py, Self>, user: &str) -> PyResult<Vec<Dict<'py>>> {
+        let _guard = lock(slf)?;
+        owned_jobs(slf.getattr("_tasks")?.cast()?, user)
+    }
+
+    fn overview<'py>(slf: &Bound<'py, Self>) -> PyResult<Dict<'py>> {
+        let workers = slf
+            .getattr("_executor")?
+            .getattr("_max_workers")
+            .ok()
+            .map(|w| w.extract())
+            .transpose()?
+            .unwrap_or(0);
+        let _guard = lock(slf)?;
+        job_overview(
+            slf.getattr("_tasks")?.cast()?,
+            workers,
+            slf.getattr("max_wait")?.extract()?,
+        )
+    }
+
+    fn cancel(slf: &Bound<'_, Self>, task_id: &str, user: &str) -> PyResult<Option<bool>> {
+        let task = {
+            let _guard = lock(slf)?;
+            slf.getattr("_tasks")?.cast::<PyDict>()?.get_item(task_id)?
+        };
+        match task {
+            Some(task) if task.cast::<Job>()?.try_borrow()?.user == user => {
+                cancel_task(&task).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn cancel_item(slf: &Bound<'_, Self>, chat: &str, item: &str) -> PyResult<bool> {
+        for task in cancel_targets(slf, chat, Some(item))? {
+            if cancel_task(&task)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn cancel_chat(slf: &Bound<'_, Self>, chat: &str) -> PyResult<()> {
+        for task in cancel_targets(slf, chat, None)? {
+            cancel_task(&task)?;
         }
         Ok(())
     }
 }
 
-#[pyfunction]
-fn cancel_targets<'py>(
-    tasks: &Dict<'py>,
-    chat: &str,
-    item: Option<&str>,
-) -> PyResult<Vec<Obj<'py>>> {
+fn cancel_targets<'py>(pool: &Obj<'py>, chat: &str, item: Option<&str>) -> PyResult<Vec<Obj<'py>>> {
+    let _guard = lock(pool)?;
+    let tasks = pool.getattr("_tasks")?.cast_into::<PyDict>()?;
     let mut result = vec![];
     for (_, task) in tasks.iter() {
         let job = task.extract::<PyRef<'_, Job>>()?;
@@ -163,7 +369,6 @@ fn cancel_targets<'py>(
     Ok(result)
 }
 
-#[pyfunction]
 fn owned_jobs<'py>(tasks: &Dict<'py>, user: &str) -> PyResult<Vec<Dict<'py>>> {
     let mut rows = vec![];
     for (_, task) in tasks.iter() {
@@ -184,7 +389,6 @@ fn owned_jobs<'py>(tasks: &Dict<'py>, user: &str) -> PyResult<Vec<Dict<'py>>> {
     Ok(rows)
 }
 
-#[pyfunction]
 fn job_overview<'py>(tasks: &Dict<'py>, workers: usize, max_wait: f64) -> PyResult<Dict<'py>> {
     let py = tasks.py();
     let (mut running, mut queued) = (0, 0);
@@ -228,6 +432,57 @@ fn job_overview<'py>(tasks: &Dict<'py>, workers: usize, max_wait: f64) -> PyResu
 }
 
 #[pyfunction]
+fn interrupt_jobs(repo: &Obj<'_>) -> PyResult<()> {
+    let py = repo.py();
+    let constants = jobs(py)?;
+    let count = repo.call_method1(
+        "fail_interrupted",
+        (
+            constants.getattr("INTERRUPTED")?,
+            constants.getattr("FILE_INTERRUPTED")?,
+        ),
+    )?;
+    if count.is_truthy()? {
+        repo.call_method(
+            "audit",
+            ("jobs_interrupted",),
+            Some(&fields!(py, "count" => count)),
+        )?;
+    }
+    Ok(())
+}
+
+// Agent cleanup and the remaining job pools must finish before the CLI
+// closes SQLite. Count work pending after the deadline, including streams
+// detached from clients. The launcher uses that count on process exit.
+#[pyfunction]
+fn stop_server(
+    state: &Obj<'_>,
+    pools: &Bound<'_, PyTuple>,
+    close_clients: &Obj<'_>,
+) -> PyResult<()> {
+    let py = state.py();
+    let agents = state.getattr("agent_pool")?;
+    let options = fields!(py, "wait" => false, "cancel_futures" => true);
+    agents.call_method("shutdown", (), Some(&options))?;
+    close_clients.call0()?;
+    state
+        .getattr("service")?
+        .getattr("live")?
+        .call_method0("cancel_all")?;
+    let unfinished = shutdown_jobs(
+        pools,
+        &py.import("time")?.getattr("monotonic")?,
+        &py.import("concurrent.futures")?.getattr("wait")?,
+    )?;
+    state.setattr(
+        "unfinished_jobs",
+        unfinished + agents.call_method0("pending")?.extract::<usize>()?,
+    )?;
+    interrupt_jobs(&state.getattr("repo")?)
+}
+
+#[pyfunction]
 fn shutdown_jobs(
     pools: &Bound<'_, PyTuple>,
     monotonic: &Obj<'_>,
@@ -255,8 +510,8 @@ fn shutdown_jobs(
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Job>()?;
-    m.add_function(wrap_pyfunction!(cancel_targets, m)?)?;
-    m.add_function(wrap_pyfunction!(owned_jobs, m)?)?;
-    m.add_function(wrap_pyfunction!(job_overview, m)?)?;
+    m.add_class::<JobPool>()?;
+    m.add_function(wrap_pyfunction!(interrupt_jobs, m)?)?;
+    m.add_function(wrap_pyfunction!(stop_server, m)?)?;
     m.add_function(wrap_pyfunction!(shutdown_jobs, m)?)
 }

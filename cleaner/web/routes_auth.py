@@ -1,18 +1,14 @@
 """Вход и выход."""
-import math
-from datetime import datetime, timedelta
-
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from cleaner.native import rust
-from cleaner.storage.repo import ApiKey, Session, User
+from cleaner.storage.repo import Session, User
 from cleaner.web import auth
 from cleaner.web.deps import (
-    IDLE, MAX_AGE, SESSION_COOKIE, SESSION_LIMITS, WORKSPACE_COOKIE, Viewer, get_form, get_viewer, is_workspace,
+    SESSION_COOKIE, SESSION_COOKIES, SESSION_LIMITS, WORKSPACE_COOKIE, Viewer, get_form, get_viewer, is_workspace,
     page, repo_of, session_form,
-    session_hash,
 )
 from cleaner.web.i18n import for_request, requested_language
 
@@ -21,11 +17,7 @@ LOGIN_COOKIE = "cleaner_login"      # токен формы входа: сесс
 
 
 def _retry_error(request: Request, wait: float) -> str:
-    seconds = math.ceil(wait)
-    message = "Слишком много попыток. Повторите через {seconds} секунду" if seconds == 1 else (
-        "Слишком много попыток. Повторите через {seconds} с"
-    )
-    return for_request(request)(message, seconds=seconds)
+    return rust.retry_error(wait, for_request(request))
 
 
 def _login_page(request: Request, token: str, status_code: int = 200, error: str = "") -> Response:
@@ -57,7 +49,7 @@ async def login(request: Request, form: dict[str, str] = Depends(_login_fields))
     if fields is None:
         return _login_page(request, auth.new_token(), 403, "Форма устарела — попробуйте ещё раз")
     name, raw_name = fields
-    wait, user = await run_in_threadpool(_account, request, name, raw_name)
+    wait, user = await run_in_threadpool(rust.login_account, request.app.state, name, raw_name)
     if wait:
         error = _retry_error(request, wait)
         return _login_page(request, expected, 429, error)
@@ -69,19 +61,14 @@ async def login(request: Request, form: dict[str, str] = Depends(_login_fields))
     return await run_in_threadpool(_logged_in, request, expected, name, user, password_ok)
 
 
-def _account(request: Request, name: str, raw_name: str) -> tuple[float, User | None]:
-    """Пауза логина после неудач, а без паузы — попытка в счёт паузы (Throttle.attempt) и учётная запись."""
-    return rust.login_account(request.app.state, name, raw_name)
-
-
 def _logged_in(request: Request, expected: str, name: str, user: User | None, password_ok: bool) -> Response:
     """Итог проверки: неудача (уже в счёте паузы) идёт в журнал, успех снимает счёт и открывает сессию.
 
     user — снимок до проверки пароля: пока она шла, пароль могли сменить, а учётную запись — отключить. Сессия
     открывается, только если проверенный хэш всё ещё действует (create_session); нет — проверенный пароль
     уже не тот, и это та же неудача."""
-    token, csrf = auth.new_token(), auth.new_token()
-    if not rust.accept_login(request.app.state, name, user, password_ok, token, csrf, SESSION_LIMITS):
+    token = rust.accept_login(request.app.state, name, user, password_ok, SESSION_LIMITS)
+    if token is None:
         return _login_page(request, expected, 401, "Неверный логин или пароль")
     response = RedirectResponse("/", status_code=303)
     _set_session_cookie(request, response, token)
@@ -97,10 +84,7 @@ def _set_session_cookie(request: Request, response: Response, token: str) -> Non
 
 async def _logout_session(request: Request) -> Session | None:
     """Завершить свою сессию можно и во время недоступности Студии."""
-    framed = is_workspace(request)
-    key = WORKSPACE_COOKIE if framed else SESSION_COOKIE
-    token = request.cookies.get(key, "")
-    session = await run_in_threadpool(repo_of(request).session, session_hash(token, workspace=framed)) if token else None
+    session = await run_in_threadpool(rust.logout_session, request, SESSION_COOKIES)
     if session is not None:
         await session_form(request, session.csrf)
     return session
@@ -140,16 +124,7 @@ def _drop_expired(request: Request) -> None:
 @router.get("/account/sessions")
 def sessions(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
     """Свои действующие сессии: начало, последнее действие и когда истечёт. Адресов и браузеров сессия не хранит."""
-    _drop_expired(request)
-    active = repo_of(request).sessions(viewer.user.id)
-    rows = rust.session_rows(active, viewer.session.token_hash, datetime.fromisoformat, MAX_AGE, IDLE)
-    return page(request, "account_sessions.html", viewer, rows=rows, idle_hours=IDLE // timedelta(hours=1),
-                max_age_hours=MAX_AGE // timedelta(hours=1), active_keys=_active_keys(request, viewer))
-
-
-def _active_keys(request: Request, viewer: Viewer) -> list[ApiKey]:
-    """Действующие ключи доступа: «Выйти везде» и смена пароля их не отзывают (спецификация 2026-10-28, 6.1)."""
-    return [key for key in repo_of(request).api_keys(viewer.user.id) if not key.disabled]
+    return page(request, "account_sessions.html", viewer, **rust.account_sessions(request.app.state, viewer, SESSION_LIMITS))
 
 
 @router.post("/account/sessions/logout-all")
@@ -162,7 +137,7 @@ def logout_all(request: Request, form: dict[str, str] = Depends(get_form), viewe
 
 def _password_page(request: Request, viewer: Viewer, status_code: int = 200, error: str = "") -> Response:
     return page(request, "account_password.html", viewer, status_code=status_code, error=error, min_password=auth.MIN_PASSWORD,
-                active_keys=_active_keys(request, viewer))
+                active_keys=rust.account_keys(repo_of(request), viewer.user.id))
 
 
 @router.get("/account/password")

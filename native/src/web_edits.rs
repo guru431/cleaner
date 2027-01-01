@@ -34,6 +34,19 @@ fn review_edit<'py>(
     tr: &Obj<'py>,
     names: &Dict<'py>,
 ) -> PyResult<Option<Dict<'py>>> {
+    let result = edit(app, chat, actor, form, action, tr, names);
+    super::actions::service_result(app.py(), result, 400, "Сущность не найдена")
+}
+
+fn edit<'py>(
+    app: &Obj<'py>,
+    chat: &str,
+    actor: &str,
+    form: &Dict<'py>,
+    action: (&str, &str, &str),
+    tr: &Obj<'py>,
+    names: &Dict<'py>,
+) -> PyResult<Option<Dict<'py>>> {
     let py = app.py();
     let service = app.getattr("service")?;
     let repo = app.getattr("repo")?;

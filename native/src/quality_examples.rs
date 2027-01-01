@@ -207,11 +207,18 @@ fn sign(key: &[u8], value: &[u8]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-#[pyfunction]
+// Public measurements store identifiers keyed independently of the plaintext.
 fn eval_keyed(key: &[u8], data: &[u8]) -> String {
     let derived = Zeroizing::new(sign(key, b"cleaner eval fingerprint"));
     let bytes = sign(&*derived, data);
     format!("{:x}", sha2::digest::Output::<Sha256>::from(bytes))
+}
+
+#[pyfunction]
+fn eval_file_label(path: &Obj<'_>, key: &[u8]) -> PyResult<String> {
+    let resolved = path.call_method0("resolve")?.str()?;
+    let label = eval_keyed(key, resolved.extract::<&str>()?.as_bytes());
+    Ok(format!("file-{}", &label[..24]))
 }
 
 fn encoded<'py>(value: &Obj<'py>, sorted: bool) -> PyResult<Obj<'py>> {
@@ -338,7 +345,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(valid_annotation, m)?)?;
     m.add_function(wrap_pyfunction!(gold_examples, m)?)?;
     m.add_function(wrap_pyfunction!(jsonl_examples, m)?)?;
-    m.add_function(wrap_pyfunction!(eval_keyed, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_file_label, m)?)?;
     m.add_function(wrap_pyfunction!(eval_fingerprints, m)?)?;
     m.add_function(wrap_pyfunction!(eval_composition, m)?)?;
     m.add_function(wrap_pyfunction!(eval_settings, m)?)?;

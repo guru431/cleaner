@@ -4,19 +4,16 @@
 """
 from __future__ import annotations
 
-import csv
 import io
 import re
 import zipfile
 import zlib
 from collections.abc import Callable, Sequence
 from contextlib import closing, contextmanager
-from copy import copy
 from dataclasses import dataclass
 from email import message_from_bytes
 from pathlib import PurePath
 from typing import Protocol
-from xml.parsers import expat
 
 from cleaner.config import Config
 from cleaner.core.detect.base import DetectorError
@@ -50,9 +47,8 @@ _ZIP = b"PK\x03\x04"
 _JPEG = b"\xff\xd8\xff"
 _TEXT_CONTROLS = b"\t\n\v\f\r\x1b"       # управляющие байты, которые бывают в тексте (ESC — цвета в журналах)
 _LEGACY = frozenset({"doc", "xls", "ppt"})
-_MISMATCH = "Файл повреждён или его расширение не соответствует содержимому"
-_LOCKED = "Файл защищён паролем: снимите защиту и загрузите его снова"
-_LEGACY_REFUSED = "Старые форматы Office (.doc, .xls, .ppt) не поддерживаются: сохраните файл как .docx, .xlsx или .pptx"
+_MISMATCH = rust.DOCUMENT_MISMATCH
+_LOCKED = rust.DOCUMENT_LOCKED
 # Пределы до Docling (замеры 15.10.2026 на машине разработки): openpyxl грузит книгу целиком, а Docling создаёт
 # объект на каждую клетку области данных, пустую тоже. Плотная таблица — около 2,8 КБ памяти на ячейку
 # (100 000 строк × 6 столбцов: +1,7 ГБ и 9,1 млн знаков текста), клетка объединения — 1,3 КБ, пустая
@@ -115,31 +111,12 @@ Progress = Callable[[int, int], None]      # сделано, всего
 
 def detect_kind(filename: str, data: bytes) -> str:
     """Вид файла по сигнатуре и расширению. Имя файла используется только здесь и нигде не сохраняется."""
-    ext = PurePath(filename).suffix.lower().lstrip(".")
-    try:
-        return rust.document_kind(ext, data)
-    except ValueError as exc:
-        reasons = {"empty": "Файл пустой", "legacy": _LEGACY_REFUSED, "locked": _LOCKED,
-                   "mismatch": _MISMATCH, "unknown": "Формат файла не поддерживается",
-                   "rtf": "Формат файла не поддерживается: RTF сохраните как .docx или .txt"}
-        raise ExtractError(reasons[str(exc)]) from None
+    return rust.upload_kind(PurePath(filename).suffix.lower(), data, ExtractError)
 
 
 class _OtherPart(Exception):
     """Часть пакета — не та, что ищется: у книги не лист и не каталог листов (общие строки, стили, рисунки),
     у документа и презентации не основной текст и не слайд. Дальше первого элемента она не читается."""
-
-
-def _parse(package: zipfile.ZipFile, part: zipfile.ZipInfo, parser, enough: Callable[[], bool] | None = None) -> None:
-    """Часть пакета потоком expat: распакованный XML целиком в памяти не держится, чтение останавливается, как
-    только enough(). Часть, которая не читается, пропускается: такой файл не откроет и Docling, он откажет сам."""
-    try:
-        with package.open(part) as stream:
-            while (enough is None or not enough()) and (chunk := stream.read(1 << 20)):
-                parser.Parse(chunk, False)
-    except (_OtherPart, expat.ExpatError, ValueError, OverflowError, zipfile.BadZipFile, EOFError, NotImplementedError,
-            RuntimeError, zlib.error):
-        pass
 
 
 def _Text(kind: str, max_chars: int):
@@ -157,15 +134,8 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, in
     except zipfile.BadZipFile:
         raise ExtractError(_MISMATCH) from None
     with package:
-        def chunks(part):
-            bounded = copy(part)
-            bounded.file_size += 1
-            with package.open(bounded) as stream:
-                while chunk := stream.read(1 << 20):
-                    yield chunk
-
         try:
-            return rust.office_preflight(package, kind, chunks, PurePath, set(_PICTURES),
+            return rust.office_preflight(package, kind, PurePath, set(_PICTURES),
                                          (_UNPACKED, _MARKUP), (max_chars, _CELL_CHARS, _SHEET_AREA))
         except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError, zlib.error, ValueError):
             raise ExtractError(_MISMATCH) from None
@@ -239,13 +209,6 @@ def _render(pdf, number: int) -> bytes:
         return buffer.getvalue()
 
 
-def _email(data, convert):
-    parsed = rust.extract_mail(data, message_from_bytes, convert)
-    if parsed is None:
-        raise ExtractError(_MISMATCH)
-    return parsed
-
-
 def _msg_attachment_count(data: bytes) -> int:
     from olefile import OleFileIO
 
@@ -266,13 +229,9 @@ class Extractor:
         *, encoding: str = "", csv_raw: bool = False,
     ) -> Extracted:
         """ocr_all — распознать каждую страницу PDF, и со слоем текста тоже (выбор пользователя при загрузке)."""
-        if len(data) > self.max_file_mb * 2**20:
-            raise ExtractError(f"Файл больше {self.max_file_mb} МБ")
-        kind = detect_kind(filename, data)
-        csv_limit = csv.field_size_limit() if not csv_raw and PurePath(filename).suffix.lower() == ".csv" else None
         return rust.extract_document(
-            self, data, kind, progress, ocr_all, encoding, csv_limit, _check_package, visible.office, _email,
-            _msg_attachment_count, Extracted, ExtractError,
+            self, data, PurePath(filename).suffix.lower(), progress, ocr_all, encoding, csv_raw,
+            _check_package, visible.office, message_from_bytes, _msg_attachment_count, Extracted, ExtractError,
         )
 
     def _page(self, image: bytes, mime: str, number: int) -> tuple[str, tuple[int, ...]]:

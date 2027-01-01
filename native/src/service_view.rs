@@ -337,8 +337,7 @@ impl<'py> ViewInputs<'py> {
     }
 }
 
-#[pyfunction]
-fn chat_view<'py>(owner: &Obj<'py>, chat: &str, id: Option<&str>) -> PyResult<Obj<'py>> {
+pub(super) fn chat_view<'py>(owner: &Obj<'py>, chat: &str, id: Option<&str>) -> PyResult<Obj<'py>> {
     let py = owner.py();
     let repo = owner.getattr("repo")?;
     let state = &repo.call_method1("load_state", (chat,))?.get_item(0)?;
@@ -450,7 +449,6 @@ fn input_readiness(entry: &Obj<'_>) -> PyResult<(&'static str, bool)> {
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(input_readiness, m)?)?;
     m.add_class::<ViewCache>()?;
-    m.add_function(wrap_pyfunction!(chat_view, m)?)?;
     m.add_function(wrap_pyfunction!(validate_chat_view, m)?)?;
     Ok(())
 }

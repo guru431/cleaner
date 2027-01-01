@@ -149,7 +149,7 @@ fn warnings(meta: &Dict<'_>, tr: &Obj<'_>, all: &str) -> PyResult<Vec<String>> {
 }
 
 #[pyfunction]
-fn review_extraction<'py>(
+pub(super) fn review_extraction<'py>(
     meta: &Dict<'py>,
     tr: &Obj<'py>,
     ocr: &str,

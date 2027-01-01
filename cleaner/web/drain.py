@@ -18,26 +18,11 @@ class AgentExecutor(ThreadPoolExecutor):
         self._work = rust.PendingWork()
 
     def submit(self, fn, /, *args, **kwargs):
-        self._work.begin()
-        try:
-            future = super().submit(fn, *args, **kwargs)
-        except BaseException:
-            self._work.finish()
-            raise
-        future.add_done_callback(self._work.finish)
-        return future
+        return self._work.submit(super().submit, fn, args, kwargs)
 
     def on_done(self, future, callback):
         """Keep drain busy until the follow-up close has been scheduled, even if the read finishes first."""
-        self._work.begin()
-
-        def done(result):
-            try:
-                callback(result)
-            finally:
-                self._work.finish()
-
-        future.add_done_callback(done)
+        self._work.on_done(future, callback)
 
     def pending(self) -> int:
         return self._work.count()
@@ -48,14 +33,13 @@ class UpdateDrain:
         self.budget = budget
         self.agents = agents
         self.path = Path(socket_path) if socket_path else None
-        self.requests = 0
+        self.gate = rust.UpdateGate()
         self.client: asyncio.StreamWriter | None = None
 
     def count(self) -> int:
-        jobs, _ = self.budget.usage()
         # Запрос может держать задания, а поток агента — потоки пула. Это сумма операций,
         # которые надо дождаться, включая уже отсоединившихся HTTP-клиентов.
-        return self.requests + jobs + self.agents.pending()
+        return self.gate.count(self.budget, self.agents)
 
     @asynccontextmanager
     async def listen(self):

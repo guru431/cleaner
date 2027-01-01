@@ -1,7 +1,7 @@
 //! HTTP access decisions. Session times are compared as aware datetimes.
 //! An overdue Studio session may be used only after an online recheck.
 use super::{Dict, Obj};
-use crate::text::space;
+use crate::{service::fields, text::space};
 use pyo3::{prelude::*, types::PyDict};
 use sha2::{Digest, Sha256};
 
@@ -22,7 +22,7 @@ fn token_hash(token: &str, workspace: bool) -> String {
 }
 
 #[pyfunction]
-fn workspace_request(request: &Obj<'_>) -> PyResult<bool> {
+pub(super) fn workspace_request(request: &Obj<'_>) -> PyResult<bool> {
     if request
         .getattr("app")?
         .getattr("state")?
@@ -55,20 +55,51 @@ fn workspace_request(request: &Obj<'_>) -> PyResult<bool> {
 
 type Login<'py> = (Obj<'py>, Obj<'py>);
 
+fn session_cookie(request: &Obj<'_>, names: (&str, &str)) -> PyResult<(bool, String)> {
+    let framed = workspace_request(request)?;
+    let name = if framed { names.1 } else { names.0 };
+    let token = request
+        .getattr("cookies")?
+        .call_method1("get", (name, ""))?
+        .extract()?;
+    Ok((framed, token))
+}
+
+// Logout needs the CSRF token even when the identity provider is down.
 #[pyfunction]
-fn viewer_session<'py>(
-    state: &Obj<'py>,
-    token: &str,
-    framed: bool,
-    check_studio: bool,
-    limits: (Obj<'py>, Obj<'py>, Obj<'py>),
-) -> PyResult<Option<Login<'py>>> {
+fn logout_session<'py>(request: &Obj<'py>, names: (&str, &str)) -> PyResult<Option<Obj<'py>>> {
+    let (framed, token) = session_cookie(request, names)?;
     if token.is_empty() {
         return Ok(None);
     }
+    let repo = request.getattr("app")?.getattr("state")?.getattr("repo")?;
+    let session = repo.call_method1("session", (token_hash(&token, framed),))?;
+    Ok((!session.is_none()).then_some(session))
+}
+
+#[pyfunction]
+fn viewer_session<'py>(
+    request: &Obj<'py>,
+    names: (&str, &str),
+    check_studio: bool,
+    limits: (Obj<'py>, Obj<'py>, Obj<'py>),
+) -> PyResult<Option<Login<'py>>> {
+    let (framed, token) = session_cookie(request, names)?;
+    if token.is_empty() {
+        return Ok(None);
+    }
+    let state = request.getattr("app")?.getattr("state")?;
     let (idle, age, recheck) = limits;
+    let recheck = if framed {
+        request
+            .py()
+            .import("datetime")?
+            .call_method1("timedelta", (0, 15))?
+    } else {
+        recheck
+    };
     let repo = state.getattr("repo")?;
-    let hash = token_hash(token, framed);
+    let hash = token_hash(&token, framed);
     let session = repo.call_method1("session", (&hash,))?;
     if session.is_none() {
         return Ok(None);
@@ -169,11 +200,10 @@ fn accept_login(
     name: &str,
     user: &Obj<'_>,
     verified: bool,
-    token: &str,
-    csrf: &str,
     limits: (Obj<'_>, Obj<'_>),
-) -> PyResult<bool> {
+) -> PyResult<Option<String>> {
     let repo = state.getattr("repo")?;
+    let token = sessions::new_token()?;
     let id = if user.is_none() {
         None
     } else {
@@ -186,23 +216,73 @@ fn accept_login(
             .call_method1(
                 "create_session",
                 (
-                    token_hash(token, false),
+                    token_hash(&token, false),
                     &id,
-                    csrf,
+                    sessions::new_token()?,
                     user.getattr("password_hash")?,
                 ),
             )?
             .is_truthy()?
     {
         repo.call_method1("audit", ("login_failed", id))?;
-        return Ok(false);
+        return Ok(None);
     }
     state
         .getattr("throttle")?
         .call_method1("succeeded", (name,))?;
     sessions::drop_expired(state, limits)?;
     repo.call_method1("audit", ("login", id))?;
-    Ok(true)
+    Ok(Some(token))
+}
+
+#[pyfunction]
+fn account_keys<'py>(repo: &Obj<'py>, owner: &Obj<'py>) -> PyResult<Vec<Obj<'py>>> {
+    let mut keys = vec![];
+    for key in repo.call_method1("api_keys", (owner,))?.try_iter()? {
+        let key = key?;
+        if !key.getattr("disabled")?.is_truthy()? {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}
+
+#[pyfunction]
+fn account_sessions<'py>(
+    state: &Obj<'py>,
+    viewer: &Obj<'py>,
+    limits: (Obj<'py>, Obj<'py>),
+) -> PyResult<Dict<'py>> {
+    let py = state.py();
+    sessions::drop_expired(state, limits.clone())?;
+    let repo = state.getattr("repo")?;
+    let id = viewer.getattr("user")?.getattr("id")?;
+    let active = repo.call_method1("sessions", (&id,))?;
+    let current = viewer.getattr("session")?.getattr("token_hash")?;
+    let dates = py.import("datetime")?;
+    let parse = dates.getattr("datetime")?.getattr("fromisoformat")?;
+    let (idle, age) = limits;
+    let rows = super::requests::session_rows(&active, current.extract()?, &parse, &age, &idle)?;
+    let hour = dates.call_method1("timedelta", (0, 3600))?;
+    Ok(
+        fields!(py, "rows" => rows, "active_keys" => account_keys(&repo, &id)?,
+        "idle_hours" => idle.call_method1("__floordiv__", (&hour,))?,
+        "max_age_hours" => age.call_method1("__floordiv__", (&hour,))?),
+    )
+}
+
+#[pyfunction]
+fn retry_error<'py>(wait: f64, translate: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let seconds = wait.ceil() as u64;
+    let message = if seconds == 1 {
+        "Слишком много попыток. Повторите через {seconds} секунду"
+    } else {
+        "Слишком много попыток. Повторите через {seconds} с"
+    };
+    translate.call(
+        (message,),
+        Some(&fields!(translate.py(), "seconds" => seconds)),
+    )
 }
 
 type Grant<'py> = (Obj<'py>, Obj<'py>, &'static str);
@@ -327,6 +407,10 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(token_hash, m)?)?;
     m.add_function(wrap_pyfunction!(workspace_request, m)?)?;
     m.add_function(wrap_pyfunction!(viewer_session, m)?)?;
+    m.add_function(wrap_pyfunction!(logout_session, m)?)?;
+    m.add_function(wrap_pyfunction!(account_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(account_sessions, m)?)?;
+    m.add_function(wrap_pyfunction!(retry_error, m)?)?;
     m.add_function(wrap_pyfunction!(login_account, m)?)?;
     m.add_function(wrap_pyfunction!(accept_login, m)?)?;
     m.add_function(wrap_pyfunction!(api_grant, m)?)?;

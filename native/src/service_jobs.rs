@@ -8,49 +8,6 @@ use pyo3::{
     types::{PyDict, PyString, PyTuple},
 };
 
-#[pyfunction]
-fn admitted<'py>(
-    work: &Obj<'py>,
-    args: &Bound<'py, PyTuple>,
-    kwargs: &Dict<'py>,
-    values: &Dict<'py>,
-    kind: &str,
-    supplied: Option<Obj<'py>>,
-) -> PyResult<Obj<'py>> {
-    let py = work.py();
-    let service = args.get_item(0)?;
-    let user = values.as_any().get_item("user_id")?;
-    let chat = values.as_any().get_item("chat_id")?;
-    let local = service.getattr("_admission")?;
-    let previous = py
-        .import("builtins")?
-        .call_method1("getattr", (&local, "current", py.None()))?;
-    let reservation = match supplied {
-        Some(reservation) if reservation.is_truthy()? => reservation,
-        _ => {
-            // Original text and working copy at four bytes per character,
-            // plus two copies of the upload while the document is parsed.
-            let upload = values
-                .get_item("data")?
-                .map(|v| v.len())
-                .transpose()?
-                .unwrap_or(0);
-            let limit = service.getattr("max_text_chars")?.extract::<usize>()?;
-            let bytes = upload
-                .saturating_mul(2)
-                .saturating_add(limit.saturating_mul(8));
-            service
-                .getattr("budget")?
-                .call_method1("reserve", (&user, bytes))?
-        }
-    };
-    local.setattr("current", (&reservation, user, chat, kind))?;
-    let result = work.call(args, Some(kwargs));
-    local.setattr("current", previous)?;
-    reservation.call_method0("release_unused")?;
-    result
-}
-
 pub(super) fn log_error(py: Python<'_>, context: &str, error: &PyErr) -> PyResult<()> {
     py.import("cleaner.service")?.getattr("log")?.call_method1(
         "error",
@@ -105,8 +62,7 @@ fn validate_input(service: &Obj<'_>, chat: &str, validate: Option<&Obj<'_>>) -> 
     Ok(())
 }
 
-#[pyfunction]
-fn add_text<'py>(
+pub(super) fn add_text<'py>(
     service: &Obj<'py>,
     chat: &str,
     user: &str,
@@ -135,9 +91,8 @@ fn add_text<'py>(
     Ok(if item.is_none() { queued } else { item })
 }
 
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn add_file<'py>(
+pub(super) fn add_file<'py>(
     service: &Obj<'py>,
     chat: &str,
     user: &str,
@@ -233,9 +188,8 @@ fn progress(
     Ok(())
 }
 
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn process_input<'py>(
+pub(super) fn process_input<'py>(
     service: &Obj<'py>,
     chat: &str,
     id: &str,
@@ -319,8 +273,7 @@ fn process_input<'py>(
     Ok(())
 }
 
-#[pyfunction]
-fn resume_input(service: &Obj<'_>, chat: &str, user: &str, id: &str) -> PyResult<()> {
+pub(super) fn resume_input(service: &Obj<'_>, chat: &str, user: &str, id: &str) -> PyResult<()> {
     let repo = service.getattr("repo")?;
     {
         let _lock = lock(&repo)?;
@@ -344,12 +297,16 @@ fn resume_input(service: &Obj<'_>, chat: &str, user: &str, id: &str) -> PyResult
     Ok(())
 }
 
-#[pyfunction]
-fn run_risk(service: &Obj<'_>, chat: &str, id: &str, user: &str, job: &str) -> PyResult<()> {
+pub(super) fn run_risk(
+    service: &Obj<'_>,
+    chat: &str,
+    id: &str,
+    user: &str,
+    job: &str,
+) -> PyResult<()> {
     let py = service.py();
     let repo = service.getattr("repo")?;
-    let serialize = py.import("cleaner.core.risk")?.getattr("to_dict")?;
-    match input::chat_run_risk(service, chat, id, job, &serialize) {
+    match input::chat_run_risk(service, chat, id, job) {
         Ok(Some(n)) => {
             repo.call_method(
                 "audit",
@@ -411,7 +368,7 @@ fn cancelled(
 }
 
 #[pyfunction]
-fn submit_reserved<'py>(
+pub(super) fn submit_reserved<'py>(
     service: &Obj<'py>,
     pool: &Obj<'py>,
     work: &Obj<'py>,
@@ -442,12 +399,6 @@ fn submit_reserved<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(admitted, m)?)?;
     m.add_function(wrap_pyfunction!(submit_reserved, m)?)?;
-    m.add_function(wrap_pyfunction!(add_text, m)?)?;
-    m.add_function(wrap_pyfunction!(add_file, m)?)?;
-    m.add_function(wrap_pyfunction!(process_input, m)?)?;
-    m.add_function(wrap_pyfunction!(resume_input, m)?)?;
-    m.add_function(wrap_pyfunction!(run_risk, m)?)?;
     Ok(())
 }

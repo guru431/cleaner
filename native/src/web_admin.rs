@@ -160,7 +160,7 @@ fn admin_account(
 }
 
 #[pyfunction]
-fn policy_form<'py>(
+pub(super) fn policy_form<'py>(
     repo: &Obj<'py>,
     actor: &str,
     form: &Dict<'py>,
@@ -236,7 +236,7 @@ pub(super) fn provider_moved(old: &Obj<'_>, new: &Obj<'_>) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn local_fields<'py>(form: &Dict<'py>, settings: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn local_fields<'py>(form: &Dict<'py>, settings: &Obj<'py>) -> PyResult<Obj<'py>> {
     let url = field(form, "url")?;
     let url = url.trim_matches(space);
     let model = field(form, "model")?;
@@ -263,7 +263,74 @@ fn local_fields<'py>(form: &Dict<'py>, settings: &Obj<'py>) -> PyResult<Obj<'py>
     ))
 }
 
+#[pyfunction]
+fn admin_delete(repo: &Obj<'_>, actor: &str, section: &str, id: &str) -> PyResult<()> {
+    let py = repo.py();
+    let details = PyDict::new(py);
+    let (method, event, missing) = match section {
+        "gold" => ("delete_gold", "gold_deleted", "Пример не найден"),
+        "pattern" => {
+            details.set_item("action", "delete")?;
+            ("delete_pattern", "pattern_changed", "Шаблон не найден")
+        }
+        "provider" => {
+            details.set_item("action", "delete")?;
+            details.set_item("id", id)?;
+            (
+                "delete_provider",
+                "provider_changed",
+                "Подключение не найдено",
+            )
+        }
+        _ => return Err(PyValueError::new_err("unknown administrator action")),
+    };
+    if !repo.call_method1(method, (id,))?.is_truthy()? {
+        return Err(http_error(py, 404, missing)?);
+    }
+    repo.call_method("audit", (event, actor), Some(&details))?;
+    Ok(())
+}
+
+#[pyfunction]
+fn save_label_style(
+    repo: &Obj<'_>,
+    actor: &str,
+    form: &Dict<'_>,
+    styles: &Dict<'_>,
+) -> PyResult<()> {
+    let style = field(form, "style")?;
+    if !styles.contains(&style)? {
+        return Err(http_error(repo.py(), 400, "Неизвестный вид метки")?);
+    }
+    repo.call_method1("set_label_style", (&style,))?;
+    let details = PyDict::new(repo.py());
+    details.set_item("section", "label_style")?;
+    details.set_item("style", style)?;
+    repo.call_method("audit", ("settings_changed", actor), Some(&details))?;
+    Ok(())
+}
+
+#[pyfunction]
+fn users_page<'py>(state: &Obj<'py>) -> PyResult<Dict<'py>> {
+    let repo = state.getattr("repo")?;
+    let studio = state.getattr("studio_oidc")?;
+    let users = repo.call_method0("users")?;
+    let access = if studio.is_truthy()? {
+        Some(repo.call_method1("studio_access", (studio.getattr("issuer")?,))?)
+    } else {
+        None
+    };
+    let result = PyDict::new(state.py());
+    result.set_item("studio_logins", super::audit::logins(&users)?)?;
+    result.set_item("studio_access", access)?;
+    result.set_item("rows", users)?;
+    Ok(result)
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(users_page, m)?)?;
+    m.add_function(wrap_pyfunction!(admin_delete, m)?)?;
+    m.add_function(wrap_pyfunction!(save_label_style, m)?)?;
     m.add_function(wrap_pyfunction!(admin_account, m)?)?;
     m.add_function(wrap_pyfunction!(policy_form, m)?)?;
     m.add_function(wrap_pyfunction!(provider_moved, m)?)?;

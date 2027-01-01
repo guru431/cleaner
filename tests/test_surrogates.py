@@ -70,6 +70,15 @@ def test_empty_table_finds_nothing(state):
     assert surrogates.find(state, "<PERSON_1> host-1 10.7.3.5") == []
 
 
+def test_hit_refers_to_original_codepoints_and_spelling(state):
+    state.surrogates["host-1"] = Surrogate("a", "srv", "host")
+    text = "🍎 узел HOST-1."
+    hit, = surrogates.Finder(state).finditer(text)
+    assert hit.string is text and hit.group() == "HOST-1" and hit.key == "host-1"
+    assert hit.span() == (hit.start(), hit.end()) == surrogates.find(state, text)[0]
+    assert hit.start() == text.index("H")
+
+
 def test_ipv6_cidr_matches_its_full_key_and_keeps_the_bare_alias(state):
     state.surrogates.update({
         "2001:db8:1::5/64": Surrogate("network", "fd00:1::5/64", "ip6"),

@@ -47,8 +47,7 @@ pub(crate) fn guard<'py>(
     ))
 }
 
-#[pyfunction]
-fn send_chat<'py>(
+pub(super) fn send_chat<'py>(
     service: &Obj<'py>,
     chat: &str,
     user: &str,
@@ -108,8 +107,7 @@ fn send_chat<'py>(
     Ok(item)
 }
 
-#[pyfunction]
-fn ask_local<'py>(
+pub(super) fn ask_local<'py>(
     service: &Obj<'py>,
     chat: &str,
     user: &str,
@@ -164,8 +162,7 @@ fn ask_local<'py>(
     Ok(item)
 }
 
-#[pyfunction]
-fn run_local(
+pub(super) fn run_local(
     service: &Obj<'_>,
     chat: &str,
     id: &str,
@@ -302,9 +299,8 @@ fn send_error(
     Ok((classes.getattr("_SEND_INTERNAL")?.extract()?, false))
 }
 
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn run_send<'py>(
+pub(super) fn run_send<'py>(
     service: &Obj<'py>,
     chat: &str,
     id: &str,
@@ -422,8 +418,7 @@ fn run_send<'py>(
     Ok(())
 }
 
-#[pyfunction]
-fn stop_answer(service: &Obj<'_>, chat: &str, id: &str) -> PyResult<()> {
+pub(super) fn stop_answer(service: &Obj<'_>, chat: &str, id: &str) -> PyResult<()> {
     let repo = service.getattr("repo")?;
     let live = {
         let _lock = lock(&repo)?;
@@ -448,8 +443,7 @@ fn stop_answer(service: &Obj<'_>, chat: &str, id: &str) -> PyResult<()> {
     Ok(())
 }
 
-#[pyfunction]
-fn stop_chat(service: &Obj<'_>, chat: &str, answers: Option<&Obj<'_>>) -> PyResult<()> {
+pub(super) fn stop_chat(service: &Obj<'_>, chat: &str, answers: Option<&Obj<'_>>) -> PyResult<()> {
     let active = service.getattr("live")?;
     let selected = match answers {
         Some(answers) => answers.clone(),
@@ -466,8 +460,7 @@ fn stop_chat(service: &Obj<'_>, chat: &str, answers: Option<&Obj<'_>>) -> PyResu
     Ok(())
 }
 
-#[pyfunction]
-fn delete_chat(
+pub(super) fn delete_chat(
     service: &Obj<'_>,
     chat: &str,
     user: &str,
@@ -520,16 +513,5 @@ fn delete_chat(
         details.set_item(if gold { "gold" } else { "gold_kept" }, count)?;
     }
     repo.call_method("audit", ("chat_deleted", user, chat), Some(&details))?;
-    Ok(())
-}
-
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(stop_answer, m)?)?;
-    m.add_function(wrap_pyfunction!(stop_chat, m)?)?;
-    m.add_function(wrap_pyfunction!(send_chat, m)?)?;
-    m.add_function(wrap_pyfunction!(ask_local, m)?)?;
-    m.add_function(wrap_pyfunction!(run_local, m)?)?;
-    m.add_function(wrap_pyfunction!(run_send, m)?)?;
-    m.add_function(wrap_pyfunction!(delete_chat, m)?)?;
     Ok(())
 }

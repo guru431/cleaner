@@ -15,8 +15,7 @@ use std::{
 
 const CONFLICT: &str = "conflict";
 
-#[pyfunction]
-fn chat_connection<'py>(repo: &Obj<'py>, chat: &str) -> PyResult<(Obj<'py>, Obj<'py>)> {
+pub(super) fn chat_connection<'py>(repo: &Obj<'py>, chat: &str) -> PyResult<(Obj<'py>, Obj<'py>)> {
     let py = repo.py();
     let (id, model): (Obj, Obj) = repo.call_method1("chat_provider", (chat,))?.extract()?;
     let provider = if id.is_truthy()? {
@@ -45,8 +44,7 @@ fn chat_connection<'py>(repo: &Obj<'py>, chat: &str) -> PyResult<(Obj<'py>, Obj<
     Ok((provider, model))
 }
 
-#[pyfunction]
-fn chat_set_provider(
+pub(super) fn chat_set_provider(
     repo: &Obj<'_>,
     chat: &str,
     provider: Option<&str>,
@@ -77,7 +75,7 @@ fn chat_set_provider(
 }
 
 #[pyfunction]
-fn active_sender<'py>(
+pub(super) fn active_sender<'py>(
     service: &Obj<'py>,
     user_id: &str,
     key_id: Option<&str>,
@@ -158,9 +156,8 @@ pub(super) fn check_queued_cloud(
     Ok(())
 }
 
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn chat_preview<'py>(
+pub(super) fn chat_preview<'py>(
     service: &Obj<'py>,
     chat: &str,
     state: &Obj<'py>,
@@ -343,8 +340,7 @@ fn local_digest(target: &Obj<'_>, messages: &Obj<'_>) -> PyResult<String> {
     ))
 }
 
-#[pyfunction]
-fn local_selection<'py>(
+pub(super) fn local_selection<'py>(
     service: &Obj<'py>,
     target: &Obj<'py>,
     view: &Obj<'py>,
@@ -787,11 +783,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AnswerBuffer>()?;
     m.add_class::<LiveAnswers>()?;
     m.add_function(wrap_pyfunction!(local_digest, m)?)?;
-    m.add_function(wrap_pyfunction!(local_selection, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_connection, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_set_provider, m)?)?;
     m.add_function(wrap_pyfunction!(active_sender, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_preview, m)?)?;
     m.add_function(wrap_pyfunction!(read_answer, m)?)?;
     Ok(())
 }

@@ -1,4 +1,5 @@
 """Server state spanning requests, worker threads and the Python adapter."""
+from concurrent.futures import Future
 from ipaddress import IPv4Network
 from types import SimpleNamespace
 
@@ -9,7 +10,65 @@ from starlette.exceptions import HTTPException
 from cleaner.native import rust
 from cleaner.queueing import Budget, QueueFull
 from cleaner.web.deps import MemoryBuffer
+from cleaner.web.drain import AgentExecutor
 from cleaner.web.network_access import NetworkAccess
+
+
+def test_agent_close_after_failed_stop_is_counted_until_the_read_is_cancelled(caplog):
+    def stop():
+        raise OSError("synthetic transport failed")
+
+    def close():
+        raise ValueError("synthetic private data")
+
+    pending = Future()
+    with AgentExecutor(1) as pool:
+        reply = SimpleNamespace(close=close, stop=stop)
+        with pytest.raises(OSError):
+            rust.agent_disconnect(pool, reply, pending)
+        assert pool.pending() == 1 and not caplog.records
+        assert pending.cancel()
+        assert pool.pending() == 0
+    assert "kind=ValueError" in caplog.text and "synthetic" not in caplog.text
+
+
+def test_update_gate_counts_only_admitted_requests_until_the_last_response(tmp_path):
+    gate = rust.UpdateGate()
+    access = SimpleNamespace(permits=lambda host: host == "192.0.2.1")
+    state = SimpleNamespace(network_access=access)
+    scope = {"client": ("192.0.2.1", 5001), "app": SimpleNamespace(state=state), "method": "GET", "path": "/chats"}
+    budget = Budget()
+    agents = SimpleNamespace(pending=lambda: 1)
+    assert gate.enter(scope, None, False) == "admit"
+    assert gate.enter(scope, None, True) == "busy"
+    assert gate.enter(scope | {"path": "/static/app.js"}, None, True) == "static"
+    assert gate.enter(scope | {"client": None}, None, True) == "forbidden"
+    assert gate.enter(scope, tmp_path, False) == "busy"
+    assert gate.enter(scope | {"path": "/login"}, tmp_path, False) == "admit"
+    assert gate.count(budget, agents) == 3
+    gate.leave()
+    gate.leave()
+    assert gate.count(budget, agents) == 1
+    with pytest.raises(RuntimeError):
+        gate.leave()
+
+
+def test_multipart_growth_is_charged_before_the_next_file_or_chunk():
+    budget = Budget(user_bytes=64)
+    state = SimpleNamespace(max_file_bytes=128, service=SimpleNamespace(max_text_chars=3),
+                            jobs=SimpleNamespace(budget=budget))
+    request = SimpleNamespace(app=SimpleNamespace(state=state), headers={"content-length": "1"})
+    upload = rust.IncomingUpload(request, "user", 8, lambda text, **values: text.format(**values))
+    try:
+        upload.receive(b"a" * 8)
+        upload.grow(2)
+        assert budget.usage() == (2, 64)
+        with pytest.raises(HTTPException) as error:
+            upload.receive(b"x")
+        assert error.value.status_code == 413
+    finally:
+        upload.close()
+    assert budget.usage() == (0, 0)
 
 
 def test_rejected_agent_body_releases_slot_and_disconnect_releases_bytes_only():

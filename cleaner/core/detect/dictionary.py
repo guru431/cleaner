@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-import regex
-
 from cleaner.core.detect.base import DetectContext, DetectorError
 from cleaner.core.match import DIGIT_TYPES
 from cleaner.core.types import STRICT_TYPES, DictEntry, EntityType, Span
@@ -48,7 +46,6 @@ def detect(text: str, ctx: DetectContext) -> list[Span]:
 # существительного («улице Ленина», «Проекту Полярис»). Лишняя форма ничего не открывает — её просто нет в текстах.
 # Слова в кавычках, сокращения прописными («ООО»), латиница и числа не склоняются.
 INFLECTED_TYPES = frozenset({EntityType.PERSON, EntityType.ORG, EntityType.ADDRESS, EntityType.TERM})
-_PIECE = regex.compile(r"«[^»]*»|“[^”]*”|„[^“”]*[“”]|\"[^\"]*\"|[^\W\d_]+(?:-[^\W\d_]+)*|.", regex.DOTALL)
 
 
 @lru_cache(maxsize=16384)
@@ -58,7 +55,7 @@ def inflected(type_: EntityType, value: str) -> tuple[str, ...]:
         return ()
     from cleaner.core.entities.names import _morph
 
-    return tuple(rust.dictionary_variants(_PIECE.findall(value), type_ is EntityType.PERSON, _morph))
+    return tuple(rust.dictionary_variants(value, type_ is EntityType.PERSON, _morph))
 
 
 def entry(type_: EntityType, value: str, aliases: tuple[str, ...], inflect: bool) -> DictEntry:

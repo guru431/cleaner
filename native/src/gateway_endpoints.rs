@@ -159,6 +159,77 @@ fn agent_host_header(
     Ok(host)
 }
 
+// DNS authorization and TLS must use exactly the same IDNA representation.
+#[pyfunction]
+fn agent_raw_host(parsed: &Obj<'_>) -> PyResult<String> {
+    let raw = parsed.getattr("raw_host")?;
+    Ok(raw
+        .call_method1("decode", ("ascii",))?
+        .extract::<&str>()?
+        .to_ascii_lowercase())
+}
+
+fn host_port(parsed: &Obj<'_>) -> PyResult<(String, i64)> {
+    Ok((
+        agent_raw_host(parsed)?,
+        parsed
+            .getattr("port")?
+            .extract::<Option<i64>>()?
+            .unwrap_or(443),
+    ))
+}
+
+#[pyfunction]
+fn agent_target(parsed: &Obj<'_>) -> PyResult<(String, i64, bool)> {
+    let (host, port) = host_port(parsed)?;
+    let literal = agent_upstream(
+        parsed.py(),
+        &host,
+        port,
+        parsed.getattr("scheme")?.extract()?,
+        parsed.getattr("query")?.is_truthy()? || parsed.getattr("fragment")?.is_truthy()?,
+    )?;
+    Ok((host, port, literal))
+}
+
+#[pyfunction]
+fn agent_pin<'py>(
+    parsed: &Obj<'py>,
+    target: &Obj<'py>,
+) -> PyResult<(Obj<'py>, Dict<'py>, Dict<'py>)> {
+    let py = parsed.py();
+    let (name, port) = host_port(parsed)?;
+    let host = agent_host_header(
+        target,
+        parsed.getattr("scheme")?.extract()?,
+        &name,
+        port,
+        parsed.getattr("fragment")?.is_truthy()?,
+    )?;
+    let options = PyDict::new(py);
+    options.set_item("host", target.getattr("address")?)?;
+    let pinned = parsed.call_method("copy_with", (), Some(&options))?;
+    let headers = PyDict::new(py);
+    headers.set_item("Host", host)?;
+    let extensions = PyDict::new(py);
+    extensions.set_item("sni_hostname", target.getattr("host")?)?;
+    Ok((pinned, headers, extensions))
+}
+
+#[pyfunction]
+fn agent_session_headers<'py>(
+    parsed: &Obj<'py>,
+    seed: &str,
+    names: &Dict<'py>,
+) -> PyResult<Dict<'py>> {
+    let headers = PyDict::new(parsed.py());
+    let host = label(&parsed.getattr("hostname")?)?.to_lowercase();
+    if let Some(name) = names.get_item(host)? {
+        headers.set_item(name, super::super::stream::session_id(seed))?;
+    }
+    Ok(headers)
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(
         m,
@@ -166,7 +237,11 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         agent_check_url,
         agent_upstream,
         agent_resolved,
-        agent_host_header
+        agent_host_header,
+        agent_raw_host,
+        agent_target,
+        agent_pin,
+        agent_session_headers
     );
     Ok(())
 }

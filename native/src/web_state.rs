@@ -9,6 +9,7 @@ use pyo3::{
     types::{PyBytes, PyDict, PyList, PyTuple},
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 #[path = "server_admission.rs"]
@@ -17,6 +18,8 @@ mod admission;
 mod jobs;
 #[path = "web_keys.rs"]
 mod keys;
+#[path = "server_stream.rs"]
+mod stream;
 
 #[pyclass(module = "_cleaner_core")]
 struct AgentSlots {
@@ -108,138 +111,171 @@ struct Ticket {
     sealed: Vec<u8>,
 }
 
-#[pyclass(module = "_cleaner_core")]
-#[derive(Default)]
+fn timestamp(clock: &Obj<'_>) -> PyResult<f64> {
+    clock
+        .call_method0("now")?
+        .call_method0("timestamp")?
+        .extract()
+}
+
+// Do not call into Python while holding a store mutex. In particular, a
+// clock or error constructor may yield the GIL to another request.
+#[pyclass(frozen, module = "_cleaner_core")]
 struct IssuedKeys {
-    entries: HashMap<String, Ticket>,
+    clock: Py<PyAny>,
+    secret: Py<PyBytes>,
+    entries: Mutex<HashMap<String, Ticket>>,
 }
 
 #[pymethods]
 impl IssuedKeys {
     #[new]
-    fn new() -> Self {
-        Self::default()
+    fn new(clock: Py<PyAny>, secret: Py<PyBytes>) -> Self {
+        Self {
+            clock,
+            secret,
+            entries: Mutex::default(),
+        }
     }
+
+    #[getter]
+    fn pending(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
     fn __len__(&self) -> usize {
-        self.entries.len()
+        self.entries.lock().unwrap().len()
     }
 
-    fn prune(&mut self, now: f64) {
-        self.entries.retain(|_, entry| entry.expires > now);
+    fn _prune(&self, py: Python<'_>) -> PyResult<()> {
+        let now = timestamp(self.clock.bind(py))?;
+        self.entries
+            .lock()
+            .unwrap()
+            .retain(|_, entry| entry.expires > now);
+        Ok(())
     }
 
-    fn issue(
-        &mut self,
-        now: f64,
-        secret: &[u8],
-        session: &str,
-        user: String,
+    #[pyo3(signature = (session, key_id, key, *, user_id))]
+    fn put(
+        &self,
+        py: Python<'_>,
+        session: String,
         key_id: String,
         key: &str,
-    ) -> PyResult<Option<String>> {
+        user_id: String,
+    ) -> PyResult<String> {
         let failed = || pyo3::exceptions::PyValueError::new_err("key encryption failed");
         let ticket = URL_SAFE_NO_PAD.encode(crypto::random::<32>().map_err(|_| failed())?);
         let aad = format!("{session}{ticket}");
-        let sealed = crypto::seal(secret, key.as_bytes(), aad.as_bytes()).map_err(|_| failed())?;
-        Ok(self
-            .put(
-                now,
-                ticket.clone(),
-                user,
-                session.to_owned(),
-                key_id,
-                sealed,
-            )
-            .then_some(ticket))
-    }
-
-    fn reveal<'py>(
-        &mut self,
-        py: Python<'py>,
-        now: f64,
-        secret: &[u8],
-        session: &str,
-        ticket: &str,
-    ) -> PyResult<Option<(String, Bound<'py, pyo3::types::PyString>)>> {
-        let Some((id, sealed)) = self.take(now, session, ticket) else {
-            return Ok(None);
-        };
-        let aad = format!("{session}{ticket}");
-        let plain = Zeroizing::new(
-            crypto::unseal(secret, &sealed, aad.as_bytes())
-                .map_err(|_| pyo3::exceptions::PyValueError::new_err("key decryption failed"))?,
-        );
-        let key = std::str::from_utf8(&plain)
-            .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid key"))?;
-        Ok(Some((id, pyo3::types::PyString::new(py, key))))
-    }
-    fn put(
-        &mut self,
-        now: f64,
-        ticket: String,
-        user: String,
-        session: String,
-        key_id: String,
-        sealed: Vec<u8>,
-    ) -> bool {
-        self.prune(now);
-        if self.entries.len() >= 256
-            || self.entries.values().filter(|v| v.user == user).count() >= 16
-        {
-            return false;
+        let sealed = crypto::seal(
+            self.secret.bind(py).as_bytes(),
+            key.as_bytes(),
+            aad.as_bytes(),
+        )
+        .map_err(|_| failed())?;
+        let now = timestamp(self.clock.bind(py))?;
+        let mut entries = self.entries.lock().unwrap();
+        entries.retain(|_, entry| entry.expires > now);
+        if entries.len() >= 256 || entries.values().filter(|v| v.user == user_id).count() >= 16 {
+            drop(entries);
+            return Err(super::admin::http_error(
+                py,
+                429,
+                "Слишком много ключей ожидают показа. Покажите выпущенные ключи или повторите позже.",
+            )?);
         }
-        self.entries.insert(
-            ticket,
+        entries.insert(
+            ticket.clone(),
             Ticket {
-                user,
+                user: user_id,
                 session,
                 expires: now + 300.,
                 key_id,
                 sealed,
             },
         );
-        true
+        Ok(ticket)
     }
-    fn take(&mut self, now: f64, session: &str, ticket: &str) -> Option<(String, Vec<u8>)> {
-        self.prune(now);
-        if self.entries.get(ticket)?.session != session {
-            return None;
-        }
-        self.entries
-            .remove(ticket)
-            .map(|row| (row.key_id, row.sealed))
+
+    fn take<'py>(
+        &self,
+        py: Python<'py>,
+        session: &str,
+        ticket: &str,
+    ) -> PyResult<Option<(String, Bound<'py, pyo3::types::PyString>)>> {
+        let now = timestamp(self.clock.bind(py))?;
+        let entry = {
+            let mut entries = self.entries.lock().unwrap();
+            entries.retain(|_, entry| entry.expires > now);
+            if entries
+                .get(ticket)
+                .is_none_or(|entry| entry.session != session)
+            {
+                return Ok(None);
+            }
+            entries.remove(ticket).unwrap()
+        };
+        let aad = format!("{session}{ticket}");
+        let plain = Zeroizing::new(
+            crypto::unseal(
+                self.secret.bind(py).as_bytes(),
+                &entry.sealed,
+                aad.as_bytes(),
+            )
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("key decryption failed"))?,
+        );
+        let key = std::str::from_utf8(&plain)
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid key"))?;
+        Ok(Some((entry.key_id, pyo3::types::PyString::new(py, key))))
     }
 }
 
-#[pyclass(module = "_cleaner_core")]
-#[derive(Default)]
+type Receipts = IndexMap<(String, String), (f64, String)>;
+
+#[pyclass(frozen, module = "_cleaner_core")]
 struct ManualCopies {
-    entries: IndexMap<(String, String), (f64, String)>,
+    clock: Py<PyAny>,
+    entries: Mutex<Receipts>,
 }
 
 #[pymethods]
 impl ManualCopies {
     #[new]
-    fn new() -> Self {
-        Self::default()
-    }
-    fn remember(&mut self, now: f64, session: String, chat: String, receipt: String) {
-        let key = (session, chat);
-        self.entries.shift_remove(&key);
-        self.entries.insert(key, (now + 86400., receipt));
-        if self.entries.len() > 1024 {
-            self.entries.shift_remove_index(0);
+    fn new(clock: Py<PyAny>) -> Self {
+        Self {
+            clock,
+            entries: Mutex::default(),
         }
     }
-    fn receipt(&mut self, now: f64, session: String, chat: String) -> String {
-        let key = (session, chat);
-        if let Some((expires, value)) = self.entries.get(&key) {
+    fn remember(
+        &self,
+        py: Python<'_>,
+        session: String,
+        chat_id: String,
+        receipt: String,
+    ) -> PyResult<()> {
+        let now = timestamp(self.clock.bind(py))?;
+        let key = (session, chat_id);
+        let mut entries = self.entries.lock().unwrap();
+        entries.shift_remove(&key);
+        entries.insert(key, (now + 86400., receipt));
+        if entries.len() > 1024 {
+            entries.shift_remove_index(0);
+        }
+        Ok(())
+    }
+    fn receipt(&self, py: Python<'_>, session: String, chat_id: String) -> PyResult<String> {
+        let now = timestamp(self.clock.bind(py))?;
+        let key = (session, chat_id);
+        let mut entries = self.entries.lock().unwrap();
+        if let Some((expires, value)) = entries.get(&key) {
             if *expires > now {
-                return value.clone();
+                return Ok(value.clone());
             }
-            self.entries.shift_remove(&key);
+            entries.shift_remove(&key);
         }
-        String::new()
+        Ok(String::new())
     }
 }
 
@@ -339,6 +375,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(body_admission, m)?)?;
     m.add_function(wrap_pyfunction!(key_options, m)?)?;
     jobs::register(m)?;
+    stream::register(m)?;
     admission::register(m)?;
     m.add_function(wrap_pyfunction!(job_positions, m)?)?;
     m.add_function(wrap_pyfunction!(job_batches, m)?)?;

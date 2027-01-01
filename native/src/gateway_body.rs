@@ -1,17 +1,71 @@
 //! Agent request framing. Keep the standard-library codecs for concatenated
 //! gzip members and arbitrary precision JSON numbers. Decode only on the agent
 //! pool and never allocate the entire uncompressed body before checking limits.
-use super::access::error;
 use super::*;
+use crate::text::space;
 use pyo3::exceptions::{PyEOFError, PyOSError, PyRecursionError, PyUnicodeError};
 
-fn refused<T>(py: Python<'_>, status: u16, message: &str) -> PyResult<T> {
+fn refusal<'py>(py: Python<'py>, status: u16, message: &str) -> PyResult<Obj<'py>> {
     let kind = if status == 413 {
         "request_too_large"
     } else {
         "invalid_request_error"
     };
-    error(py, status, kind, "body", message)
+    let options = PyDict::new(py);
+    options.set_item("reason", "body")?;
+    access::service_module(py)?.call_method(
+        "AgentRefused",
+        (status, kind, format!("Cleaner: {message}")),
+        Some(&options),
+    )
+}
+
+fn refused<T>(py: Python<'_>, status: u16, message: &str) -> PyResult<T> {
+    Err(PyErr::from_value(refusal(py, status, message)?))
+}
+
+#[pyfunction]
+fn agent_body_limit(py: Python<'_>, limit: usize) -> PyResult<Obj<'_>> {
+    refusal(
+        py,
+        413,
+        &format!("тело запроса больше {} МиБ", limit / (1024 * 1024)),
+    )
+}
+
+// Build a detached request for the gateway executor. The client /models
+// request has no query or body and always uses the Chat Completions protocol.
+#[pyfunction]
+fn agent_call<'py>(
+    request: &Obj<'py>,
+    caller: &Obj<'py>,
+    protocol: &str,
+    path: &str,
+    body: Option<&Dict<'py>>,
+) -> PyResult<Obj<'py>> {
+    let py = request.py();
+    let headers = PyDict::new(py);
+    headers.call_method1(
+        "update",
+        (request.getattr("headers")?.call_method0("items")?,),
+    )?;
+    let query = if body.is_some() {
+        request.getattr("url")?.getattr("query")?
+    } else {
+        text(py, "")
+    };
+    access::service_module(py)?.call_method1(
+        "AgentCall",
+        (
+            caller.getattr("key")?,
+            caller.getattr("user")?,
+            protocol,
+            path,
+            query,
+            headers,
+            body.cloned().unwrap_or_else(|| PyDict::new(py)),
+        ),
+    )
 }
 
 #[pyfunction]
@@ -99,9 +153,9 @@ fn agent_decode_body<'py>(
     depth: usize,
 ) -> PyResult<Obj<'py>> {
     let py = raw.py();
-    let decoded = match encoding {
+    let decoded = match encoding.trim_matches(space).to_ascii_lowercase().as_str() {
         "" | "identity" => raw.as_any().clone(),
-        "gzip" | "deflate" => agent_inflate(raw, encoding, limit)?,
+        format @ ("gzip" | "deflate") => agent_inflate(raw, format, limit)?,
         _ => {
             return refused(
                 py,
@@ -128,6 +182,13 @@ fn agent_decode_body<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    export!(m, agent_inflate, agent_validate_json, agent_decode_body);
+    export!(
+        m,
+        agent_inflate,
+        agent_validate_json,
+        agent_decode_body,
+        agent_body_limit,
+        agent_call
+    );
     Ok(())
 }

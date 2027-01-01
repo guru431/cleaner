@@ -343,19 +343,60 @@ impl Check<'_, '_> {
         Ok(())
     }
 
-    fn fields(&mut self, conn: &Obj<'_>, tables: &Obj<'_>, version: i64) -> PyResult<()> {
-        for table in tables.try_iter()? {
-            let table = table?;
-            let (table, id, chat, fields) =
-                table.extract::<(String, String, Option<String>, Dict<'_>)>()?;
-            let table = column(&table)?;
-            let id = column(&id)?;
-            let chat = chat.as_deref().map(column).transpose()?;
-            for (name, since) in fields.iter() {
-                if version < since.extract::<i64>()? {
+    fn fields(&mut self, conn: &Obj<'_>, version: i64) -> PyResult<()> {
+        // Only compiled identifiers may enter these SELECTs. Each field
+        // carries the first schema version that stored it encrypted.
+        type Table = (
+            &'static str,
+            &'static str,
+            Option<&'static str>,
+            &'static [(&'static str, i64)],
+        );
+        const TABLES: &[Table] = &[
+            (
+                "chats",
+                "id",
+                Some("id"),
+                &[
+                    ("title", 1),
+                    ("state", 1),
+                    ("undo", 5),
+                    ("last_request", 20),
+                ],
+            ),
+            (
+                "items",
+                "id",
+                Some("chat_id"),
+                &[("original", 1), ("sanitized", 1), ("risk", 2)],
+            ),
+            (
+                "dictionary",
+                "id",
+                None,
+                &[("value", 1), ("aliases", 1), ("comment", 1)],
+            ),
+            ("patterns", "id", None, &[("name", 22), ("regex", 22)]),
+            (
+                "gold",
+                "id",
+                None,
+                &[("text", 2), ("spans", 2), ("metadata", 9)],
+            ),
+            ("providers", "id", None, &[("api_key", 3)]),
+            ("api_keys", "id", None, &[("name", 7)]),
+            (
+                "studio_sessions",
+                "token_hash",
+                None,
+                &[("access_token", 15)],
+            ),
+        ];
+        for &(table, id, chat, fields) in TABLES {
+            for &(name, since) in fields {
+                if version < since {
                     continue;
                 }
-                let name = column(name.extract()?)?;
                 let kind = format!("{table}.{name}");
                 let sql = format!(
                     "SELECT {id}, {}, {name}_enc FROM {table} WHERE {name}_enc IS NOT NULL",
@@ -450,14 +491,13 @@ pub(super) fn verify_content(
     version: i64,
     global: &[u8],
     chats: &Dict<'_>,
-    tables: &Obj<'_>,
 ) -> PyResult<IndexMap<String, usize>> {
     let mut check = Check {
         global,
         chats,
         counts: IndexMap::new(),
     };
-    check.fields(conn, tables, version)?;
+    check.fields(conn, version)?;
     check.history(conn, version)?;
     let row = one(
         conn,

@@ -1,7 +1,7 @@
 //! All choices of one response share two byte limits and lazy restoration
 //! tables. Tool arguments use the exact table and never contribute to the
-//! tolerant text counters. Python owns the block containers so references from
-//! a delta restorer back to its stream remain visible to Python's collector.
+//! tolerant text counters. A fragment only borrows its owner during restoration,
+//! so unfinished replies cannot form cycles with their chat snapshots.
 use super::*;
 
 fn module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
@@ -111,7 +111,7 @@ impl RestorationBudget {
 }
 
 #[pyclass(subclass, module = "_cleaner_core")]
-struct AgentStream {
+pub(super) struct AgentStream {
     #[pyo3(get)]
     state: Py<PyAny>,
     #[pyo3(get)]
@@ -126,6 +126,8 @@ struct AgentStream {
     _link_context: Py<PyAny>,
     #[pyo3(get, set)]
     _exact: Option<Py<PyAny>>,
+    #[pyo3(get, set)]
+    failure_reason: String,
     text: Option<Py<PyAny>>,
 }
 
@@ -155,7 +157,7 @@ impl AgentStream {
 #[pymethods]
 impl AgentStream {
     #[new]
-    fn new(py: Python<'_>, state: Py<PyAny>, settings: Py<PyAny>) -> PyResult<Self> {
+    pub(super) fn new(py: Python<'_>, state: Py<PyAny>, settings: Py<PyAny>) -> PyResult<Self> {
         Ok(Self {
             state,
             settings,
@@ -165,6 +167,7 @@ impl AgentStream {
             _link_context: module(py)?.call_method0("LinkContext")?.unbind(),
             _exact: None,
             text: None,
+            failure_reason: "stream_interrupted".to_owned(),
         })
     }
 
@@ -177,20 +180,36 @@ impl AgentStream {
     }
 }
 
-pub(super) fn delta<'py>(owner: &Obj<'py>) -> PyResult<Obj<'py>> {
-    let py = owner.py();
-    let options = PyDict::new(py);
-    options.set_item("links", owner.getattr("links")?)?;
-    options.set_item("link_context", owner.getattr("_link_context")?)?;
-    module(py)?.call_method(
-        "DeltaRestorer",
-        (
-            owner.getattr("state")?,
-            owner.getattr("settings")?,
-            owner.getattr("_restore_text")?,
-        ),
-        Some(&options),
-    )
+pub(super) struct TextPart {
+    delta: delta::AgentDelta,
+    pub(super) raw: String,
+    pub(super) shown: String,
+}
+
+impl TextPart {
+    pub(super) fn new(owner: &Obj<'_>) -> PyResult<Self> {
+        let delta = delta::AgentDelta::for_stream(
+            owner.py(),
+            owner.getattr("links")?.is_truthy()?,
+            &owner.getattr("_link_context")?,
+        )?;
+        Ok(Self {
+            delta,
+            raw: String::new(),
+            shown: String::new(),
+        })
+    }
+
+    pub(super) fn restore(&mut self, owner: &Obj<'_>, chunk: Option<&str>) -> PyResult<String> {
+        if let Some(value) = chunk {
+            self.raw.push_str(value);
+        }
+        let output = self.delta.restore(owner.py(), chunk, |value| {
+            owner.call_method1("_restore_text", (value,))?.extract()
+        })?;
+        self.shown.push_str(&output);
+        Ok(output)
+    }
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

@@ -210,7 +210,53 @@ fn entity_page<'py>(
     Ok(result)
 }
 
+#[pyfunction]
+fn entity_link(kind: &str, token: &str, page: usize) -> String {
+    super::review::entities_query(kind, page, token)
+}
+
+// No need to restore answers or to run the leak checker when listing
+// replacements. Only an opaque search token may appear in pagination links.
+#[pyfunction]
+fn entity_table<'py>(
+    repo: &Obj<'py>,
+    chat: &str,
+    params: &Obj<'py>,
+    types: &Dict<'py>,
+    size: usize,
+) -> PyResult<Dict<'py>> {
+    use crate::service::callback;
+    let py = repo.py();
+    let state = repo.call_method1("load_state", (chat,))?.get_item(0)?;
+    let items = repo.call_method1("items", (chat,))?;
+    let code = params.call_method1("get", ("type", ""))?;
+    let code = code.extract::<&str>()?;
+    let token = params.call_method1("get", ("search", ""))?;
+    let token = token.extract::<&str>()?;
+    let raw = params.call_method1("get", ("page", "1"))?;
+    let (shown, search) = super::review::entity_filter(repo, chat, code, token)?;
+    let table = entity_page(
+        &state,
+        items.extract()?,
+        types,
+        code,
+        &search,
+        raw.extract()?,
+        size,
+    )?;
+    let number = table.as_any().get_item("number")?.extract()?;
+    let back = entity_link(code, token, number);
+    table.set_item("shown_type", shown)?;
+    table.set_item("query", callback!(py, entity_link, code, token))?;
+    table.set_item("back", back.trim_start_matches('?'))?;
+    table.set_item("search", search)?;
+    table.set_item("search_token", token)?;
+    table.set_item("undo", repo.call_method1("undo_action", (chat,))?)?;
+    Ok(table)
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(entity_table, m)?)?;
     m.add_function(wrap_pyfunction!(entity_page, m)?)?;
     Ok(())
 }

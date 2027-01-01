@@ -2,9 +2,10 @@
 //! Unicode prefix. Only the new suffix goes through restoration, while
 //! clients receive a complete replacement for the displayed prefix.
 use super::{Obj, admin::http_error};
-use crate::text::space;
+use crate::{storage::lock, text::space};
 use indexmap::IndexMap;
 use pyo3::{
+    exceptions::{PyKeyError, PyValueError},
     prelude::*,
     types::{PyDict, PySlice},
 };
@@ -117,10 +118,16 @@ impl AnswerEvents {
     fn failed(&self, message: &str) -> PyResult<String> {
         done("failed", "", "", &IndexMap::new(), Some(message))
     }
+}
 
+impl AnswerEvents {
     // Final restoration uses the latest policies and chat snapshot. A
     // missing chat or failed restoration must not expose the raw response.
-    fn finish(&self, answer: &Obj<'_>, restore: &Obj<'_>) -> PyResult<Option<String>> {
+    fn finish<'py>(
+        &self,
+        answer: &Obj<'py>,
+        restore: impl FnOnce(&Obj<'py>) -> PyResult<Obj<'py>>,
+    ) -> PyResult<Option<String>> {
         if answer.is_none() {
             return self.failed("Ответ удалён").map(Some);
         }
@@ -132,7 +139,7 @@ impl AnswerEvents {
         let (shown, counters) = if self.local {
             (raw.clone(), IndexMap::new())
         } else {
-            let restored = restore.call1((&raw,))?;
+            let restored = restore(&raw)?;
             (
                 restored.getattr("text")?,
                 restored.getattr("counters")?.extract()?,
@@ -147,6 +154,135 @@ impl AnswerEvents {
             error.extract()?,
         )
         .map(Some)
+    }
+}
+
+// One poll runs in a worker. ASGI checks for disconnection before each
+// poll and controls backpressure between the returned frames.
+#[pyclass(module = "_cleaner_core")]
+struct AnswerSubscription {
+    events: AnswerEvents,
+    chat: String,
+    item: String,
+    live: Py<PyAny>,
+    restorer: Py<PyAny>,
+    restore: Option<Py<PyAny>>,
+}
+
+#[pymethods]
+impl AnswerSubscription {
+    #[new]
+    fn new(
+        state: &Obj<'_>,
+        chat: String,
+        item: String,
+        now: f64,
+        wait: f64,
+        restorer: &Obj<'_>,
+        restore: Option<Py<PyAny>>,
+    ) -> PyResult<Self> {
+        let py = state.py();
+        let repo = state.getattr("repo")?;
+        let answer = repo.call_method1("item", (&chat, &item))?;
+        let events = AnswerEvents::new(&answer, restore.is_some(), now, wait)?;
+        let live = state
+            .getattr("service")?
+            .getattr("live")?
+            .call_method1("get", (&item,))?;
+        let current = match repo.call_method1("load_state", (&chat,)) {
+            Err(error) if error.is_instance_of::<PyKeyError>(py) => {
+                return Err(http_error(py, 404, "Ответ не найден")?);
+            }
+            other => other?.get_item(0)?,
+        };
+        let restorer = restorer.call1((current, repo.call_method0("settings")?))?;
+        Ok(Self {
+            events,
+            chat,
+            item,
+            live: live.unbind(),
+            restorer: restorer.unbind(),
+            restore,
+        })
+    }
+
+    fn poll(&mut self, state: &Obj<'_>, clock: &Obj<'_>) -> PyResult<(Vec<String>, bool)> {
+        let py = state.py();
+        let repo = state.getattr("repo")?;
+        let mut frames = Vec::new();
+        let events = &mut self.events;
+        if self.live.is_none(py) && events.api {
+            self.live = state
+                .getattr("service")?
+                .getattr("live")?
+                .call_method1("get", (&self.item,))?
+                .unbind();
+        }
+        let live = self.live.bind(py);
+        let now = || clock.call0()?.extract::<f64>();
+        if (events.api || !live.is_none()) && events.should_poll(now()?) {
+            let status = repo.call_method1("item_status", (&self.chat, &self.item))?;
+            let finished = !live.is_none() && live.getattr("finished")?.is_truthy()?;
+            if let Some((terminal, frame)) = events.queued(status.extract()?, finished, now()?)? {
+                frames.push(frame);
+                if terminal {
+                    return Ok((frames, true));
+                }
+            }
+        }
+        const FAILED: &str = "Не удалось восстановить ответ";
+        if !live.is_none() {
+            let text = live.call_method0("text")?;
+            if text.len()? > events.seen {
+                match events.push(&text, self.restorer.bind(py)) {
+                    Ok(frame) => frames.push(frame),
+                    Err(error) if events.api && error.is_instance_of::<PyValueError>(py) => {
+                        return Ok((vec![events.failed(FAILED)?], true));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if live.is_none() || live.getattr("finished")?.is_truthy()? {
+            let Some(restore) = &self.restore else {
+                frames.push("event: done\ndata: {}\n\n".into());
+                return Ok((frames, true));
+            };
+            let final_item = repo.call_method1("item", (&self.chat, &self.item))?;
+            let result = events.finish(&final_item, |text| {
+                let (current, rules) = {
+                    let _guard = lock(&repo)?;
+                    (
+                        repo.call_method1("load_state", (&self.chat,))?
+                            .get_item(0)?,
+                        repo.call_method0("settings")?,
+                    )
+                };
+                restore.bind(py).call1((current, text, rules))
+            });
+            let frame = match result {
+                Err(error) if error.is_instance_of::<PyKeyError>(py) => {
+                    Some(events.failed("Ответ удалён")?)
+                }
+                Err(error)
+                    if error.is_instance_of::<PyValueError>(py)
+                        || error.matches(
+                            py,
+                            py.import("cleaner.storage.crypto")?
+                                .getattr("CryptoError")?,
+                        )? =>
+                {
+                    Some(events.failed(FAILED)?)
+                }
+                other => other?,
+            };
+            if let Some(frame) = frame {
+                frames.push(frame);
+                return Ok((frames, true));
+            }
+        }
+        frames.push(": keepalive\n\n".into());
+        Ok((frames, false))
     }
 }
 
@@ -226,6 +362,21 @@ fn api_rule(
     body: &Obj<'_>,
     entity_type: &Obj<'_>,
 ) -> PyResult<usize> {
+    super::actions::service_result(
+        service.py(),
+        edit_rule(service, chat, owner, body, entity_type),
+        422,
+        super::actions::MISSING_CHAT,
+    )
+}
+
+fn edit_rule(
+    service: &Obj<'_>,
+    chat: &str,
+    owner: &str,
+    body: &Obj<'_>,
+    entity_type: &Obj<'_>,
+) -> PyResult<usize> {
     let py = service.py();
     let value = body.getattr("value")?;
     let kwargs = PyDict::new(py);
@@ -250,6 +401,7 @@ fn api_rule(
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AnswerEvents>()?;
+    m.add_class::<AnswerSubscription>()?;
     m.add_function(wrap_pyfunction!(deletion_token, m)?)?;
     m.add_function(wrap_pyfunction!(new_api_chat, m)?)?;
     m.add_function(wrap_pyfunction!(api_rule, m)?)

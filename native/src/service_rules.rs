@@ -456,9 +456,8 @@ fn normalized_arguments<'py>(
     }
 }
 
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn run_edit<'py>(
+pub(super) fn run_edit<'py>(
     service: &Obj<'py>,
     chat: &str,
     user: &str,
@@ -546,8 +545,7 @@ fn run_edit<'py>(
     ))
 }
 
-#[pyfunction]
-fn undo_edit<'py>(
+pub(super) fn undo_edit<'py>(
     service: &Obj<'py>,
     chat: &str,
     user: &str,
@@ -582,16 +580,20 @@ fn undo_edit<'py>(
         return changed(py);
     }
     let target = if version.is_none() { &made } else { version };
-    let result =
-        service.call_method1("_edit", (chat, user, "undo", (before,), target, dry, &kind))?;
+    let result = run_edit(
+        service,
+        chat,
+        user,
+        "undo",
+        &(before,).into_pyobject(py)?,
+        target,
+        dry,
+        kind.extract()?,
+        false,
+    )?
+    .unwrap_or_else(|| py.None().into_bound(py));
     if !result.is_none() {
         result.setattr("action", kind)?;
     }
     Ok(result)
-}
-
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(run_edit, m)?)?;
-    m.add_function(wrap_pyfunction!(undo_edit, m)?)?;
-    Ok(())
 }

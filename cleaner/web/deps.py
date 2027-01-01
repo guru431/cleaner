@@ -1,7 +1,7 @@
 """Общее для маршрутов: вошедший пользователь, токен формы, страница по шаблону."""
 import io
 from dataclasses import dataclass
-from datetime import datetime, timedelta, tzinfo
+from datetime import timedelta
 from pathlib import Path
 
 from jinja2 import pass_context
@@ -20,6 +20,7 @@ from cleaner.web import auth, i18n
 
 SESSION_COOKIE = "cleaner_session"
 WORKSPACE_COOKIE = "__Host-cleaner_workspace"
+SESSION_COOKIES = (SESSION_COOKIE, WORKSPACE_COOKIE)
 IDLE = timedelta(hours=8)
 # Абсолютный срок сессии от входа. Опрос открытой страницы (задания, ответ облака) обновляет простой, и без предела
 # сессия, как и украденная cookie, жила бы вечно. 12 часов — рабочий день с запасом: днём сессию это не обрывает,
@@ -36,9 +37,7 @@ AGENT_BODY_BYTES = 32 * 1024 * 1024
 templates = Jinja2Templates(directory=Path(__file__).with_name("templates"))
 
 
-def _local(iso: str, tz: tzinfo, language: str = "ru") -> str:
-    fmt = "%Y-%m-%d %H:%M" if language == "en" else "%d.%m.%Y %H:%M"
-    return datetime.fromisoformat(iso).astimezone(tz).strftime(fmt)
+_local = rust.local_date
 
 
 @pass_context
@@ -113,10 +112,7 @@ def cached_viewer(request: Request) -> Viewer:
 
 
 def _viewer(request: Request, *, check_studio: bool) -> Viewer:
-    framed = is_workspace(request)
-    token = request.cookies.get(WORKSPACE_COOKIE if framed else SESSION_COOKIE, "")
-    recheck = timedelta(seconds=15) if framed else studio_oidc.RECHECK
-    grant = rust.viewer_session(request.app.state, token, framed, check_studio, (IDLE, MAX_AGE, recheck))
+    grant = rust.viewer_session(request, SESSION_COOKIES, check_studio, (IDLE, MAX_AGE, studio_oidc.RECHECK))
     if grant is None:
         raise LoginRequired()
     return Viewer(*grant)
@@ -215,51 +211,24 @@ class Upload:
 async def _read_upload(request: Request, csrf: str | None, user_id: str = "", multiple: bool = False) -> list[Upload]:
     """Файл из формы multipart. Предел — max_file_mb (FR-2.2); Cleaner файл на диск не пишет (FR-2.7).
     csrf — токен формы страницы; у программы его нет (None), её открывает ключ доступа."""
-    limit = request.app.state.max_file_bytes
     translate = i18n.for_request(request) if csrf is not None else i18n.identity
-    too_large = translate("Файл больше {limit} МБ", limit=limit // (1024 * 1024))
-    length = request.headers.get("content-length", "0")
     count = MAX_BATCH_FILES if multiple else 1
-    # Предел на весь пакет. На разборе одновременно живут буфер multipart и извлечённые bytes, плюс текст очистки.
-    text_memory = request.app.state.service.max_text_chars * 8
-    budget = request.app.state.jobs.budget
-    capacity = min(budget.user_bytes, budget.max_bytes)
-    try:
-        plan = rust.UploadBudget(length, limit, _UPLOAD_OVERHEAD, text_memory, capacity)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-
-    def cost(received, parts):
-        exceeded, size = plan.cost(received, parts)
-        if exceeded:
-            raise HTTPException(413, too_large)
-        if size is None or size > capacity:
-            raise HTTPException(413, translate("Размер загрузки превышает бюджет памяти обработки"))
-        return size
-
-    reserve = budget.reserve(user_id, cost(0, 1))
+    incoming = rust.IncomingUpload(request, user_id, _UPLOAD_OVERHEAD, translate)
     parser = None
     form = None
     try:
-        received = 0
-
-        def reserve_file(parts):
-            reserve.grow(cost(received, parts), parts)
-
         async def bounded_stream():
-            nonlocal received
             async for chunk in request.stream():
-                received += len(chunk)
-                reserve_file(reserve.count)
+                incoming.receive(chunk)
                 yield chunk
 
         if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
             raise HTTPException(400, "Выберите файл")
         parser = MemoryMultipart(request.headers, bounded_stream(), max_files=count, max_fields=4 + 3 * count,
                                  max_part_size=_UPLOAD_OVERHEAD)
-        parser.reserve_file = reserve_file
+        parser.reserve_file = incoming.grow
         form = await parser.parse()
-        return plan.unpack(form, csrf, reserve, too_large, Upload, MemoryBuffer)
+        return incoming.unpack(form, csrf, Upload, MemoryBuffer)
     except MultiPartException:
         raise HTTPException(400, translate("Неверная форма загрузки (не больше {count} файлов)", count=count)) from None
     finally:
@@ -271,7 +240,7 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
                 # parse() закрывает файлы лишь для MultiPartException: disconnect/CancelledError/413 также требуют cleanup.
                 for file in parser._files_to_close_on_error:
                     file.close()
-            reserve.release()
+            incoming.close()
 
 
 async def get_upload(request: Request, viewer: Viewer = Depends(get_viewer)):
@@ -297,17 +266,9 @@ async def get_api_upload(request: Request, caller: ApiCaller = Depends(get_api_c
 
 
 def page(request: Request, name: str, viewer: Viewer | None, status_code: int = 200, **context: object) -> HTMLResponse:
-    workspace = is_workspace(request)
-    language = i18n.language_for(request, workspace)
-    response = templates.TemplateResponse(
-        request, name,
-        {"viewer": viewer, "csrf": viewer.session.csrf if viewer else "", "tz": request.app.state.tz,
-         "workspace_origin": request.app.state.studio_oidc.issuer if viewer and workspace else "",
-         "language": language, "translate": i18n.translator(language),
-         "language_url": i18n.switch_url(request, name, language, context.get("back")),
-         "client_messages": i18n.CLIENT_MESSAGES if language == "en" else {}, **context},
-        status_code=status_code,
-    )
+    fields, language, workspace, save = rust.page_context(request, name, viewer, context, i18n)
+    response = templates.TemplateResponse(request, name, fields, status_code=status_code)
     response.headers["Content-Language"] = language
-    i18n.remember_language(request, response, language, workspace)
+    if save:
+        i18n.remember_language(request, response, language, workspace)
     return response

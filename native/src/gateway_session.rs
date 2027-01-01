@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 // outstanding request tries to put its snapshot back in the cache.
 #[pyclass(module = "_cleaner_core")]
 #[derive(Default)]
-struct AgentStateCache(IndexMap<String, (i64, Py<PyAny>)>);
+pub(super) struct AgentStateCache(IndexMap<String, (i64, Py<PyAny>)>);
 
 #[pymethods]
 impl AgentStateCache {
@@ -23,7 +23,7 @@ impl AgentStateCache {
         self.0.contains_key(chat)
     }
 
-    fn lookup(&mut self, py: Python<'_>, chat: &str, version: i64) -> Option<Py<PyAny>> {
+    pub(super) fn lookup(&mut self, py: Python<'_>, chat: &str, version: i64) -> Option<Py<PyAny>> {
         let (index, _, (saved, state)) = self.0.get_full(chat)?;
         if *saved != version {
             return None;
@@ -33,7 +33,7 @@ impl AgentStateCache {
         Some(state)
     }
 
-    fn remember(
+    pub(super) fn remember(
         &mut self,
         chat: String,
         version: i64,

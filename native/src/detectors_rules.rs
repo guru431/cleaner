@@ -1,6 +1,4 @@
-//! First-layer candidate classification. The lexical patterns retain
-//! backreferences and lookarounds, the core resolves overlapping number
-//! classes, context windows, calendar validity and checksum precedence.
+//! First-layer recognition, context windows, calendar validity and checksum precedence.
 use super::{Input, Range, space};
 use crate::{
     identifiers::valid,
@@ -308,136 +306,77 @@ pub fn detect(text: &str, rules: &Rules) -> Option<Vec<Detected>> {
     Some(out)
 }
 
-#[cfg(any(feature = "python", test))]
+#[path = "detectors_contacts.rs"]
+mod contacts;
 #[path = "detectors_numeric.rs"]
 mod numeric;
 
+pub fn scan(
+    text: &str,
+    excluded: &HashSet<String>,
+    domains: &HashSet<String>,
+) -> Option<Vec<Detected>> {
+    let (emails, logins) = contacts::candidates(text);
+    let mut out = crate::contacts::classify(text, &emails, &logins, excluded, domains)?;
+    let mut replace = false;
+    let mut numeric = false;
+    let mut names = false;
+    for c in text.chars() {
+        numeric |= decimal(c);
+        let substitute =
+            (c != ' ' && spacing(c)) || matches!(c, '\u{2010}'..='\u{2015}' | '\u{2212}');
+        replace |= substitute;
+        names |= substitute || matches!(c, ' ' | '\t');
+    }
+    if !numeric && !names {
+        return Some(out);
+    }
+    let adjusted = replace.then(|| typography(text));
+    let text = adjusted.as_deref().unwrap_or(text);
+    let input = Input::new(text);
+    let people = if names {
+        contacts::people(&input)
+    } else {
+        vec![]
+    };
+    if !numeric {
+        out.extend(people.into_iter().map(|(a, b)| (a, b, "PERSON", false)));
+        return Some(out);
+    }
+    let mut rules = Rules::new();
+    rules.insert("person".into(), people);
+    let dates = re!(r"(?i)дата рождения|д\.р\.|г\.р\.|родил|born|dob|date of birth|birthday")
+        .is_match(text);
+    numeric::collect(&input, dates, &mut rules);
+    out.extend(detect(text, &rules)?);
+    Some(out)
+}
+
 #[cfg(feature = "python")]
 pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
-    use super::{
-        Words,
-        capture::{Obj, group, matches, span},
-        invalid,
-    };
-    use pyo3::{prelude::*, types::PyString};
-
-    #[derive(FromPyObject)]
-    struct Patterns<'py> {
-        email: Obj<'py>,
-        login: Obj<'py>,
-        names: Obj<'py>,
-        numbers: Vec<(String, Obj<'py>)>,
-        written: Obj<'py>,
-    }
+    use super::{Words, invalid};
+    use pyo3::prelude::*;
 
     #[pyfunction]
-    fn detect_rules<'py>(
-        source: &Obj<'py>,
-        patterns: Patterns<'py>,
-        ctx: &Obj<'py>,
+    fn detect_rules(
+        py: Python<'_>,
+        text: &str,
+        ctx: &Bound<'_, PyAny>,
         mut excluded: Words,
     ) -> PyResult<Vec<Detected>> {
-        let py = source.py();
-        let text = source.extract::<&str>()?;
-        let mut emails = vec![];
-        let mut logins = vec![];
-        if text.contains('@') || text.contains("%40") {
-            for m in matches(&patterns.email, source)? {
-                emails.push(span(&m?)?);
-            }
-        }
-        if text.contains("://") {
-            for m in matches(&patterns.login, source)? {
-                logins.push(group(&m?, "login")?);
-            }
-        }
-        let mut out = vec![];
-        if !emails.is_empty() || !logins.is_empty() {
+        let domains = if text.contains('@') || text.contains("%40") {
             excluded.extend(
                 ctx.getattr("builtin")?
                     .getattr("builtin_accounts")?
                     .extract::<Words>()?,
             );
-            let domains = ctx.getattr("issued_domains")?.extract::<Words>()?;
-            out = py
-                .detach(|| crate::contacts::classify(text, &emails, &logins, &excluded, &domains))
-                .ok_or_else(invalid)?;
-        }
-        let (adjusted, numeric, names, dates) = rule_inputs(py, text);
-        let value = adjusted.as_deref().map(|s| PyString::new(py, s).into_any());
-        let target = value.as_ref().unwrap_or(source);
-        let mut people = vec![];
-        if names {
-            for m in matches(&patterns.names, target)? {
-                let m = m?;
-                people.push(
-                    m.call_method1("span", (m.getattr("lastindex")?,))?
-                        .extract::<Range>()?,
-                );
-            }
-        }
-        if !numeric {
-            out.extend(people.into_iter().map(|(a, b)| (a, b, "PERSON", false)));
-            return Ok(out);
-        }
-        let mut rules = Rules::new();
-        rules.insert("person".into(), people);
-        for (name, pattern) in patterns.numbers {
-            let mut rows = vec![];
-            for m in matches(&pattern, target)? {
-                rows.push(span(&m?)?);
-            }
-            rules.insert(name, rows);
-        }
-        let mut written = vec![];
-        if dates {
-            for m in matches(&patterns.written, target)? {
-                written.push(span(&m?)?);
-            }
-        }
-        rules.insert("written".into(), written);
-        let text = adjusted.as_deref().unwrap_or(text);
-        out.extend(
-            py.detach(|| {
-                numeric::collect(text, dates, &mut rules);
-                detect(text, &rules)
-            })
-            .ok_or_else(invalid)?,
-        );
-        Ok(out)
+            ctx.getattr("issued_domains")?.extract::<Words>()?
+        } else {
+            Words::new()
+        };
+        py.detach(|| scan(text, &excluded, &domains))
+            .ok_or_else(invalid)
     }
-    fn rule_inputs(py: Python<'_>, text: &str) -> (Option<String>, bool, bool, bool) {
-        py.detach(|| {
-            let mut replace = false;
-            let mut numeric = false;
-            let mut names = false;
-            for c in text.chars() {
-                numeric |= decimal(c);
-                let substitute =
-                    (c != ' ' && spacing(c)) || matches!(c, '\u{2010}'..='\u{2015}' | '\u{2212}');
-                replace |= substitute;
-                names |= substitute || matches!(c, ' ' | '\t');
-            }
-            let adjusted = replace.then(|| typography(text));
-            let dates = numeric && {
-                let lower = adjusted.as_deref().unwrap_or(text).to_lowercase();
-                [
-                    "дата рождения",
-                    "д.р.",
-                    "г.р.",
-                    "родил",
-                    "born",
-                    "dob",
-                    "date of birth",
-                    "birthday",
-                ]
-                .iter()
-                .any(|w| lower.contains(w))
-            };
-            (adjusted, numeric, names, dates)
-        })
-    }
-
     m.add_function(wrap_pyfunction!(detect_rules, m)?)?;
     Ok(())
 }

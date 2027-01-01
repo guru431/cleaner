@@ -103,6 +103,37 @@ pub fn ipv4(text: &str) -> Vec<V4> {
     out
 }
 
+pub fn ipv6(text: &str) -> Vec<Range> {
+    if !re!(r":[A-Fa-f0-9]{0,4}:").is_match(text) {
+        return vec![];
+    }
+    let input = Input::new(text);
+    let pattern = re!(concat!(
+        r"^(?:((?:[0-9A-Fa-f]{0,4}:){2,6}\d{1,3}(?:\.\d{1,3}){3})(?:[^\p{L}\p{N}_.]|\z)",
+        r"|((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?:[^\p{L}\p{N}_:]|\z))"
+    ));
+    let mut out = vec![];
+    let mut from = 0;
+    for (colon, _) in text.match_indices(':') {
+        let before = text[..colon].trim_end_matches(word);
+        if before.len() < from || before.ends_with([':', '.']) {
+            continue;
+        }
+        // "Source:2001:..." may contain a label. A short sequence of
+        // hexadecimal digits before the colon is part of the address.
+        let field = &text[before.len()..colon];
+        let label = field.chars().nth(4).is_some()
+            || field.chars().any(|c| !decimal(c) && !c.is_ascii_hexdigit());
+        let start = if label { colon + 1 } else { before.len() };
+        if let Some(caps) = pattern.captures(&text[start..]) {
+            let address = caps.get(1).or_else(|| caps.get(2)).unwrap();
+            from = start + address.end();
+            out.push((input.position(start), input.position(from)));
+        }
+    }
+    out
+}
+
 fn mac_field(before: &str) -> bool {
     let trimmed = before.trim_end_matches([' ', '\t']);
     let prefix = if let Some(label) = trimmed.strip_suffix([':', '=']) {
@@ -131,6 +162,19 @@ pub fn macs(text: &str) -> Vec<Range> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn addresses_after_a_field_and_mixed_ipv4_tails() {
+        let text = "🌿 Адрес:2001:db8::1 ::ffff:10.20.30.40 64:ff9b::10.1.2.3";
+        let input = Input::new(text);
+        let found: Vec<_> = ipv6(text)
+            .into_iter()
+            .map(|r| input.slice(r).unwrap())
+            .collect();
+        assert_eq!(
+            found,
+            ["2001:db8::1", "::ffff:10.20.30.40", "64:ff9b::10.1.2.3"]
+        );
+    }
     #[test]
     fn escaped_dots_and_compact_mac_fields() {
         let text = r"🌿 _10.2.3.4_ 10\.2\.3\.5 10.1\.2.3 10.1.2.3.4 IP:16909060";

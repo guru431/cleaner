@@ -32,7 +32,7 @@ pub(super) fn under<T>(guard: Obj<'_>, run: impl FnOnce() -> PyResult<T>) -> PyR
 }
 
 #[pyfunction]
-fn agent_prune(service: &Obj<'_>) -> PyResult<()> {
+pub(super) fn agent_prune(service: &Obj<'_>) -> PyResult<()> {
     let py = service.py();
     let module = service_module(py)?;
     let now = service.call_method0("_now")?;
@@ -156,7 +156,7 @@ fn with_client<'py, T>(
 }
 
 #[pyfunction]
-fn agent_client_models<'py>(service: &Obj<'py>, call: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn agent_client_models<'py>(service: &Obj<'py>, call: &Obj<'py>) -> PyResult<Obj<'py>> {
     let py = service.py();
     let module = service_module(py)?;
     let proto = module.getattr("PROTOCOLS")?.get_item("chat")?;
@@ -209,7 +209,7 @@ fn agent_client_models<'py>(service: &Obj<'py>, call: &Obj<'py>) -> PyResult<Obj
 }
 
 #[pyfunction]
-fn agent_handle<'py>(service: &Obj<'py>, call: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn agent_handle<'py>(service: &Obj<'py>, call: &Obj<'py>) -> PyResult<Obj<'py>> {
     let started = Instant::now();
     if !wire::agent_valid_lists(call.getattr("body")?.cast()?)? {
         return reject(service, call, None, 400, "body", "неверный список блоков");

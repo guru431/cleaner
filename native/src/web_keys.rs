@@ -108,13 +108,13 @@ fn web_key_revoke_all(repo: &Obj<'_>, user: &Obj<'_>, shown: Option<&str>) -> Py
 }
 
 #[pyfunction]
-fn web_key_action(repo: &Obj<'_>, viewer: &Obj<'_>, id: &str, restart: bool) -> PyResult<bool> {
+fn web_key_action(repo: &Obj<'_>, viewer: &Obj<'_>, id: &str, restart: bool) -> PyResult<()> {
     let user = viewer.getattr("user")?.getattr("id")?;
     let key = repo.call_method1("api_key", (id,))?;
     if key.is_none()
         || (!key.getattr("user_id")?.eq(&user)? && !viewer.getattr("is_admin")?.is_truthy()?)
     {
-        return Ok(false);
+        return Err(http_error(repo.py(), 404, "Ключ не найден")?);
     }
     let (action, event) = if restart {
         ("restart_key_chat", "key_restarted")
@@ -123,8 +123,7 @@ fn web_key_action(repo: &Obj<'_>, viewer: &Obj<'_>, id: &str, restart: bool) -> 
     };
     let id = key.getattr("id")?;
     repo.call_method1(action, (&id,))?;
-    audit(repo, event, &user, "id", &id)?;
-    Ok(true)
+    audit(repo, event, &user, "id", &id)
 }
 
 fn translated<'py>(catalog: &Dict<'py>, translate: &Obj<'py>) -> PyResult<Dict<'py>> {
@@ -171,19 +170,36 @@ fn details<'py>(
 }
 
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
 fn web_keys_page<'py>(
-    repo: &Obj<'py>,
+    request: &Obj<'py>,
     viewer: &Obj<'py>,
-    query: &Obj<'py>,
-    base: &str,
-    tls: bool,
     translate: &Obj<'py>,
-    issued: &str,
-    stored: &Obj<'py>,
     allowed: &Obj<'py>,
 ) -> PyResult<Dict<'py>> {
-    let py = repo.py();
+    let py = request.py();
+    let state = request.getattr("app")?.getattr("state")?;
+    let repo = state.getattr("repo")?;
+    let query = request.getattr("query_params")?;
+    let session = viewer.getattr("session")?.getattr("token_hash")?;
+    let ticket = query.call_method1("get", ("issued", ""))?;
+    let grant = state
+        .getattr("issued_keys")?
+        .call_method1("take", (session, ticket))?;
+    let (issued, stored) = if grant.is_none() {
+        (
+            pyo3::types::PyString::new(py, "").into_any(),
+            py.None().into_bound(py),
+        )
+    } else {
+        (
+            grant.get_item(1)?,
+            repo.call_method1("api_key", (grant.get_item(0)?,))?,
+        )
+    };
+    let issued = issued.extract::<&str>()?;
+    let base = request.getattr("base_url")?.str()?;
+    let base = base.extract::<&str>()?;
+    let tls = state.getattr("cert_file")?.is_truthy()?;
     let strings = py.import("cleaner.web.routes_keys")?;
     let protocols = strings.getattr("PROTOCOL_LABELS")?;
     let permissions = strings.getattr("RIGHTS")?;
@@ -199,13 +215,11 @@ fn web_keys_page<'py>(
         None
     };
     let keys = repo.call_method1("api_keys", (owner,))?;
-    let logins = PyDict::new(py);
-    if admin {
-        for user in repo.call_method0("users")?.try_iter()? {
-            let user = user?;
-            logins.set_item(user.getattr("id")?, user.getattr("login")?)?;
-        }
-    }
+    let logins = if admin {
+        crate::web::audit::logins(&repo.call_method0("users")?)?
+    } else {
+        PyDict::new(py)
+    };
     let gateway = PyList::empty(py);
     let names = PyDict::new(py);
     let mut providers = HashMap::new();
@@ -303,7 +317,7 @@ fn web_keys_page<'py>(
     }
     let cert = translate.call1((strings.getattr("CERT")?,))?;
     let (snippets, check) = settings::snippets(
-        stored,
+        &stored,
         issued,
         base,
         tls,

@@ -29,12 +29,9 @@ type Set = HashSet<String>;
 #[derive(FromPyObject)]
 struct Grammar<'py> {
     link: Obj<'py>,
-    hosts: Obj<'py>,
-    mailto: Obj<'py>,
     nested: Obj<'py>,
     arguments: Obj<'py>,
     address: Obj<'py>,
-    start: Obj<'py>,
     readers: Bound<'py, LinkReaders>,
     bare: Bound<'py, BareLinks>,
     suffix: Obj<'py>,

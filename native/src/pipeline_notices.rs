@@ -6,9 +6,77 @@ use indexmap::{IndexMap, IndexSet};
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
-    types::{PyDict, PyList, PyTuple},
+    types::{PyDict, PyList, PySlice, PyString, PyTuple},
 };
 use std::collections::{HashMap, HashSet};
+
+// A hit owns a reference to the source string, not a second copy of the
+// document. Offsets are Unicode positions, matching the rest of the API.
+#[pyclass(frozen, name = "Hit", module = "cleaner.core.surrogates")]
+struct Hit {
+    start: usize,
+    end: usize,
+    #[pyo3(get)]
+    key: String,
+    #[pyo3(get)]
+    string: Py<PyString>,
+}
+
+#[pymethods]
+impl Hit {
+    #[new]
+    fn new(start: usize, end: usize, key: String, string: Py<PyString>) -> Self {
+        Self {
+            start,
+            end,
+            key,
+            string,
+        }
+    }
+
+    fn start(&self) -> usize {
+        self.start
+    }
+
+    fn end(&self) -> usize {
+        self.end
+    }
+
+    fn span(&self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+
+    fn group<'py>(&self, py: Python<'py>) -> PyResult<Obj<'py>> {
+        let slice = PySlice::new(py, self.start as isize, self.end as isize, 1);
+        self.string.bind(py).get_item(slice)
+    }
+}
+
+#[pyfunction]
+fn surrogate_hits(
+    table: &Surrogates,
+    source: &Bound<'_, PyString>,
+    loose: bool,
+) -> PyResult<Vec<Hit>> {
+    let text = source.to_str()?;
+    let matches = source.py().detach(|| table.0.find(text, loose));
+    Ok(matches
+        .into_iter()
+        .map(|(a, b, key)| Hit::new(a, b, key, source.clone().unbind()))
+        .collect())
+}
+
+#[pyfunction]
+fn surrogate_ranges(py: Python<'_>, table: &Surrogates, text: &str) -> Vec<(usize, usize)> {
+    py.detach(|| {
+        table
+            .0
+            .find(text, true)
+            .into_iter()
+            .map(|(a, b, _)| (a, b))
+            .collect()
+    })
+}
 
 #[pyfunction]
 fn surrogate_owners(table: &Dict<'_>, key: &str) -> PyResult<Vec<String>> {
@@ -215,13 +283,16 @@ fn pasted_notices<'py>(
 ) -> PyResult<List<'py>> {
     let mut rows = Vec::with_capacity(hits.len());
     for hit in hits {
-        let (a, b) = hit.call_method0("span")?.extract::<(usize, usize)>()?;
-        rows.push((a, b, hit.getattr("key")?.extract()?));
+        let hit = hit.cast::<Hit>()?.get();
+        rows.push((hit.start, hit.end, hit.key.clone()));
     }
     notices(state, &rows, &open, &blocked_types(settings)?, classes)
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("SurrogateHit", m.py().get_type::<Hit>())?;
+    m.add_function(wrap_pyfunction!(surrogate_hits, m)?)?;
+    m.add_function(wrap_pyfunction!(surrogate_ranges, m)?)?;
     m.add_function(wrap_pyfunction!(surrogate_owners, m)?)?;
     m.add_function(wrap_pyfunction!(held_keys, m)?)?;
     m.add_function(wrap_pyfunction!(held_types, m)?)?;

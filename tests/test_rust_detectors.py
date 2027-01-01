@@ -1,5 +1,6 @@
 """Rust detector contracts on synthetic server input."""
 import json
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,37 @@ from cleaner.core.detect import dictionary, llm, ner
 from cleaner.core.detect.base import DetectContext
 from cleaner.core.detect.merge import MergedSpan
 from cleaner.core.types import EntityType as T, Policy, Settings
+
+
+def test_ner_load_publishes_only_a_complete_pair_and_retries(tmp_path, monkeypatch, caplog):
+    from cleaner.core.detect import ner_models
+    from cleaner.core.detect.base import DetectorError
+
+    calls = []
+
+    def tagger(path):
+        calls.append(path.name)
+        if len(calls) == 2:
+            raise RuntimeError("synthetic private detail")
+        return path.name
+
+    first, second = ner_models.RUBERT_DIR, ner_models.GLINER_DIR
+    monkeypatch.setattr(ner_models, "RubertTagger", tagger)
+    monkeypatch.setattr(ner_models, "GlinerTagger", tagger)
+    models = ner_models.NerModels(tmp_path)
+    (tmp_path / first).mkdir()
+    with pytest.raises(DetectorError, match="модели не загружены"):
+        models.layer()
+    assert not calls
+    (tmp_path / second).mkdir()
+    with pytest.raises(DetectorError, match="models verify") as error:
+        models.layer()
+    assert "synthetic private detail" not in str(error.value) + caplog.text
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        layers = list(pool.map(lambda _: models.layer(), range(8)))
+    assert all(layer is layers[0] for layer in layers)
+    assert layers[0].taggers == (first, second)
+    assert calls == [first, second, first, second]
 
 
 @pytest.mark.parametrize("policy", list(Policy))

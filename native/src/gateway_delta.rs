@@ -19,7 +19,7 @@ fn run_start(s: &str, at: usize) -> usize {
 }
 
 #[pyclass(module = "_cleaner_core")]
-struct AgentDelta {
+pub(super) struct AgentDelta {
     links: bool,
     max_bytes: usize,
     openers: usize,
@@ -28,6 +28,53 @@ struct AgentDelta {
     parsed: usize,
     spent: usize,
     raw: Option<Vec<String>>,
+}
+
+impl AgentDelta {
+    pub(super) fn for_stream(py: Python<'_>, links: bool, context: &Obj<'_>) -> PyResult<Self> {
+        if links {
+            // Until the last chunk the browser may still receive a <base> tag.
+            context.setattr("base", true)?;
+        }
+        let module = py.import("cleaner.core.agent.stream")?;
+        Ok(Self::new(
+            links,
+            module.getattr("LINK_BYTES")?.extract()?,
+            module.getattr("LINK_OPENERS")?.extract()?,
+            module.getattr("PARSE_FACTOR")?.extract()?,
+        ))
+    }
+
+    pub(super) fn restore(
+        &mut self,
+        py: Python<'_>,
+        chunk: Option<&str>,
+        original: impl FnOnce(&str) -> PyResult<String>,
+    ) -> PyResult<String> {
+        let (mut output, piece) = match chunk {
+            Some(value) if !self.links => (String::new(), self.plain(value)),
+            Some(value) => {
+                let module = py.import("cleaner.core.agent.stream")?;
+                self.feed(
+                    value,
+                    &module.getattr("link_spans")?,
+                    &module.getattr("open_ends")?,
+                    &module.getattr("pending_opener")?,
+                    &module.getattr("opener_tail")?,
+                )?
+            }
+            None => (String::new(), self.finish()),
+        };
+        if !piece.is_empty() {
+            output.push_str(&original(&piece)?);
+        }
+        Ok(output)
+    }
+
+    fn plain(&mut self, chunk: &str) -> String {
+        self.held.push_str(chunk);
+        self.take(delta_cut(&self.held, false))
+    }
 }
 
 #[pymethods]
@@ -60,9 +107,7 @@ impl AgentDelta {
         opener: &Obj<'_>,
     ) -> PyResult<Piece> {
         if !self.links {
-            self.held.push_str(chunk);
-            let cut = delta_cut(&self.held, false);
-            return Ok((String::new(), self.take(cut)));
+            return Ok((String::new(), self.plain(chunk)));
         }
         let mut shown = String::new();
         let mut chunk = chunk;
@@ -198,6 +243,79 @@ impl AgentDelta {
     }
 }
 
+#[pyclass(module = "_cleaner_core")]
+struct DeltaRestorer {
+    delta: AgentDelta,
+    #[pyo3(get)]
+    original: Py<PyAny>,
+    #[pyo3(get)]
+    _link_context: Py<PyAny>,
+}
+
+impl DeltaRestorer {
+    fn restore(&mut self, py: Python<'_>, chunk: Option<&str>) -> PyResult<String> {
+        self.delta.restore(py, chunk, |value| {
+            self.original.bind(py).call1((value,))?.extract()
+        })
+    }
+}
+
+#[pymethods]
+impl DeltaRestorer {
+    #[new]
+    #[pyo3(signature=(state,settings,original=None,*,links=false,link_context=None))]
+    fn new(
+        state: &Obj<'_>,
+        settings: &Obj<'_>,
+        original: Option<Py<PyAny>>,
+        links: bool,
+        link_context: Option<Py<PyAny>>,
+    ) -> PyResult<Self> {
+        let py = state.py();
+        let module = py.import("cleaner.core.agent.stream")?;
+        let context = match link_context {
+            Some(value) => value,
+            None => module.call_method0("LinkContext")?.unbind(),
+        };
+        let delta = AgentDelta::for_stream(py, links, context.bind(py))?;
+        let original = match original {
+            Some(value) => value,
+            None => {
+                let options = PyDict::new(py);
+                options.set_item("links", links)?;
+                options.set_item("link_context", &context)?;
+                module
+                    .call_method("originals", (state, settings), Some(&options))?
+                    .unbind()
+            }
+        };
+        Ok(Self {
+            delta,
+            original,
+            _link_context: context,
+        })
+    }
+
+    #[getter]
+    fn links(&self) -> bool {
+        self.delta.links
+    }
+
+    #[getter]
+    fn text(&self) -> &str {
+        self.delta.text()
+    }
+
+    fn feed(&mut self, py: Python<'_>, chunk: &str) -> PyResult<String> {
+        self.restore(py, Some(chunk))
+    }
+
+    fn finish(&mut self, py: Python<'_>) -> PyResult<String> {
+        self.restore(py, None)
+    }
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<AgentDelta>()
+    m.add_class::<AgentDelta>()?;
+    m.add_class::<DeltaRestorer>()
 }

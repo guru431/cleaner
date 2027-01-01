@@ -71,13 +71,25 @@ enum Kind {
     Document,
     Date,
     Snils,
+    Russian,
+    International,
+    Local,
+    Iban,
+    Written,
 }
 
 fn scan(input: &Input<'_>, pattern: &Regex, kind: Kind) -> Vec<Range> {
     let mut out = vec![];
     let text = input.text;
     let mut from = 0;
-    while let Some(m) = pattern.find_at(text, from) {
+    // International numbers and IBANs have variable-length final groups.
+    // Include the end assertion in the search so an earlier valid grouping
+    // is still tried when the first one stops inside another number or word.
+    let next = |from| match kind {
+        Kind::International | Kind::Iban => pattern.captures_at(text, from)?.get(1),
+        _ => pattern.find_at(text, from),
+    };
+    while let Some(m) = next(from) {
         let left = text[..m.start()].chars().next_back();
         let tail = &text[m.end()..];
         let accepted = match kind {
@@ -92,6 +104,23 @@ fn scan(input: &Input<'_>, pattern: &Regex, kind: Kind) -> Vec<Range> {
                     && !tail.starts_with(decimal)
                     && !decimal_after(tail)
             }
+            Kind::Russian | Kind::International | Kind::Local => {
+                !left.is_some_and(|c| {
+                    c == '+'
+                        || if m.as_str().starts_with('+') {
+                            decimal(c)
+                        } else {
+                            word(c)
+                        }
+                }) && !tail.starts_with(decimal)
+            }
+            Kind::Iban => {
+                !left.is_some_and(|c| c.is_ascii_alphanumeric())
+                    && !tail.starts_with(|c: char| c.is_ascii_alphanumeric())
+            }
+            Kind::Written => {
+                !left.is_some_and(|c| word(c) || c == '.') && !tail.starts_with(decimal)
+            }
         };
         if accepted {
             out.push((input.position(m.start()), input.position(m.end())));
@@ -104,12 +133,40 @@ fn scan(input: &Input<'_>, pattern: &Regex, kind: Kind) -> Vec<Range> {
     out
 }
 
-pub(super) fn collect(text: &str, dates: bool, rules: &mut Rules) {
+pub(super) fn collect(input: &Input<'_>, dates: bool, rules: &mut Rules) {
+    let text = input.text;
     let (plain, runs) = digit_runs(&text.chars().collect::<Vec<_>>());
     rules.insert("number".into(), plain);
     rules.insert("runs".into(), runs);
-    let input = Input::new(text);
     for (name, pattern, kind) in [
+        (
+            "ru",
+            re!(r"(?:\+7|8)(?:(?:[\s\x1c-\x1f()\-&&[^\r\n]]{0,3}|\.)\d){10}"),
+            Kind::Russian,
+        ),
+        (
+            "intl",
+            re!(concat!(
+                r"(\+\d{1,3}[\s\x1c-\x1f(\-&&[^\r\n]]{0,2}\d{1,4}[\s\x1c-\x1f)\-&&[^\r\n]]{0,2}\d{2,4}",
+                r"(?:[\s\x1c-\x1f\-&&[^\r\n]]?\d{2,4}){1,3})(?:\D|\z)"
+            )),
+            Kind::International,
+        ),
+        (
+            "local",
+            re!(concat!(
+                r"\(?\d{3}\)?[\s\x1c-\x1f\-&&[^\r\n]]{0,2}\d{3}",
+                r"[\s\x1c-\x1f\-&&[^\r\n]]?\d{2}[\s\x1c-\x1f\-&&[^\r\n]]?\d{2}"
+            )),
+            Kind::Local,
+        ),
+        (
+            "iban",
+            re!(
+                r"(?i-u:([A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?))(?:[^A-Za-z0-9]|\z)"
+            ),
+            Kind::Iban,
+        ),
         (
             "passport",
             re!(r"\d{2}[ -]?\d{2}[ -]?(?:№ ?)?\d{6}"),
@@ -127,11 +184,29 @@ pub(super) fn collect(text: &str, dates: bool, rules: &mut Rules) {
             Kind::Snils,
         ),
     ] {
-        rules.insert(name.into(), scan(&input, pattern, kind));
+        rules.insert(name.into(), scan(input, pattern, kind));
     }
+    let written = if dates {
+        const MONTH: &str = concat!(
+            r"(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря",
+            r"|january|february|march|april|may|june|july|august|september|october|november|december",
+            r"|янв|февр?|мар|апр|июн|июл|авг|сент?|окт|нояб?|дек|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)\.?"
+        );
+        const GAP: &str = r"[\s\x1c-\x1f&&[^\r\n]]+";
+        scan(
+            input,
+            re!(&format!(
+                r"(?i)(?:\d{{1,2}}{GAP}{MONTH}|{MONTH}{GAP}\d{{1,2}}(?:st|nd|rd|th)?,?){GAP}(?:19|20)\d\d"
+            )),
+            Kind::Written,
+        )
+    } else {
+        vec![]
+    };
+    rules.insert("written".into(), written);
     let dates = if dates {
         scan(
-            &input,
+            input,
             re!(r"\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{4}-\d{2}-\d{2}|\d{2}[./-]\d{2}[./-]\d{2}"),
             Kind::Date,
         )
@@ -159,11 +234,19 @@ pub(super) fn collect(text: &str, dates: bool, rules: &mut Rules) {
 mod tests {
     use super::*;
     #[test]
+    fn international_grouping_retries_at_digit_boundaries() {
+        let input = Input::new("☎ +6633-504365874");
+        let mut rules = Rules::new();
+        collect(&input, false, &mut rules);
+        assert_eq!(input.slice(rules["intl"][0]), Some("+6633-504365874"));
+    }
+
+    #[test]
     fn lexical_boundaries_at_both_ends_of_a_chain() {
         let text = "а12 123456789 - 45 67b 🌿 12.123456789 123.456-789 01 123 - 456 - 789.01";
         let input = Input::new(text);
         let mut rules = Rules::new();
-        collect(text, false, &mut rules);
+        collect(&input, false, &mut rules);
         let hits = |name: &str| {
             rules[name]
                 .iter()

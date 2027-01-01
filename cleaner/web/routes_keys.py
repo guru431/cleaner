@@ -1,14 +1,12 @@
 """Страница «Ключи» (FR-13.1; спецификация 2026-10-28, разделы 6.1 и 16): ключи доступа программ к /api/v1 и ключи
 шлюза агентов с доступом к модели подключения. Ключ показывается один раз — на странице сразу после выпуска; в базе —
 его хэш и последние четыре знака."""
-import threading
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import RedirectResponse, Response
 
 from cleaner.agent_service import CLIENT, GATEWAY_PROTOCOLS, gateway_access
 from cleaner.native import rust
-from cleaner.storage.repo import ApiKey
 from cleaner.web.deps import Viewer, get_form, get_viewer, page, repo_of
 from cleaner.web.i18n import for_request
 
@@ -27,43 +25,15 @@ PROTOCOL_LABELS = {"anthropic": "Anthropic", "openai": "OpenAI Chat Completions"
 CERT = "<путь к файлу сертификата Cleaner на этой машине>"
 
 
-class IssuedKeys:
-    """Однократный показ после POST/Redirect/GET. В памяти — шифротекст, связанный с сессией; в URL — случайный билет."""
-
-    def __init__(self, clock, secret: bytes):
-        self.clock, self.secret = clock, secret
-        self.pending = rust.IssuedKeys()
-        self.lock = threading.Lock()
-
-    def put(self, session: str, key_id: str, key: str, *, user_id: str) -> str:
-        with self.lock:
-            ticket = self.pending.issue(self.clock.now().timestamp(), self.secret, session, user_id, key_id, key)
-            if ticket is None:
-                raise HTTPException(429, "Слишком много ключей ожидают показа. Покажите выпущенные ключи или повторите позже.")
-        return ticket
-
-    def take(self, session: str, ticket: str) -> tuple[str, str] | None:
-        with self.lock:
-            return self.pending.reveal(self.clock.now().timestamp(), self.secret, session, ticket)
-
-    def _prune(self) -> None:
-        with self.lock:
-            self.pending.prune(self.clock.now().timestamp())
-
-
-def _page(request: Request, viewer: Viewer, issued: str = "", issued_key: ApiKey | None = None) -> Response:
-    """Пользователь видит свои ключи, администратор — все, с владельцем (без значений: их нет и в базе)."""
-    context = rust.web_keys_page(
-        repo_of(request), viewer, request.query_params, str(request.base_url), bool(request.app.state.cert_file),
-        for_request(request), issued, issued_key, GATEWAY_PROTOCOLS,
-    )
-    return page(request, "keys.html", viewer, **context)
+# Однократный показ после POST/Redirect/GET. В URL — только случайный билет.
+IssuedKeys = rust.IssuedKeys
 
 
 @router.get("/keys")
 def keys(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
-    issued = request.app.state.issued_keys.take(viewer.session.token_hash, request.query_params.get("issued", ""))
-    response = _page(request, viewer, issued[1], repo_of(request).api_key(issued[0])) if issued else _page(request, viewer)
+    """Пользователь видит свои ключи, администратор — все, с владельцем."""
+    context = rust.web_keys_page(request, viewer, for_request(request), GATEWAY_PROTOCOLS)
+    response = page(request, "keys.html", viewer, **context)
     response.headers["cache-control"] = "no-store"
     response.headers["referrer-policy"] = "no-referrer"
     return response
@@ -88,14 +58,12 @@ def revoke_all_keys(request: Request, form: dict[str, str] = Depends(get_form), 
 @router.post("/keys/{key_id}/disable")
 def disable_key(request: Request, key_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     """Отзыв насовсем — владельцем или администратором."""
-    if not rust.web_key_action(repo_of(request), viewer, key_id, False):
-        raise HTTPException(404, "Ключ не найден")
+    rust.web_key_action(repo_of(request), viewer, key_id, False)
     return RedirectResponse("/keys", status_code=303)
 
 
 @router.post("/keys/{key_id}/restart")
 def restart_key(request: Request, key_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     """«Начать заново» (6.3, FR-5.2): новые разговоры ключа — в новом чате шлюза; идущие доживают в своём."""
-    if not rust.web_key_action(repo_of(request), viewer, key_id, True):
-        raise HTTPException(404, "Ключ не найден")
+    rust.web_key_action(repo_of(request), viewer, key_id, True)
     return RedirectResponse("/keys", status_code=303)

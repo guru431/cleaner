@@ -14,17 +14,38 @@ use pyo3::{
 };
 use std::collections::HashMap;
 
+fn chat_filter(request: &Obj<'_>, workspace: bool) -> PyResult<String> {
+    let cookie = if workspace {
+        "__Host-cleaner-workspace-chat-kind"
+    } else {
+        "cleaner-chat-kind"
+    };
+    let stored = request
+        .getattr("cookies")?
+        .call_method1("get", (cookie, "all"))?;
+    let selected = request
+        .getattr("query_params")?
+        .call_method1("get", ("kind", stored))?;
+    let selected = match selected.extract::<&str>()? {
+        kind @ ("all" | "chat" | "agent") => kind,
+        _ => "all",
+    };
+    request.getattr("state")?.setattr("chat_kind", selected)?;
+    Ok(selected.to_owned())
+}
+
 #[pyfunction]
 fn chat_sidebar<'py>(
     request: &Obj<'py>,
     owner: &str,
     query: &str,
-    selected: &str,
+    workspace: bool,
     client: &str,
     display: &Obj<'py>,
     listed: &Obj<'py>,
 ) -> PyResult<Vec<Obj<'py>>> {
     let py = request.py();
+    let selected = chat_filter(request, workspace)?;
     let state = request.getattr("app")?.getattr("state")?;
     let repo = state.getattr("repo")?;
     let mut keys = HashMap::new();
@@ -53,7 +74,7 @@ fn chat_sidebar<'py>(
         ));
         displayed.push(shown);
     }
-    let activity = if agents && matches!(selected, "all" | "agent") {
+    let activity = if agents && matches!(selected.as_str(), "all" | "agent") {
         repo.call_method1("agent_conversation_activity", (owner,))?
             .extract()?
     } else {
@@ -68,7 +89,7 @@ fn chat_sidebar<'py>(
         keys,
         states.extract()?,
         activity,
-        selected,
+        &selected,
         need,
         query,
     );
@@ -108,7 +129,7 @@ fn chat_sidebar<'py>(
 }
 
 #[pyfunction]
-fn provider_unavailable(
+pub(super) fn provider_unavailable(
     repo: &Obj<'_>,
     provider_id: Option<&str>,
     model: &str,
@@ -309,7 +330,100 @@ fn conversation_page<'py>(
     Ok(page)
 }
 
+type Screen<'py> = (&'static str, Dict<'py>);
+
+// The router has checked ownership. Studio contexts have a counts-only
+// projection even for their owner. Never request the conversation view or
+// ledger for those contexts.
+#[pyfunction]
+fn chat_screen<'py>(
+    request: &Obj<'py>,
+    chat: &Obj<'py>,
+    tr: &Obj<'py>,
+    client: &str,
+    advanced: bool,
+) -> PyResult<Screen<'py>> {
+    let py = request.py();
+    let state = request.getattr("app")?.getattr("state")?;
+    let repo = state.getattr("repo")?;
+    let ui = py.import("cleaner.web.routes_chats")?;
+    let id = chat.getattr("id")?;
+    let id = id.extract::<&str>()?;
+    let kind = chat.getattr("kind")?;
+    let query = request.getattr("query_params")?;
+    let types = py
+        .import("cleaner.web.render")?
+        .getattr("TYPE_NAMES")?
+        .cast_into::<PyDict>()?;
+    let screen = || {
+        if kind.eq(client)? {
+            let totals = super::ledger::client_totals(&repo, id, &query, &types, tr)?;
+            return Ok(("client_chat.html", totals));
+        }
+        if kind.eq("agent")? {
+            let labels = (
+                types,
+                ui.getattr("BLOCK_NAMES")?.cast_into()?,
+                ui.getattr("REASON_NAMES")?.cast_into()?,
+                ui.getattr("_UNREADABLE_NODE")?.cast_into()?,
+            );
+            let checks = (
+                py.import("cleaner.core.agent.walk")?
+                    .getattr("strings_of")?,
+                py.import("cleaner.core.leakcheck")?.getattr("check")?,
+            );
+            let rows = super::ledger::ledger_page(
+                &repo,
+                chat,
+                &query,
+                ui.getattr("LEDGER_PAGE")?.extract()?,
+                tr,
+                labels,
+                checks,
+            )?;
+            return Ok(("agent_chat.html", rows));
+        }
+        let view = state.getattr("service")?.call_method1("view", (id,))?;
+        let local = if advanced {
+            let target = py
+                .import("cleaner.engines")?
+                .call_method1("local_settings", (&repo,))?;
+            let remote = !py
+                .import("cleaner.local_llm")?
+                .call_method1("is_loopback", (target.getattr("url")?,))?
+                .is_truthy()?;
+            Some((target, remote))
+        } else {
+            None
+        };
+        let damaged = py
+            .import("cleaner.core.entities.labels")?
+            .getattr("DAMAGED")?;
+        let page = conversation_page(
+            request,
+            id,
+            &view,
+            tr,
+            ui.getattr("_LISTED_PAGES")?.extract()?,
+            damaged,
+            local,
+        )?;
+        if advanced {
+            page.set_item("gateway", super::actions::gateway_ready(&state)?)?;
+            page.set_item("ocr_all", ui.getattr("OCR_ALL")?)?;
+            page.set_item("layer_names", ui.getattr("LAYER_NAMES")?)?;
+            page.set_item("layer_labels", ui.getattr("LAYER_LABELS")?)?;
+            page.set_item("stages", ui.getattr("STAGES")?)?;
+            Ok(("chat.html", page))
+        } else {
+            Ok(("conversation.html", page))
+        }
+    };
+    super::actions::service_result(py, screen(), 409, super::actions::MISSING_CHAT)
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(chat_screen, m)?)?;
     m.add_function(wrap_pyfunction!(chat_sidebar, m)?)?;
     m.add_function(wrap_pyfunction!(provider_unavailable, m)?)?;
     m.add_function(wrap_pyfunction!(conversation_page, m)?)

@@ -291,7 +291,7 @@ fn check_client<'py>(
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn agent_check<'py>(
+pub(super) fn agent_check<'py>(
     service: &Obj<'py>,
     key: &Obj<'py>,
     user: &Obj<'py>,
@@ -344,10 +344,60 @@ fn agent_check<'py>(
     )
 }
 
+// A Cleaner key in Authorization must never be treated as provider login.
+// Bound the model displayed by the self-test in characters, not UTF-8 bytes.
+#[pyfunction]
+fn agent_http_check<'py>(
+    service: &Obj<'py>,
+    request: &Obj<'py>,
+    caller: &Obj<'py>,
+    family: &str,
+) -> PyResult<Obj<'py>> {
+    let py = request.py();
+    let headers = request.getattr("headers")?;
+    let header = |name| -> PyResult<String> {
+        Ok(headers
+            .call_method1("get", (name, ""))?
+            .extract::<&str>()?
+            .trim_matches(crate::text::space)
+            .to_owned())
+    };
+    let authorization = header("authorization")?;
+    let prefix = service_module(py)?.getattr("API_KEY_PREFIX")?;
+    let model = request
+        .getattr("query_params")?
+        .call_method1("get", ("model", ""))?;
+    let options = PyDict::new(py);
+    options.set_item(
+        "model",
+        model
+            .extract::<&str>()?
+            .chars()
+            .take(200)
+            .collect::<String>(),
+    )?;
+    options.set_item(
+        "tls",
+        request.getattr("url")?.getattr("scheme")?.eq("https")?,
+    )?;
+    options.set_item(
+        "login",
+        access::agent_has_login(&authorization, prefix.extract()?),
+    )?;
+    options.set_item("authorization", authorization)?;
+    options.set_item("upstream", header("x-cleaner-upstream")?)?;
+    service.call_method(
+        "check",
+        (caller.getattr("key")?, caller.getattr("user")?, family),
+        Some(&options),
+    )
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(
         m,
         agent_check_plan,
+        agent_http_check,
         agent_check_result,
         agent_layers,
         agent_check

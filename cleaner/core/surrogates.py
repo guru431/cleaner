@@ -10,25 +10,7 @@ from cleaner.core.types import ChatState, EntityType, Surrogate
 from cleaner.native import rust
 
 
-class Hit:
-    """Найденная замена; повторяет нужную часть интерфейса re.Match."""
-
-    __slots__ = ("_start", "_end", "key", "string")
-
-    def __init__(self, start: int, end: int, key: str, string: str):
-        self._start, self._end, self.key, self.string = start, end, key, string
-
-    def start(self) -> int:
-        return self._start
-
-    def end(self) -> int:
-        return self._end
-
-    def span(self) -> tuple[int, int]:
-        return self._start, self._end
-
-    def group(self) -> str:
-        return self.string[self._start:self._end]
+Hit = rust.SurrogateHit
 
 
 class _Tables:
@@ -67,12 +49,9 @@ class Finder:
         self.table = tables.table
         self.loose = loose
         self.native = tables.native
-        return
 
     def finditer(self, text: str) -> list[Hit]:
-        if not self.table:
-            return []
-        return [Hit(start, end, key, text) for start, end, key in self.native.find(text, self.loose)]
+        return rust.surrogate_hits(self.native, text, self.loose)
 
 
 def owners(state: ChatState, key: str) -> list[str]:
@@ -92,4 +71,4 @@ def held_types(state: ChatState) -> dict[str, tuple[EntityType, ...] | None]:
 
 def find(state: ChatState, text: str) -> list[tuple[int, int]]:
     """Где в тексте стоят замены этого чата, в том числе в другом виде записи."""
-    return [hit.span() for hit in Finder(state, loose=True).finditer(text)]
+    return rust.surrogate_ranges(_tables_of(state).native, text)

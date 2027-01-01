@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 #[path = "api_studio.rs"]
 mod studio;
+pub(crate) use studio::studio_provider;
 
 type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
@@ -108,8 +109,7 @@ pub(crate) fn api_extraction<'py>(meta: &Dict<'py>) -> PyResult<Dict<'py>> {
     Ok(result)
 }
 
-#[pyfunction]
-fn api_text_result<'py>(view: &Obj<'py>, entities: &Dict<'py>) -> PyResult<Dict<'py>> {
+pub(crate) fn api_text_result<'py>(view: &Obj<'py>, entities: &Dict<'py>) -> PyResult<Dict<'py>> {
     let py = view.py();
     let item = view.getattr("item")?;
     let result = PyDict::new(py);
@@ -437,10 +437,9 @@ pub(crate) fn api_restore<'py>(id: &str, result: &Obj<'py>) -> PyResult<Dict<'py
     Ok(output)
 }
 
-#[pyfunction]
-fn api_entities<'py>(
+pub(crate) fn api_entities<'py>(
     entities: &Dict<'py>,
-    names: &Dict<'py>,
+    mut names: indexmap::IndexMap<String, Vec<String>>,
     items: &Bound<'py, PyList>,
 ) -> PyResult<Bound<'py, PyList>> {
     let py = items.py();
@@ -471,10 +470,7 @@ fn api_entities<'py>(
         let row = PyDict::new(py);
         row.set_item("id", &id)?;
         row.set_item("type", kind)?;
-        row.set_item(
-            "replacements",
-            names.call_method1("get", (&id, PyList::empty(py)))?,
-        )?;
+        row.set_item("replacements", names.swap_remove(&id).unwrap_or_default())?;
         row.set_item("original", entity.getattr("restore_value")?)?;
         row.set_item("forms", entity.getattr("forms")?)?;
         row.set_item("count", counts.get(&id).copied().unwrap_or_default())?;
@@ -517,13 +513,11 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     studio::register(m)?;
     m.add_function(wrap_pyfunction!(studio_preview, m)?)?;
     m.add_function(wrap_pyfunction!(api_restore, m)?)?;
-    m.add_function(wrap_pyfunction!(api_entities, m)?)?;
     m.add_function(wrap_pyfunction!(studio_turns, m)?)?;
     m.add_function(wrap_pyfunction!(studio_rule_check, m)?)?;
     m.add_function(wrap_pyfunction!(valid_request_strings, m)?)?;
     m.add_function(wrap_pyfunction!(api_replacements, m)?)?;
     m.add_function(wrap_pyfunction!(api_extraction, m)?)?;
-    m.add_function(wrap_pyfunction!(api_text_result, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_references, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_messages, m)?)?;
     Ok(())

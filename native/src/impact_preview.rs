@@ -1,6 +1,6 @@
 //! Compare two tentative settings snapshots without committing chat state.
 //! Only the owner's previews have a nonzero example budget.
-use crate::service::fields;
+use crate::service::{cached, fields, managed};
 use pyo3::{
     prelude::*,
     types::{PyDict, PyList},
@@ -56,7 +56,51 @@ impl Counts {
 
 type Trial<'py> = (Obj<'py>, String, Obj<'py>);
 
-#[pyfunction]
+// Strict .env processing may allocate labels before rejecting a line.
+// Each side has to keep its original state on refusal. Only stored model
+// spans are replayed, never live requests to a model.
+fn trial<'py>(
+    original: &Obj<'py>,
+    text: &Obj<'py>,
+    settings: &Obj<'py>,
+    input: Option<(&Obj<'py>, &Dict<'py>)>,
+) -> PyResult<Trial<'py>> {
+    let py = original.py();
+    let module = py.import("cleaner.settings_impact")?;
+    let lease = original.getattr("cache_lease")?;
+    if !lease.is_none() && !lease.getattr("active")?.is_truthy()? {
+        return Err(pyo3::exceptions::PyValueError::new_err("Чат удалён"));
+    }
+    let strict = match input {
+        Some((item, _)) => item.getattr("strict_config")?.is_truthy()?,
+        None => true,
+    };
+    let options = fields!(py, "strict_config" => strict);
+    if let Some((item, enabled)) = input {
+        options.set_item("item_id", item.getattr("id")?)?;
+        options.set_item("layers", cached(item, enabled)?.0)?;
+    }
+    let state = if strict {
+        py.import("copy")?.call_method1("deepcopy", (original,))?
+    } else {
+        original.clone()
+    };
+    let suffixes = py
+        .import("cleaner.core.entities.hostmap")?
+        .call_method1("using_suffixes", (settings.getattr("internal_suffixes")?,))?;
+    managed(suffixes, |_| {
+        match module.call_method("sanitize", (&state, text, settings), Some(&options)) {
+            Ok(result) => Ok((result, String::new(), state)),
+            Err(error) if error.matches(py, module.getattr("StrictConfigError")?)? => Ok((
+                py.None().into_bound(py),
+                error.value(py).str()?.extract()?,
+                original.clone(),
+            )),
+            Err(error) => Err(error),
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn preview_chat<'py>(
     items: &List<'py>,
@@ -64,7 +108,7 @@ fn preview_chat<'py>(
     mut new: Obj<'py>,
     before: &Obj<'py>,
     after: &Obj<'py>,
-    trial: &Obj<'py>,
+    enabled: &Dict<'py>,
     restore: &Obj<'py>,
     totals: &Dict<'py>,
     examples: Option<&List<'py>>,
@@ -93,8 +137,9 @@ fn preview_chat<'py>(
             counts.pending += 1;
             continue;
         }
-        let (a, was, old_trial): Trial<'py> = trial.call1((&item, &old, before))?.extract()?;
-        let (b, now, new_trial): Trial<'py> = trial.call1((&item, &new, after))?.extract()?;
+        let text = item.getattr("original")?;
+        let (a, was, old_trial) = trial(&old, &text, before, Some((&item, enabled)))?;
+        let (b, now, new_trial) = trial(&new, &text, after, Some((&item, enabled)))?;
         if !was.is_empty() || !now.is_empty() {
             counts.items += usize::from(was != now);
             for (bucket, reason) in counts.refusals.iter_mut().zip([was, now]) {
@@ -218,13 +263,11 @@ fn totals(py: Python<'_>) -> PyResult<Dict<'_>> {
     )
 }
 
-#[pyfunction]
 fn impact_chats<'py>(
     snap: &Obj<'py>,
     user_id: &str,
     before: &Obj<'py>,
     after: &Obj<'py>,
-    trial_for: &Obj<'py>,
     restore: &Obj<'py>,
     min_owners: usize,
 ) -> PyResult<Dict<'py>> {
@@ -257,7 +300,6 @@ fn impact_chats<'py>(
                 .cast::<PyDict>()?
                 .copy()?;
             enabled.call_method1("update", (snap.call_method1("chat_layers", (&id,))?,))?;
-            let trial = trial_for.call1((enabled,))?;
             let items = snap.call_method1("items", (id,))?.cast_into::<PyList>()?;
             let (touched, waiting) = preview_chat(
                 &items,
@@ -265,7 +307,7 @@ fn impact_chats<'py>(
                 new,
                 before,
                 after,
-                &trial,
+                &enabled,
                 restore,
                 if personal { &mine } else { &others },
                 personal.then_some(&own),
@@ -288,8 +330,6 @@ fn impact_chats<'py>(
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     settings::register(m)?;
-    m.add_function(wrap_pyfunction!(impact_chats, m)?)?;
-    m.add_function(wrap_pyfunction!(preview_chat, m)?)?;
     m.add_function(wrap_pyfunction!(settings_events, m)?)?;
     m.add_function(wrap_pyfunction!(conflict_changes, m)?)?;
     Ok(())

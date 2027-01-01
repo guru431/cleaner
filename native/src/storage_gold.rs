@@ -96,8 +96,7 @@ pub(super) fn gold_links<'py>(
     Ok(result)
 }
 
-#[pyfunction]
-fn links_digest(links: &Dict<'_>) -> PyResult<String> {
+pub(super) fn links_digest(links: &Dict<'_>) -> PyResult<String> {
     let mut list = Vec::with_capacity(links.len());
     for (id, meta) in links.iter() {
         list.push((
@@ -430,7 +429,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         gold_rows,
         gold_overview,
         gold_links,
-        links_digest,
         gold_revision,
         save_gold,
         remove_chat_rows

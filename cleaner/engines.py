@@ -21,7 +21,6 @@ from cleaner.ingest.documents import Docling
 from cleaner.ingest.extract import Extractor
 from cleaner.local_llm import LocalLLM, LocalLLMConfig, check_address
 from cleaner.native import rust
-from cleaner.storage.db import transaction
 from cleaner.storage.repo import Repository
 
 GATEWAY_KEY_ENV = "CLEANER_GATEWAY_KEY"
@@ -37,15 +36,12 @@ class LocalSettings:
 
 
 def local_settings(repo: Repository) -> LocalSettings:
-    with repo.lock:
-        return rust.storage.local_settings(repo, LocalSettings)
+    return rust.storage.local_settings(repo, LocalSettings)
 
 
 def save_local_settings(repo: Repository, settings: LocalSettings) -> None:
     """ValueError, если адрес не петлевой, не частный и не доверенный (SEC-12): тогда ничего не записано."""
-    check_address(settings.url, settings.trusted)
-    with repo.lock, transaction(repo.conn):
-        rust.storage.save_local_settings(repo, settings)
+    rust.storage.save_local_settings(repo, settings, check_address)
 
 
 class Engines:

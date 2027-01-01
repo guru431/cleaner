@@ -1,6 +1,108 @@
 //! OpenAI event routing. Text restorers are owned by the active response,
 //! including its accumulated budget and per-choice link context.
+use super::restoration::{AgentStream, TextPart};
+use super::tools::AgentCalls;
 use super::*;
+use pyo3::types::{PyFrozenSet, PySet};
+
+#[pyclass(extends=AgentStream, module="_cleaner_core")]
+struct ChatStream {
+    #[pyo3(get, set)]
+    hold: Py<PyAny>,
+    #[pyo3(get, set)]
+    tool_names: Py<PyAny>,
+    #[pyo3(get)]
+    choices: Py<PyDict>,
+    #[pyo3(get, set)]
+    expected_choices: Py<PyAny>,
+    #[pyo3(get)]
+    _finished_choices: Py<PySet>,
+    #[pyo3(get, set)]
+    _head: Py<PyDict>,
+}
+
+#[pymethods]
+impl ChatStream {
+    #[new]
+    fn new(py: Python<'_>, state: Py<PyAny>, settings: Py<PyAny>) -> PyResult<(Self, AgentStream)> {
+        let stream = Self {
+            hold: PyFrozenSet::empty(py)?.into_any().unbind(),
+            tool_names: PyFrozenSet::empty(py)?.into_any().unbind(),
+            choices: PyDict::new(py).unbind(),
+            expected_choices: 1_usize.into_pyobject(py)?.into_any().unbind(),
+            _finished_choices: PySet::empty(py)?.unbind(),
+            _head: PyDict::new(py).unbind(),
+        };
+        Ok((stream, AgentStream::new(py, state, settings)?))
+    }
+
+    fn finished(slf: &Bound<'_, Self>, event: &Obj<'_>) -> PyResult<bool> {
+        Protocol::Chat.finished(slf.as_any(), event)
+    }
+
+    fn all_choices(slf: &Bound<'_, Self>) -> PyResult<bool> {
+        frames::all_choices(slf.as_any())
+    }
+
+    fn feed<'py>(slf: &Bound<'py, Self>, event: &Dict<'py>) -> PyResult<Bound<'py, PyList>> {
+        agent_chat_feed(slf.as_any(), event)
+    }
+
+    fn finish<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyList>> {
+        agent_chat_finish(slf.as_any(), true)
+    }
+
+    fn cut<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyList>> {
+        agent_chat_finish(slf.as_any(), false)
+    }
+
+    fn complete<'py>(slf: &Bound<'py, Self>, body: &Dict<'py>) -> PyResult<Dict<'py>> {
+        agent_chat_complete(slf.as_any(), body)
+    }
+}
+
+#[pyclass(extends=AgentStream, module="_cleaner_core", get_all)]
+struct ResponsesStream {
+    texts: Py<PyDict>,
+    items: Py<PyDict>,
+    inputs: Py<PyDict>,
+    restored_inputs: Py<PyDict>,
+    item_keys: Py<PyDict>,
+    item_ids: Py<PyDict>,
+}
+
+#[pymethods]
+impl ResponsesStream {
+    #[new]
+    fn new(py: Python<'_>, state: Py<PyAny>, settings: Py<PyAny>) -> PyResult<(Self, AgentStream)> {
+        let stream = Self {
+            texts: PyDict::new(py).unbind(),
+            items: PyDict::new(py).unbind(),
+            inputs: PyDict::new(py).unbind(),
+            restored_inputs: PyDict::new(py).unbind(),
+            item_keys: PyDict::new(py).unbind(),
+            item_ids: PyDict::new(py).unbind(),
+        };
+        Ok((stream, AgentStream::new(py, state, settings)?))
+    }
+
+    #[staticmethod]
+    fn finished(event: &Obj<'_>) -> PyResult<bool> {
+        Protocol::Responses.finished(event, event)
+    }
+
+    fn feed<'py>(slf: &Bound<'py, Self>, event: &Dict<'py>) -> PyResult<Bound<'py, PyList>> {
+        agent_responses_feed(slf.as_any(), event)
+    }
+
+    fn cut<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyList>> {
+        agent_responses_cut(slf.as_any())
+    }
+
+    fn complete<'py>(slf: &Bound<'py, Self>, body: &Dict<'py>) -> PyResult<Dict<'py>> {
+        agent_responses_complete(slf.as_any(), body)
+    }
+}
 
 fn changed<'py>(row: &Dict<'py>, key: &str, value: &Obj<'py>) -> PyResult<Dict<'py>> {
     let result = row.copy()?;
@@ -24,40 +126,48 @@ fn chat_part<'py>(owner: &Obj<'py>, index: &Obj<'py>, delta: &Obj<'py>) -> PyRes
     Ok(out)
 }
 
-fn chat_slot<'py>(owner: &Obj<'py>, index: &Obj<'py>) -> PyResult<Obj<'py>> {
+#[pyclass(module = "_cleaner_core")]
+struct Choice {
+    text: TextPart,
+    calls: AgentCalls,
+}
+
+fn chat_slot<'py>(owner: &Obj<'py>, index: &Obj<'py>) -> PyResult<Bound<'py, Choice>> {
     let choices = owner.getattr("choices")?.cast_into::<PyDict>()?;
     if let Some(slot) = choices.get_item(index)? {
-        return Ok(slot);
+        return Ok(slot.cast_into()?);
     }
-    let slot = owner
-        .py()
-        .import("cleaner.core.agent.chat")?
-        .call_method1("_Choice", (restoration::delta(owner)?,))?;
+    let slot = Bound::new(
+        owner.py(),
+        Choice {
+            text: TextPart::new(owner)?,
+            calls: AgentCalls::default(),
+        },
+    )?;
     choices.set_item(index, &slot)?;
     Ok(slot)
 }
 
 #[pyfunction(name = "agent_chat_close")]
-fn chat_close<'py>(owner: &Obj<'py>, slot: &Obj<'py>, complete: bool) -> PyResult<Obj<'py>> {
+fn chat_close<'py>(
+    owner: &Obj<'py>,
+    slot: &mut Choice,
+    complete: bool,
+) -> PyResult<Bound<'py, PyList>> {
     let py = owner.py();
     let pairs = owner.getattr("pairs")?.cast_into::<PyList>()?;
-    let calls = slot.getattr("native")?.call_method1(
-        "close",
-        (
-            owner.getattr("_restore_exact")?,
-            owner.getattr("hold")?,
-            owner.getattr("tool_names")?,
-            complete,
-            &pairs,
-        ),
+    let calls = slot.calls.close(
+        &owner.getattr("_restore_exact")?,
+        owner.getattr("hold")?.extract()?,
+        owner.getattr("tool_names")?.extract()?,
+        complete,
+        &pairs,
     )?;
-    let parts = slot.getattr("parts")?;
-    if parts.is_truthy()? {
-        let join =
-            |pieces: &Obj<'py>| block("text", &text(py, "").call_method1("join", (pieces,))?);
-        pairs.append((join(&slot.getattr("shown")?)?, join(&parts)?))?;
-        slot.setattr("parts", PyList::empty(py))?;
-        slot.setattr("shown", PyList::empty(py))?;
+    if !slot.text.raw.is_empty() {
+        let wrap = |value: &str| block("text", &text(py, value));
+        pairs.append((wrap(&slot.text.shown)?, wrap(&slot.text.raw)?))?;
+        slot.text.shown = String::new();
+        slot.text.raw = String::new();
     }
     Ok(calls)
 }
@@ -68,19 +178,17 @@ fn agent_chat_finish<'py>(owner: &Obj<'py>, complete: bool) -> PyResult<Bound<'p
     let out = PyList::empty(py);
     let choices = owner.getattr("choices")?.cast_into::<PyDict>()?;
     for (index, slot) in choices.iter() {
-        let rest = slot.getattr("restorer")?.call_method0("finish")?;
-        if rest.is_truthy()? {
-            if complete {
-                slot.getattr("shown")?.call_method1("append", (&rest,))?;
-            }
+        let mut slot = slot.cast::<Choice>()?.try_borrow_mut()?;
+        let rest = slot.text.restore(owner, None)?;
+        if !rest.is_empty() {
             out.append(chat_part(owner, &index, &record!(py,"content"=>rest))?)?;
         }
         let calls = if complete {
-            chat_close(owner, &slot, false)?
+            chat_close(owner, &mut slot, false)?
         } else {
-            slot.getattr("native")?.call_method0("cut")?
+            slot.calls.cut(py)?
         };
-        if calls.is_truthy()? {
+        if !calls.is_empty() {
             out.append(chat_part(owner, &index, &record!(py,"tool_calls"=>calls))?)?;
         }
     }
@@ -134,24 +242,20 @@ fn agent_chat_feed<'py>(owner: &Obj<'py>, event: &Dict<'py>) -> PyResult<Bound<'
                 .copy()?
         };
         let slot = chat_slot(owner, &index)?;
+        let mut slot = slot.try_borrow_mut()?;
         let content = pop(&delta, "content")?;
         if !content.is_none() && !content.is_instance_of::<PyString>() {
             return Err(invalid("content"));
         }
-        let heads = slot.getattr("native")?.call_method1(
-            "heads",
-            (
-                pop(&delta, "tool_calls")?,
-                owner.getattr("tool_names")?,
-                owner.getattr("hold")?,
-            ),
+        let heads = slot.calls.heads(
+            &pop(&delta, "tool_calls")?,
+            &owner.getattr("tool_names")?,
+            &owner.getattr("hold")?,
         )?;
-        let restorer = slot.getattr("restorer")?;
         let mut shown = if content.is_truthy()? {
-            slot.getattr("parts")?.call_method1("append", (&content,))?;
-            restorer.call_method1("feed", (content,))?
+            slot.text.restore(owner, Some(content.extract()?))?
         } else {
-            text(py, "")
+            String::new()
         };
         if end {
             if index.lt(owner.getattr("expected_choices")?)? {
@@ -164,15 +268,13 @@ fn agent_chat_feed<'py>(owner: &Obj<'py>, event: &Dict<'py>) -> PyResult<Bound<'
                 Ok(())
             };
             emit("tool_calls", &heads)?;
-            shown = shown.add(restorer.call_method0("finish")?)?;
-            if shown.is_truthy()? {
-                slot.getattr("shown")?.call_method1("append", (&shown,))?;
-                emit("content", &shown)?;
+            shown.push_str(&slot.text.restore(owner, None)?);
+            if !shown.is_empty() {
+                emit("content", &text(py, &shown))?;
             }
-            emit("tool_calls", &chat_close(owner, &slot, false)?)?;
+            emit("tool_calls", chat_close(owner, &mut slot, false)?.as_any())?;
         } else {
-            if shown.is_truthy()? {
-                slot.getattr("shown")?.call_method1("append", (&shown,))?;
+            if !shown.is_empty() {
                 delta.set_item("content", shown)?;
             }
             if heads.is_truthy()? {
@@ -198,19 +300,33 @@ fn item_key<'py>(owner: &Obj<'py>, id: &Obj<'py>, index: &Obj<'py>) -> PyResult<
     )
 }
 
-fn response_slot<'py>(owner: &Obj<'py>, event: &Obj<'py>) -> PyResult<(Obj<'py>, Obj<'py>)> {
+#[pyclass(module = "_cleaner_core")]
+struct Part {
+    text: TextPart,
+    output_index: Py<PyAny>,
+    done: bool,
+}
+
+fn response_slot<'py>(
+    owner: &Obj<'py>,
+    event: &Obj<'py>,
+) -> PyResult<(Obj<'py>, Bound<'py, Part>)> {
     let index = field(event, "output_index")?;
     let item = item_key(owner, &field(event, "item_id")?, &index)?;
     let part = event.call_method1("get", ("content_index", 0))?;
     let key = (item, part).into_pyobject(owner.py())?.into_any();
     let texts = owner.getattr("texts")?.cast_into::<PyDict>()?;
     if let Some(slot) = texts.get_item(&key)? {
-        return Ok((key, slot));
+        return Ok((key, slot.cast_into()?));
     }
-    let slot = owner
-        .py()
-        .import("cleaner.core.agent.responses")?
-        .call_method1("_Part", (restoration::delta(owner)?, index))?;
+    let slot = Bound::new(
+        owner.py(),
+        Part {
+            text: TextPart::new(owner)?,
+            output_index: index.unbind(),
+            done: false,
+        },
+    )?;
     texts.set_item(&key, &slot)?;
     Ok((key, slot))
 }
@@ -244,29 +360,21 @@ fn response_delta<'py>(
     owner: &Obj<'py>,
     out: &Bound<'py, PyList>,
     key: &Obj<'py>,
-    part: &Obj<'py>,
-    value: Obj<'py>,
+    part: &mut Part,
+    chunk: Option<&str>,
 ) -> PyResult<()> {
-    if !value.is_truthy()? {
+    part.done |= chunk.is_none();
+    let value = part.text.restore(owner, chunk)?;
+    if value.is_empty() {
         return Ok(());
     }
-    part.getattr("shown")?.call_method1("append", (&value,))?;
     let id = owner
         .getattr("item_ids")?
         .call_method1("get", (key.get_item(0)?,))?;
-    out.append(record!(owner.py(),"type"=>"response.output_text.delta","item_id"=>id,
-        "output_index"=>part.getattr("output_index")?,"content_index"=>key.get_item(1)?,"delta"=>value))
-}
-
-fn finish_part<'py>(
-    owner: &Obj<'py>,
-    out: &Bound<'py, PyList>,
-    key: &Obj<'py>,
-    part: &Obj<'py>,
-) -> PyResult<()> {
-    part.setattr("done", true)?;
-    let value = part.getattr("restorer")?.call_method0("finish")?;
-    response_delta(owner, out, key, part, value)
+    out.append(
+        record!(owner.py(),"type"=>"response.output_text.delta","item_id"=>id,
+        "output_index"=>&part.output_index,"content_index"=>key.get_item(1)?,"delta"=>value),
+    )
 }
 
 // A provider may skip deltas and send only the final text. Repeated done,
@@ -276,28 +384,25 @@ fn whole<'py>(
     out: &Bound<'py, PyList>,
     event: &Obj<'py>,
     value: &Obj<'py>,
-) -> PyResult<Obj<'py>> {
+) -> PyResult<Bound<'py, Part>> {
     let (key, part) = response_slot(owner, event)?;
+    let mut slot = part.try_borrow_mut()?;
     let source = value
         .extract::<&str>()
         .map_err(|_| invalid("invalid output text"))?;
-    let fragments = part.getattr("parts")?;
-    let prefix = text(owner.py(), "").call_method1("join", (&fragments,))?;
     let tail = source
-        .strip_prefix(prefix.extract::<&str>()?)
+        .strip_prefix(slot.text.raw.as_str())
         .ok_or_else(|| invalid("conflicting final text"))?;
-    let done = part.getattr("done")?.is_truthy()?;
     if !tail.is_empty() {
-        if done {
+        if slot.done {
             return Err(invalid("conflicting final text"));
         }
-        fragments.call_method1("append", (tail,))?;
-        let delta = part.getattr("restorer")?.call_method1("feed", (tail,))?;
-        response_delta(owner, out, &key, &part, delta)?;
+        response_delta(owner, out, &key, &mut slot, Some(tail))?;
     }
-    if !done {
-        finish_part(owner, out, &key, &part)?;
+    if !slot.done {
+        response_delta(owner, out, &key, &mut slot, None)?;
     }
+    drop(slot);
     Ok(part)
 }
 
@@ -340,7 +445,8 @@ fn close_texts<'py>(
 ) -> PyResult<()> {
     let texts = owner.getattr("texts")?.cast_into::<PyDict>()?;
     for (key, part) in texts.iter() {
-        if part.getattr("done")?.is_truthy()? {
+        let mut slot = part.cast::<Part>()?.try_borrow_mut()?;
+        if slot.done {
             continue;
         }
         if let Some((id, index)) = target.filter(|(id, index)| !id.is_none() || !index.is_none()) {
@@ -349,7 +455,7 @@ fn close_texts<'py>(
                 continue;
             }
         }
-        finish_part(owner, out, &key, &part)?;
+        response_delta(owner, out, &key, &mut slot, None)?;
     }
     Ok(())
 }
@@ -390,9 +496,8 @@ fn agent_responses_feed<'py>(owner: &Obj<'py>, event: &Dict<'py>) -> PyResult<Bo
             if !value.is_instance_of::<PyString>() {
                 return Err(invalid("output delta"));
             }
-            part.getattr("parts")?.call_method1("append", (&value,))?;
-            let shown = part.getattr("restorer")?.call_method1("feed", (value,))?;
-            response_delta(owner, &out, &key, &part, shown)?;
+            let mut slot = part.try_borrow_mut()?;
+            response_delta(owner, &out, &key, &mut slot, Some(value.extract()?))?;
         }
         "response.output_text.done" | "response.content_part.done" => {
             let nested = name == "response.content_part.done";
@@ -407,7 +512,7 @@ fn agent_responses_feed<'py>(owner: &Obj<'py>, event: &Dict<'py>) -> PyResult<Bo
                 event
             };
             let completed = whole(owner, &out, event, &field(target, "text")?)?;
-            let shown = text(py, "").call_method1("join", (completed.getattr("shown")?,))?;
+            let shown = text(py, &completed.try_borrow()?.text.shown);
             let result = changed(target, "text", &shown)?;
             out.append(if nested {
                 changed(event, "part", &result)?
@@ -594,7 +699,7 @@ fn message_result<'py>(
         let value = if streamed.is_none() {
             owner.call_method1("_restore_text", (part.get_item("text")?,))?
         } else {
-            text(py, "").call_method1("join", (streamed.getattr("shown")?,))?
+            text(py, &streamed.cast::<Part>()?.try_borrow()?.text.shown)
         };
         let d = part.cast::<PyDict>()?;
         let local = changed(d, "text", &value)?;
@@ -703,6 +808,8 @@ fn agent_responses_complete<'py>(owner: &Obj<'py>, body: &Dict<'py>) -> PyResult
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<ChatStream>()?;
+    m.add_class::<ResponsesStream>()?;
     export!(
         m,
         agent_chat_feed,

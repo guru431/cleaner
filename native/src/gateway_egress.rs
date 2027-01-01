@@ -303,6 +303,7 @@ impl AgentProviderStream {
 #[pyclass(module = "_cleaner_core")]
 struct ModelAnswer {
     protocol: Protocol,
+    responses: AgentProviderStream,
     #[pyo3(get)]
     ended: bool,
     #[pyo3(get)]
@@ -320,19 +321,18 @@ impl ModelAnswer {
         };
         Ok(Self {
             protocol,
+            responses: AgentProviderStream::default(),
             ended: false,
             pending: String::new(),
             stopped: false,
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn read_from(
         &mut self,
         events: &Bound<'_, PyIterator>,
         done: &Obj<'_>,
         outcome: &Obj<'_>,
-        read: &Obj<'_>,
         key: &str,
         cancel: &Obj<'_>,
     ) -> PyResult<Option<String>> {
@@ -353,7 +353,7 @@ impl ModelAnswer {
             } else {
                 event
             };
-            let (piece, stop) = match self.advance(&event, outcome, read, key) {
+            let (piece, stop) = match self.advance(&event, outcome, key) {
                 Ok(result) => result,
                 Err(err) if err.is_instance_of::<PyValueError>(py) => {
                     return malformed(py, err, false);
@@ -383,7 +383,6 @@ impl ModelAnswer {
         &mut self,
         event: &Obj<'_>,
         outcome: &Obj<'_>,
-        read: &Obj<'_>,
         key: &str,
     ) -> PyResult<(String, bool)> {
         if event.is_none() {
@@ -447,15 +446,17 @@ impl ModelAnswer {
                 outcome.set_item("truncated", true)?;
             }
         }
-        let piece = read.call1((event,))?;
-        if !piece.is_truthy()? {
-            return Ok((String::new(), stop));
+        let piece = match self.protocol {
+            Protocol::Responses => self.responses.text(event)?,
+            protocol => agent_provider_text(event.cast()?, protocol == Protocol::Chat)?
+                .map(|s| s.extract::<String>())
+                .transpose()?,
         }
-        let value = piece.extract::<&str>()?;
-        if key.is_empty() {
-            return Ok((value.to_owned(), stop));
+        .unwrap_or_default();
+        if key.is_empty() || piece.is_empty() {
+            return Ok((piece, stop));
         }
-        self.pending.push_str(value);
+        self.pending.push_str(&piece);
         let (shown, pending) = super::super::stream::redact_piece(&self.pending, key);
         self.pending = pending;
         Ok((shown, stop))

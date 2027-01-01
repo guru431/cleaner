@@ -18,7 +18,7 @@ pub(super) fn empty(message: &Obj<'_>) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn extract_mail<'py>(
+pub(crate) fn extract_mail<'py>(
     raw: &Obj<'py>,
     parse: &Obj<'py>,
     convert: &Obj<'py>,

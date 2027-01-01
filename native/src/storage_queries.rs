@@ -91,7 +91,35 @@ fn delete_gold(repo: &Obj<'_>, id: &str) -> PyResult<bool> {
         .eq(1)
 }
 
-#[pyfunction]
+#[pyclass(module = "_cleaner_core.storage")]
+struct DictionaryTimestamps {
+    current: Py<PyAny>,
+    step: Py<PyAny>,
+    first: bool,
+}
+
+#[pymethods]
+impl DictionaryTimestamps {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<String> {
+        if !self.first {
+            self.current = self.current.call_method1(py, "__add__", (&self.step,))?;
+        }
+        self.first = false;
+        self.current
+            .bind(py)
+            .call_method(
+                "isoformat",
+                (),
+                Some(&fields!(py, "timespec" => "microseconds")),
+            )?
+            .extract()
+    }
+}
+
 fn dictionary_start<'py>(repo: &Obj<'py>, step: &Obj<'py>) -> PyResult<Obj<'py>> {
     let last = one(
         &repo.getattr("conn")?,
@@ -111,18 +139,6 @@ fn dictionary_start<'py>(repo: &Obj<'py>, step: &Obj<'py>) -> PyResult<Obj<'py>>
     Ok(now)
 }
 
-#[pyfunction]
-fn audit_cursor<'py>(conn: &Obj<'py>) -> PyResult<Obj<'py>> {
-    query(conn, "SELECT * FROM events ORDER BY rowid", ())
-}
-
-#[pyfunction]
-fn database_path(repo: &Obj<'_>) -> PyResult<String> {
-    repo.call_method1("_one", ("PRAGMA database_list",))?
-        .get_item("file")?
-        .extract()
-}
-
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RepositoryQueries>()?;
     export!(
@@ -131,10 +147,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         legacy_digests,
         history_rows,
         read_receipt,
-        delete_gold,
-        dictionary_start,
-        audit_cursor,
-        database_path
+        delete_gold
     );
     Ok(())
 }
@@ -209,6 +222,67 @@ impl RepositoryQueries {
 
     fn _now(slf: &Bound<'_, Self>) -> PyResult<String> {
         stamp(&slf.getattr("clock")?.call_method0("now")?)
+    }
+
+    #[staticmethod]
+    fn _enc<'py>(
+        py: Python<'py>,
+        key: &[u8],
+        text: &str,
+        aad: &str,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        seal(py, key, text.as_bytes(), aad)
+    }
+
+    #[staticmethod]
+    fn _dec<'py>(key: &[u8], blob: &Obj<'py>, aad: &str) -> PyResult<Bound<'py, PyString>> {
+        open_text(key, blob, aad)
+    }
+
+    fn _ledger_cutoff(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let py = slf.py();
+        let elapsed = py
+            .import("datetime")?
+            .call_method1("timedelta", (class(py, "LEDGER_DAYS")?,))?;
+        let now = slf.getattr("clock")?.call_method0("now")?;
+        stamp(&now.call_method1("__sub__", (elapsed,))?)
+    }
+
+    fn chat_secret<'py>(slf: &Bound<'py, Self>, chat_id: &str) -> PyResult<Bound<'py, PyBytes>> {
+        let key = Self::_dek(slf, chat_id)?;
+        let secret = Zeroizing::new(crate::ledger::key(key.as_bytes(), false));
+        Ok(PyBytes::new(slf.py(), &*secret))
+    }
+
+    fn _item<'py>(&self, row: &Obj<'py>, key: &[u8]) -> PyResult<Obj<'py>> {
+        item_rows::item(key, row)
+    }
+
+    fn backup(slf: &Bound<'_, Self>, target: &Obj<'_>) -> PyResult<()> {
+        snapshots::backup(slf, target)
+    }
+
+    fn audit_export(
+        slf: &Bound<'_, Self>,
+        event: Option<String>,
+        user_id: Option<String>,
+        since: Option<String>,
+        before: Option<String>,
+    ) -> PyResult<snapshots::AuditPages> {
+        snapshots::AuditPages::freeze(slf, (event, user_id, since, before, None))
+    }
+
+    fn dictionary_timestamps(slf: &Bound<'_, Self>) -> PyResult<DictionaryTimestamps> {
+        let step = slf
+            .py()
+            .import("datetime")?
+            .call_method1("timedelta", (0, 0, 1))?;
+        let current = dictionary_start(slf, &step)?;
+        Ok(DictionaryTimestamps {
+            current: current.unbind(),
+            step: step.unbind(),
+            first: true,
+        })
     }
 
     #[pyo3(signature=(*, create))]
@@ -330,6 +404,21 @@ impl RepositoryQueries {
         Ok(id)
     }
 
+    fn on_chat_deleted(slf: &Bound<'_, Self>, callback: &Obj<'_>) -> PyResult<()> {
+        let weak = slf
+            .py()
+            .import("weakref")?
+            .call_method1("WeakMethod", (callback,))?;
+        let _guard = lock(slf)?;
+        slf.getattr("_chat_delete_hooks")?
+            .cast::<PyList>()?
+            .append(weak)
+    }
+
+    fn delete_chat(slf: &Bound<'_, Self>, chat_id: &str) -> PyResult<String> {
+        Self::delete_chat_with_gold(slf, chat_id, None, None).map(|result| result.0)
+    }
+
     fn _forget_chat(slf: &Bound<'_, Self>, chat_id: &str) -> PyResult<()> {
         slf.py()
             .import("cleaner.core.cache")?
@@ -425,14 +514,15 @@ impl RepositoryQueries {
     // One transaction covers validation, version compare-and-swap, item
     // revisions, risk/review invalidation, and delivered ledger blocks.
     #[allow(clippy::too_many_arguments)]
-    fn _commit_chat<'py>(
+    #[pyo3(signature=(chat_id, state, version, new_items=None, updated_items=None, ledger=None, *, validate=None))]
+    fn commit_chat<'py>(
         slf: &Bound<'py, Self>,
         chat_id: &str,
         state: &Obj<'py>,
         version: i64,
-        new_items: Obj<'py>,
-        updated_items: Obj<'py>,
-        ledger: Obj<'py>,
+        new_items: Option<Obj<'py>>,
+        updated_items: Option<Obj<'py>>,
+        ledger: Option<Obj<'py>>,
         validate: Option<&Obj<'py>>,
     ) -> PyResult<()> {
         let py = slf.py();
@@ -442,7 +532,12 @@ impl RepositoryQueries {
             if let Some(validate) = validate {
                 validate.call0()?;
             }
-            let changes = (new_items, updated_items, ledger);
+            let empty = || PyTuple::empty(py).into_any();
+            let changes = (
+                new_items.unwrap_or_else(empty),
+                updated_items.unwrap_or_else(empty),
+                ledger.unwrap_or_else(empty),
+            );
             let raw = class(py, "state_to_json")?.call1((state,))?;
             if !super::commit_chat(
                 slf.getattr("conn")?,
@@ -2096,6 +2191,15 @@ impl RepositoryQueries {
         )
     }
     /// Only decrypt metadata when looking up links to training examples.
+    #[staticmethod]
+    fn gold_links_digest(examples: &Dict<'_>) -> PyResult<String> {
+        gold::links_digest(examples)
+    }
+
+    fn chat_gold<'py>(slf: &Bound<'py, Self>, chat_id: &str) -> PyResult<Bound<'py, PyList>> {
+        Ok(Self::gold_links(slf, chat_id)?.keys())
+    }
+
     fn gold_links<'py>(slf: &Bound<'py, Self>, chat_id: &str) -> PyResult<Dict<'py>> {
         let rows = slf.call_method1(
             "_all",

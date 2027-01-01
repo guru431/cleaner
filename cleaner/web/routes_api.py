@@ -4,23 +4,20 @@ import asyncio
 import time
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cleaner.native import rust
 from cleaner.core.types import ChatState, EntityType
-from cleaner.service import EditRefused, InputView, SendRefused, TextTooLong
-from cleaner.integration import IntegrationService, provider_for
+from cleaner.integration import IntegrationService
 from cleaner.core.restore import StreamRestorer, restore as restore_text
-from cleaner.storage.crypto import CryptoError
-from cleaner.web import render
+from cleaner.web.answers import answer_stream
 from cleaner.web.deps import (
     MAX_BODY_BYTES, ApiCaller, Upload, api_chat, api_writable_chat, bearer_token, get_api_caller, get_api_upload,
     repo_of, service_of,
 )
-from cleaner.web.routes_chats import input_view
 from cleaner.web.jobs import MAX_WAIT
 
 
@@ -113,11 +110,7 @@ def _request_caller(request: Request, chat_id: str, caller: ApiCaller = Depends(
 
 @router.get("/models")
 def integration_models(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Response:
-    try:
-        _, models = provider_for(repo_of(request), caller.key)
-    except SendRefused as exc:
-        raise HTTPException(403, str(exc)) from None
-    return JSONResponse({"data": [{"id": model} for model in models]})
+    return JSONResponse(rust.api_models(repo_of(request), caller.key))
 
 
 @router.post("/chats/{chat_id}/requests")
@@ -139,59 +132,7 @@ def send_request(request: Request, chat_id: str, body: SendRequestIn,
 def answer_events(request: Request, chat_id: str, item_id: str,
                   caller: ApiCaller = Depends(get_api_caller)) -> Response:
     api_chat(request, chat_id, caller)
-    repo, service = repo_of(request), service_of(request)
-    item = repo.item(chat_id, item_id)
-    stream = rust.AnswerEvents(item, True, time.monotonic(), MAX_WAIT)
-    try:
-        state, _ = repo.load_state(chat_id)
-    except KeyError:
-        raise HTTPException(404, "Ответ не найден") from None
-    settings = repo.settings()
-    restorer = StreamRestorer(state, settings)
-
-    def final_result(text):
-        with repo.lock:
-            current, _ = repo.load_state(chat_id)
-            rules = repo.settings()
-        return restore_text(current, text, rules)
-
-    async def events():
-        live = None
-        while True:
-            if await request.is_disconnected():
-                return
-            if live is None:
-                live = service.live.get(item_id)
-            if stream.should_poll(time.monotonic()):
-                status = await run_in_threadpool(repo.item_status, chat_id, item_id)
-                frame = stream.queued(status, False, time.monotonic())
-                if frame:
-                    yield frame[1]
-                    return
-            if live is not None:
-                text = live.text()
-                if len(text) > stream.seen:
-                    try:
-                        yield await run_in_threadpool(stream.push, text, restorer)
-                    except ValueError:
-                        yield stream.failed("Не удалось восстановить ответ")
-                        return
-            if live is None or live.finished:
-                final = await run_in_threadpool(repo.item, chat_id, item_id)
-                try:
-                    frame = await run_in_threadpool(stream.finish, final, final_result)
-                except KeyError:
-                    frame = stream.failed("Ответ удалён")
-                except (ValueError, CryptoError):
-                    frame = stream.failed("Не удалось восстановить ответ")
-                if frame is not None:
-                    yield frame
-                    return
-            yield ": keepalive\n\n"
-            await asyncio.sleep(0.25)
-
-    return StreamingResponse(events(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+    return answer_stream(request, chat_id, item_id, MAX_WAIT, 0.25, StreamRestorer, restore_text)
 
 
 @router.post("/chats/{chat_id}/answers/{item_id}/stop", status_code=204)
@@ -218,20 +159,6 @@ def send_local_request(request: Request, chat_id: str, body: SendRequestIn,
 
 def replacements(item, state: ChatState) -> list[dict]:
     return rust.api_replacements(item.spans, state.entities)
-
-
-def _text_result(view: InputView, state: ChatState) -> dict:
-    """Состояние и результат входного текста. Позиции замен — в исходном тексте; очищенный текст — только
-    выдаваемый (SEC-2, FR-4.2), как у скачивания на странице."""
-    return rust.api_text_result(view, state.entities)
-
-
-def _item_result(request: Request, chat_id: str, item_id: str) -> dict:
-    try:
-        view = service_of(request).view(chat_id, item_id)
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None          # удалён, пока текст ждал очереди
-    return _text_result(input_view(view, item_id), view.state)
 
 
 def _status(request: Request, chat_id: str, item_id: str) -> str | None:
@@ -261,12 +188,7 @@ def delete_chat(request: Request, chat_id: str) -> Response:
 async def add_text(request: Request, chat_id: str, body: TextIn, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     """Очистка — то же задание в общем пуле, что у страницы. Маршрут ждёт его до wait секунд в цикле событий, не
     занимая поток пула; не дождался — 202 и опрос GET …/items/{item_id}."""
-    try:
-        item_id = await run_in_threadpool(rust.api_input, request.app.state, chat_id, caller, body, False)
-    except TextTooLong as exc:
-        raise HTTPException(413, str(exc)) from None
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
+    item_id = await run_in_threadpool(rust.api_input, request.app.state, chat_id, caller, body, False)
     deadline = time.monotonic() + body.wait
     while (status := await run_in_threadpool(_status, request, chat_id, item_id)) in _WORKING:
         if time.monotonic() >= deadline:
@@ -274,7 +196,7 @@ async def add_text(request: Request, chat_id: str, body: TextIn, caller: ApiCall
         await asyncio.sleep(_POLL)
     if status is None:
         raise HTTPException(404, "Чат не найден")
-    return JSONResponse(await run_in_threadpool(_item_result, request, chat_id, item_id))
+    return JSONResponse(await run_in_threadpool(rust.api_item, service_of(request), chat_id, item_id))
 
 
 @router.post("/chats/{chat_id}/files")
@@ -291,34 +213,20 @@ def add_file(
 def item(request: Request, chat_id: str, item_id: str, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     """Входной текст чата; ответ модели и элемент другого чата — 404, как несуществующий."""
     api_chat(request, chat_id, caller)
-    return JSONResponse(_item_result(request, chat_id, item_id))
+    return JSONResponse(rust.api_item(service_of(request), chat_id, item_id))
 
 
 @router.post("/chats/{chat_id}/restore")
 def restore(request: Request, chat_id: str, body: AnswerIn, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     """Ответ модели — элементом чата, как вставленный на странице (FR-7); в ответе — восстановленный текст."""
-    try:
-        result = rust.api_input(request.app.state, chat_id, caller, body, True)
-    except TextTooLong as exc:
-        raise HTTPException(413, str(exc)) from None
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
-    return JSONResponse(result)
+    return JSONResponse(rust.api_input(request.app.state, chat_id, caller, body, True))
 
 
 @router.get("/chats/{chat_id}/entities")
 def entities(request: Request, chat_id: str, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     """Таблица соответствий (FR-1.6): замены, значение при восстановлении, написания, число фрагментов во входных
     текстах — как таблица замен на странице, по типу и номеру."""
-    api_chat(request, chat_id, caller)
-    repo = repo_of(request)
-    try:
-        state, _ = repo.load_state(chat_id)
-        items = repo.items(chat_id)
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
-    names = render.surrogates_by_entity(state)
-    return JSONResponse(rust.api_entities(state.entities, names, items))
+    return JSONResponse(rust.api_entity_list(repo_of(request), chat_id, caller))
 
 
 @router.post("/chats/{chat_id}/rules")
@@ -330,10 +238,4 @@ def rules(request: Request, chat_id: str, body: RuleIn, caller: ApiCaller = Depe
 
 
 def edit_rule(request: Request, chat_id: str, user_id: str, body: RuleIn) -> dict:
-    try:
-        changed = rust.api_rule(service_of(request), chat_id, user_id, body, EntityType)
-    except EditRefused as exc:
-        raise HTTPException(422, str(exc)) from None
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
-    return {"changed": changed}
+    return {"changed": rust.api_rule(service_of(request), chat_id, user_id, body, EntityType)}

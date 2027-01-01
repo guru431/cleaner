@@ -36,7 +36,11 @@ fn json(node: &Obj<'_>) -> PyResult<String> {
 
 // Responses can replay the same assistant text as a string or a content part.
 #[pyfunction]
-fn agent_ledger_node<'py>(role: &str, kind: &str, node: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn agent_ledger_node<'py>(
+    role: &str,
+    kind: &str,
+    node: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
     if role != "assistant"
         || kind != "text"
         || !matches!(label(&tag(node)?)?, "text" | "output_text")
@@ -564,7 +568,7 @@ fn change_node<'py>(unit: &Obj<'py>, node: &Dict<'py>) -> PyResult<Obj<'py>> {
 }
 
 #[pyfunction]
-fn agent_model_kind(protocol: &str, local: &Obj<'_>) -> PyResult<String> {
+pub(super) fn agent_model_kind(protocol: &str, local: &Obj<'_>) -> PyResult<String> {
     let tag = tag(local)?;
     let kind = match Protocol::parse(protocol)? {
         Protocol::Chat if local.contains("function")? => "tool_use",
@@ -583,7 +587,7 @@ fn agent_model_kind(protocol: &str, local: &Obj<'_>) -> PyResult<String> {
 }
 
 #[pyfunction]
-fn agent_record<'py>(
+pub(super) fn agent_record<'py>(
     repo: &Obj<'py>,
     proto: &Obj<'py>,
     chat: &str,
@@ -712,11 +716,11 @@ fn tool_parts<'py>(
     change_node(unit, &changed)
 }
 
-type NewUnit<'py> = (Obj<'py>, &'static str, Dict<'py>);
+pub(super) type NewUnit<'py> = (Obj<'py>, &'static str, Dict<'py>);
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn agent_new<'py>(
+pub(super) fn agent_new<'py>(
     proto: &Obj<'py>,
     original: &Obj<'py>,
     direction: &str,
@@ -750,10 +754,7 @@ fn agent_new<'py>(
     }
     let mut nested = false;
     if !matches!(kind, "opaque" | "reasoning") {
-        let media = format!(
-            "[Cleaner: блок не передан — {}]",
-            reasons.get_item("media")?
-        );
+        let media = protocol::agent_marker(reasons.get_item("media")?.extract()?);
         let text_type = if protocol == Protocol::Responses {
             "input_text"
         } else {

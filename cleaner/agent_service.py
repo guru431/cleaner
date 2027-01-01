@@ -6,14 +6,12 @@
 (SEC-11, FR-11.2): туда — идентификаторы, числа и коды."""
 from __future__ import annotations
 
-import threading
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any
-from weakref import WeakValueDictionary
 
 from cleaner.clock import Clock
 from cleaner.core import pipeline
@@ -24,7 +22,7 @@ from cleaner.core.detect.base import DetectorError
 from cleaner.core.restore import RestoreLimit, SecretGuard
 from cleaner.core.types import ChatState, Policy, Settings
 from cleaner.egress import ProviderError, cloud, forward as egress, pinned, watch
-from cleaner.egress.streaming import DONE, ResponseLimit, events as sse_events
+from cleaner.egress.streaming import ResponseLimit
 from cleaner.native import rust
 from cleaner.storage.repo import API_KEY_PREFIX as API_KEY_PREFIX
 from cleaner.storage.repo import LEDGER_DAYS, ApiKey, CheckpointBusy, LedgerEntry, Repository, StaleState, User
@@ -96,17 +94,8 @@ class _LayerDown(Exception):
     """Слой 5 недоступен посреди очистки: запрос не уходит, агент повторит (8.6)."""
 
 
-class _Checked:
-    """Слой 5, сбой которого — отказ 503, а не удержание блока: блок он не испортил, а модель недоступна."""
-
-    def __init__(self, layer: Any):
-        self.layer = layer
-
-    def find(self, text: str, sanitized: str, state: ChatState) -> list:
-        try:
-            return self.layer.find(text, sanitized, state)
-        except Exception as exc:
-            raise _LayerDown() from exc
+# Сбой локальной модели прерывает весь запрос с 503.
+_Checked = rust.CheckedLayer
 
 
 @dataclass
@@ -164,7 +153,9 @@ def gateway_access(
     return rust.agent_key_access(repo, access, models, admin)
 
 
-class AgentService:
+class AgentService(rust.AgentService):
+    """Адаптер сети и генератора ответа. Журнал, состояние чата и допуск запроса ведёт Rust."""
+
     def __init__(
         self, repo: Repository, engines: Any, clock: Clock, forward: Callable[..., egress.Upstream] = egress.forward,
         subscription_urls: Mapping[str, str] | None = None, reach: Callable[[str], int] = egress.reach,
@@ -180,59 +171,11 @@ class AgentService:
         self.get = get                  # ключ client: /models и самопроверка по проверенному адресу
         # Только для тестов: заглушка вместо закреплённых адресов подписок.
         self.subscription_urls = {access: url for access, (_, url) in SUBSCRIPTIONS.items()} | dict(subscription_urls or {})
-        self._guard = threading.Lock()
-        self._locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
-        self._states = rust.AgentStateCache()
-        self._active_receipts: set[tuple[str, str, str]] = set()
         repo.on_chat_deleted(self.forget_chat)
-        self._pruned: datetime | None = None
-        self._pruning = False
-
-    # --- служебное ---------------------------------------------------------------
 
     def forget_chat(self, chat_id: str) -> None:
+        # Repository stores a weakref.WeakMethod, which needs a Python method.
         self._remember(chat_id, 0, None)
-
-    def _lock(self, name: str) -> threading.Lock:
-        with self._guard:
-            return self._locks.setdefault(name, threading.Lock())
-
-    def receipt_pending(self, chat_id: str, request_id: str, key_id: str) -> bool:
-        with self._guard:
-            return (chat_id, request_id, key_id) in self._active_receipts
-
-    def _now(self) -> datetime:
-        return self.clock.now()
-
-    def _prune(self) -> None:
-        """Раз в час — разговоры без запросов LEDGER_DAYS дней и осиротевшие чаты шлюза (7.3)."""
-        rust.agent_prune(self)
-
-    def _load(self, chat_id: str) -> tuple[ChatState, int]:
-        """Снимок текущей версии, общий для запросов без новых блоков. Вызывается под замком чата."""
-        version = self.repo.chat_version(chat_id)
-        with self._guard:
-            cached = self._states.lookup(chat_id, version)
-            if cached is not None:
-                return cached, version
-        return self.repo.load_state(chat_id)
-
-    def _remember(self, chat_id: str, version: int, state: ChatState | None) -> None:
-        with self._guard:
-            self._states.remember(chat_id, version, state, STATE_CACHE)
-
-    # --- самопроверка агента ------------------------------------------------------------
-
-    def check(
-        self, key: ApiKey, user: User, family: str, *, model: str = "", tls: bool, login: bool, upstream: str = "",
-        authorization: str = "",
-    ) -> dict:
-        """Самопроверка (маршрут …/v1/cleaner/check, раздел 14): ключ, доступ, протокол, модель, слои, TLS и доступность
-        провайдера. Текста пользователя нет ни в запросе, ни в ответе: провайдеру уходит только GET по адресу подключения,
-        без ключа. family — anthropic | openai (путь маршрута); ok у проверки: True, False или None — не проверить отсюда.
-        Ключ client: адрес провайдера (upstream — X-Cleaner-Upstream) и GET {адрес}/models с authorization клиента —
-        только если адрес прислан (login — это ключ провайдера, а не ключ Cleaner)."""
-        return rust.agent_check(self, key, user, family, model, tls, login, upstream, authorization)
 
     @staticmethod
     def _client_scope(upstream: str) -> AbstractContextManager[None]:
@@ -247,66 +190,6 @@ class AgentService:
         watch.pin(target.host, target.address)
         return target
 
-    def client_models(self, call: AgentCall) -> AgentReply:
-        """GET /models с ключом клиента внутри проверки и закрепления адреса."""
-        return rust.agent_client_models(self, call)
-
-    # --- запрос ------------------------------------------------------------------------
-
-    def handle(self, call: AgentCall) -> AgentReply:
-        return rust.agent_handle(self, call)
-
-    def _prepare(
-        self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access, settings: Settings,
-        layers: pipeline.Layers,
-    ) -> _Prepared:
-        """Шаги 5–7 раздела 8 под замком чата; StaleState — повтор до ATTEMPTS раз."""
-        return rust.agent_prepare(
-            self, call, proto, chat_id, conv_id, access, settings, layers, ATTEMPTS, AGENT_CHAT_ENTITIES, StaleState,
-        )
-
-    def _clean(
-        self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access, state: ChatState,
-        settings: Settings, layers: pipeline.Layers,
-    ) -> tuple[_Prepared, list[LedgerEntry]]:
-        return rust.agent_clean(self, call, proto, chat_id, conv_id, access, state, settings, layers)
-
-    def _new(
-        self, proto: GatewayProtocol, unit: walk.Unit, direction: str, state: ChatState, settings: Settings,
-        layers: pipeline.Layers,
-    ) -> tuple[object, str, dict[str, int]]:
-        """Новый блок: очищенный узел, причина удержания ("" — нет) и замены по типам. Блок агента — слоями ключа; блок
-        модели, которого нет в журнале, — слоями 1–3. Известных значений и словаря ему мало: агент держит его с
-        оригиналами, которые восстановление вывело само (FR-7.6: адрес в фиктивной подсети, имя в фиктивном домене), —
-        сущностями чата они не стали, а после истечения журнала или «Начать заново» и чат новый. Слои 4–5 не нужны:
-        это текст модели, а не пользователя, и ждать локальную модель на каждом сжатии истории агента незачем.
-        Неподписанные рассуждения агент получает как пришли, без восстановления (7.2.3): выведенных оригиналов в них
-        нет — по-прежнему известные значения и словарь."""
-        return rust.agent_new(proto, unit, direction, state, settings, layers)
-
-    # --- отправка и ответ ---------------------------------------------------------------
-
-    def _stream_reply(
-        self, proto: GatewayProtocol, headers: dict[str, str], upstream: egress.Upstream, stream: ProtocolStream,
-        end: Callable[[bool, dict], None],
-    ) -> AgentReply:
-        """Закрытие генератора и явная отмена делят один вызов завершения в Rust."""
-        events = self._events(proto, upstream, stream, end)
-
-        def close() -> None:
-            # Начатый генератор кончается своим finally; не начатый его не выполнит — тогда конец здесь (агент ушёл
-            # раньше первого чтения), иначе соединение пула и вход агента остались бы заняты навсегда.
-            events.close()
-            end(False, {})
-
-        return AgentReply(200, headers, events=events, stop=upstream.abort, close=close)
-
-    def _record(
-        self, proto: GatewayProtocol, chat_id: str, conv_id: str, prepared: _Prepared, stream: ProtocolStream,
-    ) -> None:
-        """Пары «отдано агенту — пришло от модели» — журнал out (7.2.2), своей транзакцией."""
-        rust.agent_record(self.repo, proto, chat_id, stream.pairs, prepared.secret, conv_id, LedgerEntry)
-
     @staticmethod
     def _events(
         proto: GatewayProtocol, upstream: egress.Upstream, stream: ProtocolStream, end: Callable[[bool, dict], None],
@@ -315,18 +198,8 @@ class AgentService:
         последние числа провайдера по каждому имени: у Anthropic message_delta несёт нарастающий итог."""
         frames = rust.AgentFrames(proto.name, stream)
         try:
-            try:
-                source = iter(sse_events(upstream.lines()))
-                while (frame := frames.read_from(source, DONE)) is not None:
-                    yield frame
-            except (RestoreLimit, ResponseLimit, egress.ProviderLimit):
-                raise
-            except (ProviderError, ValueError, AttributeError, KeyError, TypeError, IndexError):
-                frames.interrupt()
-            frames.finish()
-        except (RestoreLimit, ResponseLimit, egress.ProviderLimit):
-            frames.limit()
+            while (frame := frames.response(upstream)) is not None:
+                yield frame
         finally:
             end(frames.success, frames.usage)
         yield from frames.tail()
-        return

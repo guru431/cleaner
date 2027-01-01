@@ -13,14 +13,13 @@ from pathlib import Path
 from typing import Any
 
 from cleaner import models
-from cleaner.core.entities import hostmap
 from cleaner.core.pipeline import Layers, sanitize
 from cleaner.core.types import Settings
 from cleaner.eval import controls as controls
 from cleaner.eval.metrics import CLASSES, Example, Predict, Report
 from cleaner.native import rust
 
-LAYER_SETS = ("1-3", "1-4", "1-5")
+LAYER_SETS = rust.LAYER_SETS
 BASELINE_KEY = "eval.baseline"
 PASSPORT_KEY = "eval.passport"
 GOLD = "gold"                       # собственный набор; открытые — «open:<имя набора из манифеста>»
@@ -51,12 +50,7 @@ def jsonl_examples(path: Path, *, data: bytes | None = None) -> list[Example]:
     return rust.jsonl_examples(path.read_bytes() if data is None else data)
 
 
-def layers_for(name: str, engines: Any) -> Layers:
-    if name == "1-3":
-        return Layers()
-    if name == "1-4":
-        return Layers(ner=engines.ner())
-    return Layers(ner=engines.ner(), llm=engines.llm())
+layers_for = rust.eval_layers
 
 
 def predictor(settings: Settings, layers: Layers, *, strict=False) -> Predict:
@@ -69,10 +63,8 @@ def run(
     *, transitions: list[dict] | None = None, versions: dict | None = None, negative_controls: dict | None = None,
     identifiers=(), prepared_layers=None, predictions=None,
 ) -> dict[str, Report]:
-    selected = [name for name in LAYER_SETS if name in layer_sets]
-    with hostmap.using_suffixes(settings.internal_suffixes):
-        return rust.eval_run(examples, settings, selected, engines, transitions, versions, negative_controls,
-                             identifiers, prepared_layers, predictions)
+    return rust.eval_run(examples, settings, layer_sets, engines, transitions, versions, negative_controls,
+                         identifiers, prepared_layers, predictions)
 
 
 def share(part: int, whole: int) -> str:
@@ -94,12 +86,6 @@ def format_results(results: dict[str, Report], count: int, *, dataset: str = GOL
 
 # --- отпечатки: набор, настройки, код, модели -------------------------------------------------
 
-def _keyed(key: bytes, data: bytes) -> str:
-    """HMAC под ключом, выведенным из общего ключа базы: открытый sha256 короткого примера или значения словаря
-    подбирается перебором, а отпечаток лежит открыто в settings."""
-    return rust.eval_keyed(key, data)
-
-
 def fingerprint(examples: Sequence[Example], key: bytes) -> str:
     """Отпечаток набора: тексты и разметка, порядок примеров не важен."""
     return rust.eval_fingerprints(examples, key, False)[0]
@@ -115,7 +101,7 @@ def composition_changes(previous, current) -> list:
 
 def file_label(path: Path, key: bytes) -> str:
     """Стабильный идентификатор пользовательского набора без сохранения пути в настройках."""
-    return "file-" + _keyed(key, str(path.resolve()).encode("utf-8"))[:24]
+    return rust.eval_file_label(path, key)
 
 
 def settings_fingerprint(settings: Settings, key: bytes) -> str:

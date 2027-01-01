@@ -1,6 +1,5 @@
-//! Contextual secret detection. Patterns with lookbehind, backreferences
-//! and provider-specific syntax supply raw captures. Classification and
-//! assignment parsing never depend on process-wide plugin settings.
+//! Contextual secret detection. Classification and assignment parsing
+//! never depend on process-wide plugin settings.
 use super::{Input, Range, Words, digit, space};
 use crate::text::{ascii_digit, letter, word};
 
@@ -269,18 +268,26 @@ fn next_field(s: &str, sep: char) -> bool {
 // One value starting at s. Keep delimiters inside passwords except at
 // boundaries between connection-string fields or URL parameters.
 pub(super) fn value_at(s: &str) -> Option<(&str, bool)> {
-    if let Some(q @ ('"' | '\'')) = s.chars().next() {
-        let mut escaped = false;
-        for (i, c) in s.char_indices().skip(1) {
-            if matches!(c, '\r' | '\n') {
-                break;
-            }
-            if !escaped && c == q {
-                return (i > 1).then_some((&s[1..i], false));
-            }
-            escaped = !escaped && c == '\\';
+    field_value(s, false)
+}
+
+pub(super) fn quoted(s: &str, q: char) -> Option<&str> {
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if matches!(c, '\r' | '\n') {
+            break;
         }
-        return None;
+        if !escaped && c == q {
+            return (i > 0).then_some(&s[..i]);
+        }
+        escaped = !escaped && c == '\\';
+    }
+    None
+}
+
+pub(super) fn field_value(s: &str, insensitive: bool) -> Option<(&str, bool)> {
+    if let Some(q @ ('"' | '\'')) = s.chars().next() {
+        return Some((quoted(&s[1..], q)?, false));
     }
     let mut end = s.len();
     for (i, c) in s.char_indices() {
@@ -292,6 +299,9 @@ pub(super) fn value_at(s: &str) -> Option<(&str, bool)> {
                 .is_none_or(|n| space(n) || ";&,".contains(n))
                 || (if c == ';' {
                     field(tail)
+                        || insensitive
+                            && re!(r"(?i)^[A-Zİı][\p{L}\p{N}_.-]*(?: [A-Zİı][\p{L}\p{N}_.-]*)+=")
+                                .is_match(tail)
                 } else {
                     re!(r"^[\p{L}\p{N}_.-]+=").is_match(tail)
                 })
@@ -305,6 +315,18 @@ pub(super) fn value_at(s: &str) -> Option<(&str, bool)> {
         }
     }
     (end > 0).then_some((&s[..end], true))
+}
+
+pub(super) fn capture_value(
+    input: &Input<'_>,
+    start: usize,
+    insensitive: bool,
+) -> Option<(Raw, usize)> {
+    let (value, bare) = field_value(&input.text[start..], insensitive)?;
+    let offset = usize::from(!bare);
+    let a = start + offset;
+    let b = a + value.len();
+    Some(((input.position(a), input.position(b), bare), b + offset))
 }
 
 fn copula(s: &str, bare: bool) -> bool {
@@ -608,6 +630,11 @@ pub fn library(text: &str, own: &[Range], rows: &[Line], repeats: usize) -> Opti
     }
     Some(found)
 }
+
+#[path = "detectors_secret_fields.rs"]
+mod fields;
+
+pub use fields::candidates;
 
 #[cfg(feature = "python")]
 #[path = "detectors_secret_scan.rs"]

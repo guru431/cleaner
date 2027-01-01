@@ -6,15 +6,12 @@
 egress: 32 МиБ ответа и 2 МиБ одной строки SSE, включая аргументы инструментов."""
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass, field
-
+from cleaner.core.agent import walk
 from cleaner.native import rust
 from cleaner.core.restore import (
     LinkContext, RestoreLimit, link_spans, open_ends,
     opener_tail, originals, pending_opener,
 )
-from cleaner.core.types import ChatState, Settings
 
 RESTORED_BYTES = 32 * 1024 * 1024
 ARGUMENT_BYTES = 2 * 1024 * 1024
@@ -30,90 +27,13 @@ LINK_OPENERS = 64               # ссылок в удержанном текс�
 PARSE_FACTOR = 128              # повторный разбор удержанного: не больше PARSE_FACTOR знаков на знак удержанного
 
 
-class DeltaRestorer:
-    """Текст модели по частям: feed отдаёт прирост восстановленного текста до границы, где замена не может оборваться,
-    finish — остаток. В пределах буфера склейка отданного равна восстановлению всего текста одним куском.
-
-    links — текст для браузера (ключ client, FR-7.8): оригинал не должен попасть внутрь адреса чужого узла ни при каком
-    разрезе потока. Поэтому граница стоит только после пробельного знака и не внутри ссылки, которая может продолжиться
-    (атрибут, цель и определение Markdown, url(), @import — где ссылка кончается, решается так же, как по целому тексту,
-    restore.link_spans), и не перед незаконченным началом ссылки; голый адрес пробелов не содержит и не режется вовсе.
-    Провайдера выбирает пользователь, поэтому удержание ограничено: без пробела в дельте удержанное не разбирается
-    заново, разбор с пробелом — не больше PARSE_FACTOR знаков на знак удержанного, удержанного — не больше LINK_BYTES,
-    ссылок в нём — не больше LINK_OPENERS. При переполнении последнее слово или начало ссылки остаётся в буфере,
-    если помещается целиком и отделяется от предыдущих ссылок. Остальное отдаётся без восстановления до конца
-    открытых ссылок (кавычка, конец строки, у CSS — конец текста) и затем до пробельного знака."""
-
-    def __init__(
-        self, state: ChatState, settings: Settings, original: Callable[[str], str] | None = None, *, links: bool = False,
-        link_context: LinkContext | None = None,
-    ):
-        self._link_context = link_context or LinkContext()
-        if links:
-            self._link_context.base = True  # До конца потока нельзя исключить появление <base>.
-        self.original = original or originals(state, settings, links=links, link_context=self._link_context)
-        self.links = links
-        self._native = rust.AgentDelta(links, LINK_BYTES, LINK_OPENERS, PARSE_FACTOR)
-
-    @property
-    def text(self) -> str:
-        return self._native.text
-
-    def feed(self, chunk: str) -> str:
-        raw, piece = self._native.feed(chunk, link_spans, open_ends, pending_opener, opener_tail)
-        return raw + self.original(piece) if piece else raw
-
-    def finish(self) -> str:
-        piece = self._native.finish()
-        return self.original(piece) if piece else ""
+# Шлюз браузера не восстанавливает метки внутри ссылки при любом разбиении потока.
+# После переполнения буфера до конца ссылки отдаётся текст модели без восстановления.
+DeltaRestorer = rust.DeltaRestorer
 
 
-def anthropic_usage(event: dict) -> dict[str, int]:
-    """usage из message_start, message_delta (нарастающий итог) или ответа без потока."""
-    return rust.agent_event_usage("anthropic", event)
-
-
-def named_sse(event: dict) -> bytes:
-    """Событие с именем — «event: <type>» и «data: …» (Anthropic, Responses)."""
-    return rust.agent_sse(event, True)
-
-
-def anthropic_error(message: str) -> dict:
-    return rust.agent_error_event("anthropic", message)
-
-
-def map_strings(value: object, fn: Callable[[str], str]) -> object:
-    """Строки на любой глубине через fn; ключи объектов не трогаются."""
-    return rust.agent_map(value, fn)
-
-
-@dataclass
-class _Block:
-    kind: str                                           # text | tool_use
-    start: dict                                         # content_block из content_block_start
-    parts: list[str] = field(default_factory=list)      # текст модели или части JSON аргументов
-    shown: list[str] = field(default_factory=list)      # отданный агенту текст
-    restorer: DeltaRestorer | None = None
-
-
-class AnthropicStream(rust.AgentStream):
-    """События потока для агента. pairs — для каждого законченного блока text и tool_use пара «блок, как агент пришлёт
-    его в истории — блок, как его прислала модель» (журнал out, 7.2)."""
-
-    def __init__(self, state: ChatState, settings: Settings):
-        self.blocks: dict[int, _Block] = {}
-
-    @staticmethod
-    def finished(event: dict) -> bool:
-        return rust.agent_finished("anthropic", event, None)
-
-    def feed(self, event: dict) -> list[dict]:
-        return rust.agent_anthropic_feed(event, self)
-
-    def cut(self) -> list[dict]:
-        """Поток оборвался: несколько знаков текста и незаконченные аргументы — как пришли; пар у этих блоков нет."""
-        return rust.agent_anthropic_cut(self.blocks, self.pairs)
-
-    def complete(self, message: dict) -> dict:
-        """Ответ без потока: тот же текст, что дала бы склейка дельт, и те же аргументы."""
-        return rust.agent_anthropic_complete(message, self._restore_text, self._restore_exact, self.pairs)
+AnthropicStream = rust.AnthropicStream
+anthropic_usage = walk.PROTOCOL.usage
+named_sse = walk.PROTOCOL.sse
+anthropic_error = walk.PROTOCOL.error_event
+map_strings = rust.agent_map

@@ -1,21 +1,17 @@
 """Экран проверки, правки пользователя и таблица замен чата (FR-6, FR-1.6)."""
 from collections.abc import Mapping
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import RedirectResponse, Response
 
 from cleaner.core.risk import KINDS
 from cleaner.core.types import ChatState, EntityType, Policy
 from cleaner.native import rust
-from cleaner.service import UNDOABLE, EditRefused
+from cleaner.service import UNDOABLE
 from cleaner.storage.repo import Item
 from cleaner.web import render
 from cleaner.web.deps import Viewer, get_admin, get_form, get_viewer, own_chat, page, repo_of, service_of, writable_chat
-from cleaner.web.i18n import error_text, for_request, identity, progress_text
-from cleaner.web.routes_chats import LAYER_LABELS, LAYER_NAMES, OCR_ALL, can_retry, input_view
-from cleaner.web.routes_chats import _unavailable, gateway_ready, layers_ran, shown_digest
-from cleaner.service import last_included
-from cleaner.web.routes_settings import POLICY_NAMES
+from cleaner.web.i18n import for_request, identity
 
 router = APIRouter()
 _NOTICES = {
@@ -46,24 +42,14 @@ def _back(chat_id: str, form: dict[str, str]) -> str:
 def _why(item: Item, state: ChatState, policies: Mapping[EntityType, Policy], *, tr=identity) -> dict[str, dict]:
     """Карточка «Почему скрыто» по каждому вхождению (FR-6.1): тип, источник, подтверждение формата, политика.
     Только коды и слова интерфейса — значений и оригиналов в ней нет (сущность — по замене)."""
-    types = {}
-    for kind, label in render.TYPE_NAMES.items():
-        policy = policies.get(kind, Policy.MASK)
-        types[kind] = tr(label), policy, tr(POLICY_NAMES[policy])
-    sources = {key: (tr(SOURCE_SHORT.get(key, label)), tr(label)) for key, label in render.SOURCE_NAMES.items()}
-    return rust.review_reasons(item, state.entities, types, sources, tr(_SENIORITY), tr)
+    return rust.review_explanations(item, state, policies, tr)
 
 
 def _edit(request: Request, chat_id: str, viewer: Viewer, form: dict[str, str], action: str, entity_id: str = "") -> Response:
     """Предпросмотр и применение используют одну правку. Секреты остаются в теле POST."""
     chat = own_chat(request, chat_id, viewer)
-    try:
-        details = rust.review_edit(request.app.state, chat_id, viewer.user.id, form,
-                                   (action, entity_id, request.url.path), for_request(request), render.TYPE_NAMES)
-    except EditRefused as exc:
-        raise HTTPException(400, str(exc)) from None
-    except KeyError:
-        raise HTTPException(404, "Сущность не найдена") from None
+    details = rust.review_edit(request.app.state, chat_id, viewer.user.id, form,
+                               (action, entity_id, request.url.path), for_request(request), render.TYPE_NAMES)
     back = _back(chat_id, form)
     if details is None:
         return RedirectResponse(back, status_code=303)
@@ -73,74 +59,22 @@ def _edit(request: Request, chat_id: str, viewer: Viewer, form: dict[str, str], 
 @router.get("/chats/{chat_id}/items/{item_id}")
 def review(request: Request, chat_id: str, item_id: str, viewer: Viewer = Depends(get_viewer)) -> Response:
     chat = own_chat(request, chat_id, viewer)
-    tr = for_request(request)
-    view = service_of(request).view(chat_id, item_id)
-    entry = input_view(view, item_id)
-    item, state = entry.item, view.state
-    if item.status != "done":
-        return page(request, "review.html", viewer, chat=chat, item=item, pending=True, retry=can_retry(item),
-                    progress=progress_text(tr, item.meta), error=error_text(tr, item.meta.get("error", "")))
-    names = render.surrogates_by_entity(state)
-    why = _why(item, state, view.settings.policies, tr=tr)
-    content = rust.review_content(entry, state, why, names, tr, render.TYPE_NAMES,
-                                  (_NOTICES, render.SOURCE_NAMES, render.OPENED))
-    repo = repo_of(request)
-    items = repo.items(chat_id)
-    last = last_included(items)
-    unchecked = rust.unchecked_items(items, item_id, item.seq)
-    hints, splits, secrets = rust.review_suggestions(item, state, names, (
-        tr("Номер рядом с валютой или единицей измерения. Проверьте сумму."),
-        tr("Разные правовые формы под одной меткой"), tr("Секрет"),
-    ))
-    risk = repo.item_risk(chat_id, item_id) if item.risk_status == "done" else None
-    next_review = repo.next_ready_input(chat_id, item.seq)
-    provider_id, model = repo.chat_provider(chat_id)
-    unavailable = _unavailable(request, provider_id, model)
-    service = service_of(request)
-    with repo.lock:
-        gold, contexts = service.gold_defaults(chat_id, item)
-        revision = repo.gold_item_revision(chat_id, item.id, item.original)
-    return page(
-        request, "review.html", viewer, gold=gold, contexts=contexts,
-        gold_digest=service.gold_digest(item, state, revision), chat=chat, item=item, deliverable=entry.deliverable,
-        leaks=len(entry.leaks), blocked=len(entry.blocked),
-        layers_ran=layers_ran(item), readiness=entry.readiness, shown=shown_digest(item), why=why, **content,
-        # Предложение «Сохранить как эталон?» — сразу после «Отметить проверенным» (идея «Сбор собственного эталона…»).
-        offer_gold=request.query_params.get("offer") == "gold" and entry.readiness == "reviewed",
-        types=render.TYPE_NAMES, pending=False, retry=can_retry(item),
-        **rust.review_extraction(item.meta, tr, OCR_ALL, LAYER_NAMES, LAYER_LABELS),
-        risk=risk, risk_kinds=KINDS, clues=rust.review_clues(item, risk), hints=hints, unchecked=unchecked, gateway=gateway_ready(request),
-        can_transfer=last is not None and last.kind == "input", stale=entry.stale,
-        undo=repo_of(request).undo_action(chat_id), undo_names=UNDOABLE, next_review=next_review,
-        transfer="send" if provider_id and not unavailable else "manual", transfer_note=unavailable,
-        split_occurrences=splits, gold_secrets=secrets,
-    )
+    context = rust.review_page(request, chat_id, item_id, for_request(request))
+    return page(request, "review.html", viewer, chat=chat, risk_kinds=KINDS, undo_names=UNDOABLE, **context)
 
 
 @router.post("/chats/{chat_id}/items/{item_id}/risk")
 def check_risk(request: Request, chat_id: str, item_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     writable_chat(request, chat_id, viewer)
-    try:
-        service_of(request).check_risk(chat_id, viewer.user.id, item_id)
-    except EditRefused as exc:
-        raise HTTPException(400, str(exc)) from None
-    except KeyError:
-        raise HTTPException(404, "Текст не найден") from None
-    return RedirectResponse(f"/chats/{chat_id}/items/{item_id}", status_code=303)
+    target = rust.item_action(service_of(request), chat_id, viewer.user.id, item_id, "risk", form)
+    return RedirectResponse(target, status_code=303)
 
 
 @router.post("/chats/{chat_id}/items/{item_id}/gold")
 def save_gold(request: Request, chat_id: str, item_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     own_chat(request, chat_id, viewer)
-    from cleaner.eval.coverage import CHECKS
-
-    try:
-        service_of(request).save_gold(chat_id, viewer.user.id, item_id, **rust.gold_form(form, CHECKS))
-    except EditRefused as exc:
-        raise HTTPException(400, str(exc)) from None
-    except KeyError:
-        raise HTTPException(404, "Текст не найден") from None
-    return RedirectResponse(f"/chats/{chat_id}/items/{item_id}", status_code=303)
+    target = rust.item_action(service_of(request), chat_id, viewer.user.id, item_id, "gold", form)
+    return RedirectResponse(target, status_code=303)
 
 
 @router.post("/chats/{chat_id}/entities/split/preview")
@@ -188,22 +122,8 @@ def _entity_page(state, items, shown_type, search, raw):
 @router.get("/chats/{chat_id}/entities")
 def entities(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)) -> Response:
     chat = own_chat(request, chat_id, viewer)
-    # Таблице нужны состояние и замены текстов, а не вид чата: проверка утечек и восстановление ответов ей ни к чему.
-    repo = repo_of(request)
-    state, _ = repo.load_state(chat_id)
-    items = repo.items(chat_id)
-    # Фильтр по типу и страница — в адресе (коды и номер, не значения); неизвестный тип — отказ, номер — в пределах.
-    code = request.query_params.get("type", "")
-    token = request.query_params.get("search", "")
-    shown_type, search = rust.entity_filter(repo, chat_id, code, token)
-    table = _entity_page(state, items, shown_type, search, request.query_params.get("page", "1"))
-    return page(
-        request, "entities.html", viewer, chat=chat, types=render.TYPE_NAMES, shown_type=shown_type, **table,
-        query=lambda target: rust.entities_query(code, target, token),
-        back=rust.entities_query(code, table["number"], token).lstrip("?"),
-        search=search, search_token=token,
-        undo=repo.undo_action(chat_id), undo_names=UNDOABLE,
-    )
+    table = rust.entity_table(repo_of(request), chat_id, request.query_params, render.TYPE_NAMES, ENTITIES_PAGE)
+    return page(request, "entities.html", viewer, chat=chat, types=render.TYPE_NAMES, undo_names=UNDOABLE, **table)
 
 
 @router.post("/chats/{chat_id}/entities/merge")
@@ -233,16 +153,7 @@ def unmask_entity(request: Request, chat_id: str, entity_id: str, form: dict[str
 @router.post("/chats/{chat_id}/dictionary")
 def to_dictionary(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     own_chat(request, chat_id, viewer)
-    rust.dictionary_change(repo_of(request), viewer.user.id, form, "add", "", chat_id)
-    try:
-        service_of(request).refresh(chat_id, viewer.user.id)
-    except EditRefused as exc:
-        tr = for_request(request)
-        message = tr("Запись добавлена в общий словарь. Чат не обновлён. {detail}", detail=error_text(tr, str(exc)))
-        return page(request, "error.html", viewer, status_code=409, code=409, message=message,
-                    back=(_back(chat_id, form), "К чату"), action=f"/chats/{chat_id}/refresh",
-                    action_title="Повторить обновление чата",
-                    action_fields={key: form[key] for key in ("item_id", "back") if key in form})
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
+    failure = rust.review_dictionary(request.app.state, chat_id, viewer.user.id, form, for_request(request))
+    if failure:
+        return page(request, "error.html", viewer, status_code=409, **failure)
     return RedirectResponse(_back(chat_id, form), status_code=303)

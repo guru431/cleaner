@@ -3,6 +3,7 @@
 use super::*;
 use crate::text::space;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use pyo3::exceptions::PyOverflowError;
 
 #[pyfunction]
 fn local_request<'py>(
@@ -83,6 +84,45 @@ fn local_status(status: u16, errors: &Obj<'_>) -> PyResult<()> {
         400.. => Err(error(errors, "http", &format!("шлюз ответил {status}"))),
         _ => Ok(()),
     }
+}
+
+#[pyfunction]
+fn local_stream_status(status: u16, errors: &Obj<'_>) -> PyResult<()> {
+    local_status(status, errors)?;
+    if (300..400).contains(&status) {
+        return Err(error(
+            errors,
+            "http",
+            &format!("локальная модель ответила {status}"),
+        ));
+    }
+    Ok(())
+}
+
+// iter_bytes already returns decoded bytes. Only the original status and
+// Retry-After affect the result. Never decompress the collected body twice.
+#[pyfunction]
+fn local_reply<'py>(
+    response: &Obj<'py>,
+    limit: usize,
+    errors: &Obj<'py>,
+) -> PyResult<(u16, Bound<'py, PyBytes>, Obj<'py>)> {
+    let status = response.getattr("status_code")?.extract()?;
+    let body =
+        match transport::agent_body(&response.call_method0("iter_bytes")?, limit, true, vec![]) {
+            Err(err) if err.is_instance_of::<PyOverflowError>(response.py()) => {
+                return Err(error(
+                    errors,
+                    "bad_response",
+                    "Превышен предел размера ответа локальной модели",
+                ));
+            }
+            result => result?,
+        };
+    let retry = response
+        .getattr("headers")?
+        .call_method1("get", ("Retry-After", "10"))?;
+    Ok((status, body, retry))
 }
 
 // Use the same JSON decoder as the client, including escaped strings, large
@@ -257,15 +297,15 @@ fn post<'py>(
     timeout: &Obj<'py>,
     mode: &str,
 ) -> PyResult<Obj<'py>> {
-    let response = client.call_method1("_post", (url, body, timeout))?;
+    let (status, data, retry): (u16, Obj<'_>, Obj<'_>) = client
+        .call_method1("_post", (url, body, timeout))?
+        .extract()?;
     let module = client.py().import("cleaner.local_llm")?;
     local_result(
-        response.getattr("status_code")?.extract()?,
-        &response.getattr("content")?,
+        status,
+        &data,
         mode,
-        &response
-            .getattr("headers")?
-            .call_method1("get", ("Retry-After", "10"))?,
+        &retry,
         &module.getattr("_OCR_MESSAGES")?,
         &module.getattr("LocalLLMError")?,
     )
@@ -434,6 +474,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         local_request,
         local_ocr_request,
         local_status,
+        local_stream_status,
+        local_reply,
         local_result,
         local_chat,
         local_ocr,

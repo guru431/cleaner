@@ -28,7 +28,7 @@ def host_name(url: str) -> str:
     """Имя узла адреса так же, как его разрешит public_target (IDNA, нижний регистр), — для watch.request_scope до
     проверки; неразборчивый адрес — пустая строка (проверка его отвергнет)."""
     try:
-        return httpx.URL(url).raw_host.decode("ascii").lower()
+        return rust.agent_raw_host(httpx.URL(url))
     except (httpx.InvalidURL, UnicodeError, TypeError):
         return ""
 
@@ -36,13 +36,9 @@ def host_name(url: str) -> str:
 def _upstream(url: str) -> tuple[str, int, bool]:
     check_url(url)
     try:
-        parsed = httpx.URL(url)
-        port = 443 if parsed.port is None else parsed.port
-        host = parsed.raw_host.decode("ascii").lower()
+        return rust.agent_target(httpx.URL(url))
     except (httpx.InvalidURL, UnicodeError):
         raise ValueError("нужен адрес вида https://узел/путь") from None
-    literal = rust.agent_upstream(host, port, parsed.scheme, bool(parsed.query or parsed.fragment))
-    return host, port, literal
 
 
 def upstream_address(url: str) -> tuple[str, int]:

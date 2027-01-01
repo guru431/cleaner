@@ -7,8 +7,6 @@
 """
 from __future__ import annotations
 
-import socket
-import sys
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -18,7 +16,6 @@ from urllib.parse import urlsplit
 import httpx
 
 from cleaner.core.detect.llm import CompletionError
-from cleaner.egress.streaming import native_body
 from cleaner.native import rust
 
 OCR_MODEL = "ocr-ru"
@@ -81,10 +78,6 @@ def check_address(url: str, trusted: frozenset[str]) -> None:
     rust.agent_check_url(url, parts, parsed.host, port, trusted)
 
 
-def _raise_for_status(response: httpx.Response) -> None:
-    return rust.local_status(response.status_code, LocalLLMError)
-
-
 class LocalLLM:
     def __init__(
         self, config: LocalLLMConfig, transport: httpx.BaseTransport | None = None,
@@ -107,16 +100,10 @@ class LocalLLM:
         """Распознавание — сквозной маршрут шлюза вне /v1: http://узел:30000/pages/ocr."""
         return rust.local_ocr_url(self._base)
 
-    def _post(self, url: str, body: dict, timeout: float) -> httpx.Response:
+    def _post(self, url: str, body: dict, timeout: float) -> tuple[int, bytes, str]:
         try:
             with self._client.stream("POST", url, json=body, timeout=httpx.Timeout(30, read=timeout)) as response:
-                try:
-                    data = native_body(response.iter_bytes(), _BODY_BYTES)
-                except OverflowError:
-                    raise LocalLLMError("bad_response", "Превышен предел размера ответа локальной модели") from None
-                headers = {key: value for key, value in response.headers.items()
-                           if key not in ("content-length", "content-encoding", "transfer-encoding")}
-                return httpx.Response(response.status_code, headers=headers, content=bytes(data))
+                return rust.local_reply(response, _BODY_BYTES, LocalLLMError)
         except httpx.TimeoutException:
             raise LocalLLMError("unavailable", "локальная модель не ответила вовремя") from None
         except httpx.HTTPError:
@@ -134,7 +121,7 @@ class LocalLLM:
         """Explicit local consultation, bounded SSE with the same cancellation contract as cloud answers."""
         from cleaner.egress import cloud
         from cleaner.egress import ProviderError
-        from cleaner.egress.protocols import openai
+        from cleaner.egress.forward import abort_response
         from cleaner.egress.streaming import events
         if cancel.is_set():
             return
@@ -147,25 +134,10 @@ class LocalLLM:
             with client_scope as client, client.stream(
                 "POST", f"{self._base}/chat/completions", json=body, timeout=httpx.Timeout(30, read=self.config.timeout),
             ) as response:
-                def abort():
-                    if response.is_closed:
-                        return
-                    stream = response.extensions.get("network_stream")
-                    sock = stream.get_extra_info("socket") if stream is not None else None
-                    if sock is None or sys.platform == "win32":
-                        response.close()
-                        return
-                    try:
-                        socket.socket.shutdown(sock, socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-
-                on_open(abort)
-                _raise_for_status(response)
-                if response.is_redirect:
-                    raise LocalLLMError("http", f"локальная модель ответила {response.status_code}")
+                on_open(lambda: abort_response(response))
+                rust.local_stream_status(response.status_code, LocalLLMError)
                 ended = yield from cloud._native_answer(events(cloud._lines(response.iter_bytes())), "local",
-                                                        openai.text, cancel, outcome, "")
+                                                        cancel, outcome, "")
                 if not ended:
                     raise LocalLLMError("unavailable", "поток локальной модели оборвался")
                 return
