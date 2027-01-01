@@ -28,15 +28,22 @@ pub(super) fn reject<T>(
         _ => "invalid_request_error",
     };
     let kw = PyDict::new(py);
-    kw.set_item("chat_id", chat)?;
+    kw.set_item("key", call.getattr("key")?.getattr("id")?)?;
+    kw.set_item("reason", reason)?;
+    service.getattr("repo")?.call_method(
+        "audit",
+        ("agent_refused", call.getattr("user")?.getattr("id")?, chat),
+        Some(&kw),
+    )?;
+    kw.del_item("key")?;
     if status == 503 {
         kw.set_item("headers", service_module(py)?.getattr("_RETRY")?)?;
     }
-    Err(PyErr::from_value(service.call_method(
-        "_refuse",
-        (call, status, kind, format!("Cleaner: {message}"), reason),
-        Some(&kw),
-    )?))
+    Err(PyErr::from_value(
+        service_module(py)?
+            .getattr("AgentRefused")?
+            .call((status, kind, format!("Cleaner: {message}")), Some(&kw))?,
+    ))
 }
 
 pub(super) fn error<T>(
@@ -161,7 +168,11 @@ pub(super) fn agent_has_login(authorization: &str, prefix: &str) -> bool {
 }
 
 #[pyfunction]
-fn agent_access<'py>(service: &Obj<'py>, call: &Obj<'py>, proto: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn agent_access<'py>(
+    service: &Obj<'py>,
+    call: &Obj<'py>,
+    proto: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
     let py = service.py();
     let module = service_module(py)?;
     let access = module.getattr("_Access")?;

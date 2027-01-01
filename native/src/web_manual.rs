@@ -9,11 +9,14 @@ use pyo3::{
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
+#[path = "web_transfer.rs"]
+mod transfer;
+
 fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
-fn heading(role: &str, headings: &HashMap<String, String>) -> PyResult<String> {
+pub(super) fn heading(role: &str, headings: &HashMap<String, String>) -> PyResult<String> {
     headings
         .get(role)
         .map(|name| format!("=== {name} ===\n"))
@@ -419,6 +422,7 @@ fn manual_transfer_id(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    transfer::register(m)?;
     m.add_function(wrap_pyfunction!(create_manual_chat, m)?)?;
     m.add_function(wrap_pyfunction!(manual_entries, m)?)?;
     m.add_function(wrap_pyfunction!(manual_candidate, m)?)?;

@@ -19,6 +19,40 @@ fn rollback(conn: &Obj<'_>) -> PyResult<()> {
     Ok(())
 }
 
+fn commit(conn: &Obj<'_>) -> PyResult<()> {
+    if let Err(error) = conn.call_method1("execute", ("COMMIT",)) {
+        // A deferred constraint may fail at COMMIT and leave the
+        // transaction open on the shared connection.
+        rollback(conn)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+struct Pending<'a, 'py>(&'a Obj<'py>);
+
+impl Drop for Pending<'_, '_> {
+    fn drop(&mut self) {
+        // A panic crossing the PyO3 boundary must not leave the connection
+        // in a transaction. Regular failures are handled explicitly below.
+        if std::thread::panicking() {
+            let _ = rollback(self.0);
+        }
+    }
+}
+
+pub(super) fn atomic<T>(conn: &Obj<'_>, work: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+    conn.call_method1("execute", ("BEGIN IMMEDIATE",))?;
+    let _guard = Pending(conn);
+    let result = work();
+    if result.is_ok() {
+        commit(conn)?;
+    } else {
+        rollback(conn)?;
+    }
+    result
+}
+
 #[pymethods]
 impl Transaction {
     #[new]
@@ -42,11 +76,8 @@ impl Transaction {
         let conn = self.conn.bind(py);
         if !typ.is_none() {
             rollback(conn)?;
-        } else if let Err(error) = conn.call_method1("execute", ("COMMIT",)) {
-            // A deferred constraint may fail at COMMIT and leave the
-            // transaction open on the shared connection.
-            rollback(conn)?;
-            return Err(error);
+        } else {
+            commit(conn)?;
         }
         Ok(false)
     }
@@ -117,7 +148,7 @@ fn migrate<'py>(
 }
 
 #[pyfunction]
-fn checkpoint(conn: &Obj<'_>) -> PyResult<bool> {
+pub(super) fn checkpoint(conn: &Obj<'_>) -> PyResult<bool> {
     Ok(!conn
         .call_method1("execute", ("PRAGMA wal_checkpoint(TRUNCATE)",))?
         .call_method0("fetchone")?

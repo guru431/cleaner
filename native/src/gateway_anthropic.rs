@@ -118,14 +118,19 @@ fn initial<'py>(
 }
 
 #[pyfunction]
-fn agent_anthropic_feed<'py>(
-    event: &Dict<'py>,
-    blocks: &Dict<'py>,
-    make: &Obj<'py>,
-    restore: &Obj<'py>,
-    pairs: &Bound<'py, PyList>,
-) -> PyResult<Bound<'py, PyList>> {
+fn agent_anthropic_feed<'py>(event: &Dict<'py>, owner: &Obj<'py>) -> PyResult<Bound<'py, PyList>> {
     let py = event.py();
+    let blocks = &owner.getattr("blocks")?.cast_into::<PyDict>()?;
+    let pairs = &owner.getattr("pairs")?.cast_into::<PyList>()?;
+    let restore = &owner.getattr("_restore_exact")?;
+    let make = |kind: &str, start: &Obj<'py>| {
+        let options = PyDict::new(py);
+        if kind == "text" {
+            options.set_item("restorer", restoration::delta(owner)?)?;
+        }
+        py.import("cleaner.core.agent.stream")?
+            .call_method("_Block", (kind, start), Some(&options))
+    };
     let name = event_name(event)?;
     let index = field(event, "index")?;
     let out = PyList::empty(py);
@@ -141,7 +146,7 @@ fn agent_anthropic_feed<'py>(
             let kind = tag(&start)?;
             let kind = label(&kind)?;
             if kind == "text" {
-                let opened = make.call1(("text", &start))?;
+                let opened = make("text", &start)?;
                 blocks.set_item(&index, &opened)?;
                 let value = member(&start, "text")?.unwrap_or_else(|| text(py, ""));
                 if !value.is_instance_of::<PyString>() {
@@ -158,7 +163,7 @@ fn agent_anthropic_feed<'py>(
                 return Ok(out);
             }
             if kind == "tool_use" {
-                blocks.set_item(&index, make.call1(("tool_use", &start))?)?;
+                blocks.set_item(&index, make("tool_use", &start)?)?;
                 if field(&start, "input")?.is_truthy()? {
                     out.append(initial(
                         event,
@@ -171,7 +176,7 @@ fn agent_anthropic_feed<'py>(
             } else if opaque(kind) {
                 blocks.set_item(
                     &index,
-                    make.call1(("opaque", start.cast::<PyDict>()?.copy()?))?,
+                    make("opaque", start.cast::<PyDict>()?.copy()?.as_any())?,
                 )?;
             }
         }

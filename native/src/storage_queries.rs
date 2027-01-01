@@ -1,9 +1,12 @@
-//! Single-statement repository operations. The Python subclass owns the
-//! connection, serialized _one/_all/_run primitives and transaction scopes.
+//! Repository operations on the Python owner's shared sqlite3 connection.
+//! All SQL primitives and multi-statement writes acquire its RLock.
 //! Bound receivers keep callbacks overridable without borrowing Rust state
 //! across SQLite calls that can release the GIL.
 use super::*;
-use pyo3::types::PyFrozenSet;
+use crate::service::{fields, mutation::uuid};
+use pyo3::types::{PyFrozenSet, PySet};
+
+const IN_CHUNK: usize = 500;
 
 #[pyclass(subclass, module = "_cleaner_core.storage")]
 pub(super) struct RepositoryQueries;
@@ -155,12 +158,1374 @@ fn ids(rows: Obj<'_>) -> PyResult<Vec<String>> {
         .collect()
 }
 
+fn stamp(time: &Obj<'_>) -> PyResult<String> {
+    time.call_method(
+        "isoformat",
+        (),
+        Some(&fields!(time.py(), "timespec" => "seconds")),
+    )?
+    .extract()
+}
+
+fn stale<T>(py: Python<'_>, chat: &str) -> PyResult<T> {
+    Err(PyErr::from_value(class(py, "StaleState")?.call1((chat,))?))
+}
+
 #[pymethods]
 impl RepositoryQueries {
     #[new]
     #[pyo3(signature=(*_args, **_kwargs))]
     fn new(_args: &Bound<'_, PyTuple>, _kwargs: Option<&Dict<'_>>) -> Self {
         Self
+    }
+
+    // Every SQL primitive holds the same reentrant lock through fetch or
+    // rowcount. sqlite3 can release the GIL inside execute and fetch.
+    #[pyo3(signature=(sql, *args))]
+    fn _one<'py>(
+        slf: &Bound<'py, Self>,
+        sql: &str,
+        args: &Bound<'py, PyTuple>,
+    ) -> PyResult<Obj<'py>> {
+        let _lock = lock(slf.as_any())?;
+        one(&slf.getattr("conn")?, sql, args)
+    }
+
+    #[pyo3(signature=(sql, *args))]
+    fn _all<'py>(
+        slf: &Bound<'py, Self>,
+        sql: &str,
+        args: &Bound<'py, PyTuple>,
+    ) -> PyResult<Obj<'py>> {
+        let _lock = lock(slf.as_any())?;
+        query(&slf.getattr("conn")?, sql, args)?.call_method0("fetchall")
+    }
+
+    #[pyo3(signature=(sql, *args))]
+    fn _run(slf: &Bound<'_, Self>, sql: &str, args: &Bound<'_, PyTuple>) -> PyResult<i64> {
+        let _lock = lock(slf.as_any())?;
+        run(&slf.getattr("conn")?, sql, args)
+    }
+
+    fn _now(slf: &Bound<'_, Self>) -> PyResult<String> {
+        stamp(&slf.getattr("clock")?.call_method0("now")?)
+    }
+
+    #[pyo3(signature=(*, create))]
+    fn _load_global_key<'py>(
+        slf: &Bound<'py, Self>,
+        create: bool,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let _lock = lock(slf.as_any())?;
+        chat_rows::global_key(
+            &slf.getattr("conn")?,
+            slf.getattr("master")?.extract()?,
+            create,
+        )
+    }
+
+    fn truncate_wal(slf: &Bound<'_, Self>) -> PyResult<&'static str> {
+        // Release the lock between busy_timeout attempts. A local reader
+        // does the checkpoint itself when the last snapshot closes.
+        for _ in 0..3 {
+            let _lock = lock(slf.as_any())?;
+            if slf.getattr("_readers")?.is_truthy()? {
+                slf.setattr("_wal_due", true)?;
+                return Ok("deferred");
+            }
+            let done = database::checkpoint(&slf.getattr("conn")?)?;
+            slf.setattr("_wal_due", !done)?;
+            if done {
+                return Ok("truncated");
+            }
+        }
+        Ok("busy")
+    }
+
+    fn _finish_reading(slf: &Bound<'_, Self>) -> PyResult<()> {
+        let due = {
+            let _lock = lock(slf.as_any())?;
+            let readers = slf
+                .getattr("_readers")?
+                .extract::<usize>()?
+                .saturating_sub(1);
+            slf.setattr("_readers", readers)?;
+            readers == 0 && slf.getattr("_wal_due")?.is_truthy()?
+        };
+        if due && slf.call_method0("truncate_wal")?.eq("busy")? {
+            slf.call_method(
+                "audit",
+                ("error",),
+                Some(&fields!(slf.py(), "kind" => "CheckpointBusy", "stage" => "deferred")),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn rotate_master(slf: &Bound<'_, Self>, new_master: &Bound<'_, PyBytes>) -> PyResult<usize> {
+        let _lock = lock(slf.as_any())?;
+        let conn = slf.getattr("conn")?;
+        let count = database::atomic(&conn, || {
+            chat_rows::rotate_master(
+                &conn,
+                slf.getattr("master")?.extract()?,
+                new_master.as_bytes(),
+                global(slf.as_any())?.as_bytes(),
+            )
+        })?;
+        // Never publish the next key before a successful COMMIT.
+        slf.setattr("master", new_master)?;
+        Ok(count)
+    }
+
+    fn _dek<'py>(slf: &Bound<'py, Self>, chat_id: &str) -> PyResult<Bound<'py, PyBytes>> {
+        let _lock = lock(slf.as_any())?;
+        chat_rows::chat_key(
+            &slf.getattr("conn")?,
+            slf.getattr("master")?.extract()?,
+            chat_id,
+        )
+    }
+
+    #[pyo3(signature=(user_id, title, label_style=None, kind="chat", *, chat_id=None, created_at=None))]
+    fn create_chat(
+        slf: &Bound<'_, Self>,
+        user_id: &str,
+        title: &str,
+        label_style: Option<&str>,
+        kind: &str,
+        chat_id: Option<&str>,
+        created_at: Option<&Obj<'_>>,
+    ) -> PyResult<String> {
+        let py = slf.py();
+        let id = match chat_id.filter(|s| !s.is_empty()) {
+            Some(id) => id.to_owned(),
+            None => crate::service::mutation::uuid(py)?,
+        };
+        let label = match label_style.filter(|s| !s.is_empty()) {
+            Some(style) => style.to_owned(),
+            None => slf.call_method0("label_style")?.extract()?,
+        };
+        let net = crypto::random::<32>()
+            .map(Zeroizing::new)
+            .map_err(|_| PyRuntimeError::new_err("Cleaner key generation failed"))?;
+        let options = fields!(py, "chat_id" => &id, "net_key" => PyBytes::new(py, &*net),
+            "label_style" => label, "written" => matches!(kind, "agent" | "client"));
+        let state = class(py, "ChatState")?.call((), Some(&options))?;
+        let raw = class(py, "state_to_json")?.call1((state,))?;
+        let now = match created_at {
+            Some(time) => stamp(time)?,
+            None => Self::_now(slf)?,
+        };
+        let _lock = lock(slf.as_any())?;
+        chat_rows::create_chat(
+            &slf.getattr("conn")?,
+            slf.getattr("master")?.extract()?,
+            &id,
+            user_id,
+            title,
+            raw.extract()?,
+            (&now, kind),
+        )?;
+        Ok(id)
+    }
+
+    fn _forget_chat(slf: &Bound<'_, Self>, chat_id: &str) -> PyResult<()> {
+        slf.py()
+            .import("cleaner.core.cache")?
+            .call_method1("invalidate_chat", (chat_id,))?;
+        let mut callbacks = vec![];
+        {
+            let _lock = lock(slf.as_any())?;
+            let alive = PyList::empty(slf.py());
+            for reference in slf.getattr("_chat_delete_hooks")?.try_iter()? {
+                let reference = reference?;
+                let callback = reference.call0()?;
+                if !callback.is_none() {
+                    alive.append(reference)?;
+                    callbacks.push(callback);
+                }
+            }
+            slf.setattr("_chat_delete_hooks", alive)?;
+        }
+        for callback in callbacks {
+            callback.call1((chat_id,))?;
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature=(chat_id, *, gold, shown))]
+    fn remove_chat_rows(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        gold: Option<bool>,
+        shown: Option<&str>,
+    ) -> PyResult<usize> {
+        write(slf.as_any(), || {
+            let examples = slf
+                .call_method1("gold_links", (chat_id,))?
+                .cast_into::<PyDict>()?;
+            if let Some(shown) = shown
+                && slf
+                    .call_method1("gold_links_digest", (&examples,))?
+                    .ne(shown)?
+            {
+                return stale(slf.py(), chat_id);
+            }
+            if !examples.is_empty() {
+                slf.setattr("_gold_overview", slf.py().None())?;
+            }
+            gold::remove_chat_rows(
+                &slf.getattr("conn")?,
+                global(slf.as_any())?.as_bytes(),
+                chat_id,
+                &examples,
+                gold.unwrap_or(false),
+            )?;
+            Ok(examples.len())
+        })
+    }
+
+    fn finish_deletion(slf: &Bound<'_, Self>, chat_id: &str, count: usize) -> PyResult<String> {
+        slf.call_method1("_forget_chat", (chat_id,))?;
+        let wal = slf.call_method0("truncate_wal")?;
+        if wal.eq("busy")? {
+            let py = slf.py();
+            return Err(PyErr::from_value(
+                class(py, "CheckpointBusy")?
+                    .call((chat_id,), Some(&fields!(py, "gold_count" => count)))?,
+            ));
+        }
+        wal.extract()
+    }
+
+    #[pyo3(signature=(chat_id, item, *, validate=None))]
+    fn add_item<'py>(
+        slf: &Bound<'py, Self>,
+        chat_id: &str,
+        item: &Obj<'py>,
+        validate: Option<&Obj<'py>>,
+    ) -> PyResult<Obj<'py>> {
+        let py = slf.py();
+        let now = Self::_now(slf)?;
+        let seq = write(slf.as_any(), || {
+            let key = Self::_dek(slf, chat_id)?;
+            if let Some(validate) = validate {
+                validate.call0()?;
+            }
+            enqueue_item(slf.getattr("conn")?, key, chat_id, item, now.clone())
+        })?;
+        py.import("dataclasses")?.call_method(
+            "replace",
+            (item,),
+            Some(&fields!(py, "seq" => seq, "created_at" => now)),
+        )
+    }
+
+    // One transaction covers validation, version compare-and-swap, item
+    // revisions, risk/review invalidation, and delivered ledger blocks.
+    #[allow(clippy::too_many_arguments)]
+    fn _commit_chat<'py>(
+        slf: &Bound<'py, Self>,
+        chat_id: &str,
+        state: &Obj<'py>,
+        version: i64,
+        new_items: Obj<'py>,
+        updated_items: Obj<'py>,
+        ledger: Obj<'py>,
+        validate: Option<&Obj<'py>>,
+    ) -> PyResult<()> {
+        let py = slf.py();
+        let now = Self::_now(slf)?;
+        write(slf.as_any(), || {
+            let key = Self::_dek(slf, chat_id)?;
+            if let Some(validate) = validate {
+                validate.call0()?;
+            }
+            let changes = (new_items, updated_items, ledger);
+            let raw = class(py, "state_to_json")?.call1((state,))?;
+            if !super::commit_chat(
+                slf.getattr("conn")?,
+                key,
+                chat_id,
+                raw.extract()?,
+                version,
+                now,
+                changes,
+            )? {
+                return stale(py, chat_id);
+            }
+            Ok(())
+        })
+    }
+
+    fn prune_agent(slf: &Bound<'_, Self>, before: &str) -> PyResult<usize> {
+        let py = slf.py();
+        let (expired, orphans) = write(slf.as_any(), || {
+            let removed = agents::prune_agent(&slf.getattr("conn")?, before)?;
+            if !removed.1.is_empty() {
+                slf.call_method(
+                    "audit",
+                    ("agent_pruned",),
+                    Some(&fields!(py, "chats" => removed.1.len())),
+                )?;
+            }
+            Ok(removed)
+        })?;
+        for chat in &orphans {
+            slf.call_method1("_forget_chat", (chat,))?;
+        }
+        let due = {
+            let _lock = lock(slf.as_any())?;
+            if expired > 0 || !orphans.is_empty() {
+                slf.setattr("_wal_due", true)?;
+            }
+            slf.getattr("_wal_due")?.is_truthy()?
+        };
+        if due && slf.call_method0("truncate_wal")?.eq("busy")? {
+            let details = fields!(py, "kind" => "CheckpointBusy", "stage" => "agent_prune", "chats" => orphans.len());
+            slf.call_method("audit", ("error",), Some(&details))?;
+            let first = orphans.first().map_or("", String::as_str);
+            return Err(PyErr::from_value(
+                class(py, "CheckpointBusy")?.call1((first,))?,
+            ));
+        }
+        Ok(orphans.len())
+    }
+
+    #[pyo3(signature=(event, user_id=None, chat_id=None, **details))]
+    fn audit(
+        slf: &Bound<'_, Self>,
+        event: &str,
+        user_id: Option<&str>,
+        chat_id: Option<&str>,
+        details: Option<&Dict<'_>>,
+    ) -> PyResult<()> {
+        let now = slf.getattr("clock")?.call_method0("now")?;
+        let _lock = lock(slf.as_any())?;
+        let conn = slf.getattr("conn")?;
+        let details = details.cloned().unwrap_or_else(|| PyDict::new(slf.py()));
+        audit::audit_row(&conn, &stamp(&now)?, event, user_id, chat_id, &details)?;
+        if !conn.getattr("in_transaction")?.is_truthy()? {
+            Self::_purge_audit(slf, &now)?;
+        }
+        Ok(())
+    }
+
+    fn _purge_audit(slf: &Bound<'_, Self>, now: &Obj<'_>) -> PyResult<()> {
+        let day = now.call_method0("date")?.call_method0("isoformat")?;
+        if slf.getattr("_audit_purged")?.ne(&day)? {
+            let py = slf.py();
+            let days = class(py, "AUDIT_DAYS")?.extract::<i64>()?;
+            let conn = slf.getattr("conn")?;
+            database::atomic(&conn, || {
+                let elapsed = py.import("datetime")?.call_method1("timedelta", (days,))?;
+                let before = now.call_method1("__sub__", (elapsed,))?;
+                audit::purge_audit(&conn, &stamp(now)?, &stamp(&before)?, days)
+            })?;
+            slf.setattr("_audit_purged", day)?;
+        }
+        Ok(())
+    }
+
+    fn create_local_user<'py>(
+        slf: &Bound<'py, Self>,
+        login: &Obj<'py>,
+        password_hash: &str,
+        role: &str,
+    ) -> PyResult<Obj<'py>> {
+        write(slf.as_any(), || {
+            accounts::create_local_user(slf.as_any(), login, password_hash, role)
+        })
+    }
+
+    #[pyo3(signature=(user_id, password_hash, *, expected_hash=None, session_hash=None))]
+    fn set_password(
+        slf: &Bound<'_, Self>,
+        user_id: &str,
+        password_hash: &str,
+        expected_hash: Option<&str>,
+        session_hash: Option<&str>,
+    ) -> PyResult<bool> {
+        write(slf.as_any(), || {
+            accounts::set_password(
+                &slf.getattr("conn")?,
+                user_id,
+                password_hash,
+                expected_hash,
+                session_hash,
+            )
+        })
+    }
+
+    fn set_role(slf: &Bound<'_, Self>, user_id: &str, role: &str) -> PyResult<bool> {
+        let _lock = lock(slf.as_any())?;
+        accounts::set_role(&slf.getattr("conn")?, user_id, role)
+    }
+
+    fn set_disabled(slf: &Bound<'_, Self>, user_id: &str, disabled: bool) -> PyResult<bool> {
+        write(slf.as_any(), || {
+            accounts::set_disabled(&slf.getattr("conn")?, user_id, disabled)
+        })
+    }
+
+    fn create_session(
+        slf: &Bound<'_, Self>,
+        token_hash: &str,
+        user_id: &str,
+        csrf: &str,
+        password_hash: &str,
+    ) -> PyResult<bool> {
+        let _lock = lock(slf.as_any())?;
+        accounts::create_session(
+            &slf.getattr("conn")?,
+            token_hash,
+            user_id,
+            csrf,
+            password_hash,
+            &Self::_now(slf)?,
+        )
+    }
+
+    fn studio_access<'py>(slf: &Bound<'py, Self>, issuer: &str) -> PyResult<Vec<Obj<'py>>> {
+        accounts::studio_access(slf.as_any(), issuer)
+    }
+
+    fn set_studio_access(
+        slf: &Bound<'_, Self>,
+        issuer: &str,
+        subject: &str,
+        enabled: bool,
+    ) -> PyResult<bool> {
+        write(slf.as_any(), || {
+            accounts::set_studio_access(&slf.getattr("conn")?, issuer, subject, enabled)
+        })
+    }
+
+    fn consume_studio_flow(
+        slf: &Bound<'_, Self>,
+        state_hash: &str,
+        expires_at: &str,
+    ) -> PyResult<bool> {
+        write(slf.as_any(), || {
+            accounts::consume_studio_flow(
+                &slf.getattr("conn")?,
+                state_hash,
+                expires_at,
+                &Self::_now(slf)?,
+            )
+        })
+    }
+
+    fn create_studio_session<'py>(
+        slf: &Bound<'py, Self>,
+        issuer: &str,
+        subject: &str,
+        login: &Obj<'py>,
+        token_hash: &str,
+        csrf: &str,
+        access_token: &str,
+    ) -> PyResult<Option<Obj<'py>>> {
+        write(slf.as_any(), || {
+            accounts::create_studio_session(
+                slf.as_any(),
+                issuer,
+                subject,
+                login,
+                token_hash,
+                csrf,
+                access_token,
+            )
+        })
+    }
+
+    fn studio_user<'py>(
+        slf: &Bound<'py, Self>,
+        issuer: &str,
+        subject: &str,
+        login: &Obj<'py>,
+    ) -> PyResult<Option<Obj<'py>>> {
+        write(slf.as_any(), || {
+            accounts::studio_user(slf.as_any(), issuer, subject, login)
+        })
+    }
+
+    fn _studio_user<'py>(
+        slf: &Bound<'py, Self>,
+        issuer: &str,
+        subject: &str,
+        login: &Obj<'py>,
+    ) -> PyResult<Option<Obj<'py>>> {
+        accounts::studio_user(slf.as_any(), issuer, subject, login)
+    }
+
+    fn rename_chat(slf: &Bound<'_, Self>, chat_id: &str, title: &str) -> PyResult<()> {
+        let _lock = lock(slf.as_any())?;
+        chat_rows::rename_chat(
+            &slf.getattr("conn")?,
+            Self::_dek(slf, chat_id)?.as_bytes(),
+            chat_id,
+            title,
+            &Self::_now(slf)?,
+        )
+    }
+
+    fn load_state<'py>(slf: &Bound<'py, Self>, chat_id: &str) -> PyResult<(Obj<'py>, i64)> {
+        let _lock = lock(slf.as_any())?;
+        chat_rows::load_state(
+            &slf.getattr("conn")?,
+            slf.getattr("master")?.extract()?,
+            chat_id,
+        )
+    }
+
+    fn save_undo(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        before: &[u8],
+        version: i64,
+        action: &str,
+    ) -> PyResult<bool> {
+        let _lock = lock(slf.as_any())?;
+        chat_rows::save_undo(
+            &slf.getattr("conn")?,
+            Self::_dek(slf, chat_id)?.as_bytes(),
+            chat_id,
+            before,
+            version,
+            action,
+        )
+    }
+
+    fn undo_snapshot<'py>(
+        slf: &Bound<'py, Self>,
+        chat_id: &str,
+    ) -> PyResult<Option<(Obj<'py>, String, i64, i64)>> {
+        let _lock = lock(slf.as_any())?;
+        chat_rows::undo_snapshot(
+            &slf.getattr("conn")?,
+            slf.getattr("master")?.extract()?,
+            chat_id,
+        )
+    }
+
+    fn items<'py>(slf: &Bound<'py, Self>, chat_id: &str) -> PyResult<Vec<Obj<'py>>> {
+        let _lock = lock(slf.as_any())?;
+        item_rows::items(
+            &slf.getattr("conn")?,
+            Self::_dek(slf, chat_id)?.as_bytes(),
+            chat_id,
+        )
+    }
+
+    fn item<'py>(
+        slf: &Bound<'py, Self>,
+        chat_id: &str,
+        item_id: &str,
+    ) -> PyResult<Option<Obj<'py>>> {
+        let _lock = lock(slf.as_any())?;
+        read_item(slf.as_any(), chat_id, item_id)
+    }
+
+    fn last_request<'py>(slf: &Bound<'py, Self>, chat_id: &str) -> PyResult<Option<Dict<'py>>> {
+        let _lock = lock(slf.as_any())?;
+        chat_rows::last_request(
+            &slf.getattr("conn")?,
+            slf.getattr("master")?.extract()?,
+            chat_id,
+        )
+    }
+
+    fn remember_request(slf: &Bound<'_, Self>, chat_id: &str, elements: &Obj<'_>) -> PyResult<()> {
+        let _lock = lock(slf.as_any())?;
+        chat_rows::remember_request(
+            &slf.getattr("conn")?,
+            slf.getattr("master")?.extract()?,
+            chat_id,
+            elements,
+        )
+    }
+
+    #[pyo3(signature=(chat_id, item_id, status, error=None, *, cancelled=false))]
+    fn set_item_status(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        item_id: &str,
+        status: &str,
+        error: Option<&str>,
+        cancelled: bool,
+    ) -> PyResult<()> {
+        let _lock = lock(slf.as_any())?;
+        item_rows::update_meta(
+            &slf.getattr("conn")?,
+            chat_id,
+            item_id,
+            Some(status),
+            error,
+            cancelled,
+            None,
+        )
+    }
+
+    fn queue_item(slf: &Bound<'_, Self>, chat_id: &str, item_id: &str) -> PyResult<bool> {
+        write(slf.as_any(), || {
+            item_rows::queue_item(&slf.getattr("conn")?, chat_id, item_id)
+        })
+    }
+
+    fn set_item_progress(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        item_id: &str,
+        progress: &str,
+    ) -> PyResult<()> {
+        let _lock = lock(slf.as_any())?;
+        item_rows::update_meta(
+            &slf.getattr("conn")?,
+            chat_id,
+            item_id,
+            None,
+            None,
+            false,
+            Some(progress),
+        )
+    }
+
+    fn set_item_original(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        item_id: &str,
+        text: &str,
+        meta: &Obj<'_>,
+    ) -> PyResult<()> {
+        let _lock = lock(slf.as_any())?;
+        item_rows::set_original(
+            &slf.getattr("conn")?,
+            Self::_dek(slf, chat_id)?.as_bytes(),
+            chat_id,
+            item_id,
+            text,
+            meta,
+            None,
+        )
+    }
+
+    fn finish_answer(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        item_id: &str,
+        text: &str,
+        status: &str,
+        meta: &Obj<'_>,
+    ) -> PyResult<()> {
+        let _lock = lock(slf.as_any())?;
+        item_rows::set_original(
+            &slf.getattr("conn")?,
+            Self::_dek(slf, chat_id)?.as_bytes(),
+            chat_id,
+            item_id,
+            text,
+            meta,
+            Some(status),
+        )
+    }
+
+    #[pyo3(signature=(reason, file_reason=None))]
+    fn fail_interrupted(
+        slf: &Bound<'_, Self>,
+        reason: &str,
+        file_reason: Option<&str>,
+    ) -> PyResult<usize> {
+        write(slf.as_any(), || {
+            item_rows::fail_interrupted(&slf.getattr("conn")?, reason, file_reason)
+        })
+    }
+
+    fn set_item_risk_status(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        item_id: &str,
+        job: &str,
+        status: &str,
+        current: Vec<String>,
+    ) -> PyResult<bool> {
+        let _lock = lock(slf.as_any())?;
+        item_rows::risk_transition(
+            &slf.getattr("conn")?,
+            chat_id,
+            item_id,
+            job,
+            current,
+            Some(status),
+        )
+    }
+
+    fn set_item_risk(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        item_id: &str,
+        job: &str,
+        sanitized: &Obj<'_>,
+        risk: &Obj<'_>,
+    ) -> PyResult<bool> {
+        let _lock = lock(slf.as_any())?;
+        item_rows::set_item_risk(slf.as_any(), chat_id, item_id, job, sanitized, risk)
+    }
+
+    fn mark_reviewed(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        item_id: &str,
+        digest: &str,
+    ) -> PyResult<bool> {
+        let _lock = lock(slf.as_any())?;
+        item_rows::mark_reviewed(slf.as_any(), chat_id, item_id, digest)
+    }
+
+    fn item_risk<'py>(
+        slf: &Bound<'py, Self>,
+        chat_id: &str,
+        item_id: &str,
+    ) -> PyResult<Option<Obj<'py>>> {
+        let _lock = lock(slf.as_any())?;
+        item_rows::item_risk(slf.as_any(), chat_id, item_id)
+    }
+
+    #[pyo3(signature=(user_id=None))]
+    fn api_keys<'py>(slf: &Bound<'py, Self>, user_id: Option<&str>) -> PyResult<Vec<Obj<'py>>> {
+        access::api_keys(
+            slf.as_any(),
+            global(slf.as_any())?.as_bytes(),
+            class(slf.py(), "KEY_LAYERS")?.cast::<PyDict>()?,
+            user_id,
+        )
+    }
+
+    fn update_provider(
+        slf: &Bound<'_, Self>,
+        provider: &Obj<'_>,
+        api_key: Option<&str>,
+    ) -> PyResult<()> {
+        write(slf.as_any(), || {
+            access::save_provider(
+                &slf.getattr("conn")?,
+                global(slf.as_any())?.as_bytes(),
+                provider.getattr("id")?.extract()?,
+                provider,
+                api_key,
+                None,
+            )
+        })
+    }
+
+    fn conversation<'py>(slf: &Bound<'py, Self>, conv_id: &str) -> PyResult<Option<Obj<'py>>> {
+        let _lock = lock(slf.as_any())?;
+        agents::active_conversation(slf.as_any(), conv_id)
+    }
+
+    fn chat_conversations<'py>(slf: &Bound<'py, Self>, chat_id: &str) -> PyResult<Vec<Obj<'py>>> {
+        agents::chat_conversations(
+            slf.as_any(),
+            chat_id,
+            slf.call_method0("_ledger_cutoff")?.extract()?,
+        )
+    }
+
+    fn agent_conversation_activity<'py>(
+        slf: &Bound<'py, Self>,
+        user_id: &str,
+    ) -> PyResult<Dict<'py>> {
+        agents::conversation_activity(
+            slf.as_any(),
+            user_id,
+            slf.call_method0("_ledger_cutoff")?.extract()?,
+        )
+    }
+
+    fn add_conversation<'py>(
+        slf: &Bound<'py, Self>,
+        conv_id: &str,
+        chat_id: &str,
+        key_id: &str,
+        session: &str,
+    ) -> PyResult<Obj<'py>> {
+        write(slf.as_any(), || {
+            agents::add_conversation(
+                &slf.getattr("conn")?,
+                conv_id,
+                chat_id,
+                key_id,
+                session,
+                &Self::_now(slf)?,
+            )
+        })
+    }
+
+    fn add_ledger<'py>(
+        slf: &Bound<'py, Self>,
+        chat_id: &str,
+        entries: &Obj<'py>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        write(slf.as_any(), || {
+            store_ledger(
+                slf.getattr("conn")?,
+                Self::_dek(slf, chat_id)?,
+                entries,
+                Self::_now(slf)?,
+            )
+        })
+    }
+
+    fn ledger_get<'py>(
+        slf: &Bound<'py, Self>,
+        chat_id: &str,
+        conversation: &str,
+        direction: &str,
+        digests: Vec<String>,
+    ) -> PyResult<Dict<'py>> {
+        let _lock = lock(slf.as_any())?;
+        agents::ledger_get(
+            slf.as_any(),
+            &Self::_dek(slf, chat_id)?,
+            conversation,
+            direction,
+            digests,
+            IN_CHUNK,
+            false,
+        )
+    }
+
+    fn agent_receipt<'py>(
+        slf: &Bound<'py, Self>,
+        chat_id: &str,
+        request_id: &str,
+    ) -> PyResult<Option<Dict<'py>>> {
+        let _lock = lock(slf.as_any())?;
+        read_receipt(slf.as_any(), chat_id, request_id)
+    }
+
+    fn gold_item_revision(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        item_id: &str,
+        text: &str,
+    ) -> PyResult<String> {
+        let _lock = lock(slf.as_any())?;
+        gold::gold_revision(
+            &slf.getattr("conn")?,
+            global(slf.as_any())?.as_bytes(),
+            item_id,
+            text,
+            slf.call_method1("gold_links", (chat_id,))?
+                .cast::<PyDict>()?,
+        )
+    }
+
+    fn set_chat_layer(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        layer: &str,
+        enabled: bool,
+    ) -> PyResult<()> {
+        write(slf.as_any(), || {
+            access::set_chat_layer(&slf.getattr("conn")?, chat_id, layer, enabled)
+        })
+    }
+
+    fn provider_usage<'py>(slf: &Bound<'py, Self>, provider: &Obj<'py>) -> PyResult<Dict<'py>> {
+        let _lock = lock(slf.as_any())?;
+        access::provider_usage(
+            &slf.getattr("conn")?,
+            provider.getattr("id")?.extract()?,
+            provider.getattr("models")?.extract()?,
+        )
+    }
+
+    #[pyo3(signature=(chat_id, *, gold, shown=None))]
+    fn delete_chat_with_gold(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        gold: Option<bool>,
+        shown: Option<&str>,
+    ) -> PyResult<(String, usize)> {
+        let count = Self::remove_chat_rows(slf, chat_id, gold, shown)?;
+        Ok((Self::finish_deletion(slf, chat_id, count)?, count))
+    }
+
+    fn _protect_manual_digests(slf: &Bound<'_, Self>) -> PyResult<()> {
+        if legacy_digests(slf.as_any())? {
+            write(slf.as_any(), || {
+                chat_rows::protect_manual_digests(
+                    &slf.getattr("conn")?,
+                    slf.getattr("master")?.extract()?,
+                )
+            })?;
+            slf.call_method0("truncate_wal")?;
+        }
+        Ok(())
+    }
+
+    fn manual_digest(slf: &Bound<'_, Self>, chat_id: &str, digest: &Obj<'_>) -> PyResult<String> {
+        let value = digest.call_method1("encode", ("ascii",))?;
+        Ok(chat_rows::manual_digest(
+            Self::_dek(slf, chat_id)?.as_bytes(),
+            value.extract()?,
+        ))
+    }
+
+    fn save_manual_transfer(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        transfer_id: &str,
+        digest: &Obj<'_>,
+        count: i64,
+        state: &Obj<'_>,
+    ) -> PyResult<()> {
+        let _lock = lock(slf.as_any())?;
+        let key = Self::_dek(slf, chat_id)?;
+        let value = digest.call_method1("encode", ("ascii",))?;
+        let raw = class(slf.py(), "state_to_json")?.call1((state,))?;
+        chat_rows::save_manual_transfer(
+            &slf.getattr("conn")?,
+            key.as_bytes(),
+            chat_id,
+            transfer_id,
+            value.extract()?,
+            count,
+            raw.extract()?,
+        )
+    }
+
+    fn manual_transfer_state<'py>(
+        slf: &Bound<'py, Self>,
+        chat_id: &str,
+        transfer: &Obj<'py>,
+    ) -> PyResult<Obj<'py>> {
+        let _lock = lock(slf.as_any())?;
+        chat_rows::manual_transfer_state(Self::_dek(slf, chat_id)?.as_bytes(), chat_id, transfer)
+    }
+
+    fn queue_risk(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        item_id: &str,
+        current: Vec<String>,
+    ) -> PyResult<Option<String>> {
+        let job = uuid(slf.py())?;
+        let _lock = lock(slf.as_any())?;
+        let queued = item_rows::risk_transition(
+            &slf.getattr("conn")?,
+            chat_id,
+            item_id,
+            &job,
+            current,
+            None,
+        )?;
+        Ok(queued.then_some(job))
+    }
+
+    fn set_excluded(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        shown: &Obj<'_>,
+        excluded: &Obj<'_>,
+    ) -> PyResult<()> {
+        let set = slf.py().get_type::<PySet>();
+        let shown = set.call1((shown,))?.cast_into::<PySet>()?;
+        let excluded = set.call1((excluded,))?.cast_into::<PySet>()?;
+        write(slf.as_any(), || {
+            item_rows::set_excluded(&slf.getattr("conn")?, chat_id, &shown, &excluded)
+        })
+    }
+
+    fn add_provider(slf: &Bound<'_, Self>, provider: &Obj<'_>) -> PyResult<String> {
+        let id = uuid(slf.py())?;
+        let _lock = lock(slf.as_any())?;
+        access::save_provider(
+            &slf.getattr("conn")?,
+            global(slf.as_any())?.as_bytes(),
+            &id,
+            provider,
+            provider.getattr("api_key")?.extract()?,
+            Some(&Self::_now(slf)?),
+        )?;
+        Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(user_id, name, token_hash, tail, upstream=None, models=None, layers=None, hold_secrets=true))]
+    fn add_api_key<'py>(
+        slf: &Bound<'py, Self>,
+        user_id: &str,
+        name: &str,
+        token_hash: &str,
+        tail: &str,
+        upstream: Option<Obj<'py>>,
+        models: Option<Obj<'py>>,
+        layers: Option<Dict<'py>>,
+        hold_secrets: bool,
+    ) -> PyResult<String> {
+        let py = slf.py();
+        let id = uuid(py)?;
+        let defaults = class(py, "KEY_LAYERS")?.cast_into::<PyDict>()?;
+        let layers = layers
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| defaults.clone());
+        let access = (
+            upstream.unwrap_or_else(|| py.None().into_bound(py)),
+            models.unwrap_or_else(|| PyTuple::empty(py).into_any()),
+            layers,
+            hold_secrets,
+        );
+        let _lock = lock(slf.as_any())?;
+        access::add_api_key(
+            &slf.getattr("conn")?,
+            global(slf.as_any())?.as_bytes(),
+            (&id, user_id, name, token_hash, tail),
+            access,
+            &defaults,
+            &Self::_now(slf)?,
+        )?;
+        Ok(id)
+    }
+
+    fn ledger_wire<'py>(
+        slf: &Bound<'py, Self>,
+        chat_id: &str,
+        conversation: &str,
+        direction: &str,
+        digests: Vec<String>,
+    ) -> PyResult<Dict<'py>> {
+        if digests.is_empty() {
+            return Ok(PyDict::new(slf.py()));
+        }
+        let _lock = lock(slf.as_any())?;
+        agents::ledger_get(
+            slf.as_any(),
+            &Self::_dek(slf, chat_id)?,
+            conversation,
+            direction,
+            digests,
+            IN_CHUNK,
+            true,
+        )
+    }
+
+    fn touch_ledger(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        conversation: &str,
+        direction: &str,
+        digests: Vec<String>,
+    ) -> PyResult<()> {
+        let _ = chat_id;
+        if digests.is_empty() {
+            return Ok(());
+        }
+        let now = Self::_now(slf)?;
+        write(slf.as_any(), || {
+            agents::touch_ledger(
+                &slf.getattr("conn")?,
+                conversation,
+                direction,
+                digests,
+                IN_CHUNK,
+                &now,
+            )
+        })
+    }
+
+    fn ledger_page<'py>(
+        slf: &Bound<'py, Self>,
+        chat_id: &str,
+        offset: i64,
+        limit: i64,
+    ) -> PyResult<Vec<(Obj<'py>, Obj<'py>)>> {
+        let (key, rows) = {
+            let _lock = lock(slf.as_any())?;
+            history_rows(slf.as_any(), chat_id, offset, limit, false)?
+        };
+        agents::ledger_page(key.extract()?, rows.cast::<PyList>()?)
+    }
+
+    #[pyo3(signature=(chat_id, conversation, receipt, receipt_id=None))]
+    fn add_agent_receipt(
+        slf: &Bound<'_, Self>,
+        chat_id: &str,
+        conversation: &str,
+        receipt: &Obj<'_>,
+        receipt_id: Option<&str>,
+    ) -> PyResult<String> {
+        let id = match receipt_id.filter(|s| !s.is_empty()) {
+            Some(id) => id.to_owned(),
+            None => uuid(slf.py())?,
+        };
+        // Compression and page decoding should not block other requests.
+        let compressed = agents::receipt_data(receipt)?;
+        let _lock = lock(slf.as_any())?;
+        agents::store_receipt(
+            &slf.getattr("conn")?,
+            Self::_dek(slf, chat_id)?.as_bytes(),
+            &id,
+            conversation,
+            &Self::_now(slf)?,
+            compressed.extract()?,
+        )?;
+        Ok(id)
+    }
+
+    #[pyo3(signature=(chat_id, offset=0, limit=20))]
+    fn agent_receipts<'py>(
+        slf: &Bound<'py, Self>,
+        chat_id: &str,
+        offset: i64,
+        limit: i64,
+    ) -> PyResult<Vec<Dict<'py>>> {
+        let (key, rows) = {
+            let _lock = lock(slf.as_any())?;
+            history_rows(slf.as_any(), chat_id, offset, limit, true)?
+        };
+        agents::receipts(key.extract()?, rows.cast::<PyList>()?)
+    }
+
+    #[pyo3(signature=(user_id, text, spans, metadata=None, *, source_item=None, shown=None))]
+    fn add_gold(
+        slf: &Bound<'_, Self>,
+        user_id: Option<&str>,
+        text: &str,
+        spans: &Obj<'_>,
+        metadata: Option<&Dict<'_>>,
+        source_item: Option<(&str, &str, i64)>,
+        shown: Option<&str>,
+    ) -> PyResult<String> {
+        let meta = metadata.cloned().unwrap_or_else(|| PyDict::new(slf.py()));
+        write(slf.as_any(), || {
+            gold::save_gold(
+                slf.as_any(),
+                user_id,
+                text,
+                spans,
+                &meta,
+                source_item,
+                shown,
+            )
+        })
+    }
+
+    fn gold_overview<'py>(slf: &Bound<'py, Self>) -> PyResult<(usize, Obj<'py>)> {
+        let matrix = slf
+            .py()
+            .import("cleaner.eval.coverage")?
+            .getattr("matrix")?;
+        let _lock = lock(slf.as_any())?;
+        gold::gold_overview(slf.as_any(), &matrix)
+    }
+
+    fn delete_gold(slf: &Bound<'_, Self>, gold_id: &str) -> PyResult<bool> {
+        let deleted = {
+            let _lock = lock(slf.as_any())?;
+            delete_gold(slf.as_any(), gold_id)?
+        };
+        if deleted && slf.call_method0("truncate_wal")?.eq("busy")? {
+            slf.call_method(
+                "audit",
+                ("error",),
+                Some(&fields!(slf.py(), "kind" => "CheckpointBusy", "stage" => "gold_delete")),
+            )?;
+        }
+        Ok(deleted)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(list_, value, type_, aliases, comment, inflect=false, *, entry_id="", created_at=""))]
+    fn _insert_dictionary(
+        slf: &Bound<'_, Self>,
+        list_: &str,
+        value: &str,
+        type_: Option<&str>,
+        aliases: &Obj<'_>,
+        comment: &str,
+        inflect: bool,
+        entry_id: &str,
+        created_at: &str,
+    ) -> PyResult<String> {
+        let id = if entry_id.is_empty() {
+            uuid(slf.py())?
+        } else {
+            entry_id.to_owned()
+        };
+        let stamp = if created_at.is_empty() {
+            slf.call_method0("dictionary_timestamps")?
+                .call_method0("__next__")?
+                .extract::<String>()?
+        } else {
+            created_at.to_owned()
+        };
+        shared::insert_dictionary(
+            &slf.getattr("conn")?,
+            global(slf.as_any())?.as_bytes(),
+            (&id, list_, type_),
+            value,
+            aliases,
+            comment,
+            (&stamp, inflect),
+        )?;
+        Ok(id)
+    }
+
+    #[pyo3(signature=(list_, value, type_=None, aliases=None, comment="", inflect=false))]
+    fn add_dictionary(
+        slf: &Bound<'_, Self>,
+        list_: &str,
+        value: &str,
+        type_: Option<&str>,
+        aliases: Option<&Obj<'_>>,
+        comment: &str,
+        inflect: bool,
+    ) -> PyResult<String> {
+        write(slf.as_any(), || {
+            if slf
+                .call_method1("in_dictionary", (list_, value))?
+                .is_truthy()?
+            {
+                return Err(PyValueError::new_err(
+                    "Такое значение уже есть в этом списке",
+                ));
+            }
+            let aliases = aliases
+                .cloned()
+                .unwrap_or_else(|| PyTuple::empty(slf.py()).into_any());
+            Self::_insert_dictionary(slf, list_, value, type_, &aliases, comment, inflect, "", "")
+        })
+    }
+
+    #[pyo3(signature=(list_, values, type_=None, inflect=false, aliases=None))]
+    fn add_dictionary_many(
+        slf: &Bound<'_, Self>,
+        list_: &str,
+        values: &Obj<'_>,
+        type_: Option<&str>,
+        inflect: bool,
+        aliases: Option<&Dict<'_>>,
+    ) -> PyResult<usize> {
+        let aliases = aliases.cloned().unwrap_or_else(|| PyDict::new(slf.py()));
+        write(slf.as_any(), || {
+            shared::import_dictionary(slf.as_any(), list_, values, type_, inflect, &aliases)
+        })
+    }
+
+    fn update_dictionary(
+        slf: &Bound<'_, Self>,
+        entry_id: &str,
+        aliases: &Obj<'_>,
+        comment: &str,
+        inflect: bool,
+    ) -> PyResult<()> {
+        {
+            let _lock = lock(slf.as_any())?;
+            shared::update_dictionary(
+                &slf.getattr("conn")?,
+                global(slf.as_any())?.as_bytes(),
+                entry_id,
+                aliases,
+                comment,
+                inflect,
+            )?;
+        }
+        class(slf.py(), "dictionary")?
+            .getattr("inflected")?
+            .call_method0("cache_clear")?;
+        Ok(())
+    }
+
+    fn add_pattern(
+        slf: &Bound<'_, Self>,
+        name: &str,
+        regex: &str,
+        type_: &str,
+    ) -> PyResult<String> {
+        let id = uuid(slf.py())?;
+        let _lock = lock(slf.as_any())?;
+        shared::add_pattern(
+            &slf.getattr("conn")?,
+            global(slf.as_any())?.as_bytes(),
+            &id,
+            name,
+            regex,
+            type_,
+        )?;
+        Ok(id)
+    }
+
+    fn internal_suffixes<'py>(slf: &Bound<'py, Self>) -> PyResult<Obj<'py>> {
+        let py = slf.py();
+        let data = slf.call_method1("setting", (class(py, "SUFFIXES_KEY")?,))?;
+        if !data.is_truthy()? {
+            return Ok(PyTuple::empty(py).into_any());
+        }
+        let items = py.get_type::<PyTuple>().call1((loads(&data)?,))?;
+        py.import("cleaner.core.entities.hostmap")?
+            .call_method1("normalize_suffixes", (items,))
+    }
+
+    #[pyo3(signature=(*, apply_suffixes=true))]
+    fn settings<'py>(slf: &Bound<'py, Self>, apply_suffixes: bool) -> PyResult<Obj<'py>> {
+        let py = slf.py();
+        let suffixes = slf.call_method0("internal_suffixes")?;
+        if apply_suffixes
+            && py
+                .import("cleaner.core.entities.hostmap")?
+                .call_method1("set_extra_suffixes", (&suffixes,))?
+                .is_truthy()?
+        {
+            py.import("cleaner.core.cache")?
+                .call_method0("clear_strings")?;
+        }
+        shared::settings(
+            slf.as_any(),
+            slf.call_method0("dictionary")?.cast::<PyList>()?,
+            &suffixes,
+        )
+    }
+
+    #[pyo3(signature=(event, fields, counters, since=None, before=None))]
+    fn audit_sums<'py>(
+        slf: &Bound<'py, Self>,
+        event: String,
+        fields: Vec<String>,
+        counters: Vec<String>,
+        since: Option<String>,
+        before: Option<String>,
+    ) -> PyResult<Vec<Obj<'py>>> {
+        let _lock = lock(slf.as_any())?;
+        audit::audit_sums(
+            &slf.getattr("conn")?,
+            event,
+            fields,
+            counters,
+            since,
+            before,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(event=None, user_id=None, since=None, before=None, limit=Some(200), kind=None, offset=0))]
+    fn audit_events<'py>(
+        slf: &Bound<'py, Self>,
+        event: Option<String>,
+        user_id: Option<String>,
+        since: Option<String>,
+        before: Option<String>,
+        limit: Option<i64>,
+        kind: Option<String>,
+        offset: i64,
+    ) -> PyResult<Vec<Obj<'py>>> {
+        audit::audit_events(
+            slf.as_any(),
+            (event, user_id, since, before, kind),
+            limit,
+            offset,
+        )
     }
 
     #[pyo3(signature=(login,password_hash,role,*,auth_source="local"))]

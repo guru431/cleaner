@@ -5,6 +5,11 @@ use crate::text::space;
 use pyo3::{prelude::*, types::PyDict};
 use sha2::{Digest, Sha256};
 
+#[path = "web_api.rs"]
+mod api;
+#[path = "web_sessions.rs"]
+pub(super) mod sessions;
+
 #[pyfunction]
 #[pyo3(signature=(token, workspace=false))]
 fn token_hash(token: &str, workspace: bool) -> String {
@@ -48,7 +53,7 @@ fn workspace_request(request: &Obj<'_>) -> PyResult<bool> {
                 .eq("1")?))
 }
 
-type Login<'py> = (Obj<'py>, Obj<'py>, Option<Obj<'py>>);
+type Login<'py> = (Obj<'py>, Obj<'py>);
 
 #[pyfunction]
 fn viewer_session<'py>(
@@ -98,10 +103,41 @@ fn viewer_session<'py>(
             return Ok(None);
         }
         if elapsed(&studio, "checked_at")?.ge(recheck)? {
-            return Ok(check_studio.then_some((user, session, Some(studio))));
+            // An error page is allowed to use cached authentication only.
+            if !check_studio {
+                return Ok(None);
+            }
+            let py = state.py();
+            let oidc = py.import("cleaner.egress.studio_oidc")?;
+            let check = || -> PyResult<()> {
+                let access = repo.call_method1("studio_session_token", (&hash, &studio))?;
+                provider.call_method1("check", (studio.getattr("subject")?, access))?;
+                Ok(())
+            };
+            if let Err(e) = check() {
+                if e.is_instance(py, &oidc.getattr("Refused")?) {
+                    repo.call_method1("delete_session", (&hash,))?;
+                    return Ok(None);
+                }
+                if e.is_instance(py, &oidc.getattr("Unavailable")?) {
+                    return Err(super::admin::http_error(
+                        py,
+                        503,
+                        "Студия пока недоступна для проверки входа. Попробуйте ещё раз.",
+                    )?);
+                }
+                return Err(e);
+            }
+            if !repo
+                .call_method1("checked_studio_session", (&hash,))?
+                .is_truthy()?
+            {
+                return Ok(None);
+            }
         }
     }
-    Ok(Some((user, session, None)))
+    repo.call_method1("touch_session", (hash,))?;
+    Ok(Some((user, session)))
 }
 
 #[pyfunction]
@@ -135,6 +171,7 @@ fn accept_login(
     verified: bool,
     token: &str,
     csrf: &str,
+    limits: (Obj<'_>, Obj<'_>),
 ) -> PyResult<bool> {
     let repo = state.getattr("repo")?;
     let id = if user.is_none() {
@@ -163,6 +200,8 @@ fn accept_login(
     state
         .getattr("throttle")?
         .call_method1("succeeded", (name,))?;
+    sessions::drop_expired(state, limits)?;
+    repo.call_method1("audit", ("login", id))?;
     Ok(true)
 }
 
@@ -283,6 +322,8 @@ fn api_chat_list<'py>(chats: &Obj<'py>) -> PyResult<Vec<Dict<'py>>> {
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    sessions::register(m)?;
+    api::register(m)?;
     m.add_function(wrap_pyfunction!(token_hash, m)?)?;
     m.add_function(wrap_pyfunction!(workspace_request, m)?)?;
     m.add_function(wrap_pyfunction!(viewer_session, m)?)?;

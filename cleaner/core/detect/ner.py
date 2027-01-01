@@ -150,8 +150,6 @@ class NerLayer:
         self.taggers = tuple(taggers)
 
     def detect(self, text: str, ctx: DetectContext | None = None) -> list[Span]:
-        models = (tagger.tag(text, progress=self.progress) if self.progress else tagger.tag(text)
-                  for tagger in self.taggers)
         lists = (_NOT_ORGANISATIONS, _TABLE_WORDS, _MONTHS)
-        hits = rust.detect_ner(text, models, _CATEGORY, THRESHOLD, lists, ADDRESS_GAP_MAX, _noun)
-        return [Span(start, end, EntityType(kind), name, score) for start, end, kind, score in hits]
+        return rust.detect_ner(text, (self.taggers, self.progress), _CATEGORY, THRESHOLD, lists,
+                               ADDRESS_GAP_MAX, (_noun, Span, EntityType))

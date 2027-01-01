@@ -1,6 +1,7 @@
 //! Commit completion only when the last frame for an upstream event is
 //! delivered. Closing an iterator between two frames is an interrupted stream.
 use super::*;
+use pyo3::types::PyIterator;
 
 impl Protocol {
     fn usage<'py>(self, event: &Obj<'py>) -> PyResult<Dict<'py>> {
@@ -197,6 +198,30 @@ impl AgentFrames {
 
     fn interrupt(&mut self) {
         self.finished = false;
+    }
+
+    fn read_from<'py>(
+        &mut self,
+        events: &Bound<'py, PyIterator>,
+        done: &Obj<'py>,
+    ) -> PyResult<Option<Obj<'py>>> {
+        let py = events.py();
+        loop {
+            if let Some(frame) = self.__next__(py)? {
+                return Ok(Some(frame));
+            }
+            if self.stop {
+                return Ok(None);
+            }
+            let Some(event) = events.clone().next().transpose()? else {
+                return Ok(None);
+            };
+            if event.is(done) {
+                self.feed(&py.None().into_bound(py))?;
+            } else {
+                self.feed(&event)?;
+            }
+        }
     }
 
     fn limit(&mut self, py: Python<'_>) -> PyResult<()> {

@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from cleaner.egress import StreamEnd
-from cleaner.egress.protocols import provider_error
 from cleaner.native import rust
 
 if TYPE_CHECKING:
@@ -21,11 +19,6 @@ def request(ctx: OutgoingContext, connection: Connection) -> tuple[str, dict[str
 
 def text(event: dict) -> str | None:
     """Фрагмент ответа. Блоки рассуждений (thinking_delta) не показываются."""
-    kind = event.get("type")
-    if kind == "error":
-        raise provider_error(event.get("error"))
-    if kind == "message_stop":
-        raise StreamEnd()
     return rust.agent_provider_text(event, False)
 
 

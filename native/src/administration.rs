@@ -7,6 +7,8 @@ use pyo3::{
 };
 use std::collections::{HashMap, HashSet};
 type Obj<'py> = Bound<'py, PyAny>;
+#[path = "administration_cli.rs"]
+mod cli;
 
 /// The watcher re-reads configuration for every decision. Disabled providers
 /// can still be checked by the administrator. Revoked keys never open a
@@ -252,6 +254,7 @@ fn key_command(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    cli::register(m)?;
     m.add_function(wrap_pyfunction!(server_targets, m)?)?;
     m.add_function(wrap_pyfunction!(user_command, m)?)?;
     m.add_function(wrap_pyfunction!(key_command, m)?)

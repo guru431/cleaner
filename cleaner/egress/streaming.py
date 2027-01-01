@@ -1,5 +1,4 @@
 """Decompressed response limits shared by application and agent SSE transports."""
-import json
 import re
 
 from cleaner.egress import ProviderError
@@ -17,52 +16,29 @@ class ResponseLimit(ProviderError):
 
 
 def native_body(chunks, limit, strict=True, secrets=()):
-    body = rust.AgentBody(limit, strict, secrets)
-    for chunk in chunks:
-        if not body.push(chunk):
-            break
-    return body.finish()
+    return rust.agent_body(chunks, limit, strict, secrets)
 
 
 def bounded_lines(chunks, *, response_bytes=RESPONSE_BYTES, event_bytes=EVENT_BYTES, max_lines=None, secrets=()):
     decoder = rust.AgentLines(response_bytes, event_bytes, max_lines, secrets)
+    source = iter(chunks)
     try:
-        for chunk in chunks:
-            decoder.push(bytes(chunk))
-            yield from decoder
-        last = decoder.finish()
-        if last is not None:
-            yield last
+        while (line := decoder.read_from(source)) is not None:
+            yield line
     except OverflowError:
         raise ResponseLimit() from None
     except UnicodeError:
         raise ProviderError("неверная кодировка события потока ответа") from None
-    return
-
-
-def _payloads(lines, event_bytes):
-    decoder = rust.AgentEvents(event_bytes)
-    for line in lines:
-        try:
-            payload = decoder.feed(line)
-        except OverflowError:
-            raise ResponseLimit() from None
-        if payload is not None:
-            yield payload
-    return
-    # SSE discards pending data at EOF. The protocol caller still requires a complete stop event.
 
 
 def events(lines, *, event_bytes=EVENT_BYTES):
     """Assemble data fields at SSE event boundaries and reject damaged payloads."""
-    for payload in _payloads(lines, event_bytes):
-        if payload == "[DONE]":
-            yield DONE
-            return
-        try:
-            event = json.loads(payload)
-        except ValueError:
-            raise ProviderError("повреждённое событие потока ответа") from None
-        if not isinstance(event, dict):
-            raise ProviderError("неверный формат события потока ответа")
-        yield event
+    decoder = rust.AgentEvents(event_bytes)
+    source = iter(lines)
+    try:
+        while (event := decoder.read_from(source, DONE, ProviderError)) is not None:
+            yield event
+            if event is DONE:
+                return
+    except OverflowError:
+        raise ResponseLimit() from None

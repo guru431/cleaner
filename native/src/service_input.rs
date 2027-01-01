@@ -66,7 +66,7 @@ fn chat_live_layers<'py>(
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn chat_queue_input<'py>(
+pub(super) fn chat_queue_input<'py>(
     repo: &Obj<'py>,
     chat: &str,
     id: &str,
@@ -109,7 +109,7 @@ fn chat_queue_input<'py>(
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn chat_extract<'py>(
+pub(super) fn chat_extract<'py>(
     service: &Obj<'py>,
     chat: &str,
     item: &Obj<'py>,
@@ -167,7 +167,7 @@ fn chat_extract<'py>(
     replace(item, &fields!(py, "original" => text, "meta" => meta))
 }
 
-fn clean<'py>(
+pub(super) fn clean<'py>(
     state: &Obj<'py>,
     item: &Obj<'py>,
     settings: &Obj<'py>,
@@ -193,12 +193,7 @@ fn completed<'py>(
     } else {
         metadata(item, &["error", "retry_cancelled", "pattern_digest"])?
     };
-    meta.call_method1(
-        "update",
-        (py.import("cleaner.service")?
-            .getattr("_patterns")?
-            .call1((settings,))?,),
-    )?;
+    meta.update(super::patterns(settings)?.as_mapping())?;
     let fields = fields!(py, "status" => "done", "meta" => &meta,
         "spans" => record_spans(&result.getattr("spans")?, false)?,
         "notices" => record_spans(&result.getattr("notices")?, true)?);
@@ -216,7 +211,7 @@ fn completed<'py>(
 type Sanitized<'py> = (Obj<'py>, Bound<'py, PyTuple>, Dict<'py>);
 
 #[pyfunction]
-fn chat_sanitize_item<'py>(
+pub(super) fn chat_sanitize_item<'py>(
     state: &Obj<'py>,
     item: &Obj<'py>,
     settings: &Obj<'py>,
@@ -239,7 +234,7 @@ fn chat_sanitize_item<'py>(
 }
 
 #[pyfunction]
-fn chat_resume_input<'py>(
+pub(super) fn chat_resume_input<'py>(
     state: &Obj<'py>,
     items: &List<'py>,
     settings: &Obj<'py>,
@@ -258,11 +253,7 @@ fn chat_resume_input<'py>(
         {
             return changed(py);
         }
-        let cached = py
-            .import("cleaner.service")?
-            .getattr("_cached_layers")?
-            .call1((&item, enabled))?
-            .get_item(0)?;
+        let (cached, _) = super::cached(&item, enabled)?;
         let result = clean(state, &item, settings, &cached)?;
         if result.getattr("leaks")?.is_truthy()?
             || result.getattr("blocked")?.is_truthy()?
@@ -329,7 +320,7 @@ fn chat_queue_risk<'py>(
 }
 
 #[pyfunction]
-fn chat_run_risk(
+pub(super) fn chat_run_risk(
     service: &Obj<'_>,
     chat: &str,
     id: &str,
@@ -392,13 +383,12 @@ fn chat_mark_reviewed(
     Ok(())
 }
 
-#[pyfunction]
-fn chat_cancelled(
+pub(super) fn chat_cancelled(
     repo: &Obj<'_>,
     chat: &str,
     id: &str,
     kind: &str,
-    args: &Obj<'_>,
+    risk_job: &Obj<'_>,
     reason: &str,
 ) -> PyResult<()> {
     if kind == "risk" {
@@ -411,7 +401,7 @@ fn chat_cancelled(
         };
         repo.call_method1(
             "set_item_risk_status",
-            (chat, id, args.get_item(3)?, status, ("queued",)),
+            (chat, id, risk_job, status, ("queued",)),
         )?;
     } else if !repo.call_method1("item", (chat, id))?.is_none() {
         repo.call_method(
@@ -427,14 +417,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(chat_layers, m)?)?;
     m.add_function(wrap_pyfunction!(chat_set_layer, m)?)?;
     m.add_function(wrap_pyfunction!(chat_live_layers, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_queue_input, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_extract, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_sanitize_item, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_resume_input, m)?)?;
     m.add_function(wrap_pyfunction!(chat_retry_input, m)?)?;
     m.add_function(wrap_pyfunction!(chat_queue_risk, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_run_risk, m)?)?;
     m.add_function(wrap_pyfunction!(chat_mark_reviewed, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_cancelled, m)?)?;
     Ok(())
 }

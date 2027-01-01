@@ -11,6 +11,10 @@ use pyo3::{
 use std::collections::{HashMap, HashSet};
 use zeroize::Zeroizing;
 
+#[path = "server_admission.rs"]
+mod admission;
+#[path = "server_jobs.rs"]
+mod jobs;
 #[path = "web_keys.rs"]
 mod keys;
 
@@ -275,101 +279,8 @@ fn key_options(
     )
 }
 
-/// Under the task lock a worker and a cancellation compete for the same
-/// payload. An expired job uses the normal cancellation path. Clear file
-/// bytes before calling any callback, including on deferred executors.
 #[pyfunction]
-fn claim_job<'py>(task: &Obj<'py>, now: Option<f64>) -> PyResult<Option<(Obj<'py>, Obj<'py>)>> {
-    if !task.getattr("state")?.eq("queued")? {
-        return Ok(None);
-    }
-    let py = task.py();
-    let deadline = task.getattr("deadline")?.extract::<Option<f64>>()?;
-    let run = now.is_some_and(|time| deadline.is_none_or(|limit| time < limit));
-    let payload = if run {
-        (task.getattr("fn")?, task.getattr("args")?)
-    } else {
-        (py.None().into_bound(py), task.getattr("future")?)
-    };
-    task.setattr("state", if run { "running" } else { "cancelled" })?;
-    task.setattr("fn", py.None())?;
-    task.setattr("args", PyTuple::empty(py))?;
-    let timer = task.getattr("timer")?;
-    if !timer.is_none() {
-        timer.call_method0("cancel")?;
-    }
-    Ok(Some(payload))
-}
-
-#[pyfunction]
-fn cancel_targets<'py>(
-    tasks: &Dict<'py>,
-    chat: &str,
-    item: Option<&str>,
-) -> PyResult<Vec<Obj<'py>>> {
-    let mut result = vec![];
-    for (_, task) in tasks.iter() {
-        if task.getattr("chat")?.eq(chat)? && (item.is_none() || task.getattr("item")?.eq(item)?) {
-            result.push(task);
-        }
-    }
-    Ok(result)
-}
-
-#[pyfunction]
-fn owned_jobs<'py>(tasks: &Dict<'py>, user: &str) -> PyResult<Vec<Dict<'py>>> {
-    let mut rows = vec![];
-    for (_, task) in tasks.iter() {
-        if !task.getattr("user")?.eq(user)? {
-            continue;
-        }
-        let row = PyDict::new(tasks.py());
-        for (attr, key) in [
-            ("id", "id"),
-            ("chat", "chat_id"),
-            ("item", "item_id"),
-            ("kind", "kind"),
-            ("state", "status"),
-            ("created", "created_at"),
-        ] {
-            row.set_item(key, task.getattr(attr)?)?;
-        }
-        row.set_item("cancellable", task.getattr("state")?.eq("queued")?)?;
-        rows.push(row);
-    }
-    Ok(rows)
-}
-
-#[pyfunction]
-fn job_overview(
-    tasks: &Dict<'_>,
-    untimed: HashSet<String>,
-) -> PyResult<(usize, usize, String, String)> {
-    let (mut running, mut queued) = (0, 0);
-    let (mut oldest, mut timed) = (String::new(), String::new());
-    for (_, task) in tasks.iter() {
-        match task.getattr("state")?.extract::<&str>()? {
-            "running" => running += 1,
-            "queued" => {
-                queued += 1;
-                let created: String = task.getattr("created")?.extract()?;
-                if oldest.is_empty() || created < oldest {
-                    oldest = created.clone();
-                }
-                if (timed.is_empty() || created < timed)
-                    && !untimed.contains(task.getattr("kind")?.extract::<&str>()?)
-                {
-                    timed = created;
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok((running, queued, oldest, timed))
-}
-
-#[pyfunction]
-fn job_positions<'py>(rows: &Bound<'py, PyList>) -> PyResult<Vec<Obj<'py>>> {
+pub(super) fn job_positions<'py>(rows: &Bound<'py, PyList>) -> PyResult<Vec<Obj<'py>>> {
     let mut ordered = vec![];
     for row in rows {
         ordered.push((row.get_item("created_at")?.extract::<String>()?, row));
@@ -391,7 +302,7 @@ fn job_positions<'py>(rows: &Bound<'py, PyList>) -> PyResult<Vec<Obj<'py>>> {
 }
 
 #[pyfunction]
-fn job_batches<'py>(rows: &Obj<'py>) -> PyResult<(Dict<'py>, bool)> {
+pub(super) fn job_batches<'py>(rows: &Obj<'py>) -> PyResult<(Dict<'py>, bool)> {
     let groups = PyDict::new(rows.py());
     let mut active = false;
     for row in rows.try_iter()? {
@@ -427,10 +338,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ManualCopies>()?;
     m.add_function(wrap_pyfunction!(body_admission, m)?)?;
     m.add_function(wrap_pyfunction!(key_options, m)?)?;
-    m.add_function(wrap_pyfunction!(claim_job, m)?)?;
-    m.add_function(wrap_pyfunction!(cancel_targets, m)?)?;
-    m.add_function(wrap_pyfunction!(owned_jobs, m)?)?;
-    m.add_function(wrap_pyfunction!(job_overview, m)?)?;
+    jobs::register(m)?;
+    admission::register(m)?;
     m.add_function(wrap_pyfunction!(job_positions, m)?)?;
     m.add_function(wrap_pyfunction!(job_batches, m)?)?;
     Ok(())

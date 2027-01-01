@@ -2,11 +2,9 @@
 from __future__ import annotations
 
 
-from markupsafe import Markup, escape
+from markupsafe import Markup
 
-from cleaner.core.entities import ops
 from cleaner.core.leakcheck import Leak
-from cleaner.core.match import find_forms
 from cleaner.core.restore import Segment
 from cleaner.core.types import ChatState
 from cleaner.core.types import EntityType as T
@@ -53,12 +51,6 @@ def highlight(text: str, marks: list[Mark]) -> Markup:
 Blocked = frozenset[tuple[int, int]]       # места в оригинале фрагментов и вставленных замен, блокирующих выдачу
 
 
-def blocked_at(blocked: list[dict]) -> Blocked:
-    """Места из InputView.blocked: блокирует фрагмент, а не сущность — у одной сущности фрагмент со скрытой в нём
-    находкой строже (held) блокирует, а другой нет."""
-    return frozenset((entry["start"], entry["end"]) for entry in blocked)
-
-
 def original_marks(item: Item, state: ChatState, blocked: Blocked = frozenset(), *, tr=identity) -> list[Mark]:
     """Заменённые фрагменты оригинала: цвет по типу, id сущности для парной подсветки (FR-6.1)."""
     return rust.review_marks(item, state.entities, set(blocked), None, TYPE_NAMES, tr)
@@ -75,40 +67,7 @@ def sanitized_marks(
 OPENED = "Открыто по решению пользователя"
 
 
-def opened_marks(text: str, state: ChatState, marks: list[Mark], *, tr=identity) -> list[Mark]:
-    """Значения, с которых пользователь снял замену (правила unmask чата): без метки их видно только по счётчику. Поиск
-    — как у проверки утечек (целыми словами); вхождение, которое задевает другую метку панели (часть замены
-    «domain-1.example» при открытом «domain»), не выделяется — иначе highlight пропустил бы ту метку. В атрибутах —
-    только подпись, без значения."""
-    values = ops.unmasked(state)
-    if not values:
-        return []
-    hits = find_forms(text, [(value, "letters", None) for value in values])
-    opened = rust.opened_marks([(a, b) for a, b, _ in marks], [(a, b) for a, b, _ in hits])
-    return [(a, b, {"class": "opened", "title": tr(OPENED)}) for a, b in opened]
-
-
-def leak_marks(leaks: list[Leak], *, tr=identity) -> list[Mark]:
-    """Оригиналы, найденные проверкой утечек в исходящем тексте (FR-8.7)."""
-    return [(leak.start, leak.end, {"class": "leak", "title": tr("Оригинал в исходящем тексте")}) for leak in leaks]
-
-
 ROLE_NAMES = {"system": "Инструкция", "user": "Вопрос", "assistant": "Ответ модели"}
-
-
-def dialogue_heading(role: str, *, tr=identity) -> str:
-    return f"=== {tr(ROLE_NAMES[role])} ===\n"
-
-
-def dialogue(system: str, messages: list[tuple[str, str]], leaks: list[tuple[int, Leak]], *, tr=identity) -> Markup:
-    """Очищенный диалог одним текстом для переноса вручную: роли — строками-заголовками, оригиналы, найденные проверкой
-    утечек (номер сообщения, -1 — системная часть), выделены. Кнопка копирует textContent — этот же текст без разметки."""
-    def part(number: int, role: str, text: str) -> Markup:
-        found = [leak for index, leak in leaks if index == number]
-        return escape(dialogue_heading(role, tr=tr)) + highlight(text, leak_marks(found, tr=tr))
-
-    parts = [part(-1, "system", system)] + [part(number, role, text) for number, (role, text) in enumerate(messages)]
-    return Markup("\n\n").join(parts)
 
 
 def restored_marks(segments: list[Segment], *, tr=identity) -> list[Mark]:

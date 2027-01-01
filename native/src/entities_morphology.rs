@@ -1,8 +1,11 @@
 //! Interpret the offline pymorphy3 analyses used by both person resolution
 //! and dictionary inflection. Keep analyzer initialization lazy for Latin input.
-use super::people::{Parts, Person, Word};
+use super::people::{self, Mention, Parts, Person, Word};
 use crate::detectors::dictionary::{Analysis, inflected};
-use pyo3::{prelude::*, types::PySet};
+use pyo3::{
+    prelude::*,
+    types::{PyDict, PyList, PySet, PyTuple},
+};
 use std::collections::{HashMap, HashSet};
 
 type Obj<'py> = Bound<'py, PyAny>;
@@ -64,6 +67,110 @@ fn name_word(token: &str, morph: &Obj<'_>) -> PyResult<Word> {
         }
     }
     Ok((options, String::new(), nominative))
+}
+
+#[pyfunction]
+fn name_parse<'py>(value: &str, word: &Obj<'py>) -> PyResult<Bound<'py, PyTuple>> {
+    let tokens = people::tokens(value)
+        .into_iter()
+        .map(|token| word.call1((token,)))
+        .collect::<PyResult<Vec<_>>>()?;
+    PyTuple::new(word.py(), tokens)
+}
+
+#[pyfunction]
+fn name_analyses<'py>(mention: &Obj<'py>) -> PyResult<Bound<'py, PyList>> {
+    let rows = PyList::empty(mention.py());
+    for word in mention.try_iter()? {
+        let word = word?;
+        rows.append((
+            word.getattr("options")?,
+            word.getattr("initial")?,
+            word.getattr("nominative")?,
+        ))?;
+    }
+    Ok(rows)
+}
+
+#[pyfunction]
+fn part_of_speech<'py>(word: &str, morph: &Obj<'py>) -> PyResult<Option<Obj<'py>>> {
+    if !morph.call_method1("word_is_known", (word,))?.is_truthy()? {
+        return Ok(None);
+    }
+    Ok(Some(
+        morph
+            .call_method1("parse", (word,))?
+            .get_item(0)?
+            .getattr("tag")?
+            .getattr("POS")?,
+    ))
+}
+
+fn write_person(entity: &Obj<'_>, person: &Person) -> PyResult<()> {
+    let parts = entity.getattr("parts")?.cast_into::<PyDict>()?;
+    for (role, value) in &person.parts {
+        parts.set_item(role, value)?;
+    }
+    let words = entity.getattr("words")?.cast_into::<PyList>()?;
+    words.set_slice(
+        0,
+        words.len(),
+        PyList::new(entity.py(), &person.words)?.as_any(),
+    )
+}
+
+// Before split names were stored, only the spellings were available. Enrich
+// the same entity instance so old references to its parts/words stay valid.
+fn stored_person(entity: &Obj<'_>, parse: &Obj<'_>) -> PyResult<Person> {
+    let parts = entity
+        .getattr("parts")?
+        .cast_into::<PyDict>()?
+        .items()
+        .extract()?;
+    let words = entity.getattr("words")?.extract()?;
+    let mut person = Person { parts, words };
+    if person.parts.is_empty() && person.words.is_empty() {
+        for form in entity.getattr("forms")?.try_iter()? {
+            let mention = name_analyses(&parse.call1((form?,))?)?.extract::<Mention>()?;
+            person.add(&mention);
+        }
+        write_person(entity, &person)?;
+    }
+    Ok(person)
+}
+
+#[pyfunction]
+fn compatible_person(mention: &Obj<'_>, entity: &Obj<'_>, parse: &Obj<'_>) -> PyResult<bool> {
+    let person = stored_person(entity, parse)?;
+    let mut earlier = vec![];
+    for form in entity.getattr("forms")?.try_iter()? {
+        let form = form?;
+        if form.contains(".")? {
+            earlier.push(name_analyses(&parse.call1((form,))?)?.extract::<Mention>()?);
+        }
+    }
+    Ok(person.compatible(&name_analyses(mention)?.extract::<Mention>()?, &earlier))
+}
+
+#[pyfunction]
+fn absorb_person(
+    entity: &Obj<'_>,
+    mention: &Obj<'_>,
+    value: &Obj<'_>,
+    parse: &Obj<'_>,
+    fixed_rank: usize,
+) -> PyResult<()> {
+    let mut person = stored_person(entity, parse)?;
+    let mention = name_analyses(mention)?.extract::<Mention>()?;
+    person.add(&mention);
+    write_person(entity, &person)?;
+    let rank = people::rank(&mention);
+    let previous = entity.getattr("restore_rank")?;
+    if !previous.eq(fixed_rank)? && previous.lt(rank)? {
+        entity.setattr("restore_value", value)?;
+        entity.setattr("restore_rank", rank)?;
+    }
+    Ok(())
 }
 
 #[pyfunction]
@@ -223,6 +330,11 @@ fn dictionary_variants(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(name_parse, m)?)?;
+    m.add_function(wrap_pyfunction!(name_analyses, m)?)?;
+    m.add_function(wrap_pyfunction!(part_of_speech, m)?)?;
+    m.add_function(wrap_pyfunction!(compatible_person, m)?)?;
+    m.add_function(wrap_pyfunction!(absorb_person, m)?)?;
     m.add_function(wrap_pyfunction!(name_word, m)?)?;
     m.add_function(wrap_pyfunction!(noun_kind, m)?)?;
     m.add_function(wrap_pyfunction!(common_nouns, m)?)?;

@@ -2,6 +2,7 @@
 //! stay in the application. These functions never open connections.
 use super::*;
 use crate::text::space;
+use pyo3::exceptions::PyTypeError;
 
 fn valid_list(node: &Obj<'_>, name: &str) -> PyResult<bool> {
     let value = field(node, name)?;
@@ -9,7 +10,7 @@ fn valid_list(node: &Obj<'_>, name: &str) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn agent_valid_lists(body: &Dict<'_>) -> PyResult<bool> {
+pub(super) fn agent_valid_lists(body: &Dict<'_>) -> PyResult<bool> {
     if !valid_list(body, "tools")? || !valid_list(body, "messages")? {
         return Ok(false);
     }
@@ -245,6 +246,111 @@ fn agent_recheck<'py>(out: &Obj<'py>) -> PyResult<(String, Bound<'py, PyTuple>)>
     Ok((canonical, checked.to_tuple()))
 }
 
+// Keep both SEC-1 type checks next to the last leak checks. No transport
+// callback or credential is needed until every outbound field has passed.
+#[pyfunction]
+fn agent_outbound<'py>(
+    out: &Obj<'py>,
+    connection: &Obj<'py>,
+    state: &Obj<'py>,
+    settings: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let py = out.py();
+    let module = py.import("cleaner.egress.forward")?;
+    if !out.is_instance(&module.getattr("AgentOutgoing")?)? {
+        return Err(PyTypeError::new_err(
+            "egress.forward принимает только AgentOutgoing, собранный pipeline",
+        ));
+    }
+    let (query, checked) = agent_recheck(out)?;
+    let leaks = module.call_method1("checked_leaks", (checked, state, settings))?;
+    if leaks.is_truthy()? {
+        return Err(PyErr::from_value(
+            module.call_method1("LeakDetected", (leaks.len()?,))?,
+        ));
+    }
+    let base = connection.getattr("base_url")?;
+    module.call_method1("check_url", (&base,))?;
+    let url = format!(
+        "{}{}",
+        base.extract::<&str>()?.trim_end_matches('/'),
+        out.getattr("path")?
+    );
+    let headers = PyDict::new(py);
+    headers.call_method1("update", (out.getattr("headers")?,))?;
+    let secrets = agent_login_values(&headers)?;
+    secrets.insert(0, connection.getattr("api_key")?)?;
+    headers.update(
+        module
+            .call_method1("_headers", (connection,))?
+            .cast::<PyDict>()?
+            .as_mapping(),
+    )?;
+    Ok((url, query, headers, secrets.to_tuple())
+        .into_pyobject(py)?
+        .into_any())
+}
+
+#[pyfunction]
+fn cloud_outbound<'py>(
+    ctx: &Obj<'py>,
+    connection: &Obj<'py>,
+    state: &Obj<'py>,
+    settings: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let py = ctx.py();
+    let module = py.import("cleaner.egress.cloud")?;
+    if !ctx.is_instance(&module.getattr("OutgoingContext")?)? {
+        return Err(PyTypeError::new_err(
+            "egress принимает только OutgoingContext, собранный pipeline",
+        ));
+    }
+    if !state.is_none() {
+        let check = module.getattr("leakcheck")?.getattr("check")?;
+        let mut count = 0;
+        for value in ctx.call_method0("texts")?.try_iter()? {
+            count += check.call1((value?, state, settings))?.len()?;
+        }
+        if count > 0 {
+            return Err(PyErr::from_value(
+                module.call_method1("LeakDetected", (count,))?,
+            ));
+        }
+    }
+    let base = connection.getattr("base_url")?;
+    module.call_method1("check_url", (&base,))?;
+    let name = connection.getattr("protocol")?;
+    let extra = PyDict::new(py);
+    extra.call_method1("update", (connection.getattr("extra_body")?,))?;
+    if let Err(err) = module.call_method1("check_extra_body", (extra, &name)) {
+        if err.is_instance_of::<PyValueError>(py) {
+            return Err(PyErr::from_value(
+                module.call_method1("ProviderError", (err.value(py).str()?,))?,
+            ));
+        }
+        return Err(err);
+    }
+    let protocol = module.getattr("PROTOCOLS")?.get_item(name)?;
+    let (url, headers, body): (Obj<'_>, Dict<'_>, Dict<'_>) = protocol
+        .call_method1("request", (ctx, connection))?
+        .extract()?;
+    let mut seed = ctx.getattr("chat_id")?;
+    if !seed.is_truthy()? {
+        seed = module
+            .getattr("secrets")?
+            .call_method1("token_hex", (16,))?;
+    }
+    let session = module.call_method1("session_headers", (base, seed))?;
+    headers.update(session.cast::<PyDict>()?.as_mapping())?;
+    headers.update(
+        module
+            .call_method1("_headers", (connection,))?
+            .cast::<PyDict>()?
+            .as_mapping(),
+    )?;
+    Ok((protocol, url, headers, body).into_pyobject(py)?.into_any())
+}
+
 fn replay_count(groups: &Dict<'_>) -> PyResult<usize> {
     let mut total = 0;
     for (_, values) in groups.iter() {
@@ -347,6 +453,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(
         m,
         agent_valid_lists,
+        agent_outbound,
+        cloud_outbound,
         agent_hold_names,
         agent_session,
         agent_chat_options,

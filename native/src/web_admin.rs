@@ -4,7 +4,7 @@ use super::{Dict, Obj};
 use crate::text::space;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
-fn field(form: &Dict<'_>, name: &str) -> PyResult<String> {
+pub(super) fn field(form: &Dict<'_>, name: &str) -> PyResult<String> {
     form.get_item(name)?
         .map(|v| v.extract())
         .transpose()
@@ -45,10 +45,7 @@ fn admin_account(
                 )?);
             }
             // Argon2 runs in its bounded pool without the database lock.
-            let hash = py
-                .import("cleaner.web.routes_settings")?
-                .getattr("_hash")?
-                .call1((form,))?;
+            let hash = super::config::password(form)?;
             if !repo
                 .call_method1("set_password", (target, hash))?
                 .is_truthy()?
@@ -216,7 +213,7 @@ fn policy_form<'py>(
 }
 
 #[pyfunction]
-fn provider_moved(old: &Obj<'_>, new: &Obj<'_>) -> PyResult<bool> {
+pub(super) fn provider_moved(old: &Obj<'_>, new: &Obj<'_>) -> PyResult<bool> {
     let py = old.py();
     if !old.getattr("auth_style")?.eq(new.getattr("auth_style")?)? {
         return Ok(true);

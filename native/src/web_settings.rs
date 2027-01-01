@@ -159,7 +159,7 @@ type Conflicts = Vec<(String, Vec<String>)>;
 
 #[pyfunction]
 #[pyo3(signature=(text,delimiter,choice,known,limit,alias=None))]
-fn dictionary_csv(
+pub(super) fn dictionary_csv(
     py: Python<'_>,
     text: &str,
     delimiter: char,
@@ -368,7 +368,32 @@ fn label_report<'py>(
     Ok(result.into_iter().map(|(_, row)| row).collect())
 }
 
+#[pyfunction]
+fn audit_chunk(rows: &Obj<'_>, logins: &Dict<'_>) -> PyResult<String> {
+    let py = rows.py();
+    let options = PyDict::new(py);
+    options.set_item("ensure_ascii", false)?;
+    let json = py.import("json")?;
+    let mut values = vec![];
+    for row in rows.try_iter()? {
+        let row = row?;
+        let user = row.getattr("user_id")?;
+        let login = logins.call_method1("get", (&user, ""))?;
+        let detail = json.call_method("dumps", (row.getattr("details")?,), Some(&options))?;
+        values.push(vec![
+            row.getattr("ts")?.extract()?,
+            login.extract()?,
+            user.extract()?,
+            row.getattr("chat_id")?.extract()?,
+            row.getattr("event")?.extract()?,
+            detail.extract()?,
+        ]);
+    }
+    Ok(audit_csv(values))
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(audit_chunk, m)?)?;
     m.add_function(wrap_pyfunction!(dictionary_page, m)?)?;
     m.add_function(wrap_pyfunction!(dictionary_csv, m)?)?;
     m.add_function(wrap_pyfunction!(audit_csv, m)?)?;

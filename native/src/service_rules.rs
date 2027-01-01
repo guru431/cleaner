@@ -1,12 +1,13 @@
 //! Edits operate on one freshly loaded snapshot per attempt. Selection,
 //! entity and occurrence checks must be repeated after a version conflict.
-use super::{Dict, List, Obj, changed, flag, reject};
+use super::{Dict, List, Obj, changed, edits::replay_edit, flag, mutation::apply, reject};
 use crate::{detectors::orgs, text::normalize};
 use pyo3::{
     exceptions::{PyKeyError, PyValueError},
     prelude::*,
-    types::{PyDict, PyList, PySet, PyTuple},
+    types::{PyDict, PyList, PySet, PyString, PyTuple},
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 fn input<'py>(items: &List<'py>, id: &str) -> PyResult<Option<Obj<'py>>> {
@@ -165,7 +166,48 @@ fn change(
     Ok(())
 }
 
-#[pyfunction]
+fn version(value: &Obj<'_>) -> PyResult<(Option<i64>, String)> {
+    let py = value.py();
+    if !value.is_instance_of::<PyString>() {
+        return Ok((value.extract()?, String::new()));
+    }
+    let Some((number, digest)) = value.extract::<&str>()?.split_once('.') else {
+        return changed(py);
+    };
+    if !py
+        .import("cleaner.service")?
+        .getattr("EDIT_PREVIEW_VERSION")?
+        .call_method1("fullmatch", (value,))?
+        .is_truthy()?
+    {
+        return changed(py);
+    }
+    Ok((
+        Some(
+            number
+                .parse()
+                .map_err(|_| PyValueError::new_err("invalid version"))?,
+        ),
+        digest.to_owned(),
+    ))
+}
+
+fn fingerprint(settings: &Obj<'_>, on: &Dict<'_>) -> PyResult<String> {
+    let py = settings.py();
+    let data = py
+        .import("dataclasses")?
+        .call_method1("asdict", (settings,))?;
+    let options =
+        fields!(py, "sort_keys" => true, "default" => py.import("builtins")?.getattr("sorted")?);
+    let text = py
+        .import("json")?
+        .call_method("dumps", ((data, on),), Some(&options))?;
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(text.extract::<&str>()?.as_bytes())
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn chat_edit<'py>(
     state: &Obj<'py>,
@@ -177,19 +219,13 @@ fn chat_edit<'py>(
     expected: &str,
     dry: bool,
     done: &Dict<'py>,
-) -> PyResult<(Dict<'py>, Obj<'py>, Dict<'py>)> {
+) -> PyResult<List<'py>> {
     let py = state.py();
     let service = py.import("cleaner.service")?;
-    if !expected.is_empty()
-        && service
-            .getattr("_settings_digest")?
-            .call1((settings, on))?
-            .ne(expected)?
-    {
+    if !expected.is_empty() && fingerprint(settings, on)? != expected {
         return changed(py);
     }
     done.clear();
-    done.set_item("settings", settings)?;
     done.set_item("items", items)?;
     let before = PySet::empty(py)?;
     for rule in state.getattr("rules")?.try_iter()? {
@@ -213,18 +249,35 @@ fn chat_edit<'py>(
             masks.append((value, kind))?;
         }
     }
-    let ruled = service
-        .getattr("resolve")?
+    let ruled = py
+        .import("cleaner.core.entities.resolve")?
         .call_method1("name_rules", (masks,))?;
     let ranks = PyDict::new(py);
     let strict = py.import("cleaner.core.types")?.getattr("STRICTNESS")?;
     for (kind, policy) in settings.getattr("policies")?.cast::<PyDict>()?.iter() {
         ranks.set_item(kind, strict.call_method1("get", (policy, 0))?)?;
     }
-    Ok((added, ruled, ranks))
+    let (pairs, leaks, held) = replay_edit(
+        state,
+        items,
+        settings,
+        on,
+        added.extract()?,
+        ranks.extract()?,
+        &ruled,
+    )?;
+    let check = py.import("cleaner.core.leakcheck")?.getattr("check")?;
+    edit_updates(
+        state,
+        settings,
+        done,
+        &pairs,
+        leaks,
+        held.as_deref(),
+        &check,
+    )
 }
 
-#[pyfunction]
 fn edit_updates<'py>(
     state: &Obj<'py>,
     settings: &Obj<'py>,
@@ -275,14 +328,15 @@ fn edit_updates<'py>(
     Ok(updates)
 }
 
-#[pyfunction]
+#[allow(clippy::too_many_arguments)]
 fn preview_edit<'py>(
     repo: &Obj<'py>,
     chat: &str,
     action: &str,
     version: Option<i64>,
     on: &Dict<'py>,
-    work: &Obj<'py>,
+    arguments: &Bound<'py, PyTuple>,
+    expected: &str,
     done: &Dict<'py>,
 ) -> PyResult<Obj<'py>> {
     let py = repo.py();
@@ -313,10 +367,10 @@ fn preview_edit<'py>(
             }
         }
     }
-    work.call1((&state, &items, &settings))?;
-    let digest = service
-        .getattr("_settings_digest")?
-        .call1((&settings, on))?;
+    chat_edit(
+        &state, &items, &settings, on, action, arguments, expected, true, done,
+    )?;
+    let digest = fingerprint(&settings, on)?;
     let changes = service
         .getattr("_changes")?
         .call1((done.as_any().get_item("pairs")?, items))?;
@@ -352,6 +406,147 @@ fn preview_edit<'py>(
 }
 
 #[pyfunction]
+fn validate_edit(
+    service: &Obj<'_>,
+    chat: &str,
+    settings: &Obj<'_>,
+    enabled: &Dict<'_>,
+) -> PyResult<()> {
+    if service
+        .getattr("repo")?
+        .call_method0("settings")?
+        .ne(settings)?
+        || service.call_method1("_enabled", (chat,))?.ne(enabled)?
+    {
+        return changed(service.py());
+    }
+    Ok(())
+}
+
+fn normalized_arguments<'py>(
+    action: &str,
+    args: &Bound<'py, PyTuple>,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let py = args.py();
+    match action {
+        "unmask" => {
+            let mut values = vec![];
+            for value in args {
+                let stripped = value.call_method0("strip")?;
+                if stripped.is_truthy()? {
+                    values.push(stripped);
+                }
+            }
+            if values.is_empty() {
+                return reject(py, "пустое значение");
+            }
+            PyTuple::new(py, values)
+        }
+        "restore_value" => {
+            let value = args.get_item(1)?.call_method0("strip")?;
+            if !value.is_truthy()? {
+                return reject(py, "пустое значение");
+            }
+            PyTuple::new(py, [args.get_item(0)?, value])
+        }
+        "merge" if args.get_item(0)?.eq(args.get_item(1)?)? => {
+            reject(py, "выберите две разные сущности")
+        }
+        _ => Ok(args.clone()),
+    }
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn run_edit<'py>(
+    service: &Obj<'py>,
+    chat: &str,
+    user: &str,
+    action: &str,
+    arguments: &Bound<'py, PyTuple>,
+    shown: &Obj<'py>,
+    dry: bool,
+    undone: &str,
+    summary: bool,
+) -> PyResult<Option<Obj<'py>>> {
+    let py = service.py();
+    let repo = service.getattr("repo")?;
+    let arguments = &normalized_arguments(action, arguments)?;
+    let (version, expected) = version(shown)?;
+    let on = service
+        .call_method1("_enabled", (chat,))?
+        .cast_into::<PyDict>()?;
+    let done = PyDict::new(py);
+    if dry {
+        return preview_edit(
+            &repo, chat, action, version, &on, arguments, &expected, &done,
+        )
+        .map(Some);
+    }
+    let (_, committed) = apply(&repo, chat, version, |attempt| {
+        attempt.updated = chat_edit(
+            &attempt.state,
+            &attempt.items,
+            &attempt.settings,
+            &on,
+            action,
+            arguments,
+            &expected,
+            false,
+            &done,
+        )?;
+        if version.is_some() {
+            attempt.validate = Some(callback!(
+                py,
+                validate_edit,
+                service,
+                chat,
+                &attempt.settings,
+                &on
+            ));
+        }
+        Ok(())
+    })?;
+    // A concurrent writer invalidates the single-level undo snapshot.
+    if let Some(before) = done.get_item("before")? {
+        repo.call_method1("save_undo", (chat, before, committed, action))?;
+    } else if action == "undo" {
+        repo.call_method1("clear_undo", (chat, committed - 1))?;
+    }
+    let (event, name) = if action == "undo" {
+        ("edit_undo", undone)
+    } else {
+        ("edit", action)
+    };
+    let data = done.as_any();
+    repo.call_method(
+        "audit",
+        (event, user, chat),
+        Some(&fields!(py, "action" => name, "texts" => data.get_item("changed")?)),
+    )?;
+    let leaks = data.get_item("leaks")?;
+    if leaks.is_truthy()? {
+        repo.call_method(
+            "audit",
+            ("leak", user, chat),
+            Some(&fields!(py, "count" => &leaks)),
+        )?;
+    }
+    if !summary {
+        return Ok(None);
+    }
+    let classes = py.import("cleaner.service")?;
+    let changes = classes
+        .getattr("_changes")?
+        .call1((data.get_item("pairs")?, data.get_item("items")?))?;
+    Ok(Some(
+        classes
+            .getattr("EditPreview")?
+            .call1((action, committed, changes, leaks))?,
+    ))
+}
+
+#[pyfunction]
 fn undo_edit<'py>(
     service: &Obj<'py>,
     chat: &str,
@@ -363,12 +558,7 @@ fn undo_edit<'py>(
     let classes = py.import("cleaner.service")?;
     let repo = service.getattr("repo")?;
     let snapshot = repo.call_method1("undo_snapshot", (chat,))?;
-    let expected = || {
-        classes
-            .getattr("_edit_version")?
-            .call1((version,))?
-            .get_item(0)
-    };
+    let expected = || self::version(version).map(|pair| pair.0);
     if snapshot.is_none() {
         let stale = !version.is_none()
             && repo
@@ -388,7 +578,7 @@ fn undo_edit<'py>(
         }
         return reject(py, classes.getattr("_UNDO_STALE")?.extract()?);
     }
-    if !version.is_none() && expected()?.ne(&made)? {
+    if !version.is_none() && made.ne(expected()?)? {
         return changed(py);
     }
     let target = if version.is_none() { &made } else { version };
@@ -401,9 +591,7 @@ fn undo_edit<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(chat_edit, m)?)?;
-    m.add_function(wrap_pyfunction!(edit_updates, m)?)?;
-    m.add_function(wrap_pyfunction!(preview_edit, m)?)?;
+    m.add_function(wrap_pyfunction!(run_edit, m)?)?;
     m.add_function(wrap_pyfunction!(undo_edit, m)?)?;
     Ok(())
 }

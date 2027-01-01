@@ -323,14 +323,17 @@ impl AgentHistory {
         prepared: &Obj<'py>,
         conv_id: &str,
         structural: &Bound<'py, PyList>,
-        clean: &Obj<'py>,
-        sanitize: &Obj<'py>,
-        failed: &Obj<'py>,
-        layer_down: &Obj<'py>,
-        entry: &Obj<'py>,
+        service: &Obj<'py>,
+        proto: &Obj<'py>,
+        layers: &Obj<'py>,
     ) -> PyResult<Pass<'py>> {
         let py = prepared.py();
-        let entities = prepared.getattr("state")?.getattr("entities")?;
+        let module = access::service_module(py)?;
+        let layer_down = module.getattr("_LayerDown")?;
+        let entry = module.getattr("LedgerEntry")?;
+        let state = prepared.getattr("state")?;
+        let settings = prepared.getattr("settings")?;
+        let entities = state.getattr("entities")?;
         let replaced = self.repeated.bind(py).copy()?;
         let checked = structural.get_slice(0, structural.len());
         let entries = PyList::empty(py);
@@ -352,11 +355,14 @@ impl AgentHistory {
                         .extract::<String>()
                 })
                 .collect::<PyResult<Vec<_>>>()?;
-            let found = match sanitize.call1((texts.concat(),)) {
+            let found = match module
+                .getattr("pipeline")?
+                .call_method1("sanitize", (&state, texts.concat(), &settings, layers))
+            {
                 Ok(found) => found,
                 Err(err)
                     if err.is_instance_of::<PyException>(py)
-                        && !err.is_instance(py, layer_down) =>
+                        && !err.is_instance(py, &layer_down) =>
                 {
                     // Without a successful joint check each member must be withheld.
                     failures.extend(group.clone());
@@ -391,10 +397,18 @@ impl AgentHistory {
             let path = unit.getattr("path")?;
             let kind = unit.getattr("kind")?;
             let candidate = adjusted.get(&i).unwrap_or(unit);
-            let (mut node, mut reason, mut counts): (Obj<'_>, String, Dict<'_>) =
-                clean.call1((candidate, part.direction))?.extract()?;
+            let (mut node, mut reason, mut counts): (Obj<'_>, String, Dict<'_>) = service
+                .call_method1(
+                    "_new",
+                    (proto, candidate, part.direction, &state, &settings, layers),
+                )?
+                .extract()?;
             if failures.contains(&i) && reason.is_empty() {
-                node = failed.call1((unit,))?;
+                let failed = module
+                    .getattr("ledger")?
+                    .getattr("REASONS")?
+                    .get_item("failed")?;
+                node = proto.call_method1("placeholder", (unit, failed))?;
                 reason = "failed".into();
                 counts = PyDict::new(py);
             }
@@ -570,12 +584,14 @@ fn agent_model_kind(protocol: &str, local: &Obj<'_>) -> PyResult<String> {
 
 #[pyfunction]
 fn agent_record<'py>(
+    repo: &Obj<'py>,
     proto: &Obj<'py>,
+    chat: &str,
     pairs: &Bound<'py, PyList>,
     secret: &[u8],
     conv: &str,
     entry: &Obj<'py>,
-) -> PyResult<Bound<'py, PyList>> {
+) -> PyResult<()> {
     let protocol = proto.getattr("name")?;
     let protocol = protocol.extract::<&str>()?;
     let entries = PyList::empty(proto.py());
@@ -590,7 +606,10 @@ fn agent_record<'py>(
         let id = digest(secret, protocol, "assistant", &kind, &node)?;
         entries.append(entry.call1((conv, "out", id, json(&local)?, json(&wire)?))?)?;
     }
-    Ok(entries)
+    if !entries.is_empty() {
+        repo.call_method1("add_ledger", (chat, entries))?;
+    }
+    Ok(())
 }
 
 // A single request unit can contain several cleaned strings. A single block
@@ -599,6 +618,10 @@ fn agent_record<'py>(
 #[pyclass]
 struct Redactions {
     sanitize: Py<PyAny>,
+    state: Py<PyAny>,
+    settings: Py<PyAny>,
+    layers: Py<PyAny>,
+    model: Option<Py<PyDict>>,
     entities: Py<PyAny>,
     policies: Option<Py<PyAny>>,
     block: Py<PyAny>,
@@ -611,7 +634,13 @@ struct Redactions {
 impl Redactions {
     fn __call__<'py>(&mut self, value: &Obj<'py>) -> PyResult<Obj<'py>> {
         let py = value.py();
-        let found = self.sanitize.bind(py).call1((value,))?;
+        let sanitize = self.sanitize.bind(py);
+        let state = self.state.bind(py);
+        let settings = self.settings.bind(py);
+        let found = match &self.model {
+            Some(options) => sanitize.call((state, value, settings), Some(options.bind(py)))?,
+            None => sanitize.call1((state, value, settings, self.layers.bind(py)))?,
+        };
         if let Some(policies) = &self.policies {
             for notice in found.getattr("blocked_surrogates")?.try_iter()? {
                 for kind in notice?.getattr("held")?.try_iter()? {
@@ -651,6 +680,8 @@ fn tool_parts<'py>(
     unit: &Obj<'py>,
     field_name: &str,
     state: &Obj<'py>,
+    settings: &Obj<'py>,
+    layers: &Obj<'py>,
     sanitize: &Obj<'py>,
     counts: &Dict<'py>,
 ) -> PyResult<Obj<'py>> {
@@ -662,7 +693,7 @@ fn tool_parts<'py>(
     let parts = items.get_slice(0, items.len());
     for (start, strings) in coverage::text_runs(&parts)? {
         let texts = strings.extract::<Vec<String>>()?;
-        let found = sanitize.call1((texts.concat(),))?;
+        let found = sanitize.call1((state, texts.concat(), settings, layers))?;
         let (texts, hits) = mask(texts, &found)?;
         for (_, id) in hits {
             bump(counts, &entity_type(&state.getattr("entities")?, &id)?)?;
@@ -688,15 +719,16 @@ type NewUnit<'py> = (Obj<'py>, &'static str, Dict<'py>);
 fn agent_new<'py>(
     proto: &Obj<'py>,
     original: &Obj<'py>,
+    direction: &str,
     state: &Obj<'py>,
-    policies: &Obj<'py>,
-    block: &Obj<'py>,
-    sanitize: &Obj<'py>,
-    joined: &Obj<'py>,
-    reasons: &Obj<'py>,
-    layer_down: &Obj<'py>,
+    settings: &Obj<'py>,
+    layers: &Obj<'py>,
 ) -> PyResult<NewUnit<'py>> {
     let py = proto.py();
+    let module = access::service_module(py)?;
+    let pipeline = module.getattr("pipeline")?;
+    let reasons = module.getattr("ledger")?.getattr("REASONS")?;
+    let layer_down = module.getattr("_LayerDown")?;
     let mut unit = original.clone();
     let kind = unit.getattr("kind")?;
     let kind = kind.extract::<&str>()?;
@@ -739,14 +771,37 @@ fn agent_new<'py>(
             nested = true;
         }
     }
+    // A model message missing from the journal may contain newly derived
+    // originals. Run layers 1–3, except for untouched unsigned reasoning,
+    // where the known spellings alone suffice. Never invoke remote layers.
+    let model = if direction == "out" {
+        let options = PyDict::new(py);
+        if kind == "reasoning" {
+            options.set_item("detectors", (module.getattr("dictionary")?,))?;
+        } else {
+            options.set_item("detectors", pipeline.getattr("DETECTORS")?)?;
+        }
+        Some(options.unbind())
+    } else {
+        None
+    };
     let counts = PyDict::new(py);
+    let sanitize = pipeline.getattr("sanitize")?;
     let clean = Bound::new(
         py,
         Redactions {
             sanitize: sanitize.clone().unbind(),
+            state: state.clone().unbind(),
+            settings: settings.clone().unbind(),
+            layers: layers.clone().unbind(),
+            model,
             entities: state.getattr("entities")?.unbind(),
-            policies: (!policies.is_none()).then(|| policies.clone().unbind()),
-            block: block.clone().unbind(),
+            policies: if direction == "in" {
+                Some(settings.getattr("policies")?.unbind())
+            } else {
+                None
+            },
+            block: module.getattr("Policy")?.getattr("BLOCK")?.unbind(),
             counts: counts.clone().unbind(),
             blocked: None,
             collided: false,
@@ -754,13 +809,21 @@ fn agent_new<'py>(
     )?;
     let rewritten = (|| {
         if kind == "tool_result" {
-            unit = tool_parts(&unit, protocol.result_field(), state, joined, &counts)?;
+            unit = tool_parts(
+                &unit,
+                protocol.result_field(),
+                state,
+                settings,
+                layers,
+                &sanitize,
+                &counts,
+            )?;
         }
         proto.call_method1("sanitize_unit", (&unit, &clean))
     })();
     let node = match rewritten {
         Ok(node) => node,
-        Err(err) if err.is_instance_of::<PyException>(py) && !err.is_instance(py, layer_down) => {
+        Err(err) if err.is_instance_of::<PyException>(py) && !err.is_instance(py, &layer_down) => {
             return withheld(&unit, "failed", None);
         }
         Err(err) => return Err(err),

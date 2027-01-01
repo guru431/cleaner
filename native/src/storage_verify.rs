@@ -48,14 +48,14 @@ fn wrapped_keys(
 }
 
 #[pyfunction]
-fn check_database_key(conn: &Obj<'_>, master: &[u8]) -> PyResult<usize> {
+pub(crate) fn check_database_key(conn: &Obj<'_>, master: &[u8]) -> PyResult<usize> {
     Ok(wrapped_keys(conn, master, None)?.1)
 }
 
 type BackupReport = (i64, usize, Option<IndexMap<String, usize>>);
 
 #[pyfunction]
-fn verify_backup(
+pub(crate) fn verify_backup(
     conn: &Obj<'_>,
     master: &[u8],
     latest: i64,

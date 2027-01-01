@@ -262,6 +262,8 @@ macro_rules! export {
 mod access;
 #[path = "gateway_anthropic.rs"]
 mod anthropic;
+#[path = "gateway_body.rs"]
+mod body;
 #[path = "gateway_check.rs"]
 mod check;
 #[path = "gateway_clean.rs"]
@@ -286,10 +288,16 @@ mod local;
 mod oidc;
 #[path = "gateway_openai.rs"]
 mod openai;
+#[path = "gateway_pool.rs"]
+mod pool;
 #[path = "gateway_prepare.rs"]
 mod prepare;
 #[path = "gateway_receipts.rs"]
 mod receipts;
+#[path = "gateway_request.rs"]
+mod request;
+#[path = "gateway_restoration.rs"]
+mod restoration;
 #[path = "gateway_session.rs"]
 mod session;
 #[path = "gateway_tools.rs"]
@@ -303,9 +311,51 @@ mod watch;
 #[path = "gateway_wire.rs"]
 mod wire;
 
+type Envelope<'py> = (
+    String,
+    Bound<'py, PyTuple>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyTuple>,
+);
+
+// Only the pipeline constructs the egress object. Return the exact wire
+// representation together with the strings that must pass SEC-2.
+#[pyfunction]
+fn agent_envelope<'py>(
+    path: &str,
+    query: &str,
+    headers: Vec<crate::exchange::Header>,
+    filters: (std::collections::HashSet<String>, Vec<String>),
+    body: &Dict<'py>,
+    checked: &Obj<'py>,
+    coverage: (&str, Vec<String>),
+) -> PyResult<Envelope<'py>> {
+    let py = body.py();
+    let (allowed, prefixes) = filters;
+    let headers = crate::exchange::kept(headers, &allowed, &prefixes);
+    let (query, transport) = crate::exchange::transport(query, &headers, path)
+        .ok_or_else(|| PyValueError::new_err("unsupported_query"))?;
+    let raw = agent_json(body)?;
+    let (protocol, frozen) = coverage;
+    let fields = py
+        .get_type::<PyList>()
+        .call1((checked,))?
+        .cast_into::<PyList>()?;
+    if !protocol.is_empty() {
+        let body_fields = coverage::agent_checked(body, protocol, frozen)?;
+        fields.call_method1("extend", (body_fields,))?;
+    }
+    for field in transport {
+        fields.append(field)?;
+    }
+    Ok((query, PyTuple::new(py, headers)?, raw, fields.to_tuple()))
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(agent_envelope, m)?)?;
     export!(m, agent_canonical, agent_json, agent_sse, agent_usage);
     access::register(m)?;
+    body::register(m)?;
     walk::register(m)?;
     wire::register(m)?;
     coverage::register(m)?;
@@ -320,7 +370,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     check::register(m)?;
     prepare::register(m)?;
     receipts::register(m)?;
-    delivery::register(m)?;
+    request::register(m)?;
+    restoration::register(m)?;
+    m.add_class::<pool::AgentPool>()?;
     endpoints::register(m)?;
     watch::register(m)?;
     oidc::register(m)?;

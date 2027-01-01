@@ -11,9 +11,8 @@ from dataclasses import dataclass, field
 
 from cleaner.native import rust
 from cleaner.core.agent import ledger
-from cleaner.core.agent.stream import DeltaRestorer, RestorationBudget, map_strings
+from cleaner.core.agent.stream import DeltaRestorer
 from cleaner.core.agent.walk import Unit, parsed_arguments
-from cleaner.core.restore import LinkContext
 from cleaner.core.types import ChatState, Settings
 
 MEDIA = frozenset({"image_url", "input_audio", "file"})
@@ -94,7 +93,7 @@ class _Choice:
     native: object = field(default_factory=rust.AgentCalls)
 
 
-class ChatStream:
+class ChatStream(rust.AgentStream):
     """Части потока для агента. pairs — для каждого текста и вызова пара «как агент пришлёт в истории — как прислала
     модель» (журнал out, 7.2): аргументы у первого — разобранным объектом, у второго — строкой модели.
 
@@ -103,60 +102,18 @@ class ChatStream:
     внутри ссылок на чужие узлы не восстанавливаются (FR-7.8)."""
 
     def __init__(self, state: ChatState, settings: Settings):
-        self.state = state
-        self.settings = settings
         self.hold: frozenset[str] = frozenset()
         self.tool_names: frozenset[str] = frozenset()
-        self.links = False
         self.choices: dict[int, _Choice] = {}
         self.expected_choices = 1
         self._finished_choices: set[int] = set()
-        self.pairs: list[tuple[dict, dict]] = []
-        self.budget = RestorationBudget()
         self._head: dict = {}
-        self._text: Callable[[str], str] | None = None
-        self._link_context = LinkContext()
-        self._exact: Callable[[str], str] | None = None
-
-    def _restore_text(self, text: str) -> str:
-        if self._text is None:
-            self._text = self.budget.original(self.state, self.settings, links=self.links, link_context=self._link_context)
-        return self._text(text)
-
-    def _restore_arguments(self, value: object) -> object:
-        if self._exact is None:
-            self._exact = self.budget.original(self.state, self.settings, exact=True)
-        return map_strings(value, self._exact)
 
     def finished(self, event: dict) -> bool:
         return rust.agent_finished("chat", event, self)
 
     def all_choices(self) -> bool:
         return rust.agent_all_choices(self)
-
-    def _slot(self, index: int) -> _Choice:
-        if index not in self.choices:
-            self.choices[index] = _Choice(DeltaRestorer(
-                self.state, self.settings, self._restore_text, links=self.links, link_context=self._link_context,
-            ))
-        return self.choices[index]
-
-    def _part(self, index: int, delta: dict) -> dict:
-        return {**self._head, "choices": [{"index": index, "delta": delta, "finish_reason": None}]}
-
-    @staticmethod
-    def _index(slot: _Choice, part: dict) -> int:
-        """Номер вызова. Совместимые провайдеры шлют части без index: часть с новым id — следующий вызов, без id —
-        продолжение последнего."""
-        return slot.native.part_index(part)
-
-    def _close(self, slot: _Choice, *, complete: bool = False) -> list[dict]:
-        """Конец ответа: аргументы каждого вызова целиком, восстановленные точно (инструмент из hold — как прислала
-        модель); пары — в pairs."""
-        return rust.agent_chat_close(self, slot, complete)
-
-    def _close_calls(self, slot: _Choice, complete: bool) -> list[dict]:
-        return slot.native.close(self._restore_arguments, self.hold, self.tool_names, complete, self.pairs)
 
     def feed(self, event: dict) -> list[dict]:
         return rust.agent_chat_feed(self, event)

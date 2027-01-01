@@ -1,0 +1,119 @@
+//! Ownership checks for the jobs page, polling and cancellation.
+use super::{
+    Dict, Obj,
+    admin::http_error,
+    state::{job_batches, job_positions},
+};
+use crate::service::fields;
+use pyo3::{
+    prelude::*,
+    types::{PyDict, PyList},
+};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+#[pyfunction]
+fn queued_jobs(pools: &Obj<'_>, owner: &str) -> PyResult<usize> {
+    let mut count = 0;
+    for pool in pools.try_iter()? {
+        for job in pool?.call_method1("owned", (owner,))?.try_iter()? {
+            count += usize::from(job?.get_item("chat_id")?.is_truthy()?);
+        }
+    }
+    Ok(count)
+}
+
+#[pyfunction]
+fn cancel_job(pools: &Obj<'_>, owner: &str, job: &str) -> PyResult<()> {
+    for pool in pools.try_iter()? {
+        let cancelled = pool?.call_method1("cancel", (job, owner))?;
+        if cancelled.is_none() {
+            continue;
+        }
+        if !cancelled.is_truthy()? {
+            return Err(http_error(
+                pools.py(),
+                409,
+                "Обработка уже началась: отмена ожидающего задания недоступна",
+            )?);
+        }
+        return Ok(());
+    }
+    Err(http_error(pools.py(), 404, "Задание не найдено")?)
+}
+
+#[pyfunction]
+fn jobs_snapshot<'py>(
+    request: &Obj<'py>,
+    owner: &str,
+    names: &Dict<'py>,
+    tr: &Obj<'py>,
+    display: &Obj<'py>,
+    progress: &Obj<'py>,
+) -> PyResult<Dict<'py>> {
+    let py = request.py();
+    let state = request.getattr("app")?.getattr("state")?;
+    let repo = state.getattr("repo")?;
+    let (batches, active) = job_batches(&repo.call_method1("recent_batches", (owner,))?)?;
+    let rows = PyList::empty(py);
+    for pool in state.getattr("job_pools")?.try_iter()? {
+        for job in pool?.call_method1("owned", (owner,))?.try_iter()? {
+            let job = job?.cast_into::<PyDict>()?;
+            let chat = repo.call_method1("chat", (job.as_any().get_item("chat_id")?,))?;
+            if chat.is_none() || !chat.getattr("user_id")?.eq(owner)? {
+                continue;
+            }
+            let item = repo.call_method1(
+                "item",
+                (chat.getattr("id")?, job.as_any().get_item("item_id")?),
+            )?;
+            job.set_item(
+                "chat_title",
+                display.call1((request, chat))?.getattr("title")?,
+            )?;
+            let name = names.call_method1("get", (job.as_any().get_item("kind")?, "Обработка"))?;
+            job.set_item("name", tr.call1((name,))?)?;
+            if item.is_none() {
+                job.set_item("progress", "")?;
+            } else {
+                job.set_item("progress", progress.call1((tr, item.getattr("meta")?))?)?;
+            }
+            rows.append(job)?;
+        }
+    }
+    let jobs = job_positions(&rows)?;
+    let opts = fields!(py, "sort_keys" => true);
+    let json = py
+        .import("json")?
+        .call_method("dumps", ((&jobs, &batches),), Some(&opts))?;
+    let version = format!("{:x}", Sha256::digest(json.extract::<&str>()?.as_bytes()));
+    Ok(
+        fields!(py, "active" => active || !jobs.is_empty(), "jobs" => jobs, "batches" => batches, "version" => version),
+    )
+}
+
+#[pyfunction]
+fn job_status<'py>(batches: &Dict<'py>) -> PyResult<Dict<'py>> {
+    let result = PyDict::new(batches.py());
+    for (batch, rows) in batches.iter() {
+        let mut counts = BTreeMap::<String, usize>::new();
+        for row in rows.try_iter()? {
+            let row = row?;
+            let status = if row.get_item("cancelled")?.is_truthy()? {
+                "cancelled".to_owned()
+            } else {
+                row.get_item("status")?.extract()?
+            };
+            *counts.entry(status).or_default() += 1;
+        }
+        result.set_item(batch, counts)?;
+    }
+    Ok(result)
+}
+
+pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(queued_jobs, m)?)?;
+    m.add_function(wrap_pyfunction!(cancel_job, m)?)?;
+    m.add_function(wrap_pyfunction!(jobs_snapshot, m)?)?;
+    m.add_function(wrap_pyfunction!(job_status, m)?)
+}

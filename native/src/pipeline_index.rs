@@ -3,6 +3,7 @@
 //! Dictionary entries must follow every chat spelling, so force a full
 //! rebuild when a dictionary is present and the chat changes.
 use super::Obj;
+use indexmap::IndexMap;
 use pyo3::{
     prelude::*,
     types::{PyFrozenSet, PyList, PyString, PyTuple},
@@ -127,7 +128,128 @@ fn leak_update<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<ChatIndexes>()?;
     m.add_function(wrap_pyfunction!(leak_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(leak_update, m)?)?;
     Ok(())
+}
+
+// Each cache owns at most one snapshot per chat. Never hold a PyO3 borrow
+// across index construction: it releases the GIL and deletion may race it.
+#[pyclass(module = "_cleaner_core")]
+struct ChatIndexes {
+    capacity: usize,
+    generation: u64,
+    entries: IndexMap<String, Py<PyAny>>,
+}
+
+impl ChatIndexes {
+    fn lookup<'py>(
+        slf: &Bound<'py, Self>,
+        id: &str,
+        lease: &Obj<'py>,
+    ) -> PyResult<(u64, Option<Obj<'py>>)> {
+        let active = lease.getattr("active")?.is_truthy()?;
+        let cache = slf.try_borrow()?;
+        let hit = cache
+            .entries
+            .get(id)
+            .filter(|_| active)
+            .map(|entry| entry.bind(slf.py()).clone());
+        Ok((cache.generation, hit))
+    }
+
+    fn publish(
+        slf: &Bound<'_, Self>,
+        generation: u64,
+        id: &str,
+        lease: &Obj<'_>,
+        value: Option<Obj<'_>>,
+    ) -> PyResult<()> {
+        let active = lease.getattr("active")?.is_truthy()?;
+        let mut cache = slf.try_borrow_mut()?;
+        if !active || generation != cache.generation {
+            drop(cache);
+            slf.py()
+                .import("cleaner.core.cache")?
+                .call_method0("clear_strings")?;
+            return Ok(());
+        }
+        if let Some(value) = value {
+            cache.entries.shift_remove(id);
+            cache.entries.insert(id.to_owned(), value.unbind());
+            if cache.entries.len() > cache.capacity {
+                cache.entries.shift_remove_index(0);
+            }
+        } else if let Some(i) = cache.entries.get_index_of(id) {
+            let last = cache.entries.len() - 1;
+            cache.entries.move_index(i, last);
+        }
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl ChatIndexes {
+    #[new]
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            generation: 0,
+            entries: IndexMap::new(),
+        }
+    }
+    fn __contains__(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+    fn forget(&mut self, id: &str) {
+        self.entries.shift_remove(id);
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn tables<'py>(
+        slf: &Bound<'py, Self>,
+        state: &Obj<'py>,
+        lease: &Obj<'py>,
+        factory: &Obj<'py>,
+    ) -> PyResult<Obj<'py>> {
+        let id = state.getattr("chat_id")?;
+        let id: &str = id.extract()?;
+        let (generation, cached) = Self::lookup(slf, id, lease)?;
+        let table = state
+            .getattr("surrogates")?
+            .cast_into::<pyo3::types::PyDict>()?;
+        if let Some(cached) = cached
+            && cached.getattr("table")?.eq(&table)?
+        {
+            Self::publish(slf, generation, id, lease, None)?;
+            return Ok(cached);
+        }
+        let built = factory.call1((table.copy()?,))?;
+        Self::publish(slf, generation, id, lease, Some(built.clone()))?;
+        Ok(built)
+    }
+
+    fn leaks<'py>(
+        slf: &Bound<'py, Self>,
+        state: &Obj<'py>,
+        settings: &Obj<'py>,
+        opened: &Obj<'py>,
+        lease: &Obj<'py>,
+        build: &Obj<'py>,
+    ) -> PyResult<Obj<'py>> {
+        let id = state.getattr("chat_id")?;
+        let id: &str = id.extract()?;
+        let (generation, cached) = Self::lookup(slf, id, lease)?;
+        let snapshot = leak_snapshot(state, settings, opened)?;
+        let (index, reused) =
+            leak_update(&snapshot, cached.map(|c| c.extract()).transpose()?, build)?;
+        let entry = if reused {
+            None
+        } else {
+            Some((snapshot, &index).into_pyobject(slf.py())?.into_any())
+        };
+        Self::publish(slf, generation, id, lease, entry)?;
+        Ok(index)
+    }
 }

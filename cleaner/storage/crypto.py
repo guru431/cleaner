@@ -1,7 +1,6 @@
 """Шифрование содержимого: AES-256-GCM. У каждого чата свой ключ, его оборачивает главный ключ."""
 from __future__ import annotations
 
-import base64
 import os
 from collections.abc import Mapping
 
@@ -38,7 +37,7 @@ def unseal(key: bytes, blob: bytes, aad: str) -> bytes:
 
 
 def encode_key(key: bytes) -> str:
-    return base64.b64encode(key).decode("ascii")
+    return rust.storage.encode_key(key)
 
 
 def key_line(key: bytes) -> str:
@@ -46,16 +45,7 @@ def key_line(key: bytes) -> str:
 
 
 def master_key_from_env(environ: Mapping[str, str] = os.environ) -> bytes:
-    value = environ.get(MASTER_KEY_ENV, "")
-    if not value:
-        raise CryptoError(f"не задана переменная {MASTER_KEY_ENV}")
-    try:
-        key = base64.b64decode(value, validate=True)
-    except ValueError as exc:           # binascii.Error, а для не-ASCII — сам ValueError
-        raise CryptoError(f"{MASTER_KEY_ENV} — не base64") from exc
-    if len(key) != 32:
-        raise CryptoError(f"{MASTER_KEY_ENV} должна содержать 32 байта")
-    return key
+    return rust.storage.master_key(MASTER_KEY_ENV, environ.get(MASTER_KEY_ENV, ""))
 
 
 def seal_token(secret: bytes, data: bytes, aad: str) -> bytes:

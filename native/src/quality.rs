@@ -210,6 +210,8 @@ pub fn composition(before: &Composition, after: &Composition) -> Option<Vec<Chan
     )
 }
 
+#[path = "quality_classes.rs"]
+mod classes;
 #[cfg(feature = "python")]
 #[path = "quality_controls.rs"]
 mod controls;
@@ -221,7 +223,7 @@ mod coverage;
 mod examples;
 #[cfg(feature = "python")]
 #[path = "quality_reports.rs"]
-mod reports;
+pub(crate) mod reports;
 #[cfg(feature = "python")]
 #[path = "quality_run.rs"]
 mod run;
@@ -333,6 +335,7 @@ mod python {
     }
 
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        classes::register(m)?;
         controls::register(m)?;
         coverage::register(m)?;
         examples::register(m)?;

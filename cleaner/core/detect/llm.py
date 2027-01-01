@@ -89,21 +89,6 @@ class LlmLayer:
         # на 120 000 знаков при 12 000 заменах).
         finder = surrogates.Finder(state, loose=True)
 
-        def ask(chunk, retry):
-            try:
-                return self._complete(chunk)
-            except CompletionError as exc:
-                if retry and exc.code in ("length", "empty"):
-                    return None
-                raise DetectorError(f"Слой 5: {exc}") from None
-            except ValueError:
-                return None
-
-        hits = rust.second_model(text, sanitized, finder.native, set(TYPES), (CHUNK, OVERLAP, _MAX_VALUE), ask)
-        if hits is None:
-            raise DetectorError("Слой 5: ответ локальной модели не разбирается")
-        return [Span(start, end, EntityType(kind), name) for start, end, kind in hits]
-
-    def _complete(self, chunk: str) -> str:
-        messages = [{"role": "system", "content": PROMPT}, {"role": "user", "content": chunk}]
-        return self.completer.complete(messages, max_tokens=MAX_TOKENS, json_schema=SCHEMA if self.send_schema else None)
+        request = (self.completer, PROMPT, MAX_TOKENS, SCHEMA if self.send_schema else None)
+        return rust.second_model(text, sanitized, finder.native, set(TYPES), (CHUNK, OVERLAP, _MAX_VALUE),
+                                 request, (Span, EntityType, CompletionError, DetectorError))

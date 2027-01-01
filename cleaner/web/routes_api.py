@@ -9,39 +9,25 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from cleaner.agent_service import CLIENT
 from cleaner.native import rust
 from cleaner.core.types import ChatState, EntityType
-from cleaner.core.detect.base import DetectorError
-from cleaner.core.detect.llm import CompletionError
 from cleaner.service import EditRefused, InputView, SendRefused, TextTooLong
 from cleaner.integration import IntegrationService, provider_for
 from cleaner.core.restore import StreamRestorer, restore as restore_text
 from cleaner.storage.crypto import CryptoError
-from cleaner.web import auth, render
+from cleaner.web import render
 from cleaner.web.deps import (
     MAX_BODY_BYTES, ApiCaller, Upload, api_chat, api_writable_chat, bearer_token, get_api_caller, get_api_upload,
-    failed_key_attempt, repo_of, service_of,
+    repo_of, service_of,
 )
 from cleaner.web.routes_chats import input_view
 from cleaner.web.jobs import MAX_WAIT
 
 
-class RequestConflict(HTTPException):
-    def __init__(self, exc: Exception):
-        super().__init__(409, str(exc))
-        self.reason = exc.code if isinstance(exc, SendRefused) else "conflict"
-
-
 def _client_scope(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> None:
     """Ключ client (Studio) на /api/v1 только создаёт и удаляет контексты: прочие маршруты — 403 до разбора тела и до
     проверки чата. Маршрут узнаётся по обработчику, а не по строке пути."""
-    if caller.key.upstream == "isolated" and request.scope.get("endpoint") not in (
-        create_chat, add_text, add_file, item, restore,
-    ):
-        raise HTTPException(403, "Изолированный ключ действует только для очистки и восстановления в собственных чатах")
-    if caller.key.upstream == CLIENT and request.scope.get("endpoint") is not create_chat:
-        raise HTTPException(403, "Ключу Studio (client) на /api/v1 открыты только создание и удаление контекстов")
+    rust.api_scope(caller.key, request.scope.get("endpoint"), create_chat, (add_text, add_file, item, restore))
 
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(_client_scope)])
@@ -137,36 +123,16 @@ def integration_models(request: Request, caller: ApiCaller = Depends(get_api_cal
 @router.post("/chats/{chat_id}/requests")
 def prepare_request(request: Request, chat_id: str, body: RequestIn,
                     caller: ApiCaller = Depends(_request_caller)) -> Response:
-    if body.messages[-1].role != "user":
-        raise HTTPException(422, "Последним в запросе должен быть вопрос")
-    try:
-        result = IntegrationService.from_service(service_of(request)).prepare_request(
-            chat_id, caller.user.id, caller.key, body.model, [m.model_dump() for m in body.messages],
-            [rule.model_dump() for rule in body.rules], receipt_limit=_RECEIPT_LIMIT,
-        )
-    except TextTooLong as exc:
-        raise HTTPException(413, str(exc)) from None
-    except (SendRefused, EditRefused) as exc:
-        raise RequestConflict(exc) from None
-    except (DetectorError, CompletionError):
-        raise HTTPException(503, "Очистка не выполнена: запрос не отправлен облачной модели") from None
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
+    result = rust.api_preview(IntegrationService.from_service(service_of(request)), chat_id, caller, body,
+                              _RECEIPT_LIMIT, False)
     return JSONResponse(result)
 
 
 @router.post("/chats/{chat_id}/requests/send", status_code=202)
 def send_request(request: Request, chat_id: str, body: SendRequestIn,
                  caller: ApiCaller = Depends(_request_caller)) -> Response:
-    try:
-        item_id, status = IntegrationService.from_service(service_of(request)).send_request(
-            chat_id, caller.user.id, caller.key, body.receipt,
-        )
-    except (SendRefused, EditRefused) as exc:
-        raise RequestConflict(exc) from None
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
-    return JSONResponse({"item_id": item_id, "status": status}, status_code=202)
+    result = rust.api_send(IntegrationService.from_service(service_of(request)), chat_id, caller, body.receipt, False)
+    return JSONResponse(result, status_code=202)
 
 
 @router.get("/chats/{chat_id}/answers/{item_id}/events")
@@ -231,48 +197,23 @@ def answer_events(request: Request, chat_id: str, item_id: str,
 @router.post("/chats/{chat_id}/answers/{item_id}/stop", status_code=204)
 def stop_answer(request: Request, chat_id: str, item_id: str,
                 caller: ApiCaller = Depends(get_api_caller)) -> Response:
-    api_chat(request, chat_id, caller)
-    item = repo_of(request).item(chat_id, item_id)
-    if item is None or item.kind != "answer" or item.source not in ("api", "local"):
-        raise HTTPException(404, "Ответ не найден")
-    try:
-        service_of(request).stop(chat_id, item_id)
-    except SendRefused as exc:
-        raise RequestConflict(exc) from None
-    except KeyError:
-        pass  # Generation may finish between the ownership check and stop.
+    rust.api_stop(request.app.state, chat_id, item_id, caller)
     return Response(status_code=204)
 
 
 @router.post("/chats/{chat_id}/local-requests")
 def prepare_local_request(request: Request, chat_id: str, body: LocalRequestIn,
                           caller: ApiCaller = Depends(_request_caller)) -> Response:
-    if body.messages[-1].role != "user":
-        raise HTTPException(422, "Последним в запросе должен быть вопрос")
-    try:
-        result = IntegrationService.from_service(service_of(request)).prepare_local_request(
-            chat_id, caller.user.id, caller.key, [m.model_dump() for m in body.messages], receipt_limit=_RECEIPT_LIMIT)
-    except TextTooLong as exc:
-        raise HTTPException(413, str(exc)) from None
-    except (SendRefused, EditRefused, DetectorError) as exc:
-        raise RequestConflict(exc) from None
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
+    result = rust.api_preview(IntegrationService.from_service(service_of(request)), chat_id, caller, body,
+                              _RECEIPT_LIMIT, True)
     return JSONResponse(result)
 
 
 @router.post("/chats/{chat_id}/local-requests/send", status_code=202)
 def send_local_request(request: Request, chat_id: str, body: SendRequestIn,
                        caller: ApiCaller = Depends(_request_caller)) -> Response:
-    try:
-        item_id, status = IntegrationService.from_service(service_of(request)).send_local_request(
-            chat_id, caller.user.id, caller.key, body.receipt,
-        )
-    except (SendRefused, EditRefused, DetectorError) as exc:
-        raise RequestConflict(exc) from None
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
-    return JSONResponse({"item_id": item_id, "status": status}, status_code=202)
+    result = rust.api_send(IntegrationService.from_service(service_of(request)), chat_id, caller, body.receipt, True)
+    return JSONResponse(result, status_code=202)
 
 
 def replacements(item, state: ChatState) -> list[dict]:
@@ -312,24 +253,7 @@ def chats(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Resp
 @deletion_router.delete("/chats/{chat_id}")
 def delete_chat(request: Request, chat_id: str) -> Response:
     """FR-1.4 без подтверждения: вызов и есть подтверждение."""
-    token = bearer_token(request)
-    if not rust.deletion_token(token):
-        caller = get_api_caller(request)
-        chat = api_chat(request, chat_id, caller,
-                        allow_manual=not caller.key.upstream or caller.key.upstream.startswith("provider:"))
-        service_of(request).delete_chat(chat_id, chat.user_id, via="api")
-        return Response(status_code=204)
-    repo = repo_of(request)
-    with repo.lock:
-        digest = auth.token_hash(token)
-        owner = repo.studio_manual_owner(chat_id, digest)
-        if owner is None:
-            failed_key_attempt(request)
-            raise HTTPException(401, "Нужен действующий ключ удаления")
-    try:
-        service_of(request).delete_chat(chat_id, owner, via="api", cleanup_digest=digest)
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
+    rust.api_delete(request, chat_id, bearer_token(request), get_api_caller)
     return Response(status_code=204)
 
 
@@ -337,24 +261,20 @@ def delete_chat(request: Request, chat_id: str) -> Response:
 async def add_text(request: Request, chat_id: str, body: TextIn, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     """Очистка — то же задание в общем пуле, что у страницы. Маршрут ждёт его до wait секунд в цикле событий, не
     занимая поток пула; не дождался — 202 и опрос GET …/items/{item_id}."""
-    await run_in_threadpool(api_writable_chat, request, chat_id, caller)
-    if not body.text.strip():
-        raise HTTPException(422, "Пустой текст")
     try:
-        item = await run_in_threadpool(service_of(request).add_input, chat_id, caller.user.id, body.text, "program",
-                                       strict_config=body.strict_config)
+        item_id = await run_in_threadpool(rust.api_input, request.app.state, chat_id, caller, body, False)
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     deadline = time.monotonic() + body.wait
-    while (status := await run_in_threadpool(_status, request, chat_id, item.id)) in _WORKING:
+    while (status := await run_in_threadpool(_status, request, chat_id, item_id)) in _WORKING:
         if time.monotonic() >= deadline:
-            return JSONResponse({"item_id": item.id, "status": status}, status_code=202)
+            return JSONResponse({"item_id": item_id, "status": status}, status_code=202)
         await asyncio.sleep(_POLL)
     if status is None:
         raise HTTPException(404, "Чат не найден")
-    return JSONResponse(await run_in_threadpool(_item_result, request, chat_id, item.id))
+    return JSONResponse(await run_in_threadpool(_item_result, request, chat_id, item_id))
 
 
 @router.post("/chats/{chat_id}/files")
@@ -363,21 +283,8 @@ def add_file(
 ) -> Response:
     """Файл — в очередь разбора (FR-2.2…2.9); результат — опросом GET …/items/{item_id}. У PDF — estimate: страниц,
     на распознавание и минут распознавания; PDF с текстом заведомо длиннее предела — сразу status failed."""
-    api_writable_chat(request, chat_id, caller)
-    if caller.key.upstream == "isolated":
-        from cleaner.ingest.extract import detect_kind, ExtractError
-        try:
-            if detect_kind(upload.filename, upload.data) != "text":
-                raise HTTPException(403, "Изолированный ключ принимает только текстовые файлы без OCR")
-        except ExtractError as exc:
-            raise HTTPException(400, str(exc)) from None
-    try:
-        item = service_of(request).add_file(chat_id, caller.user.id, upload.filename, upload.data, upload.ocr_all,
-                                            strict_config=upload.strict_config, reservation=upload.reservation, encoding=upload.encoding)
-    except KeyError:
-        raise HTTPException(404, "Чат не найден") from None
-    estimate = {"estimate": item.meta["estimate"]} if "estimate" in item.meta else {}
-    return JSONResponse({"item_id": item.id, "status": item.status} | estimate, status_code=202)
+    result = rust.api_upload(request.app.state, chat_id, caller, upload)
+    return JSONResponse(result, status_code=202)
 
 
 @router.get("/chats/{chat_id}/items/{item_id}")
@@ -390,19 +297,13 @@ def item(request: Request, chat_id: str, item_id: str, caller: ApiCaller = Depen
 @router.post("/chats/{chat_id}/restore")
 def restore(request: Request, chat_id: str, body: AnswerIn, caller: ApiCaller = Depends(get_api_caller)) -> Response:
     """Ответ модели — элементом чата, как вставленный на странице (FR-7); в ответе — восстановленный текст."""
-    api_writable_chat(request, chat_id, caller)
-    if not body.text.strip():
-        raise HTTPException(422, "Пустой текст")
-    service = service_of(request)
     try:
-        item = service.add_answer(chat_id, caller.user.id, body.text)
-        [answer] = service.view(chat_id, item.id).items
+        result = rust.api_input(request.app.state, chat_id, caller, body, True)
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
-    result = answer.result                          # элемент — ответ модели: вид — AnswerView
-    return JSONResponse(rust.api_restore(item.id, result))
+    return JSONResponse(result)
 
 
 @router.get("/chats/{chat_id}/entities")

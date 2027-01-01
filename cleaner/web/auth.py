@@ -2,9 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import secrets
-import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -94,12 +91,12 @@ async def check_password(password_hash: str | None, password: str) -> bool:
 
 
 def new_token() -> str:
-    return secrets.token_urlsafe(32)        # 256 бит
+    return rust.new_token()
 
 
 def new_api_key() -> str:
     """Ключ доступа программы (FR-13.1): приставка и 256 бит, 46 знаков. В базе — token_hash и последние четыре знака."""
-    return API_KEY_PREFIX + secrets.token_urlsafe(32)
+    return API_KEY_PREFIX + new_token()
 
 
 def token_hash(token: str) -> str:
@@ -107,18 +104,13 @@ def token_hash(token: str) -> str:
     return rust.token_hash(token)
 
 
-def throttle_key(login: str) -> bytes:
-    return hashlib.sha256(login.lower().encode("utf-8", "surrogatepass")).digest()
+throttle_key = rust.throttle_key
 
 
-_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
-_MICROSECOND = timedelta(microseconds=1)
-
-
-class Throttle:
+class Throttle(rust.Attempts):
     """После пяти неудач подряд вход по логину откладывается: 1, 2, 4… секунды, не больше 5 минут.
 
-    Неудачи и успехи входа записываются из пула потоков, поэтому записи меняются под замком.
+    Проверка паузы и запись попытки выполняются за одну операцию в Rust.
     Пароль входа идёт в счёт до проверки (attempt): пауза, прочитанная до Argon2, и неудача, записанная после,
     пропускали к проверке все одновременные попытки разом.
     """
@@ -127,45 +119,11 @@ class Throttle:
     LIMIT = 300.0
     _KEEP = 10_000          # перебор случайных логинов не раздувает память
 
+    _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    _MICROSECOND = timedelta(microseconds=1)
+
+    def __new__(cls, clock: Clock):
+        return super().__new__(cls, cls.FREE, cls.LIMIT, cls._KEEP)
+
     def __init__(self, clock: Clock):
         self.clock = clock
-        self._native = rust.Attempts(self.FREE, self.LIMIT, self._KEEP)
-        self.lock = threading.Lock()
-
-    @property
-    def failures(self) -> dict[bytes, tuple[int, datetime]]:
-        return {key: (count, _EPOCH + micros * _MICROSECOND)
-                for key, (count, micros) in self._native.snapshot().items()}
-
-    def _micros(self) -> int:
-        return (self.clock.now() - _EPOCH) // _MICROSECOND
-
-    def _limits(self):
-        return self.FREE, self.LIMIT, self._KEEP
-
-    def wait(self, login: str) -> float:
-        with self.lock:
-            return self._native.check(throttle_key(login), self._micros(), False, self._limits())
-
-    def failed(self, login: str) -> None:
-        with self.lock:
-            self._native.failed(throttle_key(login), self._micros(), self._limits())
-            return
-
-    def attempt(self, login: str) -> float:
-        """Пауза логина; без паузы попытка сразу записывается неудачей — до проверки пароля. Верный пароль
-        снимает счёт (succeeded), непроверенный возвращает попытку (cancel). Одновременных проверок
-        одного логина поэтому не больше, чем последовательных: пять до первой паузы, затем по одной на паузу."""
-        with self.lock:
-            return self._native.check(throttle_key(login), self._micros(), True, self._limits())
-
-    def cancel(self, login: str) -> None:
-        """Попытка не состоялась (пароль не проверялся): одна неудача из счёта снимается."""
-        with self.lock:
-            self._native.reset(throttle_key(login), False)
-            return
-
-    def succeeded(self, login: str) -> None:
-        with self.lock:
-            self._native.reset(throttle_key(login), True)
-            return

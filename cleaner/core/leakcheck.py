@@ -1,8 +1,6 @@
 """Проверка утечек: нет ли в тексте, который уходит наружу, известных оригиналов."""
 from __future__ import annotations
 
-import threading
-from collections import OrderedDict
 from dataclasses import dataclass
 
 from cleaner.core import surrogates
@@ -24,42 +22,17 @@ class Leak:
 # из неё же, а не из изменяемых списков состояния. Подпись равна прежней — таблицы прежние; отличается только новыми
 # сущностями в конце — к прежним таблицам добавляются их написания (как при сборке с начала); иначе — сборка с начала.
 _INDEXES = 8
-_indexes: OrderedDict[str, tuple[tuple, rust.Leaks]] = OrderedDict()
-_indexes_lock = threading.Lock()
-_generation = 0
+_indexes = rust.ChatIndexes(_INDEXES)
 
 
 def forget_chat(chat_id: str) -> None:
-    global _generation
-    with _indexes_lock:
-        _indexes.pop(chat_id, None)
-        _generation += 1
+    _indexes.forget(chat_id)
 
 
 def _index(state: ChatState, settings: Settings) -> rust.Leaks:
     from cleaner.core.cache import lease_of
 
-    lease = lease_of(state)
-    snapshot = rust.leak_snapshot(state, settings, ops.open_values(state, settings))
-    with _indexes_lock:
-        cached = _indexes.get(state.chat_id) if lease.active else None
-        generation = _generation
-    index, reused = rust.leak_update(snapshot, cached, _build)
-    if reused:
-        with _indexes_lock:
-            if state.chat_id in _indexes:
-                _indexes.move_to_end(state.chat_id)
-        return index
-    with _indexes_lock:
-        if generation != _generation or not lease.active:
-            from cleaner.core.cache import clear_strings
-            clear_strings()
-            return index
-        _indexes[state.chat_id] = (snapshot, index)
-        _indexes.move_to_end(state.chat_id)
-        while len(_indexes) > _INDEXES:
-            _indexes.popitem(last=False)
-    return index
+    return _indexes.leaks(state, settings, ops.open_values(state, settings), lease_of(state), _build)
 
 
 def _build(open_values, rows, disabled) -> rust.Leaks:

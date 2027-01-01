@@ -4,15 +4,29 @@ use super::*;
 use pyo3::exceptions::PyLookupError;
 use pyo3::types::PyBytes;
 
+pub(super) fn empty(message: &Obj<'_>) -> PyResult<()> {
+    for name in [
+        "Content-Type",
+        "Content-Disposition",
+        "Content-Transfer-Encoding",
+        "Content-ID",
+    ] {
+        message.del_item(name)?;
+    }
+    message.call_method1("set_payload", ("",))?;
+    Ok(())
+}
+
 #[pyfunction]
 fn extract_mail<'py>(
     raw: &Obj<'py>,
-    headers: &Obj<'py>,
     parse: &Obj<'py>,
-    empty: &Obj<'py>,
     convert: &Obj<'py>,
 ) -> PyResult<Option<(String, usize, bool)>> {
     let py = raw.py();
+    let options = PyDict::new(py);
+    options.set_item("policy", py.import("email.policy")?.getattr("default")?)?;
+    let headers = parse.call((raw,), Some(&options))?;
     let mut lines = vec![];
     for name in ["Cc", "Reply-To"] {
         let values = headers.call_method1("get_all", (name, PyList::empty(py)))?;
@@ -28,7 +42,7 @@ fn extract_mail<'py>(
         raw.clone()
     };
     let message = parse.call1((&data,))?;
-    let Some((count, body, html)) = visible_mail(&message, empty, true)? else {
+    let Some((count, body, html)) = visible_mail(&message, true)? else {
         return Ok(None);
     };
     // A mixed body can contain both an ordinary text and a separate HTML
@@ -58,7 +72,7 @@ fn extract_mail<'py>(
                 Err(err) => return Err(err),
             };
             let markdown = convert.call1((content.call_method1("encode", ("utf-8",))?, "html"))?;
-            empty.call1((&part,))?;
+            empty(&part)?;
             part.call_method1("set_type", ("text/plain",))?;
             part.call_method("set_payload", (markdown,), Some(&charset))?;
         }

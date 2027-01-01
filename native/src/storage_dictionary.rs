@@ -76,7 +76,7 @@ pub(super) fn in_dictionary(repo: &Obj<'_>, list: &str, value: &Obj<'_>) -> PyRe
 }
 
 #[pyfunction]
-fn insert_dictionary(
+pub(super) fn insert_dictionary(
     conn: &Obj<'_>,
     key: &[u8],
     identity: (&str, &str, Option<&str>),
@@ -111,7 +111,7 @@ fn insert_dictionary(
 }
 
 #[pyfunction]
-fn import_dictionary(
+pub(super) fn import_dictionary(
     repo: &Obj<'_>,
     list: &str,
     values: &Obj<'_>,
@@ -158,7 +158,7 @@ fn import_dictionary(
 }
 
 #[pyfunction]
-fn update_dictionary(
+pub(super) fn update_dictionary(
     conn: &Obj<'_>,
     key: &[u8],
     id: &str,
@@ -182,7 +182,7 @@ fn update_dictionary(
 }
 
 #[pyfunction]
-fn add_pattern(
+pub(super) fn add_pattern(
     conn: &Obj<'_>,
     key: &[u8],
     id: &str,
@@ -255,29 +255,41 @@ pub(super) fn policies<'py>(rows: &Bound<'py, PyList>) -> PyResult<Obj<'py>> {
     Ok(defaults)
 }
 
-#[pyfunction]
-fn settings<'py>(
-    repo: &Obj<'py>,
-    rows: &Bound<'py, PyList>,
-    suffixes: &Obj<'py>,
-) -> PyResult<Obj<'py>> {
+// Preview snapshots contain ordinary dictionaries, committed rows are
+// DictionaryRow objects. Both paths must agree on inflection and exclusions.
+pub(crate) fn dictionary_fields<'py>(rows: &Bound<'py, PyList>) -> PyResult<Dict<'py>> {
     let py = rows.py();
     let entry = class(py, "dictionary")?.getattr("entry")?;
-    let custom = class(py, "CustomPattern")?;
+    let kind = class(py, "EntityType")?;
     let mut always = vec![];
     let mut never = vec![];
     for row in rows.iter() {
-        let list = row.getattr("list")?;
-        if list.eq("always")? && !row.getattr("type")?.is_none() {
-            always.push(entry.call1((
-                row.getattr("type")?,
-                row.getattr("value")?,
-                row.getattr("aliases")?,
-                row.getattr("inflect")?,
-            ))?);
+        let snapshot = row.is_instance_of::<PyDict>();
+        let get = |key: &str| {
+            if snapshot {
+                row.get_item(key)
+            } else {
+                row.getattr(key)
+            }
+        };
+        let list = get("list")?;
+        let aliases = get("aliases")?;
+        let aliases = if let Ok(rows) = aliases.cast::<PyList>() {
+            rows.to_tuple()
+        } else {
+            aliases.cast_into::<PyTuple>()?
+        };
+        if list.eq("always")? && !get("type")?.is_none() {
+            let ty = get("type")?;
+            let ty = if snapshot { kind.call1((ty,))? } else { ty };
+            let inflect = if snapshot {
+                row.call_method1("get", ("inflect", false))?
+            } else {
+                get("inflect")?
+            };
+            always.push(entry.call1((ty, get("value")?, aliases, inflect))?);
         } else if list.eq("never")? {
-            let aliases = row.getattr("aliases")?.cast_into::<PyTuple>()?;
-            for form in std::iter::once(row.getattr("value")?).chain(aliases.iter()) {
+            for form in std::iter::once(get("value")?).chain(aliases.iter()) {
                 let stripped = form.call_method0("strip")?;
                 if stripped.is_truthy()? {
                     never.push(stripped.call_method0("lower")?);
@@ -285,6 +297,21 @@ fn settings<'py>(
             }
         }
     }
+    let fields = PyDict::new(py);
+    fields.set_item("always", PyTuple::new(py, always)?)?;
+    fields.set_item("never", PyFrozenSet::new(py, never)?)?;
+    Ok(fields)
+}
+
+#[pyfunction]
+pub(super) fn settings<'py>(
+    repo: &Obj<'py>,
+    rows: &Bound<'py, PyList>,
+    suffixes: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let py = rows.py();
+    let custom = class(py, "CustomPattern")?;
+    let fields = dictionary_fields(rows)?;
     let mut patterns = vec![];
     for row in repo.call_method0("patterns")?.try_iter()? {
         let row = row?;
@@ -296,9 +323,6 @@ fn settings<'py>(
             ))?);
         }
     }
-    let fields = PyDict::new(py);
-    fields.set_item("always", PyTuple::new(py, always)?)?;
-    fields.set_item("never", PyFrozenSet::new(py, never)?)?;
     fields.set_item("patterns", PyTuple::new(py, patterns)?)?;
     fields.set_item("policies", repo.call_method0("policies")?)?;
     fields.set_item("internal_suffixes", suffixes)?;

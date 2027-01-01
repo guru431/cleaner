@@ -1,6 +1,7 @@
 //! Payloads of confirmed, text-only provider requests. URLs, authentication,
 //! transport and the final permission to send belong to the Python adapters.
 use super::*;
+use pyo3::types::PyIterator;
 use std::collections::HashMap;
 
 #[pyfunction]
@@ -59,8 +60,7 @@ pub(super) fn agent_request<'py>(
     Ok(body)
 }
 
-#[pyfunction]
-fn agent_choice<'py>(event: &Dict<'py>) -> PyResult<Dict<'py>> {
+fn choice<'py>(event: &Dict<'py>) -> PyResult<Dict<'py>> {
     let rows = field(event, "choices")?;
     if rows.is_none() {
         return Ok(PyDict::new(event.py()));
@@ -84,16 +84,60 @@ fn agent_choice<'py>(event: &Dict<'py>) -> PyResult<Dict<'py>> {
     Ok(choice)
 }
 
+fn provider_error<T>(event: &Obj<'_>) -> PyResult<T> {
+    let adapter = event.py().import("cleaner.egress.protocols")?;
+    Err(PyErr::from_value(
+        adapter.call_method1("provider_error", (event,))?,
+    ))
+}
+
+fn malformed<T>(py: Python<'_>, error: PyErr, responses: bool) -> PyResult<T> {
+    if !error.is_instance_of::<PyValueError>(py) {
+        return Err(error);
+    }
+    let reason = match (responses, error.value(py).str()?.to_str()?) {
+        (false, "choices") => "провайдер вернул неверное число вариантов ответа",
+        (false, "index") => "провайдер вернул неожиданный индекс варианта ответа",
+        (true, "index") => "провайдер изменил индекс сообщения",
+        (true, "final") => "итоговый текст провайдера расходится с потоком",
+        (_, "delta") => "провайдер вернул неверный фрагмент текста",
+        _ => "неверный формат события потока ответа",
+    };
+    Err(PyErr::from_value(
+        py.import("cleaner.egress")?
+            .call_method1("ProviderError", (reason,))?,
+    ))
+}
+
+#[pyfunction]
+fn agent_choice<'py>(event: &Dict<'py>) -> PyResult<Dict<'py>> {
+    choice(event).or_else(|err| malformed(event.py(), err, false))
+}
+
 #[pyfunction]
 fn agent_provider_text<'py>(event: &Dict<'py>, chat: bool) -> PyResult<Option<Obj<'py>>> {
     let value = if chat {
+        if let Some(error) = event.get_item("error")?
+            && !error.is_none()
+        {
+            return provider_error(&error);
+        }
         let delta = field(agent_choice(event)?.as_any(), "delta")?;
         if !delta.is_none() && !delta.is_instance_of::<PyDict>() {
-            return Err(invalid("delta"));
+            return malformed(event.py(), invalid("delta"), false);
         }
         field(&delta, "content")?
     } else {
         let (key, expected) = match label(&tag(event)?)? {
+            "error" => return provider_error(&field(event, "error")?),
+            "message_stop" => {
+                return Err(PyErr::from_value(
+                    event
+                        .py()
+                        .import("cleaner.egress")?
+                        .call_method0("StreamEnd")?,
+                ));
+            }
             "content_block_start" => ("content_block", "text"),
             "content_block_delta" => ("delta", "text_delta"),
             _ => return Ok(None),
@@ -183,6 +227,24 @@ impl AgentProviderStream {
         Self::default()
     }
 
+    fn text(&mut self, event: &Obj<'_>) -> PyResult<Option<String>> {
+        let py = event.py();
+        match label(&tag(event)?)? {
+            "error" => provider_error(
+                &record!(py, "code" => field(event, "code")?, "message" => field(event, "message")?),
+            ),
+            "response.failed" => {
+                let response =
+                    member(event, "response")?.unwrap_or_else(|| PyDict::new(py).into_any());
+                if !response.is_instance_of::<PyDict>() {
+                    return malformed(py, invalid("event"), true);
+                }
+                provider_error(&field(&response, "error")?)
+            }
+            _ => self.feed(event).or_else(|err| malformed(py, err, true)),
+        }
+    }
+
     fn feed(&mut self, event: &Obj<'_>) -> PyResult<Option<String>> {
         let kind = tag(event)?;
         match label(&kind)? {
@@ -245,6 +307,7 @@ struct ModelAnswer {
     ended: bool,
     #[pyo3(get)]
     pending: String,
+    stopped: bool,
 }
 
 #[pymethods]
@@ -259,7 +322,61 @@ impl ModelAnswer {
             protocol,
             ended: false,
             pending: String::new(),
+            stopped: false,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_from(
+        &mut self,
+        events: &Bound<'_, PyIterator>,
+        done: &Obj<'_>,
+        outcome: &Obj<'_>,
+        read: &Obj<'_>,
+        key: &str,
+        cancel: &Obj<'_>,
+    ) -> PyResult<Option<String>> {
+        let py = events.py();
+        while !self.stopped {
+            let Some(event) = events.clone().next().transpose()? else {
+                self.stopped = true;
+                break;
+            };
+            if !cancel.is_none() && cancel.call_method0("is_set")?.is_truthy()? {
+                self.ended = true;
+                self.stopped = true;
+                self.pending.clear();
+                return Ok(None);
+            }
+            let event = if event.is(done) {
+                py.None().into_bound(py)
+            } else {
+                event
+            };
+            let (piece, stop) = match self.advance(&event, outcome, read, key) {
+                Ok(result) => result,
+                Err(err) if err.is_instance_of::<PyValueError>(py) => {
+                    return malformed(py, err, false);
+                }
+                Err(err)
+                    if err.is_instance(
+                        py,
+                        &py.import("cleaner.egress")?.getattr("ProviderError")?,
+                    ) =>
+                {
+                    return Err(PyErr::from_value(
+                        py.import("cleaner.egress.cloud")?
+                            .call_method1("_scrub", (err.value(py), key))?,
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
+            self.stopped = stop;
+            if !piece.is_empty() {
+                return Ok(Some(piece));
+            }
+        }
+        Ok((self.ended && !self.pending.is_empty()).then(|| std::mem::take(&mut self.pending)))
     }
 
     fn advance(
@@ -281,7 +398,7 @@ impl ModelAnswer {
         let mut stop = false;
         match self.protocol {
             Protocol::Chat => {
-                let choice = agent_choice(event.cast::<PyDict>()?)?;
+                let choice = choice(event.cast::<PyDict>()?)?;
                 let reason = field(&choice, "finish_reason")?;
                 self.ended |= reason.is_truthy()?;
                 length = reason.eq("length")?;

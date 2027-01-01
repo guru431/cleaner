@@ -1,13 +1,23 @@
 //! Preview and apply the same immutable settings delta. Changes point back
 //! to the original rows, including historical dictionary entries without a type.
 use super::{Dict, List, Obj, settings_events};
-use crate::{impact, service::fields};
+use crate::{impact, service::fields, storage};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
-    types::{PyDict, PyList, PyTuple},
+    types::{PyBytes, PyDict, PyList, PyTuple},
 };
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+
+const STALE: &str = "Настройки изменились или подтверждение истекло: оцените влияние ещё раз";
+const UNDO: &str = "settings.impact.undo";
+const TTL: f64 = 600.0;
+const MAX_PENDING: usize = 128;
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+#[path = "impact_receipts.rs"]
+mod receipts;
 
 fn field<'py>(row: &Dict<'py>, key: &str) -> PyResult<Obj<'py>> {
     row.as_any().get_item(key)
@@ -214,14 +224,12 @@ fn aliases<'py>(row: &Obj<'py>) -> PyResult<Bound<'py, PyTuple>> {
     }
 }
 
-#[pyfunction]
 fn impact_apply<'py>(
     repo: &Obj<'py>,
     user: &str,
     config: &Dict<'py>,
     changes: &Dict<'py>,
     imported: bool,
-    save_undo: &Obj<'py>,
 ) -> PyResult<List<'py>> {
     let py = repo.py();
     let types = py.import("cleaner.core.types")?;
@@ -305,7 +313,8 @@ fn impact_apply<'py>(
         policies.set_item(row.get_item(0)?, (row.get_item(1)?, row.get_item(2)?))?;
     }
     let undo = fields!(py, "added" => &added, "removed" => removed, "edited" => edited, "policies" => policies);
-    save_undo.call1((repo, undo))?;
+    let sealed = storage::seal_json(repo.getattr("global_key")?.extract()?, &undo, UNDO, true)?;
+    repo.call_method1("set_setting", (UNDO, STANDARD.encode(sealed.as_bytes())))?;
     for event in settings_events(changes, imported)? {
         repo.call_method(
             "audit",
@@ -326,6 +335,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(impact_listed, m)?)?;
     m.add_function(wrap_pyfunction!(impact_change, m)?)?;
     m.add_function(wrap_pyfunction!(impact_expire, m)?)?;
-    m.add_function(wrap_pyfunction!(impact_apply, m)?)?;
+    receipts::register(m)?;
     Ok(())
 }

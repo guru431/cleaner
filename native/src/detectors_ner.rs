@@ -415,15 +415,22 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
 
     #[pyfunction]
-    fn detect_ner(
+    fn detect_ner<'py>(
         text: &str,
-        models: &Bound<'_, PyAny>,
+        models: (Bound<'py, PyAny>, Bound<'py, PyAny>),
         categories: HashMap<String, String>,
         threshold: f64,
         lists: (Words, Words, Words),
         gap: usize,
-        noun: &Bound<'_, PyAny>,
-    ) -> PyResult<Vec<Prediction>> {
+        adapters: (Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>),
+    ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+        let (taggers, progress) = models;
+        let (noun, span, entity) = adapters;
+        let py = taggers.py();
+        let options = pyo3::types::PyDict::new(py);
+        if progress.is_truthy()? {
+            options.set_item("progress", progress)?;
+        }
         let (not_org, headers, months) = lists;
         let rules = Rules {
             categories,
@@ -434,9 +441,10 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             gap,
         };
         let mut tagged = vec![];
-        for model in models.try_iter()? {
+        for tagger in taggers.try_iter()? {
             let mut rows = vec![];
-            for item in model?.try_iter()? {
+            let model = tagger?.call_method("tag", (text,), Some(&options))?;
+            for item in model.try_iter()? {
                 let item = item?;
                 rows.push((
                     item.getattr("start")?.extract()?,
@@ -447,9 +455,14 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             }
             tagged.push(rows);
         }
-        detect(text, &tagged, &rules, |s, inanimate| {
+        let hits = detect(text, &tagged, &rules, |s, inanimate| {
             noun.call1((s, inanimate))?.extract()
-        })
+        })?;
+        let out = pyo3::types::PyList::empty(py);
+        for (start, end, kind, score) in hits {
+            out.append(span.call1((start, end, entity.call1((kind,))?, "ner", score))?)?;
+        }
+        Ok(out)
     }
     m.add_function(wrap_pyfunction!(model_chunks, m)?)?;
     m.add_function(wrap_pyfunction!(model_windows, m)?)?;

@@ -158,7 +158,7 @@ fn detect_passes<'py>(
     stable: &[Obj<'py>],
     rules: &Obj<'py>,
     extra: &List<'py>,
-    context: &Obj<'py>,
+    context: impl Fn() -> PyResult<Obj<'py>>,
     resolve: impl Fn(&List<'py>, &Obj<'py>) -> PyResult<List<'py>>,
     limit: usize,
 ) -> PyResult<(List<'py>, List<'py>)> {
@@ -170,7 +170,7 @@ fn detect_passes<'py>(
         if pass > 0 {
             found = PyList::empty(py);
         }
-        let ctx = context.call0()?;
+        let ctx = context()?;
         for detector in detectors {
             let hits = if detector.is(rules) || stable.iter().any(|d| d.is(detector)) {
                 let key = (
@@ -340,8 +340,23 @@ fn finalize_spans<'py>(
     Ok((sanitized, resolved, refused, pasted))
 }
 
-#[pyfunction]
-fn known_forms<'py>(state: &Obj<'py>) -> PyResult<(List<'py>, List<'py>)> {
+#[pyclass(frozen, module = "_cleaner_core")]
+struct KnownForms {
+    #[pyo3(get)]
+    forms: Py<PyList>,
+    #[pyo3(get)]
+    types: Py<PyList>,
+}
+
+#[pymethods]
+impl KnownForms {
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Obj<'py>> {
+        py.import("builtins")?
+            .call_method1("zip", (&self.forms, &self.types))
+    }
+}
+
+fn known_forms(state: &Obj<'_>) -> PyResult<KnownForms> {
     let py = state.py();
     let forms = PyList::empty(py);
     let types = PyList::empty(py);
@@ -355,7 +370,10 @@ fn known_forms<'py>(state: &Obj<'py>) -> PyResult<(List<'py>, List<'py>)> {
             types.append(&kind)?;
         }
     }
-    Ok((forms, types))
+    Ok(KnownForms {
+        forms: forms.unbind(),
+        types: types.unbind(),
+    })
 }
 
 #[derive(FromPyObject)]
@@ -370,12 +388,51 @@ struct Pipeline<'py> {
     strict_error: Obj<'py>,
     finder: Obj<'py>,
     context: Obj<'py>,
+    lease: Obj<'py>,
+    domains: Obj<'py>,
+    unmasked: Obj<'py>,
     visible: Obj<'py>,
     originals: Obj<'py>,
-    resolve: Obj<'py>,
+    merge: Obj<'py>,
+    outside: Obj<'py>,
+    resolver: Obj<'py>,
     opened: Obj<'py>,
     leaks: Obj<'py>,
     result: Obj<'py>,
+}
+
+impl<'py> Pipeline<'py> {
+    fn context(&self, state: &Obj<'py>, settings: &Obj<'py>) -> PyResult<Obj<'py>> {
+        let py = state.py();
+        let domains = self.domains.call1((state,))?;
+        let (domains, names) = issued_names(
+            state.getattr("issued")?.cast::<PyDict>()?,
+            domains.cast::<PySet>()?,
+        )?;
+        let mut manual = vec![];
+        for rule in state.getattr("rules")?.try_iter()? {
+            let rule = rule?;
+            if rule.getattr("action")?.eq("mask")? {
+                let kind = rule.getattr("type")?;
+                if !kind.is_none() {
+                    manual.push((rule.getattr("value")?, kind, rule.getattr("bounds")?));
+                }
+            }
+        }
+        let options = PyDict::new(py);
+        options.set_item("cache_lease", self.lease.call1((state,))?)?;
+        self.context.call(
+            (
+                settings,
+                known_forms(state)?,
+                PyTuple::new(py, manual)?,
+                self.unmasked.call1((state,))?,
+                domains,
+                names,
+            ),
+            Some(&options),
+        )
+    }
 }
 
 // All model and detector errors propagate to the caller. A strict .env
@@ -444,13 +501,14 @@ fn sanitize_chat<'py>(
     }
     protected.sort_unstable();
     let ranges = PyList::new(py, protected)?;
+    let context = || api.context(state, settings);
     let (resolved, found, extra) = crate::model_passes::model_passes(
         text,
         state,
         layers,
         &config,
         &splits,
-        (&api.context, &api.visible, &api.strict_error),
+        (context, &api.visible, &api.strict_error),
         |hits| {
             let originals = api.originals.call1((state, settings))?;
             detect_passes(
@@ -460,11 +518,36 @@ fn sanitize_chat<'py>(
                 &api.stable,
                 &api.rules,
                 hits,
-                &api.context,
+                context,
                 |found, ctx| {
-                    Ok(api
-                        .resolve
-                        .call1((found, ctx, &ranges, &people, &originals))?
+                    let merged = api.merge.call1((text, found, ctx))?.cast_into::<PyList>()?;
+                    let mut split = !ranges.is_empty();
+                    if !split {
+                        for span in &merged {
+                            if span.getattr("parted")?.is_truthy()? {
+                                split = true;
+                                break;
+                            }
+                        }
+                    }
+                    let parts = if split {
+                        api.outside
+                            .call1((text, merged, &ranges, ctx, &originals))?
+                            .cast_into::<PyList>()?
+                    } else {
+                        merged
+                    };
+                    if parts.is_empty() {
+                        return Ok(parts);
+                    }
+                    let labels = ctx.getattr("builtin")?.getattr("generic_labels")?;
+                    let options = PyDict::new(py);
+                    options.set_item("reserve_text_labels", false)?;
+                    let resolver = api
+                        .resolver
+                        .call((state, settings, text, labels), Some(&options))?;
+                    Ok(resolver
+                        .call_method1("run", (text, parts, &people))?
                         .cast_into::<PyList>()?)
                 },
                 api.limit,
@@ -488,15 +571,27 @@ fn sanitize_chat<'py>(
         .call1((cleaned, resolved, notices, leaks, refused, extra, pasted))
 }
 
-type Outgoing<'py> = (Vec<chat::Message>, usize, Vec<usize>, Dict<'py>, Dict<'py>);
+type Outgoing<'py> = (
+    String,
+    Bound<'py, PyTuple>,
+    List<'py>,
+    usize,
+    Vec<usize>,
+    Dict<'py>,
+    Dict<'py>,
+);
+type Delivery<'py> = (Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>);
 
 #[pyfunction]
 fn outgoing_turns<'py>(
     turns: &List<'py>,
     prompt: String,
-    clean: &Obj<'py>,
+    state: &Obj<'py>,
+    settings: &Obj<'py>,
+    callbacks: Delivery<'py>,
 ) -> PyResult<Option<Outgoing<'py>>> {
     let py = turns.py();
+    let (sanitize, dictionary, layers, message, check) = callbacks;
     let roles = turns
         .iter()
         .map(|t| t.getattr("role")?.extract())
@@ -515,7 +610,23 @@ fn outgoing_turns<'py>(
         }
         let answer = role == "assistant";
         let supplied = answer && turn.getattr("user_supplied")?.is_truthy()?;
-        let result = clean.call1((turn, answer, supplied))?;
+        let text = turn.getattr("text")?;
+        let options = PyDict::new(py);
+        let result = if answer {
+            if supplied {
+                options.set_item("answer", true)?;
+            } else {
+                options.set_item("detectors", (&dictionary,))?;
+            }
+            sanitize.call((state, text, settings), Some(&options))?
+        } else {
+            let cached = PyDict::new(py);
+            cached.set_item("cached", turn.getattr("cached")?)?;
+            options.set_item("strict_config", turn.getattr("strict_config")?)?;
+            options.set_item("item_id", turn.getattr("item_id")?)?;
+            let active = layers.call((), Some(&cached))?;
+            sanitize.call((state, text, settings, active), Some(&options))?
+        };
         if !answer || supplied {
             blocked += result.getattr("blocked_surrogates")?.len()?;
         }
@@ -527,8 +638,26 @@ fn outgoing_turns<'py>(
         elements.set_item(i, &sanitized)?;
         rows.push((role, sanitized.extract()?));
     }
+    // Check exactly the final strings, including the system prompt and
+    // boundaries between turns which the provider sees as a single message.
+    let leaks = PyList::empty(py);
+    let mut messages = vec![];
+    let mut system = String::new();
+    for (i, (role, text)) in chat::dialogue(rows).into_iter().enumerate() {
+        let written = pyo3::types::PyString::new(py, &text);
+        for leak in check.call1((&written, state, settings))?.try_iter()? {
+            leaks.append((i as isize - 1, leak?))?;
+        }
+        if i == 0 {
+            system = text;
+        } else {
+            messages.push(message.call1((role, written))?);
+        }
+    }
     Ok(Some((
-        chat::dialogue(rows),
+        system,
+        PyTuple::new(py, messages)?,
+        leaks,
         blocked,
         skipped,
         elements,
@@ -536,13 +665,66 @@ fn outgoing_turns<'py>(
     )))
 }
 
+#[pyfunction]
+fn cleaning_selfcheck(
+    state: &Obj<'_>,
+    settings: &Obj<'_>,
+    text: &str,
+    secret: &str,
+    canaries: Vec<String>,
+    callbacks: (Obj<'_>, Obj<'_>, Obj<'_>),
+) -> PyResult<u8> {
+    let (sanitize, restore, report) = callbacks;
+    let result = sanitize.call1((state, text, settings))?;
+    let sanitized = result.getattr("sanitized")?;
+    let lower = sanitized.extract::<&str>()?.to_lowercase();
+    let mut failures = vec![];
+    for value in &canaries {
+        if lower.contains(&value.to_lowercase()) {
+            failures.push(format!("не скрыто: {value}"));
+        }
+    }
+    if !result.getattr("deliverable")?.is_truthy()? {
+        failures.push("проверка утечек нашла оригинал в очищенном тексте".into());
+    }
+    let mut label = secret.to_owned();
+    let entities = state.getattr("entities")?;
+    for span in result.getattr("spans")?.try_iter()? {
+        let span = span?;
+        let entity = entities.get_item(span.getattr("entity_id")?)?;
+        if entity.getattr("type")?.eq("SECRET")? {
+            label = span.getattr("surrogate")?.extract()?;
+            break;
+        }
+    }
+    if !restore
+        .call1((state, sanitized, settings))?
+        .getattr("text")?
+        .eq(text.replace(secret, &label))?
+    {
+        failures.push("восстановленный текст отличается от исходного".into());
+    }
+    if failures.is_empty() {
+        report.call1((format!(
+            "OK: подложенные значения скрыты и восстановлены ({})",
+            canaries.len()
+        ),))?;
+        return Ok(0);
+    }
+    for failure in failures {
+        report.call1((format!("FAIL: {failure}"),))?;
+    }
+    Ok(1)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     notices::register(m)?;
     index::register(m)?;
     m.add_function(wrap_pyfunction!(sanitize_chat, m)?)?;
-    m.add_function(wrap_pyfunction!(known_forms, m)?)?;
+    m.add_class::<KnownForms>()?;
     m.add_function(wrap_pyfunction!(domain_labels, m)?)?;
     m.add_function(wrap_pyfunction!(issued_names, m)?)?;
     m.add_function(wrap_pyfunction!(outgoing_turns, m)?)?;
+    m.add_function(wrap_pyfunction!(cleaning_selfcheck, m)?)?;
     Ok(())
 }

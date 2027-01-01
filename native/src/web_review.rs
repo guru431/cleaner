@@ -1,7 +1,11 @@
 //! Review view models. Browser offsets for the PDF use UTF-16, other offsets
 //! are scalar indices in the original Python text.
 use super::{Dict, Obj};
-use crate::review::{Mark, Range, project};
+use crate::{
+    entities::edits::bindings::unmasked,
+    matching::{Bounds, Forms},
+    review::{Mark, Range, project, uncovered},
+};
 use indexmap::IndexMap;
 use pyo3::{
     exceptions::PyValueError,
@@ -31,7 +35,7 @@ struct Span {
     entity_id: String,
 }
 
-fn notice(range: Range, class: &str, title: &str) -> Mark {
+pub(super) fn notice(range: Range, class: &str, title: &str) -> Mark {
     (
         range.0,
         range.1,
@@ -141,7 +145,11 @@ pub(super) fn review_marks(
 }
 
 #[pyfunction]
-fn restored_marks(segments: &Obj<'_>, titles: &Dict<'_>, tr: &Obj<'_>) -> PyResult<Vec<Mark>> {
+pub(super) fn restored_marks(
+    segments: &Obj<'_>,
+    titles: &Dict<'_>,
+    tr: &Obj<'_>,
+) -> PyResult<Vec<Mark>> {
     let mut marks = vec![];
     for segment in segments.try_iter()? {
         let segment = segment?;
@@ -248,7 +256,7 @@ fn failed(meta: &Dict<'_>) -> PyResult<BTreeSet<usize>> {
 }
 
 #[pyfunction]
-fn ocr_pages(meta: &Dict<'_>) -> PyResult<Vec<usize>> {
+pub(super) fn ocr_pages(meta: &Dict<'_>) -> PyResult<Vec<usize>> {
     Ok(pages(meta, "ocr_pages")?
         .difference(&failed(meta)?)
         .copied()
@@ -256,7 +264,7 @@ fn ocr_pages(meta: &Dict<'_>) -> PyResult<Vec<usize>> {
 }
 
 #[pyfunction]
-fn page_runs(numbers: Vec<usize>) -> String {
+pub(super) fn page_runs(numbers: Vec<usize>) -> String {
     let mut labels = vec![];
     let mut from = 0;
     while from < numbers.len() {
@@ -275,7 +283,7 @@ fn page_runs(numbers: Vec<usize>) -> String {
 }
 
 #[pyfunction]
-fn pdf_layers(meta: &Dict<'_>) -> PyResult<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+pub(super) fn pdf_layers(meta: &Dict<'_>) -> PyResult<(Vec<usize>, Vec<usize>, Vec<usize>)> {
     let count: usize = meta.as_any().get_item("pages")?.extract()?;
     let failed = failed(meta)?;
     let ocr = pages(meta, "ocr_pages")?;
@@ -290,7 +298,10 @@ fn pdf_layers(meta: &Dict<'_>) -> PyResult<(Vec<usize>, Vec<usize>, Vec<usize>)>
 }
 
 #[pyfunction]
-fn pdf_navigation<'py>(original: &str, meta: &Dict<'py>) -> PyResult<(Vec<Dict<'py>>, Vec<isize>)> {
+pub(super) fn pdf_navigation<'py>(
+    original: &str,
+    meta: &Dict<'py>,
+) -> PyResult<(Vec<Dict<'py>>, Vec<isize>)> {
     let bounds = meta.as_any().get_item("page_bounds")?;
     let count: usize = meta.as_any().get_item("pages")?.extract()?;
     let mut offsets = HashMap::<usize, isize>::new();
@@ -339,7 +350,7 @@ type Clues = IndexMap<String, Vec<usize>>;
 // Only search unchanged portions. The browser normalizes CRLF to one scalar
 // before mapping these one-based references to the original text.
 #[pyfunction]
-fn risk_clues(
+pub(super) fn risk_clues(
     original: &str,
     sanitized: &str,
     spans: Vec<(usize, usize, usize)>,
@@ -388,6 +399,85 @@ fn search_token(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'=' | b'-'))
 }
 
+#[pyfunction]
+fn entities_query(kind: &str, page: usize, search: &str) -> String {
+    let mut url = String::from("?");
+    if !kind.is_empty() {
+        super::http::parameter(&mut url, "type", kind);
+    }
+    if page > 1 {
+        super::http::parameter(&mut url, "page", &page.to_string());
+    }
+    if search_token(search) {
+        super::http::parameter(&mut url, "search", search);
+    }
+    if url.len() == 1 {
+        url.clear();
+    }
+    url
+}
+
+#[pyfunction]
+fn entity_search(repo: &Obj<'_>, chat: &str, form: &Dict<'_>) -> PyResult<String> {
+    use super::{
+        admin::{field, http_error},
+        dictionary::entity,
+    };
+    let py = repo.py();
+    let code = field(form, "type")?;
+    if !code.is_empty() {
+        entity(py, &code)?;
+    }
+    let raw = field(form, "search")?;
+    let value = raw.trim_matches(crate::text::space);
+    if value.chars().count() > 200 {
+        return Err(http_error(py, 422, "Поиск ограничен 200 знаками")?);
+    }
+    let token = if value.is_empty() {
+        String::new()
+    } else {
+        let key = repo.call_method1("chat_secret", (chat,))?;
+        crate::crypto::seal_receipt(
+            key.extract()?,
+            value.as_bytes(),
+            &format!("entities-search:{chat}"),
+        )
+        .map_err(|_| PyValueError::new_err("invalid Cleaner data"))?
+    };
+    Ok(format!(
+        "/chats/{chat}/entities{}",
+        entities_query(&code, 1, &token)
+    ))
+}
+
+#[pyfunction]
+fn entity_filter<'py>(
+    repo: &Obj<'py>,
+    chat: &str,
+    code: &str,
+    token: &str,
+) -> PyResult<(Option<Obj<'py>>, String)> {
+    let py = repo.py();
+    let kind = if code.is_empty() {
+        None
+    } else {
+        Some(super::dictionary::entity(py, code)?)
+    };
+    if token.is_empty() {
+        return Ok((kind, String::new()));
+    }
+    if search_token(token) {
+        let key = repo.call_method1("chat_secret", (chat,))?;
+        if let Ok((bytes, _)) =
+            crate::crypto::open_receipt(key.extract()?, token, &format!("entities-search:{chat}"))
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            return Ok((kind, text.to_owned()));
+        }
+    }
+    Err(super::admin::http_error(py, 422, "Неверный фильтр поиска")?)
+}
+
 /// Only accept an item id, the manual view, or known entity-list filters.
 /// The returned redirect never uses a supplied scheme, path or fragment.
 #[pyfunction]
@@ -417,24 +507,20 @@ fn review_return(chat: &str, item: &str, back: &str, types: &Obj<'_>) -> PyResul
     let kind = first("type")?;
     let page = super::index(&first("page")?).unwrap_or(1);
     let search = first("search")?;
-    let mut url = format!("/chats/{chat}/entities?");
-    if types.contains(&kind)? {
-        super::http::parameter(&mut url, "type", &kind);
-    }
-    if page > 1 {
-        super::http::parameter(&mut url, "page", &page.to_string());
-    }
-    if search_token(&search) {
-        super::http::parameter(&mut url, "search", &search);
-    }
-    if url.ends_with('?') {
-        url.pop();
-    }
+    let kind = if types.contains(&kind)? {
+        kind
+    } else {
+        String::new()
+    };
+    let url = format!(
+        "/chats/{chat}/entities{}",
+        entities_query(&kind, page, &search)
+    );
     Ok(url)
 }
 
 #[pyfunction]
-fn edit_version<'py>(raw: &str, pattern: &Obj<'py>) -> PyResult<Option<Obj<'py>>> {
+pub(super) fn edit_version<'py>(raw: &str, pattern: &Obj<'py>) -> PyResult<Option<Obj<'py>>> {
     let py = pattern.py();
     if raw.is_empty() {
         return Ok(None);
@@ -454,7 +540,11 @@ fn edit_version<'py>(raw: &str, pattern: &Obj<'py>) -> PyResult<Option<Obj<'py>>
 }
 
 #[pyfunction]
-fn edit_details<'py>(form: &Dict<'py>, texts: &Obj<'py>, target: &str) -> PyResult<Dict<'py>> {
+pub(super) fn edit_details<'py>(
+    form: &Dict<'py>,
+    texts: &Obj<'py>,
+    target: &str,
+) -> PyResult<Dict<'py>> {
     let details = PyDict::new(form.py());
     let fields = PyList::empty(form.py());
     for (key, value) in form.iter() {
@@ -488,7 +578,11 @@ fn edit_details<'py>(form: &Dict<'py>, texts: &Obj<'py>, target: &str) -> PyResu
 /// Short summary for the chat and the exact outgoing preview. Keep page
 /// references distinct and only expose aggregate counts for omissions.
 #[pyfunction]
-fn extraction_summary(meta: &Dict<'_>, tr: &Obj<'_>, max_pages: usize) -> PyResult<String> {
+pub(super) fn extraction_summary(
+    meta: &Dict<'_>,
+    tr: &Obj<'_>,
+    max_pages: usize,
+) -> PyResult<String> {
     let py = meta.py();
     let translate = |label: &str| tr.call1((label,))?.extract::<String>();
     let count = |label: &str, n: usize| -> PyResult<String> {
@@ -647,10 +741,167 @@ pub(super) fn exposed_names(names: &Dict<'_>, item: &Obj<'_>) -> PyResult<Vec<St
     Ok(exposed)
 }
 
+pub(super) fn blocked_at(blocked: &Obj<'_>) -> PyResult<HashSet<Range>> {
+    blocked
+        .try_iter()?
+        .map(|entry| {
+            let entry = entry?;
+            Ok((
+                entry.get_item("start")?.extract()?,
+                entry.get_item("end")?.extract()?,
+            ))
+        })
+        .collect()
+}
+
+pub(super) fn leak_ranges(leaks: &Obj<'_>) -> PyResult<Vec<Range>> {
+    leaks
+        .try_iter()?
+        .map(|s| {
+            let s = s?;
+            Ok((s.getattr("start")?.extract()?, s.getattr("end")?.extract()?))
+        })
+        .collect()
+}
+
+// The count includes every distinct value present in the clean text, even
+// when another mark takes precedence over its highlight on screen.
+fn mark_opened(index: &Forms, text: &str, marks: &mut Vec<Mark>, title: &str) -> (usize, bool) {
+    let hits = index.find(text);
+    let count = hits.iter().map(|hit| hit.2).collect::<HashSet<_>>().len();
+    if count == 0 {
+        return (0, false);
+    }
+    let positions = uncovered(
+        marks.iter().map(|m| (m.0, m.1)).collect(),
+        hits.into_iter().map(|(a, b, _)| (a, b)).collect(),
+    );
+    let visible = !positions.is_empty();
+    marks.extend(
+        positions
+            .into_iter()
+            .map(|range| notice(range, "opened", title)),
+    );
+    (count, visible)
+}
+
+#[pyfunction]
+fn review_content<'py>(
+    entry: &Obj<'py>,
+    state: &Obj<'py>,
+    why: &Dict<'py>,
+    names: &Dict<'py>,
+    tr: &Obj<'py>,
+    titles: &Dict<'py>,
+    labels: (Dict<'py>, Dict<'py>, String),
+) -> PyResult<Dict<'py>> {
+    let py = entry.py();
+    let item = entry.getattr("item")?;
+    let entities = state.getattr("entities")?.cast_into::<PyDict>()?;
+    let blocked = blocked_at(&entry.getattr("blocked")?)?;
+    let leaks = leak_ranges(&entry.getattr("leaks")?)?;
+    let mut source = review_marks(&item, &entities, blocked.clone(), None, titles, tr)?;
+    let mut clean = review_marks(
+        &item,
+        &entities,
+        blocked.clone(),
+        Some(leaks.clone()),
+        titles,
+        tr,
+    )?;
+    let original = item.getattr("original")?;
+    let original: &str = original.extract()?;
+    let sanitized = item.getattr("sanitized")?;
+    let sanitized = sanitized.extract::<Option<&str>>()?.unwrap_or_default();
+    let values = unmasked(state.getattr("rules")?.cast::<PyList>()?)?;
+    let (opened, shown) = if values.is_empty() {
+        (0, false)
+    } else {
+        let title: String = tr.call1((&labels.2,))?.extract()?;
+        py.detach(|| {
+            let forms = Forms::new(values.iter().map(|s| (s.as_str(), Bounds::Letters)))
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let (_, left) = mark_opened(&forms, original, &mut source, &title);
+            let (count, right) = mark_opened(&forms, sanitized, &mut clean, &title);
+            Ok::<_, PyErr>((count, left || right))
+        })?
+    };
+    let summary = review_summary(
+        item.getattr("spans")?.cast::<PyList>()?,
+        &entities,
+        titles.extract()?,
+    )?;
+    let result = review_legend(
+        why,
+        &item,
+        names,
+        summary,
+        tr,
+        (!blocked.is_empty(), !leaks.is_empty(), shown),
+        labels,
+    )?;
+    let markup = py.import("markupsafe")?.getattr("Markup")?;
+    result.set_item("opened", opened)?;
+    result.set_item(
+        "original",
+        markup.call1((super::html(py, original, &source)?,))?,
+    )?;
+    result.set_item(
+        "sanitized",
+        markup.call1((super::html(py, sanitized, &clean)?,))?,
+    )?;
+    result.set_item("fragments", review_fragments(&item, why)?)?;
+    let meta = item.getattr("meta")?.cast_into::<PyDict>()?;
+    let (mut pages, gaps) = if meta.call_method1("get", ("page_bounds",))?.is_truthy()? {
+        pdf_navigation(original, &meta)?
+    } else {
+        (vec![], vec![])
+    };
+    pages.reverse();
+    let mut seen = HashSet::new();
+    let gaps: Vec<_> = gaps.into_iter().rev().filter(|n| seen.insert(*n)).collect();
+    result.set_item("pdf_pages", pages)?;
+    result.set_item("gap_offsets", gaps)?;
+    Ok(result)
+}
+
+#[pyfunction]
+fn review_clues(item: &Obj<'_>, risk: &Obj<'_>) -> PyResult<Clues> {
+    let mut clues = vec![];
+    if !risk.is_truthy()? {
+        return Ok(Clues::new());
+    }
+    for guess in risk.get_item("guesses")?.try_iter()? {
+        let clue = guess?.call_method1("get", ("clue",))?;
+        if clue.is_truthy()? {
+            clues.push(clue.extract()?);
+        }
+    }
+    let spans = item
+        .getattr("spans")?
+        .extract::<Vec<Span>>()?
+        .into_iter()
+        .map(|s| (s.start, s.end, s.surrogate.chars().count()))
+        .collect();
+    risk_clues(
+        item.getattr("original")?.extract()?,
+        item.getattr("sanitized")?
+            .extract::<Option<&str>>()?
+            .unwrap_or_default(),
+        spans,
+        clues,
+    )
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(review_content, m)?)?;
+    m.add_function(wrap_pyfunction!(review_clues, m)?)?;
     m.add_function(wrap_pyfunction!(extraction_summary, m)?)?;
     m.add_function(wrap_pyfunction!(review_legend, m)?)?;
     m.add_function(wrap_pyfunction!(search_token, m)?)?;
+    m.add_function(wrap_pyfunction!(entities_query, m)?)?;
+    m.add_function(wrap_pyfunction!(entity_search, m)?)?;
+    m.add_function(wrap_pyfunction!(entity_filter, m)?)?;
     m.add_function(wrap_pyfunction!(review_return, m)?)?;
     m.add_function(wrap_pyfunction!(edit_version, m)?)?;
     m.add_function(wrap_pyfunction!(edit_details, m)?)?;

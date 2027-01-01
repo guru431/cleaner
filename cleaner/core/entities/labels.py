@@ -9,8 +9,6 @@ from cleaner.core.entities import hostmap
 from cleaner.core.types import ChatState, EntityType
 from cleaner.native import rust
 
-_STYLES = {"angle": ("<", ">"), "square": ("[[", "]]")}
-
 # Любая строка, оформленная как метка, — в том числе пришедшая извне.
 SHAPE = re.compile(r"<[A-Z]+(?:_[A-Z]+)*_\d+>|\[\[[A-Z]+(?:_[A-Z]+)*_\d+\]\]", re.IGNORECASE)
 _HTML_OPEN = r"(?i:&lt;|&#0*60;|&#x0*3c;)"
@@ -24,12 +22,10 @@ TOLERANT = re.compile(
     rf"(?P<type>(?ai:{_TYPES}))\s*\\?_\s*(?P<num>\d+)(?!\d)"
     rf"(?:\s*(?P<close>\\?>|{_HTML_CLOSE}|\\?\]\\?\])|(?!\w))"
 )
-_DOMAIN_NAME = re.compile(r"[\w-]+(?:\.[\w-]+)+")
 
 
 def format_label(style: str, type_: EntityType, number: int | str) -> str:
-    left, right = _STYLES[style]
-    return f"{left}{type_.value}_{number}{right}"
+    return rust.format_label(style, type_.value, number)
 
 
 def bare_label(match: re.Match[str]) -> str:
@@ -41,9 +37,7 @@ def bare_label(match: re.Match[str]) -> str:
 def _domain_name(value: str, suffixes: tuple[str, ...]) -> bool:
     """Значение метки — доменное имя (domain_labels). Ответ для значения не меняется, а спрашивают его при каждой сборке
     восстановления, и поток ответа собирает её на каждом куске (hostmap.has_known_suffix)."""
-    return bool(_DOMAIN_NAME.fullmatch(value)) and hostmap._known_suffix(value, suffixes) and not hostmap.code_like(
-        value, load_builtin().ambiguous_suffixes
-    )
+    return rust.domain_candidate(value, suffixes, hostmap._known_suffix, load_builtin)
 
 
 def domain_labels(state: ChatState) -> set[str]:

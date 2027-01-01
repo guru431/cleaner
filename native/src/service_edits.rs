@@ -1,6 +1,6 @@
 //! Optimistic retry and replay of user edits. Validation stays inside
 //! Repository.commit_chat; only its own stale-state exception permits retry.
-use super::{Dict, List, Obj, flag, record_spans};
+use super::{Dict, List, Obj, flag, record_spans, reject, replace};
 use crate::text::normalize;
 use indexmap::IndexMap;
 use pyo3::{
@@ -9,63 +9,35 @@ use pyo3::{
 };
 use std::collections::HashMap;
 
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn apply_chat<'py>(
-    repo: &Obj<'py>,
-    chat: &str,
-    work: &Obj<'py>,
-    attempts: usize,
-    stale: &Obj<'py>,
-    changed: &Obj<'py>,
-    expected: Option<&Obj<'py>>,
-    after: Option<&Obj<'py>>,
-    validate: Option<&Obj<'py>>,
-) -> PyResult<Obj<'py>> {
-    let py = repo.py();
-    let options = PyDict::new(py);
-    if let Some(validate) = validate {
-        options.set_item("validate", validate)?;
+fn parts(value: &Obj<'_>, ruled: &Obj<'_>) -> PyResult<Vec<(String, &'static str)>> {
+    let name = crate::entities::dotted(value.extract()?);
+    if !name.contains('.') || !crate::entities::valid_name(&name) {
+        return Ok(vec![]);
     }
-    for _ in 0..attempts {
-        let (state, version) = repo
-            .call_method1("load_state", (chat,))?
-            .extract::<(Obj<'py>, i64)>()?;
-        if let Some(expected) = expected
-            && expected.ne(version)?
-        {
-            return Err(PyErr::from_value(changed.call0()?));
-        }
-        let (new, updated) = work
-            .call1((
-                &state,
-                repo.call_method1("items", (chat,))?,
-                repo.call_method0("settings")?,
-            ))?
-            .extract::<(Obj<'py>, Obj<'py>)>()?;
-        if let Err(error) = repo.call_method(
-            "commit_chat",
-            (chat, state, version, &new, updated),
-            Some(&options),
-        ) {
-            if error.value(py).is_instance(stale)? {
-                continue;
-            }
-            return Err(error);
-        }
-        if let Some(after) = after {
-            after.call1((version + 1,))?;
-        }
-        return Ok(new);
+    let py = value.py();
+    let limit = py
+        .import("cleaner.core.entities.hostmap")?
+        .getattr("MAX_NAME")?
+        .extract::<usize>()?;
+    if name.chars().count() > limit {
+        return Ok(vec![]);
     }
-    Err(PyErr::from_value(stale.call1((chat,))?))
+    let (left, domain): (Vec<String>, String) = py
+        .import("cleaner.core.entities.resolve")?
+        .call_method1("name_parts", (name, false, ruled))?
+        .extract()?;
+    let mut parts: Vec<_> = left.into_iter().map(|part| (part, "HOST")).collect();
+    if !domain.is_empty() {
+        parts.push((domain, "DOMAIN"));
+    }
+    Ok(parts)
 }
 
 struct RuleCheck<'a, 'py> {
     state: &'a Obj<'py>,
     ranks: HashMap<String, u8>,
     added: IndexMap<String, String>,
-    name_parts: &'a Obj<'py>,
+    ruled: &'a Obj<'py>,
     labels: &'a Obj<'py>,
     applied: bool,
     held: Option<String>,
@@ -110,18 +82,18 @@ impl RuleCheck<'_, '_> {
         } else {
             // A whole DNS component can take the requested label without
             // changing the type of the whole name. Suffixes are host-specific.
-            let parts = self
-                .name_parts
-                .call1((value,))?
-                .extract::<Vec<(String, String, String)>>()?;
-            if !parts.is_empty() {
-                for (_, own, wanted) in parts {
-                    if self.labelled(span, &wanted)? {
+            let mut matched = false;
+            for (part, own) in parts(&value, self.ruled)? {
+                if let Some(wanted) = self.added.get(&normalize(&part)) {
+                    matched = true;
+                    if self.labelled(span, wanted)? {
                         self.applied = true;
-                    } else if self.stronger(&own, &wanted) {
-                        self.held = Some(own);
+                    } else if self.stronger(own, wanted) {
+                        self.held = Some(own.to_owned());
                     }
                 }
+            }
+            if matched {
                 return Ok(());
             }
             let Some((_, wanted)) = self
@@ -152,27 +124,28 @@ impl RuleCheck<'_, '_> {
     }
 }
 
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn replay_edit<'py>(
+pub(super) fn replay_edit<'py>(
     state: &Obj<'py>,
     items: &List<'py>,
+    settings: &Obj<'py>,
+    enabled: &Dict<'py>,
     added: IndexMap<String, String>,
     ranks: HashMap<String, u8>,
-    name_parts: &Obj<'py>,
-    labels: &Obj<'py>,
-    patterns: &Dict<'py>,
-    answer: &Obj<'py>,
-    clean: &Obj<'py>,
-    replace: &Obj<'py>,
+    ruled: &Obj<'py>,
 ) -> PyResult<(List<'py>, usize, Option<String>)> {
     let py = state.py();
+    let service = py.import("cleaner.service")?;
+    let sanitize = service.getattr("sanitize")?;
+    let labels = py
+        .import("cleaner.core.entities.labels")?
+        .getattr("SHAPE")?;
+    let patterns = super::patterns(settings)?;
     let mut rules = RuleCheck {
         state,
         ranks,
         added,
-        name_parts,
-        labels,
+        ruled,
+        labels: &labels,
         applied: false,
         held: None,
     };
@@ -191,14 +164,27 @@ fn replay_edit<'py>(
                     || matches!(source.extract::<&str>()?, "pasted_answer" | "studio_manual"))
             {
                 let text = item.getattr(if edited { "sanitized" } else { "original" })?;
-                answer.call1((text,))?;
+                sanitize.call(
+                    (
+                        state,
+                        text.extract::<Option<&str>>()?.unwrap_or_default(),
+                        settings,
+                    ),
+                    Some(&fields!(py, "answer" => true)),
+                )?;
             }
             continue;
         }
         if !kind.eq("input")? || !status.eq("done")? {
             continue;
         }
-        let (result, ran) = clean.call1((&item,))?.extract::<(Obj<'py>, Obj<'py>)>()?;
+        let (layers, ran) = super::cached(&item, enabled)?;
+        let result = match super::input::clean(state, &item, settings, &layers) {
+            Err(err) if err.matches(py, service.getattr("DetectorError")?)? => {
+                return reject(py, err.value(py).str()?.to_str()?);
+            }
+            other => other?,
+        };
         leaks += result.getattr("leaks")?.len()?;
         let spans = result.getattr("spans")?;
         if !rules.added.is_empty() {
@@ -229,15 +215,9 @@ fn replay_edit<'py>(
             fields.set_item("meta", updated)?;
             fields.set_item("spans", markers)?;
             fields.set_item("notices", notices)?;
-            let fresh = replace.call((&item,), Some(&fields))?;
+            let fresh = replace(&item, &fields)?;
             pairs.append((item, fresh))?;
         }
     }
     Ok((pairs, leaks, if rules.applied { None } else { rules.held }))
-}
-
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(apply_chat, m)?)?;
-    m.add_function(wrap_pyfunction!(replay_edit, m)?)?;
-    Ok(())
 }

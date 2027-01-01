@@ -1,7 +1,7 @@
 //! Page geometry, OCR selection and splitting Docling items by physical page.
-//! The caller owns PDFium's lock, page lifetimes and the rendering backend.
+//! The caller holds PDFium’s lock while Rust inspects and closes each page.
 use super::*;
-use crate::documents::classify;
+use crate::{documents::classify, service::fields};
 use pyo3::types::PySlice;
 use std::collections::BTreeSet;
 
@@ -40,76 +40,182 @@ fn image_bounds(image: &Obj<'_>, page: Rect, pdf_error: &Obj<'_>) -> PyResult<Op
 }
 
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn pdf_kind(
-    page: &Obj<'_>,
-    textpage: &Obj<'_>,
-    objects: &Obj<'_>,
-    glyphs: &Obj<'_>,
-    form_type: i32,
-    depth: usize,
+fn pdf_kinds(
+    pdf: &Obj<'_>,
+    binding: &Obj<'_>,
     pdf_error: &Obj<'_>,
     error: &Obj<'_>,
-    side: f64,
-    share: f64,
-    layer_area: f64,
+    depth: usize,
+    limits: (f64, f64, f64),
+) -> PyResult<Vec<(&'static str, bool, usize)>> {
+    let py = pdf.py();
+    let form_type = binding.getattr("FPDF_PAGEOBJ_FORM")?.extract::<i32>()?;
+    let image_type = binding.getattr("FPDF_PAGEOBJ_IMAGE")?.extract::<i32>()?;
+    let options = fields!(py, "filter"=>vec![image_type,form_type],"max_depth"=>depth);
+    let mut pages = Vec::with_capacity(pdf.len()?);
+    for n in 0..pdf.len()? {
+        let page = pdf.get_item(n)?;
+        let result = inspect(
+            &page, binding, &options, form_type, pdf_error, error, limits,
+        );
+        page.call_method0("close")?;
+        pages.push(result?);
+    }
+    Ok(pages)
+}
+
+fn inspect(
+    page: &Obj<'_>,
+    binding: &Obj<'_>,
+    options: &Dict<'_>,
+    form_type: i32,
+    pdf_error: &Obj<'_>,
+    error: &Obj<'_>,
+    limits: (f64, f64, f64),
 ) -> PyResult<(&'static str, bool, usize)> {
-    let (width, height): (f64, f64) = page.call_method0("get_size")?.extract()?;
-    if !(0.0 < width
-        && width <= side / 2.0
-        && 0.0 < height
-        && height <= side / 2.0
-        && width * height <= 25_000_000.0)
-    {
-        return Err(PyErr::from_value(
-            error.call1(("Превышен размер страницы PDF",))?,
-        ));
-    }
-    let text = textpage.call_method0("get_text_range")?;
-    let (x1, y1, x2, y2): Rect = page.call_method0("get_bbox")?.extract()?;
-    let crop = (x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2));
-    let mut found = false;
-    let mut truncated = false;
-    let mut boxes = vec![];
-    for image in objects.try_iter()? {
-        let image = image?;
-        if image.getattr("type")?.eq(form_type)? {
-            truncated |= image.getattr("level")?.eq(depth.saturating_sub(1))?;
-        } else {
-            found = true;
-            if let Some(bounds) = image_bounds(&image, crop, pdf_error)? {
-                boxes.push(bounds);
-            }
+    let textpage = page.call_method0("get_textpage")?;
+    let result = (|| {
+        let (side, share, layer_area) = limits;
+        let depth = options.as_any().get_item("max_depth")?.extract::<usize>()?;
+        let objects = page.call_method("get_objects", (), Some(options))?;
+        let (width, height): (f64, f64) = page.call_method0("get_size")?.extract()?;
+        if !(0.0 < width
+            && width <= side / 2.0
+            && 0.0 < height
+            && height <= side / 2.0
+            && width * height <= 25_000_000.0)
+        {
+            return Err(PyErr::from_value(
+                error.call1(("Превышен размер страницы PDF",))?,
+            ));
         }
-    }
-    let (chars, area) = classify(text.extract()?, crop, &boxes, found, truncated, share);
-    let kind = if area < 0.0 {
-        if chars == 0 { "scan" } else { "mixed" }
-    } else if area == 0.0 {
-        "text"
-    } else {
-        let mut inside = 0usize;
-        for glyph in glyphs.try_iter()? {
-            let (left, bottom, right, top): Rect = glyph?.extract()?;
-            let x = (left + right) / 2.0;
-            let y = (bottom + top) / 2.0;
-            if boxes
-                .iter()
-                .any(|&(l, b, r, t)| l <= x && x <= r && b <= y && y <= t)
-            {
-                inside += 1;
-                if inside as f64 * layer_area >= area {
-                    break;
+        let text = textpage.call_method0("get_text_range")?;
+        let (x1, y1, x2, y2): Rect = page.call_method0("get_bbox")?.extract()?;
+        let crop = (x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2));
+        let mut found = false;
+        let mut truncated = false;
+        let mut boxes = vec![];
+        for image in objects.try_iter()? {
+            let image = image?;
+            if image.getattr("type")?.eq(form_type)? {
+                truncated |= image.getattr("level")?.eq(depth.saturating_sub(1))?;
+            } else {
+                found = true;
+                if let Some(bounds) = image_bounds(&image, crop, pdf_error)? {
+                    boxes.push(bounds);
                 }
             }
         }
-        if inside as f64 * layer_area >= area {
+        let (chars, area) = classify(text.extract()?, crop, &boxes, found, truncated, share);
+        let kind = if area < 0.0 {
+            if chars == 0 { "scan" } else { "mixed" }
+        } else if area == 0.0 {
             "text"
         } else {
-            "mixed"
+            let mut inside = 0usize;
+            let py = page.py();
+            let double = py.import("ctypes")?.getattr("c_double")?;
+            let (left, right, bottom, top) = (
+                double.call0()?,
+                double.call0()?,
+                double.call0()?,
+                double.call0()?,
+            );
+            let unicode = binding.getattr("FPDFText_GetUnicode")?;
+            let bounds = binding.getattr("FPDFText_GetCharBox")?;
+            for i in 0..textpage.call_method0("count_chars")?.extract::<usize>()? {
+                let code = unicode.call1((&textpage, i))?.extract::<u32>()?;
+                if !(1..=0x10ffff).contains(&code) || char::from_u32(code).is_some_and(space) {
+                    continue;
+                }
+                // PDFium expects left/right/bottom/top, unlike the page rectangles.
+                if !bounds
+                    .call1((&textpage, i, &left, &right, &bottom, &top))?
+                    .is_truthy()?
+                {
+                    continue;
+                }
+                let coord = |p: &Obj<'_>| p.getattr("value")?.extract::<f64>();
+                let (left, bottom, right, top) =
+                    (coord(&left)?, coord(&bottom)?, coord(&right)?, coord(&top)?);
+                let x = (left + right) / 2.0;
+                let y = (bottom + top) / 2.0;
+                if boxes
+                    .iter()
+                    .any(|&(l, b, r, t)| l <= x && x <= r && b <= y && y <= t)
+                {
+                    inside += 1;
+                    if inside as f64 * layer_area >= area {
+                        break;
+                    }
+                }
+            }
+            if inside as f64 * layer_area >= area {
+                "text"
+            } else {
+                "mixed"
+            }
+        };
+        Ok((kind, found || truncated, chars))
+    })();
+    textpage.call_method0("close")?;
+    result
+}
+
+#[pyclass(frozen, eq, hash, get_all, module = "cleaner.ingest.extract")]
+#[derive(PartialEq, Eq, Hash)]
+struct PdfEstimate {
+    pages: usize,
+    ocr_pages: usize,
+    layer_chars: usize,
+}
+
+#[pymethods]
+impl PdfEstimate {
+    #[new]
+    fn new(pages: usize, ocr_pages: usize, layer_chars: usize) -> Self {
+        Self {
+            pages,
+            ocr_pages,
+            layer_chars,
         }
-    };
-    Ok((kind, found || truncated, chars))
+    }
+
+    #[getter]
+    fn minutes(&self) -> u128 {
+        (self.ocr_pages as u128 * 72).div_ceil(60)
+    }
+
+    fn summary(&self) -> String {
+        let mut text = format!("страниц {}", self.pages);
+        if self.ocr_pages > 0 {
+            text.push_str(&format!(
+                ", из них сканов {}, ≈{} мин распознавания",
+                self.ocr_pages,
+                self.minutes()
+            ));
+        }
+        text
+    }
+
+    fn check(&self, py: Python<'_>, max_chars: usize) -> PyResult<()> {
+        if self.layer_chars > max_chars {
+            let module = py.import("cleaner.ingest.extract")?;
+            let reason = module
+                .getattr("_PDF_TOO_LONG")?
+                .call_method1("format", (max_chars,))?;
+            return Err(PyErr::from_value(
+                module.getattr("ExtractError")?.call1((reason,))?,
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[pyfunction]
+fn pdf_estimate(found: Vec<(String, bool, usize)>, all: bool) -> PdfEstimate {
+    let (_, ocr, chars) = plan(&found, all);
+    PdfEstimate::new(found.len(), ocr.len(), chars)
 }
 
 struct Continuation<'py> {
@@ -151,6 +257,16 @@ fn pdf_export<'py>(
     text_item: &Obj<'py>,
     export: &Obj<'py>,
 ) -> PyResult<Dict<'py>> {
+    export_pages(pages, ocr, items, text_item, |page| export.call1((page,)))
+}
+
+pub(super) fn export_pages<'py>(
+    pages: Vec<usize>,
+    ocr: Vec<usize>,
+    items: &Obj<'py>,
+    text_item: &Obj<'py>,
+    export: impl Fn(usize) -> PyResult<Obj<'py>>,
+) -> PyResult<Dict<'py>> {
     let mut selected: BTreeSet<usize> = pages.into_iter().collect();
     let ocr: HashSet<_> = ocr.into_iter().collect();
     let mut splits = vec![];
@@ -187,18 +303,20 @@ fn pdf_export<'py>(
             selected.extend(referenced);
         }
     }
-    let out = PyDict::new(export.py());
+    let out = PyDict::new(items.py());
     for page in selected {
         for split in &splits {
             split.show(page)?;
         }
-        out.set_item(page, export.call1((page,))?)?;
+        out.set_item(page, export(page)?)?;
     }
     Ok(out)
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(pdf_kind, m)?)?;
+    m.add_class::<PdfEstimate>()?;
+    m.add_function(wrap_pyfunction!(pdf_kinds, m)?)?;
+    m.add_function(wrap_pyfunction!(pdf_estimate, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_scale, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_export, m)?)?;
     Ok(())

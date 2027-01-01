@@ -52,14 +52,13 @@ fn leaves<'py>(part: &Obj<'py>) -> PyResult<Vec<Obj<'py>>> {
 #[pyfunction]
 fn visible_mail<'py>(
     message: &Obj<'py>,
-    empty: &Obj<'py>,
     convert: bool,
 ) -> PyResult<Option<(usize, List<'py>, List<'py>)>> {
     let py = message.py();
     let mut count = 0;
     let mut stack = vec![(message.clone(), 0usize)];
     if attachment(message)? {
-        empty.call1((message,))?;
+        mail::empty(message)?;
         return Ok(Some((1, PyList::empty(py), PyList::empty(py))));
     }
     while let Some((part, depth)) = stack.pop() {
@@ -82,7 +81,7 @@ fn visible_mail<'py>(
         if removed > 0 {
             count += removed;
             if kept.is_empty() {
-                empty.call1((part,))?;
+                mail::empty(&part)?;
             } else {
                 part.call_method1("set_payload", (kept,))?;
             }
@@ -186,7 +185,8 @@ fn visible_word(
     notes: &Obj<'_>,
     parse: &Obj<'_>,
     serialize: &Obj<'_>,
-) -> PyResult<usize> {
+    omissions: &Bound<'_, PyDict>,
+) -> PyResult<()> {
     let py = doc.py();
     let all = doc.getattr("styles")?;
     let default = all.call_method1("default", (1,))?;
@@ -242,7 +242,10 @@ fn visible_word(
         }
         total += removed;
     }
-    Ok(total)
+    if total > 0 {
+        omissions.set_item("runs", total)?;
+    }
+    Ok(())
 }
 
 #[pyfunction]
@@ -252,7 +255,8 @@ fn visible_slides(
     group_tag: &str,
     props: &str,
     rel: &str,
-) -> PyResult<(Vec<usize>, usize)> {
+    omissions: &Bound<'_, PyDict>,
+) -> PyResult<()> {
     let slides = deck.getattr("slides")?;
     let ids = slides.getattr("_sldIdLst")?;
     let entries = ids.try_iter()?.collect::<PyResult<Vec<_>>>()?;
@@ -301,7 +305,13 @@ fn visible_slides(
             }
         }
     }
-    Ok((omitted, shapes))
+    if !omitted.is_empty() {
+        omissions.set_item("slides", omitted)?;
+    }
+    if shapes > 0 {
+        omissions.set_item("shapes", shapes)?;
+    }
+    Ok(())
 }
 
 #[path = "visible_mail.rs"]

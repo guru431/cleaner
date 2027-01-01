@@ -10,9 +10,8 @@ import sqlite3
 import sys
 from collections.abc import Iterator
 from contextlib import closing, contextmanager, suppress
-from datetime import timedelta, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory as TemporaryDirectory
 
 from cleaner import config, version
 from cleaner.agent_service import gateway_access
@@ -191,41 +190,7 @@ def _exit_now() -> None:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    cfg, env_file = _config(args), Path(args.env_file)
-    if cfg.db_path.exists():
-        raise ValueError(f"база уже есть: {cfg.db_path}")
-    if env_file.exists():
-        raise ValueError(f"файл ключа уже есть: {env_file}")
-    login = auth.local_login(args.admin)
-    password_hash = auth.hash_password(_secret(args.password_file, f"Пароль администратора {login}: "))
-    cfg.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    key = crypto.new_key()
-    _write_private(cfg.db_path, b"")     # резервирует общий путь даже при разных --env-file
-    sidecars = _sqlite_sidecars(cfg.db_path)
-    opened_database = False
-    wrote_key = False
-    try:
-        if any(path.exists() or path.is_symlink() for path in sidecars):
-            raise ValueError(f"рядом с {cfg.db_path} уже есть журнал SQLite; проверьте его перед init")
-        _write_private(env_file, f"{crypto.key_line(key)}\n".encode("ascii"), durable=True)
-        wrote_key = True
-        opened_database = True
-        with _repository(cfg, key, create=True) as repo:
-            user_id = repo.create_local_user(login, password_hash, "admin")
-            repo.audit("user_created", target=user_id, role="admin", by="init")
-    except BaseException:
-        # База не создана — не остаётся ни её, ни ключа (оба файла создал этот вызов, данных в базе нет): иначе повторный
-        # init упирался бы в «файл ключа уже есть».
-        paths = (cfg.db_path, *sidecars) if opened_database else (cfg.db_path,)
-        if wrote_key:
-            paths += (env_file,)
-        for path in paths:
-            with suppress(OSError):
-                path.unlink(missing_ok=True)
-        raise
-    print(f"База создана: {cfg.db_path}")
-    print(f"Главный ключ записан в {env_file}. Сохраните копию: python -m cleaner key export <файл>")
-    return 0
+    return rust.init_command(sys.modules[__name__], args)
 
 
 def _egress_targets(repo: Repository) -> list[tuple[str, int]]:
@@ -266,29 +231,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         raise ValueError("для входа через Студию включите HTTPS в Cleaner")
     busy = "база занята: работает другая служба или смена главного ключа (key rotate)"
     with _service_lock(cfg, busy), _repository(cfg) as repo:
-        # Отпечаток считается до работы: замена файлов под службой его не меняет. Строку журнала службы сверяет с
-        # кодом на диске check-cleaner.sh.
-        build = version.current()
-        repo.audit("service_started", code=build.digest, date=build.date)
-        print(f"Cleaner: служба запущена. {build.line()}", file=sys.stderr, flush=True)
-        _guard_network(repo)
-        app = create_app(
-            repo, SystemClock(), secure_cookies=bool(cfg.tls_cert), max_text_chars=cfg.max_text_chars,
-            tz=timezone(timedelta(hours=cfg.utc_offset_hours)),
-            engines=Engines(repo, cfg.models_dir, max_text_chars=cfg.max_text_chars, max_file_mb=cfg.max_file_mb),
-            max_file_mb=cfg.max_file_mb, cert_file=cfg.tls_cert, studio_oidc=studio_oidc,
-            client_networks=os.environ.get("CLIENTS"), host_ip=cfg.host,
-        )
-        # Журнал доступа выключен: в строке запроса бывает поиск по названиям чатов (SEC-11). Открытый поток ответа
-        # облака (события сервера) не держит остановку: через 5 с соединения рвутся, и lifespan сохраняет идущие
-        # ответы неполными, а не systemd убивает процесс через 90 с с потерей полученного.
-        uvicorn.run(
-            app, host=cfg.host, port=cfg.port, ssl_certfile=cfg.tls_cert or None, ssl_keyfile=cfg.tls_key or None,
-            access_log=False, server_header=False, proxy_headers=False, timeout_graceful_shutdown=5,
-        )
-        if app.state.unfinished_jobs:
-            # До завершения процесса потоки могут обращаться к SQLite. Не закрывать соединение под ними.
-            _exit_now()
+        rust.serve_command(sys.modules[__name__], cfg, repo, studio_oidc, Engines, create_app, uvicorn.run)
     return 0
 
 
@@ -320,94 +263,21 @@ def _check_live_database_key(path: Path, master: bytes) -> int:
         return _check_database_key(conn, master)
 
 
-def _rotate_key(args: argparse.Namespace) -> int:
-    """Новый главный ключ: сначала в новый файл окружения (базу, перешифрованную ключом, которого нигде нет, не открыть),
-    затем перешифровка обёрток одной транзакцией. Новый файл удаляется только после проверки прежнего ключа.
-    Службу на время смены останавливают: она держит прежний ключ в памяти (docs/deployment.md). Работает — отказ до
-    создания файла (замок службы); пока идёт смена, служба не стартует."""
-    if not args.env_file:
-        raise ValueError("для rotate укажите --env-file: новый файл для нового ключа")
-    cfg = _config(args)
-    busy = "служба работает: остановите её (systemctl stop cleaner.service) — она держит прежний ключ в памяти"
-    with _service_lock(cfg, busy):
-        env_file, key = Path(args.env_file), crypto.new_key()
-        old_key = crypto.master_key_from_env()
-        written = False
-        committed = False
-        audit_failed = False
-        wal = "busy"
-        try:
-            with _repository(cfg, old_key) as repo:
-                _write_private(env_file, f"{crypto.key_line(key)}\n".encode("ascii"), durable=True)
-                written = True
-                chats = repo.rotate_master(key)
-                committed = True
-                try:
-                    wal = repo.truncate_wal()
-                except sqlite3.Error:
-                    wal = "busy"
-                try:
-                    repo.audit("master_key_rotated", chats=chats, wal=wal, by="cli")
-                except sqlite3.Error:
-                    audit_failed = True
-        except BaseException:
-            if written and not committed:
-                # После выхода из прежнего соединения читаем фактически зафиксированные обёртки.
-                with suppress(OSError, ValueError, sqlite3.Error, crypto.CryptoError):
-                    _check_live_database_key(cfg.db_path, old_key)
-                    env_file.unlink()
-                if env_file.exists():
-                    print(f"Проверьте, какой ключ открывает базу. Новый ключ сохранён в {env_file}.", file=sys.stderr)
-            raise
-    truncated = wal == "truncated"
-    print(f"Главный ключ сменён: новый — в {env_file}, прежний базу больше не открывает. Ключей чатов: {chats}.")
-    print("Подставьте его в окружение службы и выгрузите заново: python -m cleaner key export <файл>")
-    if audit_failed:
-        print("ошибка: ключ уже сменён, но аудит смены записать не удалось", file=sys.stderr)
-    if not truncated:
-        print(
-            "ошибка: журнал WAL не усечён — базу держит другое соединение (backup, eval), и прежние обёртки "
-            "ключей остаются в cleaner.db-wal до контрольной точки. Освободите базу и выполните key checkpoint "
-            "с новым ключом в окружении.", file=sys.stderr,
-        )
-    return 2 if not truncated or audit_failed else 0
-
-
 def cmd_key(args: argparse.Namespace) -> int:
-    if args.action == "rotate":
-        return _rotate_key(args)
-    if args.action == "check":
-        count = _check_live_database_key(_config(args).db_path, crypto.master_key_from_env())
-        print(f"Главный ключ проверен: обёрток ключей чатов {count}.")
-        return 0
-    if args.action == "checkpoint":
-        cfg = _config(args)
-        with _service_lock(cfg, "остановите службу перед обслуживанием WAL"), _repository(cfg) as repo:
-            if repo.truncate_wal() != "truncated":
-                raise ValueError("журнал WAL занят: закройте другие соединения с базой")
-            repo.audit("master_key_checkpoint", wal="truncated", by="cli")
-        return 0
-    if not args.file:
-        raise ValueError(f"для {args.action} укажите файл ключа")
-    passphrase = _secret(args.passphrase_file, "Пароль файла ключа: ")
-    if args.action == "export":
-        if len(passphrase) < auth.MIN_PASSWORD:
-            raise ValueError(f"пароль файла ключа короче {auth.MIN_PASSWORD} знаков")
-        _write_private(Path(args.file), crypto.export_key(crypto.master_key_from_env(), passphrase), durable=True)
-        return 0
-    if not args.env_file:
-        raise ValueError("для import укажите --env-file")
-    key = crypto.import_key(Path(args.file).read_bytes(), passphrase)
-    _write_private(Path(args.env_file), f"{crypto.key_line(key)}\n".encode("ascii"), durable=True)
-    return 0
+    return rust.master_command(sys.modules[__name__], args)
 
 
-def _sqlite_sidecars(path: Path) -> tuple[Path, ...]:
-    return tuple(Path(f"{path}{suffix}") for suffix in ("-wal", "-shm", "-journal"))
+def _copy_live_database(source: Path, staged: Path) -> None:
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as origin:
+        db.backup(origin, staged)
 
 
-def _has_sqlite_sidecars(path: Path) -> bool:
-    return any(file.exists() or file.is_symlink() for file in _sqlite_sidecars(path))
+def _publish_backup(staged: Path, target: Path) -> None:
+    """Атомарная публикация без замены чужого файла."""
+    if os.name == "nt":
+        staged.rename(target)
+    else:
+        os.link(staged, target)
 
 
 def _open_backup(path: Path):
@@ -415,79 +285,17 @@ def _open_backup(path: Path):
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
-    target = Path(args.target)
-    if target.exists() or target.is_symlink():
-        raise FileExistsError(f"файл уже есть: {target}")
-    if _has_sqlite_sidecars(target):
-        raise ValueError("рядом с назначением уже есть журнал SQLite: выберите другой путь")
-    key = crypto.master_key_from_env()
-    with TemporaryDirectory(prefix=".cleaner-backup-", dir=target.parent) as directory:
-        staged = Path(directory) / "backup.db"
-        _write_private(staged, b"")         # права 0600 — до того, как в файл попадут данные
-        source = _config(args).db_path.resolve()
-        if not source.is_file():
-            raise ValueError(f"базы нет: {source}; сначала выполните init")
-        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as origin:
-            db.backup(origin, staged)
-        try:
-            with _open_backup(staged) as conn:
-                _check_database_key(conn, key)
-        except crypto.CryptoError:
-            raise ValueError("ключ копии изменился или повреждён: проверьте главный ключ и повторите backup") from None
-        if _has_sqlite_sidecars(target):
-            raise ValueError("рядом с назначением появился журнал SQLite: выберите другой путь")
-        if os.name == "nt":
-            staged.rename(target)          # на Windows rename отклоняет существующее назначение
-        else:
-            os.link(staged, target)        # атомарная публикация без замены чужого файла
-    print(f"Копия: {target}. Главный ключ в копию не входит.")
-    return 0
+    return rust.backup_command(sys.modules[__name__], args)
 
 
 def cmd_backup_verify(args: argparse.Namespace) -> int:
-    args.checks = {}
-    target = Path(args.target).resolve()
-    if not target.is_file() or _has_sqlite_sidecars(target):
-        raise ValueError("укажите отдельный файл, созданный командой backup")
-    key = crypto.import_key(Path(args.key_file).read_bytes(), _secret(args.passphrase_file, "Пароль файла ключа: "))
-    args.checks["key_file"] = True
-    checked = None
-    with _open_backup(target) as conn:
-        from collections import Counter
-
-        version, count, fields = rust.storage.verify_backup(conn, key, db.SCHEMA_VERSION, args.checks, args.full)
-        if fields is not None:
-            checked = Counter(fields)
-    if getattr(args, "json", False):
-        print(json.dumps({"version": 1, "ok": True, "schema": version, "chats": count, "restore_rehearsal": False,
-                          "checks": args.checks | {"content": True if args.full else None},
-                          "fields": dict(checked or {}), "total": checked.total() if checked is not None else 0}))
-        return 0
-    if checked is not None:
-        for field, field_count in sorted(checked.items()):
-            print(f"{field}: {field_count}")
-        print(f"Проверено зашифрованных полей: {checked.total()}.")
-    print(f"Копия проверена: версия схемы {version}, обёрток ключей чатов {count}.")
-    return 0
+    return rust.verify_backup_command(sys.modules[__name__], args)
 
 
 def cmd_models(args: argparse.Namespace) -> int:
     from cleaner import models
 
-    cfg = _config(args)
-    specs = [spec for spec in models.SPECS if args.only in (None, spec.directory)]
-    if args.action == "download":
-        with models.download_cache(cfg.models_dir):
-            for spec in specs:
-                print(f"проверка или загрузка {spec.directory} ({spec.source} @ {spec.revision()})…")
-                print(f"готово: {models.install(cfg.models_dir, spec)}")
-        return 0
-    failures = 0
-    for spec in specs:
-        problems = models.verify(cfg.models_dir, spec)
-        print(f"{spec.directory}: {'OK' if not problems else '; '.join(problems)}")
-        failures += bool(problems)
-    return 1 if failures else 0
+    return rust.models_command(args, _config(args).models_dir, models)
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
@@ -496,73 +304,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
     Код выхода: 1 — полнота упала, 2 — QA-6 не проверена (сопоставимого базового замера нет), 0 — ни один класс не упал."""
     _offline()
     from cleaner.engines import Engines
-    from cleaner.eval import datasets, runner
 
     cfg = _config(args)
     if args.require_targets and (args.jsonl or args.partition != "control"):
         raise ValueError("--require-targets требует --partition control")
     with _repository(cfg) as repo:
-        unit, source = runner.UNIT_GOLD, None
-        if args.jsonl:
-            path = Path(args.jsonl)
-            name, data, source = datasets.read_snapshot(path)
-            if not args.json:
-                for problem in source["warnings"]:
-                    print(f"НАБОР: {problem}")
-            dataset = runner.OPEN_PREFIX + (name or runner.file_label(path, repo.global_key))
-            verified = source["manifest_status"] == "match" and source.get("converter") == datasets.CONVERTER
-            unit = runner.UNIT_OPEN if verified else runner.UNIT_FILE
-            examples = runner.jsonl_examples(path, data=data)
-        else:
-            purpose = args.partition
-            dataset = f"gold:{purpose}" if purpose else runner.GOLD
-            examples = runner.gold_examples(repo, purpose)
-        if args.require_targets and not examples:
-            failure = "контрольный набор пуст"
-            if args.json:
-                print(json.dumps(runner.json_report(None, runner.Comparison(), [failure], targets=True, saved=False),
-                                 ensure_ascii=False))
-            else:
-                print(f"QA-3: {failure}.", file=sys.stderr)
-            return 3
-        if not examples:
-            raise ValueError("эталонный набор пуст: примеры сохраняются кнопкой «Сохранить как эталон» на экране проверки")
-        done = runner.measure(repo, dataset, examples, args.layers, Engines(repo, cfg.models_dir), cfg.models_dir, unit, source)
-        failures = runner.target_failures(done.results) if args.require_targets else []
-        saving = (args.save_baseline or args.replace_baseline) and not failures
-        comparison = runner.save_baseline(
-            repo, dataset, done.results, done.fingerprint, done.examples, replace=args.replace_baseline,
-        ) if saving else done.comparison
-        if args.json:
-            saved = saving and (args.replace_baseline or not (comparison.drops or comparison.replace))
-            print(json.dumps(runner.json_report(done, comparison, failures, targets=args.require_targets, saved=saved),
-                             ensure_ascii=False))
-            return 3 if failures else 1 if comparison.drops else 2 if comparison.unchecked else 0
-        print(f"Набор: {dataset}; единица подсчёта — {unit}")
-        if source:
-            print(f"Снимок: {source.get('source') or 'файл JSONL'} @ {source.get('revision') or '—'}, sha256 {source['sha256']}")
-        print(runner.format_results(done.results, done.examples, dataset=dataset, transitions=done.transitions))
-        print()
-        for line in comparison.lines():
-            print(line)
-        if failures:
-            for failure in failures:
-                print(f"QA-3: {failure}", file=sys.stderr)
-            return 3
-        if saving:
-            if comparison.drops and not args.replace_baseline:
-                print("Замер не сохранён как базовый: полнота упала.")
-            elif comparison.replace and not args.replace_baseline:
-                print(
-                    f"Замер не сохранён как базовый: у слоёв {', '.join(comparison.replace)} базовый замер снят на другом "
-                    "наборе или в прежнем формате. Принять новый замер — явным решением, ключом --replace-baseline."
-                )
-            else:
-                print(f"Замер сохранён как базовый для слоёв {', '.join(done.results)} (QA-6).")
-                for key, label in (("saved", "Добавлены"), ("replaced", "Заменены"),
-                                   ("retained", "Сохранены прежние"), ("excluded", "Исключены из сравнения")):
-                    print(label, ", ".join(comparison.updates[key]) or "—")
-    return 1 if comparison.drops else 2 if comparison.unchecked else 0
+        return rust.eval_command(args, repo, cfg.models_dir, Engines, print, sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:

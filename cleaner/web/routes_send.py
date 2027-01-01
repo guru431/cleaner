@@ -2,7 +2,7 @@
 поток ответа событиями сервера, остановка."""
 import asyncio
 import threading
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator
 from time import monotonic
 
 import anyio
@@ -51,39 +51,19 @@ def choose(request: Request, chat_id: str, form: dict[str, str] = Depends(get_fo
     return RedirectResponse(f"/chats/{chat_id}/advanced", status_code=303)
 
 
-def _numbers(values: Iterable[str]) -> set[int]:
-    return rust.request_numbers(list(values))
-
-
 def _exclude(request: Request, chat_id: str) -> frozenset[int]:
     """Исключённые пользователем элементы — запомненные в чате (раздел 10.1): отметку ставят «Состав запроса»
     и переключатель в ленте, и она действует на следующих ходах, пока её не снимут. Новые элементы входят."""
     return repo_of(request).excluded_seqs(chat_id)
 
 
-def _request(preview: Preview, items, *, tr=identity) -> dict[str, object]:
+def _request(preview: Preview, items, *, tr=identity, manual: bool = False) -> dict[str, object]:
     """Общее экранам отправки и переноса вручную: выбор состава, исключённое, итоговый объём и сам запрос."""
-    from cleaner.web.routes_chats import partial_extraction
-    choices = rust.request_choices(preview, items, render.ROLE_NAMES, partial_extraction, tr)
-    common = choices | {
-        "change_example": _example,
-        "skipped": [(seq, tr(reason)) for seq, reason in preview.skipped],
-        "refused": error_text(tr, preview.refused).rstrip("."),
-    }
-    outgoing = preview.outgoing
-    if outgoing is None:
-        return common | {"outgoing": None, "sendable": False, "leaks": 0, "blocked": 0}
-    context = outgoing.context
-
-    def marked(number: int, text: str):
-        return render.highlight(text, render.leak_marks([leak for index, leak in outgoing.leaks if index == number], tr=tr))
-
-    return common | {
-        "outgoing": outgoing, "system": marked(-1, context.system),
-        "messages": [(message.role, marked(number, message.text)) for number, message in enumerate(context.messages)],
-        "sendable": outgoing.sendable, "leaks": len(outgoing.leaks), "blocked": outgoing.blocked,
-        "total": sum(len(text) for text in context.texts()), "count": len(context.messages),
-    }
+    from cleaner.web.routes_chats import _LISTED_PAGES
+    shown = rust.request_page(preview, items, render.ROLE_NAMES, tr, _LISTED_PAGES, manual)
+    shown["change_example"] = _example
+    shown["refused"] = error_text(tr, preview.refused).rstrip(".")
+    return shown
 
 
 @router.get("/chats/{chat_id}/send")
@@ -96,10 +76,8 @@ def confirm(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)
     except EditRefused as exc:
         raise HTTPException(409, str(exc)) from None
     shown = _request(preview, repo_of(request).items(chat_id), tr=for_request(request))
-    outgoing = preview.outgoing
     return page(
         request, "send.html", viewer, chat=chat, provider=preview.provider,
-        model=outgoing.context.model if outgoing else "", digest=outgoing.context.digest() if outgoing else "",
         back="send", request_changes=service_of(request).request_changes(chat_id, preview), **shown,
     )
 
@@ -115,18 +93,9 @@ def manual(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer))
     except EditRefused as exc:
         # Собрать нечего (последним стоит ответ, текст ещё очищается): страница с причиной, а не «Ошибка 409».
         preview = Preview(None, None, [], refused=str(exc))
-    tr = for_request(request)
-    shown = _request(preview, repo_of(request).items(chat_id), tr=tr)
-    outgoing = preview.outgoing
-    text = None
-    if outgoing is not None and not preview.stale:
-        context = outgoing.context
-        parts = [render.dialogue_heading("system", tr=tr) + context.system]
-        parts += [render.dialogue_heading(m.role, tr=tr) + m.text for m in context.messages]
-        shown["total"] = len("\n\n".join(parts).replace("\r\n", "\n"))
-        text = render.dialogue(context.system, [(m.role, m.text) for m in context.messages], outgoing.leaks, tr=tr)
+    shown = _request(preview, repo_of(request).items(chat_id), tr=for_request(request), manual=True)
     return page(
-        request, "manual.html", viewer, chat=chat, text=text, stale=preview.stale, back="manual",
+        request, "manual.html", viewer, chat=chat, stale=preview.stale, back="manual",
         manual_receipt=preview.manual_receipt, request_changes=service_of(request).request_changes(chat_id, preview), **shown,
     )
 
@@ -152,10 +121,7 @@ def pick(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form
     """«Пересобрать» в «Составе запроса» (раздел 10.1): выбор запоминается в чате, затем та же страница собирает запрос
     заново. shown — номера показанных элементов, in-N — отмеченные (номера не данные). Отправки и копирования здесь нет."""
     writable_chat(request, chat_id, viewer)
-    shown = _numbers(form.get("shown", "").split(","))
-    excluded = {seq for seq in shown if f"in-{seq}" not in form}
-    if "initial" in form:
-        shown &= excluded ^ _numbers(form["initial"].split(","))
+    shown, excluded = rust.request_selection(form, False)
     repo_of(request).set_excluded(chat_id, shown, excluded)
     back = "manual" if form.get("back") == "manual" else "send"
     return RedirectResponse(f"/chats/{chat_id}/{back}", status_code=303)
@@ -176,12 +142,8 @@ def send(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form
     writable_chat(request, chat_id, viewer)
     # Исключённое после показа (переключатель в ленте в другой вкладке) тоже не уходит: состав меняется, отпечаток
     # не совпадает — отказ «Запрос изменился после показа» вместо отправки помеченного элемента облаку.
-    exclude = frozenset(_numbers(form.get("exclude", "").split(",")))
-    if "shown" in form:
-        shown = _numbers(form["shown"].split(","))
-        if {seq for seq in shown if f"in-{seq}" not in form} != exclude:
-            raise HTTPException(400, "Состав изменился. Пересоберите запрос.")
-    exclude |= _exclude(request, chat_id)
+    _, confirmed = rust.request_selection(form, True)
+    exclude = _exclude(request, chat_id) | confirmed
     try:
         item = service_of(request).send(chat_id, viewer.user.id, form.get("digest", ""), exclude)
     except KeyError:

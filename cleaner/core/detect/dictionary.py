@@ -1,7 +1,6 @@
 """Словарь организации, известные значения чата, правила пользователя и его шаблоны."""
 from __future__ import annotations
 
-import threading
 from functools import lru_cache
 
 import regex
@@ -15,11 +14,8 @@ name = "dict"
 
 PATTERN_TIMEOUT = 1.0   # секунд на один пользовательский шаблон
 _CACHE = 8              # таблиц написаний в памяти (_compiled)
-_Key = tuple[tuple[str, ...], tuple[str, ...], tuple[int, ...]]    # написания, режимы, номера нагрузок
-
-_cache: list[tuple[_Key, rust.Dictionary]] = []
-_cache_lock = threading.Lock()
-_generation = 0
+_indexes = rust.DictionaryCache(_CACHE)
+_cache = _indexes.entries
 # Нагрузка написания — номер пары (тип, источник): кортежи и таблицы из строк и чисел сборщик мусора не обходит.
 _PAYLOADS = [(type_, source) for type_ in EntityType for source in (name, "manual")]
 _PAYLOAD = {payload: number for number, payload in enumerate(_PAYLOADS)}
@@ -27,10 +23,7 @@ _DIGIT_KINDS = {_PAYLOAD[kind, name]: kind for kind in DIGIT_TYPES}
 
 
 def clear_cache() -> None:
-    global _generation
-    with _cache_lock:
-        _cache.clear()
-        _generation += 1
+    _indexes.clear()
 
 
 def _mode(type_: EntityType) -> str:
@@ -40,52 +33,12 @@ def _mode(type_: EntityType) -> str:
 _COLUMNS = {kind: (_mode(kind), _PAYLOAD[kind, name], _PAYLOAD[kind, "manual"]) for kind in EntityType}
 
 
-def _compiled(forms: _Key, lease=None) -> rust.Dictionary:
-    """Таблицы написаний — прежние, если написания те же, в том же порядке: сборка на тысячах сущностей чата стоила
-    десятки миллисекунд на каждый проход очистки каждой строки. Ключ — сами написания (сравнение, а не хэш)."""
-    with _cache_lock:
-        generation = _generation
-        allowed = lease is None or lease.active
-        for i, (key, compiled) in enumerate(_cache) if allowed else ():
-            if key == forms:
-                _cache.append(_cache.pop(i))
-                return compiled
-        recent = _cache[-1] if allowed and _cache else None
-    compiled = None
-    if recent:
-        key, previous = recent
-        n = previous.base_size
-        # Каждый ход дописывает несколько значений в конец большого словаря.
-        # Для новых чисел нужна общая таблица выбора самого длинного номера.
-        if (n < len(forms[0]) <= 2 * n and all(old[:n] == new[:n] for old, new in zip(key, forms))
-                and not any(label in _DIGIT_KINDS for label in forms[2][n:])):
-            compiled = previous.extended(*(column[n:] for column in forms))
-    if compiled is None:
-        compiled = rust.Dictionary(*forms, _DIGIT_KINDS)
-    with _cache_lock:
-        if generation != _generation or (lease is not None and not lease.active):
-            from cleaner.core.cache import clear_strings
-            clear_strings()
-            return compiled
-        _cache.append((forms, compiled))
-        del _cache[:-_CACHE]
-    return compiled
-
-
 def detect(text: str, ctx: DetectContext) -> list[Span]:
     # Написания, режимы и нагрузки — тремя кортежами (_Key), а не кортежем на написание: ключи таблиц в памяти не
     # удлиняют каждую полную сборку мусора.
     forms = rust.dictionary_key(ctx, _COLUMNS)
-    table = _compiled(forms, ctx.cache_lease)
-    spans = [Span(start, end, *_PAYLOADS[payload]) for start, end, payload in table.find(text)]
-    for pattern in ctx.settings.patterns:
-        try:
-            for m in regex.finditer(pattern.regex, text, timeout=PATTERN_TIMEOUT):
-                if m.end() > m.start():
-                    spans.append(Span(m.start(), m.end(), pattern.type, name))
-        except TimeoutError as exc:
-            raise DetectorError("Пользовательский шаблон выполняется слишком долго") from exc
-    return spans
+    table = _indexes.compiled(forms, ctx.cache_lease, _DIGIT_KINDS)
+    return rust.dictionary_scan(table, text, ctx.settings.patterns, _PAYLOADS, Span, PATTERN_TIMEOUT, DetectorError)
 
 
 # --- падежные формы записей словаря (спецификация 5.4) ----------------------------------------
@@ -113,5 +66,4 @@ def entry(type_: EntityType, value: str, aliases: tuple[str, ...], inflect: bool
     каждого варианта."""
     if not inflect:
         return DictEntry(type_, value, aliases)
-    forms = [form for written in (value, *aliases) for form in inflected(type_, written)]
-    return DictEntry(type_, value, tuple(dict.fromkeys([*aliases, *forms])))
+    return DictEntry(type_, value, rust.dictionary_aliases(type_, value, aliases, inflected))

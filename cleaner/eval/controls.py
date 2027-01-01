@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from cleaner.core.entities import ops
 from cleaner.core.pipeline import sanitize
 from cleaner.core.restore import restore
-from cleaner.core.types import ChatState, EntityType, Policy, Settings
+from cleaner.core.types import EntityType
 from cleaner.eval.metrics import Predict
 from cleaner.native import rust
 
@@ -46,15 +46,7 @@ def negatives(predict: Predict) -> dict[str, dict[str, int]]:
 
 
 def restoration() -> list[dict]:
-    def check(case):
-        state = ChatState("control", bytes(32))
-        clean_settings = Settings(policies={type_: Policy.HIDE for type_ in case.hidden})
-        for value, type_ in case.rules:
-            ops.mask(state, value, type_)
-        cleaned = sanitize(state, case.prompt, clean_settings)
-        return cleaned.sanitized, restore(state, case.answer, clean_settings)
-
-    return rust.eval_restoration(_RESTORES, check)
+    return rust.eval_restoration(_RESTORES, sanitize, restore, ops.mask)
 
 
 def variants() -> dict:

@@ -54,7 +54,7 @@ fn item<'py>(key: &[u8], row: &Obj<'py>) -> PyResult<Obj<'py>> {
 }
 
 #[pyfunction]
-fn items<'py>(conn: &Obj<'py>, key: &[u8], chat: &str) -> PyResult<Vec<Obj<'py>>> {
+pub(super) fn items<'py>(conn: &Obj<'py>, key: &[u8], chat: &str) -> PyResult<Vec<Obj<'py>>> {
     let factory = class(conn.py(), "Item")?;
     query(
         conn,
@@ -93,7 +93,7 @@ pub(super) fn item_states<'py>(repo: &Obj<'py>, user: &str) -> PyResult<Dict<'py
 }
 
 #[pyfunction]
-fn item_risk<'py>(repo: &Obj<'py>, chat: &str, id: &str) -> PyResult<Option<Obj<'py>>> {
+pub(super) fn item_risk<'py>(repo: &Obj<'py>, chat: &str, id: &str) -> PyResult<Option<Obj<'py>>> {
     let row = one(
         &repo.getattr("conn")?,
         "SELECT risk_enc FROM items WHERE id = ? AND chat_id = ?",
@@ -111,7 +111,7 @@ fn item_risk<'py>(repo: &Obj<'py>, chat: &str, id: &str) -> PyResult<Option<Obj<
 }
 
 #[pyfunction]
-fn update_meta(
+pub(super) fn update_meta(
     conn: &Obj<'_>,
     chat: &str,
     id: &str,
@@ -158,7 +158,7 @@ fn update_meta(
 }
 
 #[pyfunction]
-fn queue_item(conn: &Obj<'_>, chat: &str, id: &str) -> PyResult<bool> {
+pub(super) fn queue_item(conn: &Obj<'_>, chat: &str, id: &str) -> PyResult<bool> {
     transaction(conn)?;
     let changed = run(
         conn,
@@ -177,7 +177,7 @@ fn queue_item(conn: &Obj<'_>, chat: &str, id: &str) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn set_original(
+pub(super) fn set_original(
     conn: &Obj<'_>,
     key: &[u8],
     chat: &str,
@@ -212,7 +212,11 @@ fn set_original(
 }
 
 #[pyfunction]
-fn fail_interrupted(conn: &Obj<'_>, reason: &str, file_reason: Option<&str>) -> PyResult<usize> {
+pub(super) fn fail_interrupted(
+    conn: &Obj<'_>,
+    reason: &str,
+    file_reason: Option<&str>,
+) -> PyResult<usize> {
     transaction(conn)?;
     let rows = conn
         .call_method1(
@@ -250,7 +254,7 @@ fn fail_interrupted(conn: &Obj<'_>, reason: &str, file_reason: Option<&str>) -> 
 }
 
 #[pyfunction]
-fn risk_transition(
+pub(super) fn risk_transition(
     conn: &Obj<'_>,
     chat: &str,
     id: &str,
@@ -274,7 +278,7 @@ fn risk_transition(
 // The final UPDATE must still refer to the exact ciphertext we checked,
 // even when another connection changes the item during decryption.
 #[pyfunction]
-fn set_item_risk(
+pub(super) fn set_item_risk(
     repo: &Obj<'_>,
     chat: &str,
     id: &str,
@@ -315,7 +319,7 @@ fn set_item_risk(
 }
 
 #[pyfunction]
-fn mark_reviewed(repo: &Obj<'_>, chat: &str, id: &str, digest: &str) -> PyResult<bool> {
+pub(super) fn mark_reviewed(repo: &Obj<'_>, chat: &str, id: &str, digest: &str) -> PyResult<bool> {
     let conn = repo.getattr("conn")?;
     let key = repo.call_method1("_dek", (chat,))?;
     let row = one(
@@ -345,7 +349,7 @@ fn mark_reviewed(repo: &Obj<'_>, chat: &str, id: &str, digest: &str) -> PyResult
 }
 
 #[pyfunction]
-fn set_excluded(
+pub(super) fn set_excluded(
     conn: &Obj<'_>,
     chat: &str,
     shown: &Bound<'_, PySet>,

@@ -251,7 +251,7 @@ fn example_hash(example: &Obj<'_>) -> PyResult<String> {
 }
 
 #[pyfunction]
-fn eval_fingerprints(
+pub(super) fn eval_fingerprints(
     examples: &Obj<'_>,
     key: &[u8],
     identifiers: bool,
@@ -270,7 +270,11 @@ fn eval_fingerprints(
 }
 
 #[pyfunction]
-fn eval_composition<'py>(rows: &Obj<'py>, key: &[u8], purpose: &str) -> PyResult<Dict<'py>> {
+pub(super) fn eval_composition<'py>(
+    rows: &Obj<'py>,
+    key: &[u8],
+    purpose: &str,
+) -> PyResult<Dict<'py>> {
     let py = rows.py();
     let entries = PyDict::new(py);
     for row in rows.try_iter()? {
@@ -295,7 +299,7 @@ fn eval_composition<'py>(rows: &Obj<'py>, key: &[u8], purpose: &str) -> PyResult
 }
 
 #[pyfunction]
-fn eval_settings(settings: &Obj<'_>, key: &[u8]) -> PyResult<String> {
+pub(super) fn eval_settings(settings: &Obj<'_>, key: &[u8]) -> PyResult<String> {
     let py = settings.py();
     let always = PyList::empty(py);
     for row in settings.getattr("always")?.try_iter()? {

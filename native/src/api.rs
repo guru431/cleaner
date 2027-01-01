@@ -43,7 +43,7 @@ fn valid_json(node: &Obj<'_>, depth: usize) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn valid_request_strings(body: &Obj<'_>, depth: usize) -> PyResult<bool> {
+pub(crate) fn valid_request_strings(body: &Obj<'_>, depth: usize) -> PyResult<bool> {
     valid_json(body, depth.min(128))
 }
 
@@ -414,7 +414,7 @@ fn studio_preview<'py>(
 }
 
 #[pyfunction]
-fn api_restore<'py>(id: &str, result: &Obj<'py>) -> PyResult<Dict<'py>> {
+pub(crate) fn api_restore<'py>(id: &str, result: &Obj<'py>) -> PyResult<Dict<'py>> {
     let py = result.py();
     let output = PyDict::new(py);
     let text = result.getattr("text")?;

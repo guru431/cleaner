@@ -1,5 +1,10 @@
 //! Key issuance, access checks and the keys page.
 use super::{Dict, IndexMap, Obj, PyDict, PyList, PyTuple, key_options};
+use crate::{
+    storage,
+    web::{admin::http_error, message},
+};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -341,7 +346,74 @@ fn web_keys_page<'py>(
     Ok(data)
 }
 
+#[pyfunction]
+fn issue_key<'py>(
+    state: &Obj<'py>,
+    viewer: &Obj<'py>,
+    form: IndexMap<String, String>,
+    subscriptions: HashSet<String>,
+    client: &str,
+    access: &Obj<'py>,
+    tr: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let py = state.py();
+    let repo = state.getattr("repo")?;
+    let auth = py.import("cleaner.web.auth")?;
+    let name = match auth.call_method1(
+        "api_key_name",
+        (form.get("name").map(String::as_str).unwrap_or_default(),),
+    ) {
+        Err(err) if err.is_instance_of::<PyValueError>(py) => {
+            return Err(http_error(py, 400, &err.value(py).to_string())?);
+        }
+        result => result?,
+    };
+    let admin = viewer.getattr("is_admin")?.is_truthy()?;
+    let options = match web_key_form(&repo, form, admin, subscriptions, client, access) {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            return Err(http_error(
+                py,
+                400,
+                "Режим ключа не соответствует выбранному доступу к модели",
+            )?);
+        }
+        Err(err) if err.is_instance_of::<PyValueError>(py) => {
+            let reason = tr.call1((err.value(py).to_string(),))?;
+            let text = message(tr, "Доступ к модели: {reason}", [("reason", reason)])?;
+            return Err(http_error(py, 400, &text)?);
+        }
+        Err(err) => return Err(err),
+    };
+    storage::write(&repo, || {
+        web_key_issue(
+            &repo,
+            viewer,
+            name.extract()?,
+            options,
+            &state.getattr("issued_keys")?,
+            auth.as_any(),
+        )
+    })
+}
+
+#[pyfunction]
+fn revoke_keys(repo: &Obj<'_>, user: &Obj<'_>, shown: Option<&str>) -> PyResult<()> {
+    storage::write(repo, || {
+        if !web_key_revoke_all(repo, user, shown)? {
+            return Err(http_error(
+                repo.py(),
+                409,
+                "Список ключей изменился: откройте подтверждение заново",
+            )?);
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(issue_key, m)?)?;
+    m.add_function(wrap_pyfunction!(revoke_keys, m)?)?;
     m.add_function(wrap_pyfunction!(web_keys_page, m)?)?;
     m.add_function(wrap_pyfunction!(web_key_form, m)?)?;
     m.add_function(wrap_pyfunction!(web_key_issue, m)?)?;

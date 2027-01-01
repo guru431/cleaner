@@ -3,15 +3,93 @@
 use super::{Dict, Obj, required, studio_preview, studio_rule_check};
 use crate::{
     crypto,
-    service::{delivery::answer, pending_answer, refused},
+    service::{callback, delivery::answer, dispatch, fields, mutation, pending_answer, refused},
 };
 use pyo3::{
     prelude::*,
     types::{PyBytes, PyDict, PyList, PyTuple},
 };
+use sha2::{Digest, Sha256};
 
 const INVALID: &str = "Предпросмотр недействителен";
 const CHANGED: &str = "Подключение или слои изменились: проверьте запрос ещё раз";
+
+#[pyfunction]
+fn studio_local_binding(client: &Obj<'_>) -> PyResult<String> {
+    let py = client.py();
+    let config = py
+        .import("dataclasses")?
+        .call_method1("asdict", (client.getattr("config")?,))?;
+    let text = py.import("json")?.call_method(
+        "dumps",
+        (config,),
+        Some(&fields!(py, "sort_keys" => true)),
+    )?;
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(text.extract::<&str>()?.as_bytes())
+    ))
+}
+
+#[pyfunction]
+fn clean<'py>(
+    state: &Obj<'py>,
+    settings: &Obj<'py>,
+    layers: &Obj<'py>,
+    text: &Obj<'py>,
+    hits: Option<&Obj<'py>>,
+) -> PyResult<Obj<'py>> {
+    let py = state.py();
+    let pipeline = py.import("cleaner.core.pipeline")?;
+    let enabled = match hits {
+        Some(hits) => pipeline
+            .getattr("Layers")?
+            .call((), Some(&fields!(py, "cached" => hits)))?,
+        None => layers.clone(),
+    };
+    pipeline.call_method1("sanitize", (state, text, settings, enabled))
+}
+
+#[pyfunction]
+fn studio_build<'py>(
+    state: &Obj<'py>,
+    settings: &Obj<'py>,
+    messages: Vec<Dict<'py>>,
+    provider: &Obj<'py>,
+    model: &str,
+    layers: &Obj<'py>,
+    cached: Option<Vec<Vec<Dict<'py>>>>,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let py = state.py();
+    let types = py.import("cleaner.core.types")?;
+    let pipeline = py.import("cleaner.core.pipeline")?;
+    let cleaner = callback!(py, clean, state, settings, layers);
+    let (turns, models, replacements, blocked) = super::studio_turns(
+        messages,
+        state,
+        &cleaner,
+        &pipeline.getattr("Turn")?,
+        &types.getattr("Span")?,
+        &types.getattr("EntityType")?,
+        cached,
+    )?;
+    let outgoing = pipeline.call_method1(
+        "build_outgoing",
+        (state, turns, settings, provider.getattr("id")?, model),
+    )?;
+    outgoing.setattr(
+        "blocked",
+        blocked.max(outgoing.getattr("blocked")?.extract()?),
+    )?;
+    PyTuple::new(
+        py,
+        [
+            outgoing,
+            PyList::new(py, models)?.into_any(),
+            PyList::new(py, replacements)?.into_any(),
+        ],
+    )
+}
 
 #[pyfunction]
 fn studio_provider<'py>(
@@ -197,10 +275,7 @@ fn studio_issue<'py>(
         payload.set_item("layer_snapshot", snapshot)?;
     } else {
         payload.set_item("mode", "local")?;
-        payload.set_item(
-            "local",
-            service.call_method1("_local_binding", (recipient,))?,
-        )?;
+        payload.set_item("local", studio_local_binding(recipient)?)?;
     }
     let secret = repo.call_method1("chat_secret", (chat,))?;
     let receipt = api.getattr("_receipt")?.call1((secret, chat, &payload))?;
@@ -389,7 +464,7 @@ fn studio_local_client<'py>(
         }
         result => result?,
     };
-    if required(payload, "local")?.ne(service.call_method1("_local_binding", (&client,))?)? {
+    if required(payload, "local")?.ne(studio_local_binding(&client)?)? {
         let message = if queued {
             changed
         } else {
@@ -400,7 +475,6 @@ fn studio_local_client<'py>(
     Ok(client)
 }
 
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn studio_answer<'py>(
     service: &Obj<'py>,
@@ -459,14 +533,283 @@ fn studio_answer<'py>(
     ))
 }
 
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn issue_inside_commit<'py>(
+    out: &Dict<'py>,
+    service: &Obj<'py>,
+    chat: &str,
+    key: &Obj<'py>,
+    messages: &Bound<'py, PyList>,
+    recipient: &Obj<'py>,
+    prepared: Option<&Obj<'py>>,
+    model: &str,
+    ran: &Obj<'py>,
+    limit: Option<usize>,
+) -> PyResult<()> {
+    let preview = studio_issue(
+        service, chat, key, messages, recipient, prepared, model, ran, limit,
+    )?;
+    out.update(preview.as_mapping())
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn studio_prepare<'py>(
+    service: &Obj<'py>,
+    chat: &str,
+    user: &str,
+    key: &Obj<'py>,
+    messages: &Bound<'py, PyList>,
+    model: Option<&str>,
+    rules: Vec<Dict<'py>>,
+    limit: Option<usize>,
+) -> PyResult<Dict<'py>> {
+    let py = service.py();
+    let repo = service.getattr("repo")?;
+    studio_input(
+        messages,
+        service.getattr("max_text_chars")?.extract()?,
+        model.is_none(),
+    )?;
+    let (recipient, layers, ran) = if let Some(model) = model {
+        let (provider, _) = studio_provider(&repo, key, Some(model))?;
+        let (layers, ran): (Obj, Obj) = service.call_method1("_live_layers", (chat,))?.extract()?;
+        (provider, layers, ran)
+    } else {
+        (
+            service.call_method0("_local_client")?,
+            py.None().into_bound(py),
+            PyTuple::empty(py).into_any(),
+        )
+    };
+    let (preview, _) = mutation::apply(&repo, chat, None, |attempt| {
+        let preview = PyDict::new(py);
+        let prepared = if let Some(model) = model {
+            let build = |cache: Option<Obj<'py>>| {
+                service.call_method1(
+                    "_build_request",
+                    (
+                        &attempt.state,
+                        &attempt.settings,
+                        messages,
+                        &recipient,
+                        model,
+                        &layers,
+                        cache,
+                    ),
+                )
+            };
+            let cache = if rules.is_empty() {
+                None
+            } else {
+                // Discover more restrictive policies before applying a manual mask.
+                let discovered = build(None)?;
+                let kinds = py.import("cleaner.core.types")?;
+                studio_apply_rules(
+                    messages,
+                    &attempt.state,
+                    &attempt.settings,
+                    rules.clone(),
+                    &kinds.getattr("EntityType")?,
+                    kinds.getattr("STRICTNESS")?.cast::<PyDict>()?,
+                    py.import("cleaner.core.entities.ops")?.as_any(),
+                )?;
+                Some(discovered.get_item(1)?)
+            };
+            Some(build(cache)?)
+        } else {
+            None
+        };
+        attempt.validate = Some(callback!(
+            py,
+            issue_inside_commit,
+            &preview,
+            service,
+            chat,
+            key,
+            messages,
+            &recipient,
+            prepared,
+            model.unwrap_or_default(),
+            &ran,
+            limit
+        ));
+        Ok(preview)
+    })?;
+    let details = fields!(py, "messages" => messages.len());
+    if model.is_some() {
+        details.set_item("layers", ran)?;
+    } else {
+        details.set_item("route", "local")?;
+    }
+    repo.call_method("audit", ("request_prepared", user, chat), Some(&details))?;
+    Ok(preview)
+}
+
+#[pyfunction]
+fn current_provider<'py>(
+    service: &Obj<'py>,
+    user: &str,
+    key: &str,
+    model: &str,
+) -> PyResult<(Obj<'py>, String)> {
+    let active = service.call_method1("_require_active_key", (key, user))?;
+    let (provider, _) = studio_provider(&service.getattr("repo")?, &active, Some(model))?;
+    Ok((provider, model.to_owned()))
+}
+
+#[pyfunction]
+fn before_accept(service: &Obj<'_>, chat: &str, cloud: Option<&Dict<'_>>) -> PyResult<()> {
+    service.call_method1("require_no_transfer", (chat,))?;
+    if let Some(payload) = cloud {
+        studio_layers(service, chat, payload)?;
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn before_dispatch(
+    service: &Obj<'_>,
+    chat: &str,
+    payload: &Dict<'_>,
+    guard: &Obj<'_>,
+) -> PyResult<()> {
+    studio_layers(service, chat, payload)?;
+    guard.call0()?;
+    Ok(())
+}
+
+#[pyfunction]
+fn studio_dispatch<'py>(
+    service: &Obj<'py>,
+    chat: &str,
+    user: &str,
+    key: Option<&Obj<'py>>,
+    payload: &Dict<'py>,
+    fingerprint: &str,
+) -> PyResult<Obj<'py>> {
+    let py = service.py();
+    service.call_method1("require_no_transfer", (chat,))?;
+    let version = required(payload, "version")?.extract()?;
+    let id = mutation::uuid(py)?;
+    let submit = service.getattr("send_submit")?;
+    let run = service.getattr("run_send")?;
+    if let Some(key) = key {
+        let model = required(payload, "model")?.extract::<String>()?;
+        let (provider, _) = studio_provider(&service.getattr("repo")?, key, Some(&model))?;
+        if required(payload, "provider")?.ne(provider.call_method0("binding")?)? {
+            return refused(py, CHANGED, "receipt_changed");
+        }
+        studio_layers(service, chat, payload)?;
+        let (item, context, count, guard) =
+            mutation::start(service, chat, &id, Some(version), |attempt| {
+                let (item, context, count) = studio_answer(
+                    service,
+                    &id,
+                    payload,
+                    fingerprint,
+                    &attempt.items,
+                    &attempt.state,
+                    &attempt.settings,
+                    Some(&provider),
+                    &model,
+                )?;
+                let current = callback!(
+                    py,
+                    current_provider,
+                    service,
+                    user,
+                    key.getattr("id")?,
+                    &model
+                );
+                let guard = dispatch::guard(
+                    service,
+                    user,
+                    &provider,
+                    &model,
+                    &attempt.settings,
+                    &current,
+                )?;
+                attempt.validate = Some(callback!(py, before_accept, service, chat, payload));
+                attempt.new.append(&item)?;
+                Ok((item, context.expect("cloud context"), count, guard))
+            })?;
+        let sent = fields!(py, "provider" => provider.getattr("id")?, "model" => model, "messages" => context.getattr("messages")?.len()?);
+        let validate = callback!(py, before_dispatch, service, chat, payload, guard);
+        let connection = py
+            .import("cleaner.service")?
+            .call_method1("link", (provider,))?;
+        service.call_method1(
+            "_submit",
+            (
+                submit,
+                run,
+                chat,
+                id,
+                user,
+                context,
+                connection,
+                count,
+                py.None(),
+                sent,
+                validate,
+            ),
+        )?;
+        Ok(item)
+    } else {
+        let client = studio_local_client(service, user, payload, false)?;
+        let model = client
+            .getattr("config")?
+            .getattr("model")?
+            .extract::<String>()?;
+        let messages = required(payload, "messages")?;
+        let context = py
+            .import("cleaner.core.pipeline")?
+            .call_method1("local_context", (chat, &model, &messages))?;
+        let item = mutation::start(service, chat, &id, Some(version), |attempt| {
+            let (item, _, _) = studio_answer(
+                service,
+                &id,
+                payload,
+                fingerprint,
+                &attempt.items,
+                &attempt.state,
+                &attempt.settings,
+                None,
+                &model,
+            )?;
+            attempt.validate = Some(callback!(py, before_accept, service, chat, py.None()));
+            attempt.new.append(&item)?;
+            Ok(item)
+        })?;
+        let current = callback!(py, studio_local_client, service, user, payload, true);
+        let sent = fields!(py, "messages" => messages.len()?, "via" => "api");
+        service.call_method1(
+            "_submit",
+            (
+                submit,
+                run,
+                chat,
+                id,
+                user,
+                context,
+                py.None(),
+                0,
+                current,
+                sent,
+            ),
+        )?;
+        Ok(item)
+    }
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(studio_local_binding, m)?)?;
     m.add_function(wrap_pyfunction!(studio_provider, m)?)?;
-    m.add_function(wrap_pyfunction!(studio_input, m)?)?;
-    m.add_function(wrap_pyfunction!(studio_apply_rules, m)?)?;
-    m.add_function(wrap_pyfunction!(studio_issue, m)?)?;
+    m.add_function(wrap_pyfunction!(studio_build, m)?)?;
+    m.add_function(wrap_pyfunction!(studio_prepare, m)?)?;
     m.add_function(wrap_pyfunction!(studio_send, m)?)?;
-    m.add_function(wrap_pyfunction!(studio_layers, m)?)?;
-    m.add_function(wrap_pyfunction!(studio_local_client, m)?)?;
-    m.add_function(wrap_pyfunction!(studio_answer, m)?)?;
+    m.add_function(wrap_pyfunction!(studio_dispatch, m)?)?;
     Ok(())
 }

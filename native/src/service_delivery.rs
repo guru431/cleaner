@@ -1,8 +1,17 @@
-//! Confirmation, selection and completion of chat requests. The transport
-//! and the cancellation callback stay in the application, outside this module.
+//! Confirmation, selection and completion of chat requests. The injected
+//! transport owns the connection, the live buffer owns its cancellation signal.
 use super::{Dict, List, Obj, flag, metadata, pending_answer, refused, replace, request_counts};
-use pyo3::{exceptions::PyKeyError, prelude::*, types::PyDict};
-use std::collections::BTreeSet;
+use pyo3::{
+    class::{PyTraverseError, PyVisit},
+    exceptions::{PyException, PyKeyError},
+    prelude::*,
+    types::PyDict,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Mutex,
+};
 
 const CONFLICT: &str = "conflict";
 
@@ -107,7 +116,7 @@ fn active_sender<'py>(
 }
 
 #[pyfunction]
-fn check_queued_cloud(
+pub(super) fn check_queued_cloud(
     service: &Obj<'_>,
     user: &str,
     current: &Obj<'_>,
@@ -258,7 +267,7 @@ pub(crate) fn answer<'py>(
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn chat_cloud_submission<'py>(
+pub(super) fn chat_cloud_submission<'py>(
     service: &Obj<'py>,
     chat: &str,
     id: &str,
@@ -325,8 +334,35 @@ fn chat_cloud_submission<'py>(
 }
 
 #[pyfunction]
+fn local_digest(target: &Obj<'_>, messages: &Obj<'_>) -> PyResult<String> {
+    let data = (target.getattr("url")?, target.getattr("model")?, messages);
+    let text = target.py().import("json")?.call_method1("dumps", (data,))?;
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(text.extract::<&str>()?.as_bytes())
+    ))
+}
+
+#[pyfunction]
+fn local_selection<'py>(
+    service: &Obj<'py>,
+    target: &Obj<'py>,
+    view: &Obj<'py>,
+) -> PyResult<(String, List<'py>)> {
+    let py = service.py();
+    let seqs = pyo3::types::PyList::empty(py);
+    let mut items = vec![];
+    for entry in view.getattr("items")?.try_iter()? {
+        items.push(entry?.getattr("item")?);
+    }
+    let args = (view.getattr("state")?, view.getattr("settings")?, items);
+    let options = fields!(py, "seqs" => &seqs, "require_question" => false);
+    let messages = service.call_method("_local_messages", args, Some(&options))?;
+    Ok((local_digest(target, &messages)?, seqs))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn chat_local_submission<'py>(
+pub(super) fn chat_local_submission<'py>(
     service: &Obj<'py>,
     id: &str,
     state: &Obj<'py>,
@@ -342,9 +378,7 @@ fn chat_local_submission<'py>(
     }
     let messages = service.call_method1("_local_messages", (state, settings, items))?;
     if let Some(digest) = shown
-        && service
-            .call_method1("_local_digest", (target, &messages))?
-            .ne(digest)?
+        && local_digest(target, &messages)? != digest
     {
         return refused(py, classes.getattr("_CHANGED")?.extract()?, CONFLICT);
     }
@@ -358,16 +392,76 @@ fn chat_local_submission<'py>(
 struct AnswerBuffer {
     text: String,
     size: usize,
+    #[pyo3(get, set)]
+    reason: String,
+    #[pyo3(get, set)]
+    finished: bool,
+    cancel: Py<PyAny>,
+    closer: Option<Py<PyAny>>,
 }
 
 #[pymethods]
 impl AnswerBuffer {
     #[new]
-    fn new() -> Self {
-        Self {
+    fn new(py: Python<'_>) -> PyResult<Self> {
+        Ok(Self {
             text: String::new(),
             size: 0,
+            reason: String::new(),
+            finished: false,
+            cancel: py.import("threading")?.getattr("Event")?.call0()?.unbind(),
+            closer: None,
+        })
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.cancel)?;
+        visit.call(&self.closer)
+    }
+
+    fn __clear__(&mut self) {
+        self.closer = None;
+    }
+
+    #[getter]
+    fn cancel(&self, py: Python<'_>) -> Py<PyAny> {
+        self.cancel.clone_ref(py)
+    }
+
+    fn on_open(slf: &Bound<'_, Self>, closer: Py<PyAny>) -> PyResult<()> {
+        let previous = slf.try_borrow_mut()?.closer.replace(closer);
+        drop(previous);
+        let cancel = slf.try_borrow()?.cancel(slf.py());
+        if cancel.bind(slf.py()).call_method0("is_set")?.is_truthy()? {
+            Self::_close(slf)?;
         }
+        Ok(())
+    }
+
+    fn stop(slf: &Bound<'_, Self>, reason: String) -> PyResult<()> {
+        let cancel = {
+            let mut answer = slf.try_borrow_mut()?;
+            if answer.reason.is_empty() {
+                answer.reason = reason;
+            }
+            answer.cancel(slf.py())
+        };
+        cancel.bind(slf.py()).call_method0("set")?;
+        Self::_close(slf)
+    }
+
+    fn _close(slf: &Bound<'_, Self>) -> PyResult<()> {
+        // Never hold the buffer borrow while closing a socket. The adapter
+        // can re-enter Python to read text accumulated before cancellation.
+        let py = slf.py();
+        let close = slf.try_borrow()?.closer.as_ref().map(|f| f.clone_ref(py));
+        if let Some(close) = close
+            && let Err(e) = close.call0(py)
+            && !e.is_instance_of::<PyException>(py)
+        {
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn append(&mut self, piece: &str) {
@@ -398,8 +492,84 @@ impl AnswerBuffer {
     }
 }
 
+#[pyclass(subclass)]
+struct LiveAnswers {
+    active: Mutex<HashMap<String, Py<AnswerBuffer>>>,
+}
+
+#[pymethods]
+impl LiveAnswers {
+    #[new]
+    fn new() -> Self {
+        Self {
+            active: Mutex::default(),
+        }
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(rows) = self.active.try_lock() {
+            for entry in rows.values() {
+                visit.call(entry)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        self.active.get_mut().unwrap().clear();
+    }
+
+    fn start(&self, py: Python<'_>, item_id: &str) -> PyResult<Py<AnswerBuffer>> {
+        if let Some(answer) = self.get(py, item_id) {
+            return Ok(answer);
+        }
+        // Event construction calls Python, so another thread may register
+        // this id before us. In that case keep the original cancellation.
+        let fresh = Py::new(py, AnswerBuffer::new(py)?)?;
+        let mut active = self.active.lock().unwrap();
+        Ok(active
+            .entry(item_id.to_owned())
+            .or_insert_with(|| fresh.clone_ref(py))
+            .clone_ref(py))
+    }
+
+    fn get(&self, py: Python<'_>, item_id: &str) -> Option<Py<AnswerBuffer>> {
+        self.active
+            .lock()
+            .unwrap()
+            .get(item_id)
+            .map(|row| row.clone_ref(py))
+    }
+
+    fn finish(&self, py: Python<'_>, item_id: &str) -> PyResult<()> {
+        let row = self.active.lock().unwrap().remove(item_id);
+        if let Some(answer) = row {
+            answer.bind(py).try_borrow_mut()?.finished = true;
+        }
+        Ok(())
+    }
+
+    fn cancel_all(&self, py: Python<'_>) -> PyResult<()> {
+        let reason: String = py
+            .import("cleaner.service")?
+            .getattr("_SERVICE_STOPPED")?
+            .extract()?;
+        let answers: Vec<_> = self
+            .active
+            .lock()
+            .unwrap()
+            .values()
+            .map(|a| a.clone_ref(py))
+            .collect();
+        for answer in answers {
+            AnswerBuffer::stop(answer.bind(py), reason.clone())?;
+        }
+        Ok(())
+    }
+}
+
 #[pyfunction]
-fn read_answer<'py>(
+pub(super) fn read_answer<'py>(
     live: &Obj<'py>,
     stream: &Obj<'py>,
     limit: usize,
@@ -457,7 +627,7 @@ fn read_answer<'py>(
 }
 
 #[pyfunction]
-fn chat_before_send<'py>(
+pub(super) fn chat_before_send<'py>(
     repo: &Obj<'py>,
     chat: &str,
     user: &str,
@@ -498,7 +668,11 @@ fn chat_before_send<'py>(
 }
 
 #[pyfunction]
-fn chat_stop_target<'py>(service: &Obj<'py>, chat: &str, id: &str) -> PyResult<Obj<'py>> {
+pub(super) fn chat_stop_target<'py>(
+    service: &Obj<'py>,
+    chat: &str,
+    id: &str,
+) -> PyResult<Obj<'py>> {
     let item = service.getattr("repo")?.call_method1("item", (chat, id))?;
     if item.is_none()
         || item.getattr("kind")?.ne("answer")?
@@ -526,7 +700,7 @@ fn chat_stop_target<'py>(service: &Obj<'py>, chat: &str, id: &str) -> PyResult<O
 }
 
 #[pyfunction]
-fn chat_delete_rows<'py>(
+pub(super) fn chat_delete_rows<'py>(
     repo: &Obj<'py>,
     id: &str,
     user: &str,
@@ -557,7 +731,7 @@ fn chat_delete_rows<'py>(
 }
 
 #[pyfunction]
-fn finish_stream(
+pub(super) fn finish_stream(
     repo: &Obj<'_>,
     chat: &str,
     id: &str,
@@ -587,7 +761,7 @@ fn finish_stream(
 }
 
 #[pyfunction]
-fn finish_local(
+pub(super) fn finish_local(
     repo: &Obj<'_>,
     chat: &str,
     id: &str,
@@ -611,18 +785,13 @@ fn finish_local(
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AnswerBuffer>()?;
+    m.add_class::<LiveAnswers>()?;
+    m.add_function(wrap_pyfunction!(local_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(local_selection, m)?)?;
     m.add_function(wrap_pyfunction!(chat_connection, m)?)?;
     m.add_function(wrap_pyfunction!(chat_set_provider, m)?)?;
     m.add_function(wrap_pyfunction!(active_sender, m)?)?;
-    m.add_function(wrap_pyfunction!(check_queued_cloud, m)?)?;
     m.add_function(wrap_pyfunction!(chat_preview, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_cloud_submission, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_local_submission, m)?)?;
     m.add_function(wrap_pyfunction!(read_answer, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_before_send, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_stop_target, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_delete_rows, m)?)?;
-    m.add_function(wrap_pyfunction!(finish_stream, m)?)?;
-    m.add_function(wrap_pyfunction!(finish_local, m)?)?;
     Ok(())
 }

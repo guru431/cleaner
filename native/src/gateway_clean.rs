@@ -162,7 +162,7 @@ fn strings<'py>(
 }
 
 #[pyfunction]
-fn agent_map<'py>(value: &Obj<'py>, callback: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn agent_map<'py>(value: &Obj<'py>, callback: &Obj<'py>) -> PyResult<Obj<'py>> {
     strings(value, callback, Skip::Restore, "", 0)
 }
 

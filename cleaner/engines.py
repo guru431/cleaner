@@ -66,25 +66,10 @@ class Engines:
 
     def status(self) -> dict[str, object]:
         """Для страницы настроек: задан ли ключ (значение не показывается) и какие модели на диске."""
-        return {
-            "key": bool(self.key),
-            "models": {spec.directory: (self.models_dir / spec.directory).is_dir() for spec in models.SPECS},
-        }
+        return rust.model_status(self.models_dir, models.SPECS, bool(self.key))
 
     def client(self, settings: LocalSettings | None = None) -> LocalLLM:
-        if settings is None:
-            settings = local_settings(self.repo)
-        if not self.key:
-            raise DetectorError(f"Локальная модель недоступна: в окружении службы не задан ключ шлюза {GATEWAY_KEY_ENV}")
-        try:
-            check_address(settings.url, settings.trusted)        # и при каждом использовании, а не только в форме
-        except ValueError as exc:
-            raise DetectorError(f"Адрес локальной модели отклонён: {exc}") from None
-        config = LocalLLMConfig(settings.url, settings.model, self.key, ocr_model=settings.ocr_model)
-        with self._lock:
-            if self._client is None or self._client.config != config:
-                self._client = LocalLLM(config, self._transport)
-            return self._client
+        return rust.local_client(self, settings)
 
     def extractor(self) -> Extractor:
         """Разбор файлов; страницы сканов — через шлюз в ocr-ru или в модель распознавания из настроек (раздел 9)."""
@@ -97,10 +82,7 @@ class Engines:
 
     def llm(self) -> LlmLayer:
         """Слой 5 через шлюз; схема ответа — параметром или текстом запроса, по настройке (проверка E задачи 3)."""
-        settings = local_settings(self.repo)
-        return LlmLayer(self.client(settings), send_schema=settings.schema)
+        return rust.local_layer(self, False)
 
     def risk(self) -> Callable[[str], list[risk.Guess]]:
-        settings = local_settings(self.repo)
-        client = self.client(settings)
-        return lambda sanitized: risk.check(client, sanitized, settings.schema)
+        return rust.local_layer(self, True)

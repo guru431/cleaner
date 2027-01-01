@@ -7,7 +7,7 @@ use pyo3::exceptions::{PyKeyError, PyTypeError};
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn agent_save_receipt(
+pub(super) fn agent_save_receipt(
     repo: &Obj<'_>,
     call: &Obj<'_>,
     proto: &Obj<'_>,

@@ -13,10 +13,7 @@ from cleaner.native import rust
 
 _SUFFIXES = Path(__file__).resolve().parents[2] / "data" / "internal_suffixes.txt"
 # Встроенный список внутренних суффиксов (FR-10.5); дополнения администратора — set_extra_suffixes.
-INTERNAL_SUFFIXES = tuple(dict.fromkeys(
-    line.strip().lower() for line in _SUFFIXES.read_text(encoding="utf-8").splitlines()
-    if line.strip() and not line.lstrip().startswith("#")
-))
+INTERNAL_SUFFIXES = rust.internal_suffixes(_SUFFIXES.read_text(encoding="utf-8"))
 # Предел имени DNS. Имя длиннее целиком не записывается (resolve) и в деревья поиска не берётся (surrogates, restore).
 MAX_NAME = 253
 # Точка в регулярном выражении: «\.» («^srv01\.contoso\.ru$») и «\\.» — то же выражение внутри строки JSON, Java, C#
@@ -40,10 +37,7 @@ _private = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None, include_ps
 
 
 def normalize_suffixes(values: tuple[str, ...]) -> tuple[str, ...]:
-    if not values:
-        return ()
-    cleaned = {value.strip().lower() for value in values}
-    return tuple(sorted(cleaned.difference(INTERNAL_SUFFIXES, {""})))
+    return rust.normalize_suffixes(values, INTERNAL_SUFFIXES)
 
 
 def active_suffixes() -> tuple[str, ...]:
@@ -82,9 +76,7 @@ def set_extra_suffixes(values: tuple[str, ...]) -> bool:
 
 def split_name(name: str) -> tuple[list[str], str]:
     """Части слева от регистрируемого домена и сам домен. Для неизвестного суффикса домен — ''."""
-    lookup = _known_suffix if len(name) <= MAX_NAME else _domain_size
-    tail = lookup(name, active_suffixes())
-    return rust.split_name(name, tail, False)
+    return rust.host_split(name, active_suffixes(), _known_suffix, _domain_size, MAX_NAME, False)
 
 
 def private_suffix(name: str) -> tuple[str, str]:
@@ -96,8 +88,7 @@ def private_suffix(name: str) -> tuple[str, str]:
 def parts(name: str) -> tuple[list[str], str]:
     """Части, которые подменяются по отдельности: слева от домена и сам домен. Для неизвестного
     суффикса домен — две последние части."""
-    lookup = _known_suffix if len(name) <= MAX_NAME else _domain_size
-    return rust.split_name(name, lookup(name, active_suffixes()), True)
+    return rust.host_split(name, active_suffixes(), _known_suffix, _domain_size, MAX_NAME, True)
 
 
 def has_known_suffix(name: str) -> bool:
@@ -109,8 +100,7 @@ def has_known_suffix(name: str) -> bool:
 
 def _domain_size(name: str, values: tuple[str, ...]) -> int:
     """Число частей регистрируемого домена, 0 для имени с неизвестным суффиксом."""
-    result = _extract_for(values)(name.lower())
-    return result.suffix.count(".") + 1 + bool(result.domain) if result.suffix else 0
+    return rust.domain_size(name, _extract_for(values))
 
 
 _known_suffix = lru_cache(maxsize=65536)(_domain_size)

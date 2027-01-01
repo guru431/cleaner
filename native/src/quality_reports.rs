@@ -12,6 +12,11 @@ type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
 type Targets = Vec<(String, Option<f64>)>;
 
+#[path = "quality_command.rs"]
+mod command;
+#[path = "quality_measure.rs"]
+mod measure;
+
 #[pyfunction]
 fn eval_interval(hidden: usize, total: usize) -> Option<(f64, f64)> {
     if total == 0 {
@@ -26,6 +31,7 @@ fn eval_interval(hidden: usize, total: usize) -> Option<(f64, f64)> {
     Some(((center - width).max(0.), (center + width).min(1.)))
 }
 
+#[pyfunction(name = "eval_share")]
 fn share(part: i64, whole: i64) -> String {
     if whole == 0 {
         "—".to_owned()
@@ -35,7 +41,7 @@ fn share(part: i64, whole: i64) -> String {
 }
 
 #[pyfunction]
-fn eval_confidence(part: usize, whole: usize) -> String {
+pub(crate) fn eval_confidence(part: usize, whole: usize) -> String {
     let fraction = share(part as i64, whole as i64);
     if let Some((lower, upper)) = eval_interval(part, whole) {
         format!("{fraction}; 95% [{lower:.3}, {upper:.3}]")
@@ -567,6 +573,9 @@ fn eval_record<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    measure::register(m)?;
+    command::register(m)?;
+    m.add_function(wrap_pyfunction!(share, m)?)?;
     m.add_function(wrap_pyfunction!(eval_impact, m)?)?;
     m.add_function(wrap_pyfunction!(eval_measurement, m)?)?;
     m.add_function(wrap_pyfunction!(eval_record, m)?)?;

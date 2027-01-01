@@ -114,7 +114,7 @@ fn links_digest(links: &Dict<'_>) -> PyResult<String> {
 }
 
 #[pyfunction]
-fn gold_revision(
+pub(super) fn gold_revision(
     conn: &Obj<'_>,
     key: &[u8],
     item: &str,
@@ -289,7 +289,10 @@ fn check_annotation(
 }
 
 #[pyfunction]
-fn gold_overview<'py>(repo: &Obj<'py>, matrix: &Obj<'py>) -> PyResult<(usize, Obj<'py>)> {
+pub(super) fn gold_overview<'py>(
+    repo: &Obj<'py>,
+    matrix: &Obj<'py>,
+) -> PyResult<(usize, Obj<'py>)> {
     let conn = repo.getattr("conn")?;
     let version = one(&conn, "PRAGMA data_version", ())?.get_item(0)?;
     let previous = repo.getattr("_gold_overview")?;
@@ -308,7 +311,7 @@ fn gold_overview<'py>(repo: &Obj<'py>, matrix: &Obj<'py>) -> PyResult<(usize, Ob
 }
 
 #[pyfunction]
-fn save_gold(
+pub(super) fn save_gold(
     repo: &Obj<'_>,
     user: Option<&str>,
     text: &str,
@@ -390,7 +393,7 @@ fn save_gold(
 }
 
 #[pyfunction]
-fn remove_chat_rows(
+pub(super) fn remove_chat_rows(
     conn: &Obj<'_>,
     key: &[u8],
     chat: &str,

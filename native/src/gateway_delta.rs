@@ -198,32 +198,6 @@ impl AgentDelta {
     }
 }
 
-#[pyfunction]
-fn agent_restore_step<'py>(
-    owner: &Obj<'py>,
-    restore: &Obj<'py>,
-    value: &Obj<'py>,
-    exact: bool,
-    limit: &Obj<'py>,
-) -> PyResult<Obj<'py>> {
-    let result = restore.call1((value,))?;
-    let size = result.extract::<&str>()?.len();
-    let remaining = owner.getattr("remaining")?.extract::<usize>()?;
-    let arguments = owner.getattr("arguments")?.extract::<usize>()?;
-    if size > remaining || exact && size > arguments {
-        return Err(PyErr::from_value(
-            limit.call1(("response_expansion_limit",))?,
-        ));
-    }
-    owner.setattr("remaining", remaining - size)?;
-    if exact {
-        owner.setattr("arguments", arguments - size)?;
-    }
-    Ok(result)
-}
-
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<AgentDelta>()?;
-    export!(m, agent_restore_step);
-    Ok(())
+    m.add_class::<AgentDelta>()
 }

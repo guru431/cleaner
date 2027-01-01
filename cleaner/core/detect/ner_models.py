@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 
 from cleaner.core.detect.base import DetectorError
-from cleaner.core.detect.ner import THRESHOLD, Found, NerLayer, windows
+from cleaner.core.detect.ner import THRESHOLD, Found, NerLayer
 from cleaner.models import GLINER_DIR, RUBERT_DIR
 from cleaner.native import rust
 
@@ -43,24 +43,7 @@ class RubertTagger:
         )
 
     def tag(self, text: str, *, progress=None) -> list[Found]:
-        if not text.strip():
-            return []
-        with _RUN:
-            # Keep each window's offsets, reusing logits only for identical model inputs in this call.
-            chunks = list(self._pipe.preprocess(text, **(self._pipe._preprocess_params | {"is_split_into_words": False})))
-
-        def tokens(chunk):
-            with _RUN:
-                return tuple(chunk[k].numpy().tobytes() for k in self._pipe.tokenizer.model_input_names if k in chunk)
-
-        def forward(chunk):
-            with _RUN:
-                return self._pipe.forward(chunk)
-
-        outputs = rust.rubert_outputs(chunks, tokens, forward, progress)
-        with _RUN:
-            entities = self._pipe.postprocess(outputs, **self._pipe._postprocess_params)
-        return rust.model_entities(Found, entities, None)
+        return rust.tag_rubert(self._pipe, text, _RUN, progress, Found)
 
 
 class GlinerTagger:
@@ -86,16 +69,7 @@ class GlinerTagger:
             self._model.eval()
 
     def tag(self, text: str, *, progress=None) -> list[Found]:
-        size = min(200, self._model.config.max_len)
-        splitter = self._model.data_processor.words_splitter
-        # Repeated log/table windows share inference only inside this document.
-        offsets = windows(text, size, min(40, size - 1), splitter=splitter)
-
-        def infer(batch):
-            with _RUN:
-                return self._model.inference(batch, list(GLINER_LABELS), threshold=THRESHOLD, batch_size=len(batch))
-
-        return rust.gliner_entities(text, offsets, infer, progress, Found)
+        return rust.tag_gliner(self._model, text, _RUN, GLINER_LABELS, THRESHOLD, progress, Found)
 
 
 class NerModels:

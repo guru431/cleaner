@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 from cleaner.native import rust
 from cleaner.core.restore import (
-    LinkContext, RestoreLimit, SecretGuard, link_spans, open_ends,
+    LinkContext, RestoreLimit, link_spans, open_ends,
     opener_tail, originals, pending_opener,
 )
 from cleaner.core.types import ChatState, EntityType, Settings
@@ -30,36 +30,9 @@ ARGUMENT_BYTES = 2 * 1024 * 1024
 LINK_BYTES = 32 * 1024          # удержание незакрытой ссылки в тексте для браузера (ключ client), дальше — без восстановления
 
 
-class RestorationBudget:
-    """Aggregate restored text and tool argument bytes, shared by all blocks and choices of one response."""
-
-    def __init__(self):
-        self.remaining = RESTORED_BYTES
-        self.arguments = ARGUMENT_BYTES
-        self.guard: SecretGuard | None = None       # настройка ключа: секреты в адресах чужих узлов не восстанавливаются
-        self._text: Callable[[str], str] | None = None
-
-    def original(
-        self, state: ChatState, settings: Settings, *, exact: bool = False, links: bool = False,
-        link_context: LinkContext | None = None,
-    ) -> Callable[[str], str]:
-        """links — текст для браузера (ключ client): замены внутри ссылок на чужие узлы остаются (FR-7.8)."""
-        restore = originals(state, settings, exact=exact, max_bytes=ARGUMENT_BYTES if exact else RESTORED_BYTES,
-                            guard=self.guard if exact else None, links=links and not exact, link_context=link_context)
-        if not exact:
-            self._text = restore
-
-        def checked(value: str) -> str:
-            return rust.agent_restore_step(self, restore, value, exact, RestoreLimit)
-
-        return checked
-
-    def counters(self) -> dict[str, int] | None:
-        """Счётчики восстановления текста модели за весь ответ (все блоки и варианты) — для события restore и отчёта
-        «Сохранность меток»; None — текста в ответе не было. Аргументы инструментов не в счёт: они восстанавливаются
-        только по точным записям замен (10.3), искажённую или неизвестную метку там не видно, и их точные метки
-        занижали бы долю искажённых."""
-        return self._text.counters() if self._text is not None else None    # type: ignore[attr-defined]
+# Один бюджет на все части и варианты ответа. Аргументы инструментов
+# восстанавливаются точно и не попадают в счётчики обычного текста.
+RestorationBudget = rust.RestorationBudget
 
 
 _WS = " \n\t\r"                 # границы, после которых режет safe_cut
@@ -134,53 +107,19 @@ class _Block:
     restorer: DeltaRestorer | None = None
 
 
-class AnthropicStream:
+class AnthropicStream(rust.AgentStream):
     """События потока для агента. pairs — для каждого законченного блока text и tool_use пара «блок, как агент пришлёт
     его в истории — блок, как его прислала модель» (журнал out, 7.2)."""
 
     def __init__(self, state: ChatState, settings: Settings):
-        self.state = state
-        self.settings = settings
         self.blocks: dict[int, _Block] = {}
-        self.pairs: list[tuple[dict, dict]] = []
-        self.budget = RestorationBudget()
-        self._text: Callable[[str], str] | None = None
-        self._exact: Callable[[str], str] | None = None
-
-    def _restore_text(self, text: str) -> str:
-        if self._text is None:
-            self._text = self.budget.original(self.state, self.settings)
-        return self._text(text)
-
-    def _restore_input(self, value: object) -> object:
-        if self._exact is None:
-            self._exact = self.budget.original(self.state, self.settings, exact=True)
-        return map_strings(value, self._exact)
 
     @staticmethod
     def finished(event: dict) -> bool:
         return rust.agent_finished("anthropic", event, None)
 
-    def _open(self, kind: str, start: dict) -> _Block:
-        restorer = DeltaRestorer(self.state, self.settings, self._restore_text) if kind == "text" else None
-        return _Block(kind, start, restorer=restorer)
-
     def feed(self, event: dict) -> list[dict]:
-        return rust.agent_anthropic_feed(event, self.blocks, self._open, self._restore_input, self.pairs)
-
-    def _text_delta(self, block: _Block, index: int, text: str) -> list[dict]:
-        if not text:
-            return []
-        block.shown.append(text)
-        return [{"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}}]
-
-    def _close(self, block: _Block, index: int) -> list[dict]:
-        """Конец блока: остаток текста или аргументы целиком; пара — в pairs."""
-        return rust.agent_anthropic_close(block, index, self._restore_input, self.pairs)
-
-    @staticmethod
-    def _json_delta(index: int, partial: str) -> dict:
-        return {"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": partial}}
+        return rust.agent_anthropic_feed(event, self)
 
     def cut(self) -> list[dict]:
         """Поток оборвался: несколько знаков текста и незаконченные аргументы — как пришли; пар у этих блоков нет."""
@@ -188,4 +127,4 @@ class AnthropicStream:
 
     def complete(self, message: dict) -> dict:
         """Ответ без потока: тот же текст, что дала бы склейка дельт, и те же аргументы."""
-        return rust.agent_anthropic_complete(message, self._restore_text, self._restore_input, self.pairs)
+        return rust.agent_anthropic_complete(message, self._restore_text, self._restore_exact, self.pairs)

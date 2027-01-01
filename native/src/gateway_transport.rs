@@ -3,6 +3,7 @@
 use super::super::stream::{self, Error, Events, Lines};
 use super::*;
 use pyo3::exceptions::{PyOverflowError, PyUnicodeError};
+use pyo3::types::PyIterator;
 use std::borrow::Cow;
 
 fn transport_error(e: Error) -> PyErr {
@@ -66,6 +67,28 @@ impl AgentLines {
     }
     fn finish<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyString>>> {
         self.read(py, true)
+    }
+    // Pull one line at a time: never pre-read a second event before the
+    // consumer has had a chance to stop or cancel the transport.
+    fn read_from<'py>(
+        &mut self,
+        chunks: &Bound<'py, PyIterator>,
+    ) -> PyResult<Option<Bound<'py, PyString>>> {
+        let py = chunks.py();
+        loop {
+            if let Some(line) = self.read(py, false)? {
+                return Ok(Some(line));
+            }
+            let Some(chunk) = chunks.clone().next().transpose()? else {
+                return self.finish(py);
+            };
+            if let Ok(bytes) = chunk.cast::<PyBytes>() {
+                self.push(bytes.as_bytes())?;
+            } else {
+                let bytes = py.get_type::<PyBytes>().call1((chunk,))?;
+                self.push(bytes.cast::<PyBytes>()?.as_bytes())?;
+            }
+        }
     }
 }
 impl AgentLines {
@@ -136,6 +159,23 @@ impl AgentBody {
     }
 }
 
+#[pyfunction]
+fn agent_body<'py>(
+    chunks: &Obj<'py>,
+    limit: usize,
+    strict: bool,
+    secrets: Vec<Py<PyBytes>>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let py = chunks.py();
+    let mut body = AgentBody::new(py, limit, strict, secrets);
+    for chunk in chunks.try_iter()? {
+        if !body.push(chunk?.extract()?)? {
+            break;
+        }
+    }
+    body.finish(py)
+}
+
 #[pyclass(module = "_cleaner_core")]
 struct AgentEvents(Events);
 #[pymethods]
@@ -151,6 +191,34 @@ impl AgentEvents {
             .map_err(transport_error)?
             .map(|s| PyString::new(py, s)))
     }
+    fn read_from<'py>(
+        &mut self,
+        lines: &Bound<'py, PyIterator>,
+        done: &Obj<'py>,
+        error: &Obj<'py>,
+    ) -> PyResult<Option<Obj<'py>>> {
+        let py = lines.py();
+        for line in lines.clone() {
+            let Some(payload) = self.feed(py, line?.extract()?)? else {
+                continue;
+            };
+            if payload == "[DONE]" {
+                return Ok(Some(done.clone()));
+            }
+            let reason = match py.import("json")?.call_method1("loads", (payload,)) {
+                Ok(event) if event.is_instance_of::<PyDict>() => return Ok(Some(event)),
+                Ok(_) => "неверный формат события потока ответа",
+                Err(err) if err.is_instance_of::<PyValueError>(py) => {
+                    "повреждённое событие потока ответа"
+                }
+                Err(err) => return Err(err),
+            };
+            return Err(PyErr::from_value(error.call1((reason,))?));
+        }
+        // SSE discards pending data at EOF. The caller still verifies a
+        // protocol-level stop event before marking a response complete.
+        Ok(None)
+    }
 }
 
 #[pyfunction]
@@ -161,6 +229,89 @@ fn agent_redact_piece(text: &str, key: &str) -> (String, String) {
 #[pyfunction]
 fn agent_session_id(seed: &str) -> String {
     stream::session_id(seed)
+}
+
+#[pyfunction]
+fn provider_reason(reason: &str, status: Option<i64>, kind: &str) -> (String, String) {
+    // These are the only strings, apart from the adapter's own fixed reason,
+    // that may enter the audit log. Provider detail remains a separate field.
+    let status = status.unwrap_or_default();
+    let reason = if reason.is_empty() {
+        match status {
+            400 => "провайдер отклонил запрос",
+            401 | 403 => "провайдер отклонил ключ подключения",
+            404 => "у провайдера нет такого адреса или модели",
+            408 => "провайдер не ответил вовремя",
+            413 => "запрос слишком длинный для провайдера",
+            429 => "превышен предел запросов или средств у провайдера",
+            500.. => "сбой на стороне провайдера",
+            _ => "провайдер прервал ответ ошибкой",
+        }
+    } else {
+        reason
+    };
+    let kind = match kind {
+        "api_error"
+        | "authentication_error"
+        | "billing_error"
+        | "context_length_exceeded"
+        | "insufficient_quota"
+        | "invalid_api_key"
+        | "invalid_request_error"
+        | "model_not_found"
+        | "not_found_error"
+        | "overloaded_error"
+        | "permission_error"
+        | "rate_limit_error"
+        | "rate_limit_exceeded"
+        | "request_too_large"
+        | "server_error" => kind,
+        _ => "",
+    };
+    let message = match (status, kind) {
+        (0, "") => reason.to_owned(),
+        (0, _) => format!("{reason} ({kind})"),
+        (_, "") => format!("{reason} (код {status})"),
+        _ => format!("{reason} (код {status}, {kind})"),
+    };
+    (message, kind.to_owned())
+}
+
+#[pyfunction]
+fn cloud_error<'py>(response: &Obj<'py>, key: &str, limit: usize) -> PyResult<Obj<'py>> {
+    let py = response.py();
+    let module = py.import("cleaner.egress.cloud")?;
+    let status = response.getattr("status_code")?.extract::<u16>()?;
+    let options = PyDict::new(py);
+    options.set_item("status", status)?;
+    if (300..400).contains(&status) {
+        return module.call_method(
+            "ProviderError",
+            ("провайдер ответил переадресацией — она не выполняется",),
+            Some(&options),
+        );
+    }
+    let raw = match agent_body(&response.call_method0("iter_bytes")?, limit, true, vec![]) {
+        Ok(raw) => raw,
+        Err(err) if err.is_instance_of::<PyOverflowError>(py) => {
+            return module.call_method("ProviderError", (), Some(&options));
+        }
+        Err(err) => return Err(err),
+    };
+    let mut body = match py.import("json")?.call_method1("loads", (&raw,)) {
+        Ok(body) => body,
+        Err(err) if err.is_instance_of::<PyValueError>(py) => raw
+            .call_method1("decode", ("utf-8", "replace"))?
+            .call_method0("strip")?,
+        Err(err) => return Err(err),
+    };
+    if let Some(error) = member(&body, "error")?
+        && error.is_truthy()?
+    {
+        body = error;
+    }
+    let error = module.call_method1("provider_error", (body, status))?;
+    module.call_method1("_scrub", (error, key))
 }
 
 #[pyfunction]
@@ -254,11 +405,14 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AgentBody>()?;
     export!(
         m,
+        agent_body,
         agent_safe_cut,
         agent_cut,
         agent_redact_piece,
         agent_session_id,
         agent_scrub,
+        cloud_error,
+        provider_reason,
         agent_check_extra,
         agent_raw,
         agent_secrets,

@@ -1,7 +1,4 @@
 """Вход в отдельную учётную запись Cleaner через подтверждение личности в Studio."""
-import base64
-import hmac
-import json
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -9,9 +6,8 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from cleaner.egress import studio_oidc
 from cleaner.native import rust
-from cleaner.storage import crypto
 from cleaner.web import auth, routes_auth
-from cleaner.web.deps import WORKSPACE_COOKIE, Viewer, get_admin, get_form, is_workspace, page, repo_of, session_hash
+from cleaner.web.deps import SESSION_LIMITS, WORKSPACE_COOKIE, Viewer, get_admin, get_form, page, repo_of
 from cleaner.web.routes_api import StudioBody
 
 router = APIRouter()
@@ -40,44 +36,8 @@ def workspace(request: Request) -> Response:
 
 @router.post("/studio/workspace")
 def workspace_session(request: Request, body: WorkspaceGrant) -> Response:
-    oidc = _provider(request)
-    if not is_workspace(request) or request.headers.get("sec-fetch-dest") != "empty":
-        raise HTTPException(403)
-    throttle = request.app.state.workspace_throttle
-    address = request.client.host if request.client else ""
-    if wait := throttle.attempt(address):
-        raise HTTPException(429, headers={"Retry-After": str(int(wait) + 1)})
-    try:
-        identity = oidc.workspace_identity(body.grant)
-    except studio_oidc.Refused:
-        raise HTTPException(403, "Studio не подтвердила вход в Cleaner") from None
-    except studio_oidc.Unavailable:
-        throttle.cancel(address)
-        raise HTTPException(503, "Studio пока недоступна для входа") from None
-    throttle.succeeded(address)
-    repo = repo_of(request)
-    login = identity.login if studio_oidc.PROFILE_LOGIN.fullmatch(identity.login) else ""
-    routes_auth._drop_expired(request)
-    token = request.cookies.get(WORKSPACE_COOKIE, "")
-    token_hash = session_hash(token, workspace=True) if token else ""
-    existing = repo.session(token_hash) if token else None
-    studio = repo.studio_session(token_hash) if existing else None
-    user_id = repo.studio_user(oidc.issuer, identity.subject, login)
-    if user_id is None:
-        raise HTTPException(403, "Доступ к Cleaner для этой учётной записи Studio отключён")
-    reused = (existing and existing.user_id == user_id and studio and studio.issuer == oidc.issuer
-              and studio.subject == identity.subject
-              and hmac.compare_digest(repo.studio_session_token(token_hash, studio), identity.access_token)
-              and repo.checked_studio_session(token_hash))
-    if not reused:
-        token, csrf = auth.new_token(), auth.new_token()
-        if not repo.create_studio_session(oidc.issuer, identity.subject, login, session_hash(token, workspace=True), csrf,
-                                          identity.access_token):
-            raise HTTPException(403, "Доступ к Cleaner для этой учётной записи Studio отключён")
-        if existing:
-            repo.delete_session(token_hash)
-        repo.audit("login", user_id, via="studio")
-    target = rust.workspace_target(repo, body.chat, user_id)
+    token, target = rust.workspace_login(request, _provider(request), body.grant, WORKSPACE_COOKIE,
+                                         body.chat, SESSION_LIMITS)
     response = JSONResponse({"target": target})
     auth.set_workspace_cookie(response, WORKSPACE_COOKIE, token)
     return response
@@ -90,12 +50,10 @@ def _aad(oidc: studio_oidc.StudioOIDC) -> str:
 @router.get("/login/studio")
 def login(request: Request) -> Response:
     oidc = _provider(request)
-    state, nonce, verifier = auth.new_token(), auth.new_token(), auth.new_token()
-    expiry = request.app.state.clock.now() + _FLOW_TIME
-    flow = json.dumps([state, nonce, verifier, expiry.isoformat(timespec="seconds")]).encode()
-    sealed = crypto.seal(repo_of(request).global_key, flow, _aad(oidc))
+    state, nonce, verifier, cookie = rust.begin_studio_flow(
+        repo_of(request).global_key, _aad(oidc), request.app.state.clock.now() + _FLOW_TIME)
     response = RedirectResponse(oidc.authorize(state, nonce, verifier), status_code=303)
-    response.set_cookie(_FLOW_COOKIE, base64.urlsafe_b64encode(sealed).decode("ascii"),
+    response.set_cookie(_FLOW_COOKIE, cookie,
                         max_age=int(_FLOW_TIME.total_seconds()), httponly=True, samesite="lax", secure=True,
                         path="/")
     return response
@@ -106,41 +64,19 @@ def _failed(request: Request, status: int, message: str) -> Response:
 
 
 def _unpack(request: Request, oidc: studio_oidc.StudioOIDC, now: datetime) -> tuple[str, str, str, str, str]:
-    cookie = request.cookies.get(_FLOW_COOKIE, "")
-    if len(cookie) > 1024 or len(request.scope["query_string"]) > 2048:
-        raise studio_oidc.Refused()
-    query = request.query_params
-    states, codes = query.getlist("state"), query.getlist("code")
-    if len(states) != 1 or len(codes) != 1 or "error" in query:
-        raise studio_oidc.Refused()
     try:
-        encrypted = base64.b64decode(cookie, altchars=b"-_", validate=True)
-        flow = crypto.unseal(repo_of(request).global_key, encrypted, _aad(oidc))
-        state, nonce, verifier, expiry = rust.studio_flow(flow, codes[0])
-        if datetime.fromisoformat(expiry) <= now:
-            raise studio_oidc.Refused()
-    except (crypto.CryptoError, ValueError, TypeError):
+        return rust.open_studio_flow(request, _FLOW_COOKIE, repo_of(request).global_key, _aad(oidc), now)
+    except (ValueError, TypeError):
         raise studio_oidc.Refused() from None
-    if not hmac.compare_digest(states[0].encode(), state.encode()):
-        raise studio_oidc.Refused()
-    return codes[0], state, nonce, verifier, expiry
 
 
 def _finish(request: Request, oidc: studio_oidc.StudioOIDC) -> Response:
-    repo = repo_of(request)
     now = request.app.state.clock.now()
     code, state, nonce, verifier, expiry = _unpack(request, oidc, now)
     identity = oidc.exchange(code, verifier, nonce, now)
-    if not repo.consume_studio_flow(auth.token_hash(state), expiry):
-        raise studio_oidc.Refused()
-    token, csrf = auth.new_token(), auth.new_token()
-    login = identity.login if studio_oidc.PROFILE_LOGIN.fullmatch(identity.login) else ""
-    user_id = repo.create_studio_session(oidc.issuer, identity.subject, login, auth.token_hash(token), csrf,
-                                         identity.access_token)
-    if user_id is None:
+    token = rust.complete_studio_flow(request.app.state, oidc.issuer, identity, state, expiry, SESSION_LIMITS)
+    if token is None:
         return _failed(request, 403, "Доступ к Cleaner для этой учётной записи Студии отключён.")
-    routes_auth._drop_expired(request)
-    repo.audit("login", user_id, via="studio")
     # Новый документ завершает переход с другого сайта. После него браузер отправит строгую cookie Cleaner.
     response = page(request, "studio_redirect.html", None, target="/chats", label="Открыть Cleaner")
     routes_auth._set_session_cookie(request, response, token)
@@ -164,10 +100,5 @@ def callback(request: Request) -> Response:
 def change(request: Request, subject: str, form: dict[str, str] = Depends(get_form),
            viewer: Viewer = Depends(get_admin)) -> Response:
     oidc, repo = _provider(request), repo_of(request)
-    enabled = form.get("enabled")
-    if not studio_oidc.SUBJECT.fullmatch(subject) or enabled not in {"yes", "no"}:
-        raise HTTPException(400, "Неверное изменение доступа через Студию")
-    if not repo.set_studio_access(oidc.issuer, subject, enabled == "yes"):
-        raise HTTPException(404, "Разрешение на вход не найдено")
-    repo.audit("studio_access_granted" if enabled == "yes" else "studio_access_revoked", viewer.user.id)
+    rust.change_studio_access(repo, oidc.issuer, subject, form.get("enabled"), viewer.user.id)
     return RedirectResponse("/settings/users", status_code=303)

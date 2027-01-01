@@ -5,9 +5,7 @@
 from __future__ import annotations
 
 import csv
-import ctypes
 import io
-import math
 import re
 import zipfile
 import zlib
@@ -16,7 +14,6 @@ from contextlib import closing, contextmanager
 from copy import copy
 from dataclasses import dataclass
 from email import message_from_bytes
-from email.message import Message
 from pathlib import PurePath
 from typing import Protocol
 from xml.parsers import expat
@@ -40,8 +37,7 @@ _PDF_FORM_DEPTH = 8                 # при достижении предела
 # Цифровой заголовок вне изображения не засчитывается, а штамп или номер поверх скана (десятки знаков) много ниже
 # порога. Редкий скан почти без текста распознаётся заново — дольше, но без потери текста.
 _LAYER_AREA = 1500
-# Распознавание одной страницы в ocr-ru (замер аудита 09.11.2026 — около 72 с) — только для оценки при загрузке.
-OCR_PAGE_SECONDS = 72
+PdfEstimate = rust.PdfEstimate
 # Непробельные знаки слоя — оценка текста снизу: Markdown Docling добавляет пробелы и разметку.
 _PDF_TOO_LONG = "Документ слишком большой: его текст заведомо длиннее {} знаков. Разделите его на части"
 _WORDS = re.compile(r"\w+")
@@ -134,80 +130,21 @@ class _OtherPart(Exception):
     у документа и презентации не основной текст и не слайд. Дальше первого элемента она не читается."""
 
 
-def _parse(package: zipfile.ZipFile, part: zipfile.ZipInfo, parser, enough: Callable[[], bool]) -> None:
+def _parse(package: zipfile.ZipFile, part: zipfile.ZipInfo, parser, enough: Callable[[], bool] | None = None) -> None:
     """Часть пакета потоком expat: распакованный XML целиком в памяти не держится, чтение останавливается, как
     только enough(). Часть, которая не читается, пропускается: такой файл не откроет и Docling, он откажет сам."""
     try:
         with package.open(part) as stream:
-            while not enough() and (chunk := stream.read(1 << 20)):
+            while (enough is None or not enough()) and (chunk := stream.read(1 << 20)):
                 parser.Parse(chunk, False)
     except (_OtherPart, expat.ExpatError, ValueError, OverflowError, zipfile.BadZipFile, EOFError, NotImplementedError,
             RuntimeError, zlib.error):
         pass
 
 
-class _Text:
+def _Text(kind: str, max_chars: int):
     """Потоковая оценка размера Office. Expat передаёт события в Rust до первого превышения лимита."""
-
-    def __init__(self, kind: str, max_chars: int):
-        self.scan = rust.OfficeScan(kind)
-        self.limits = max_chars, _CELL_CHARS, _SHEET_AREA
-        self.buffer = kind != "xlsx"
-
-    @property
-    def chars(self):
-        return self.scan.chars
-
-    def full(self):
-        return self.scan.exceeded(*self.limits) is not None
-
-    def _start(self, name, attrs):
-        status = self.scan.on_start(name, attrs)
-        if status is None:
-            raise ExtractError(_MISMATCH)
-        if not status:
-            raise _OtherPart
-
-    def read(self, package, part, *, visible=True):
-        self.scan.begin_part(visible)
-        parser = expat.ParserCreate()
-        parser.buffer_text = self.buffer
-        parser.StartElementHandler, parser.EndElementHandler = self._start, self.scan.on_end
-        parser.CharacterDataHandler = self.scan.on_text
-        _parse(package, part, parser, self.full)
-
-
-def _hidden_worksheets(package: zipfile.ZipFile) -> set[str]:
-    # Те же типы книги и нормализация связей, которые использует openpyxl.
-    from openpyxl.xml.constants import ARC_WORKBOOK, XLSM, XLSX, XLTM, XLTX
-
-    def read(part: str, tag: str) -> list[dict[str, str]]:
-        rows = []
-        if part in package.NameToInfo:
-            parser = expat.ParserCreate(namespace_separator=" ")
-            def start(name, attrs):
-                if name.rpartition(" ")[2] == tag:
-                    rows.append(attrs)
-            parser.StartElementHandler = start
-            _parse(package, package.getinfo(part), parser, lambda: False)
-        return rows
-
-    return rust.office_hidden(read, (XLTM, XLTX, XLSM, XLSX), ARC_WORKBOOK)
-
-
-def _number_styles(package: zipfile.ZipFile) -> set[str]:
-    """Индексы стилей ячеек с процентами и обязательными ведущими нулями."""
-    from openpyxl.styles.numbers import BUILTIN_FORMATS
-
-    styles = package.NameToInfo.get("xl/styles.xml")
-    if styles is None:
-        return set()
-    formats = {str(key): value for key, value in BUILTIN_FORMATS.items()}
-    scan = rust.NumberStyles(formats)
-    parser = expat.ParserCreate()
-    parser.StartElementHandler, parser.EndElementHandler = scan.start, scan.end
-    _parse(package, styles, parser, lambda: False)
-    return scan.changed()
+    return rust.OfficeReader(kind, (max_chars, _CELL_CHARS, _SHEET_AREA))
 
 
 def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, int, tuple[int, ...]]:
@@ -215,16 +152,11 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, in
     отклонён: ZIP-бомба, слишком много XML, таблица с заведомо длинным текстом или огромной областью листов,
     документ или презентация с заведомо длинным текстом.
     Ответ — число скрытых листов книги (у DOCX и PPTX — 0) и число рисунков пакета, текст которых не распознаётся."""
-    cells = _Text(kind, max_chars)
-    stats = cells.scan
     try:
         package = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
         raise ExtractError(_MISMATCH) from None
     with package:
-        parts = package.infolist()
-        if len(parts) > 10_000:
-            raise ExtractError("Документ содержит слишком много частей")
         def chunks(part):
             bounded = copy(part)
             bounded.file_size += 1
@@ -233,22 +165,10 @@ def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, in
                     yield chunk
 
         try:
-            images, markup, error = rust.check_package(parts, chunks, PurePath, set(_PICTURES), _UNPACKED, _MARKUP)
+            return rust.office_preflight(package, kind, chunks, PurePath, set(_PICTURES),
+                                         (_UNPACKED, _MARKUP), (max_chars, _CELL_CHARS, _SHEET_AREA))
         except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError, zlib.error, ValueError):
             raise ExtractError(_MISMATCH) from None
-        if error == "size":
-            raise ExtractError(f"Документ слишком большой для разбора: без сжатия больше {_UNPACKED // 2**20} МБ")
-        if error == "markup":
-            raise ExtractError(f"Документ слишком большой для разбора: его разметка без сжатия больше "
-                               f"{_MARKUP // 2**20} МБ. Разделите его на части")
-        if error:
-            raise ExtractError(_MISMATCH)
-        hidden = set()
-        if kind == "xlsx":
-            hidden = _hidden_worksheets(package)
-            stats.formatted_styles = _number_styles(package)
-        rust.office_parts(cells, package, parts, markup, hidden, cells.limits, ExtractError)
-    return stats.hidden, images, stats.uncached, tuple(sorted(stats.formatted_columns))
 
 
 @contextmanager
@@ -273,19 +193,6 @@ def _open_pdf(data: bytes):
             pdf.close()
 
 
-def _glyphs(textpage):
-    """Поток границ знаков PDFium. Rust прекращает чтение при достаточном покрытии изображения."""
-    import pypdfium2.raw as pdfium_c
-
-    left, bottom, right, top = (ctypes.c_double() for _ in range(4))
-    for index in range(textpage.count_chars()):
-        code = pdfium_c.FPDFText_GetUnicode(textpage, index)
-        if not 0 < code <= 0x10FFFF or chr(code).isspace():
-            continue
-        if pdfium_c.FPDFText_GetCharBox(textpage, index, left, right, bottom, top):    # порядок в pdfium — лпнв
-            yield left.value, bottom.value, right.value, top.value
-
-
 def _page_kinds(data: bytes, pdf=None) -> list[tuple[str, bool, int]]:
     """Вид страницы, есть ли на ней изображения и непробельных знаков в её слое текста. scan — в слое текста нет
     знаков, а изображение есть: только распознавание; mixed — слой текста есть, но изображения покрывают заметную долю
@@ -299,48 +206,13 @@ def _page_kinds(data: bytes, pdf=None) -> list[tuple[str, bool, int]]:
         import pypdfium2 as pdfium
         import pypdfium2.raw as pdfium_c
 
-        result = []
-        kinds = [pdfium_c.FPDF_PAGEOBJ_IMAGE, pdfium_c.FPDF_PAGEOBJ_FORM]
-        for index in range(len(pdf)):
-            with closing(pdf[index]) as page, closing(page.get_textpage()) as textpage:
-                result.append(rust.pdf_kind(
-                    page, textpage, page.get_objects(filter=kinds, max_depth=_PDF_FORM_DEPTH), _glyphs(textpage),
-                    pdfium_c.FPDF_PAGEOBJ_FORM, _PDF_FORM_DEPTH, pdfium.PdfiumError, ExtractError,
-                    _OCR_SIDE, _IMAGE_SHARE, _LAYER_AREA,
-                ))
-        return result
-
-
-@dataclass(frozen=True)
-class PdfEstimate:
-    """Оценка PDF до разбора (_page_kinds — доли секунды, без Docling и распознавания)."""
-    pages: int
-    ocr_pages: int              # страницы, которые пойдут на распознавание: сканы, смешанные, при ocr_all — все
-    layer_chars: int            # непробельные знаки слоя страниц, которые разберёт Docling: оценка текста снизу
-
-    @property
-    def minutes(self) -> int:
-        return math.ceil(self.ocr_pages * OCR_PAGE_SECONDS / 60)
-
-    def summary(self) -> str:
-        if not self.ocr_pages:
-            return f"страниц {self.pages}"
-        return f"страниц {self.pages}, из них сканов {self.ocr_pages}, ≈{self.minutes} мин распознавания"
-
-    def check(self, max_chars: int) -> None:
-        """Отказ до Docling: текст заведомо длиннее предела, и элемент всё равно отклонили бы — после минут разбора."""
-        if self.layer_chars > max_chars:
-            raise ExtractError(_PDF_TOO_LONG.format(max_chars))
-
-
-def _estimate(found: list[tuple[str, bool, int]], ocr_all: bool) -> PdfEstimate:
-    _, ocr, chars = rust.pdf_plan(found, ocr_all)
-    return PdfEstimate(len(found), len(ocr), chars)
+        return rust.pdf_kinds(pdf, pdfium_c, pdfium.PdfiumError, ExtractError, _PDF_FORM_DEPTH,
+                              (_OCR_SIDE, _IMAGE_SHARE, _LAYER_AREA))
 
 
 def estimate_pdf(data: bytes, ocr_all: bool = False) -> PdfEstimate:
     """Оценка при загрузке (страниц, на распознавание, минут) — до постановки в очередь. ExtractError — PDF не открыть."""
-    return _estimate(_page_kinds(data), ocr_all)
+    return rust.pdf_estimate(_page_kinds(data), ocr_all)
 
 
 def _merge(recognised: str, layer: str) -> str:
@@ -367,17 +239,8 @@ def _render(pdf, number: int) -> bytes:
         return buffer.getvalue()
 
 
-def _empty_email_body(message: Message) -> None:
-    for key in ("Content-Type", "Content-Disposition", "Content-Transfer-Encoding", "Content-ID"):
-        del message[key]
-    message.set_payload("")
-
-
 def _email(data, convert):
-    from email.policy import default
-
-    message = message_from_bytes(data, policy=default)
-    parsed = rust.extract_mail(data, message, message_from_bytes, _empty_email_body, convert)
+    parsed = rust.extract_mail(data, message_from_bytes, convert)
     if parsed is None:
         raise ExtractError(_MISMATCH)
     return parsed

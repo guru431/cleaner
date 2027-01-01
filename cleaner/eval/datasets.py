@@ -5,11 +5,9 @@
 под именем с началом своего sha256 (write_snapshot)."""
 from __future__ import annotations
 
-import json
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from cleaner.core.detect.merge import NAME_WORDS
 from cleaner.core.detect.ner import ADDRESS_GAP_MAX
@@ -72,62 +70,22 @@ def file_sha256(path: Path) -> str:
     return rust.snapshot_hash(path.read_bytes())
 
 
-def _write_atomic(path: Path, data: bytes) -> None:
-    with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
-        temp = Path(handle.name)
-        try:
-            handle.write(data)
-            handle.close()
-            temp.replace(path)
-        finally:
-            temp.unlink(missing_ok=True)
-
-
 def write_snapshot(out: Path, name: str, records: Sequence[dict], source: str, revision: str, pinned: bool) -> Path:
     """Примеры с разметкой — в <имя>.jsonl с манифестом. Если там уже другой снимок, он переносится рядом
     (<имя>-<начало его sha256>.jsonl, с манифестом, если он был): основное имя — у нового снимка, иначе снимок до
     манифестов или прежнего конвертера оставался по пути, который документирован, и проверка отправляла скачивать
     заново по кругу. Базовый замер привязан к отпечатку набора: сравнение с новым снимком скажет, что набор другой."""
-    data, digest, kept = rust.snapshot_data(records)
-    path = out / f"{name}.jsonl"
-    if path.exists() and (previous := file_sha256(path)) != digest:
-        moved = out / f"{name}-{previous[:12]}.jsonl"
-        path.replace(moved)
-        if manifest_path(path).exists():
-            manifest_path(path).replace(manifest_path(moved))
-    _write_atomic(path, data)
-    manifest = {
-        "name": name, "source": source, "revision": revision, "pinned": pinned, "sha256": digest,
-        "converter": CONVERTER, "examples": kept,
-    }
-    _write_atomic(manifest_path(path), json.dumps(manifest, ensure_ascii=False, indent=1).encode("utf-8"))
-    return path
+    return rust.write_snapshot(out, name, records, source, revision, pinned, CONVERTER)
 
 
 def check_snapshot(path: Path, *, sha256: str | None = None) -> tuple[str, dict | None, list[str]]:
     """Имя набора (для базового замера и паспорта), манифест и расхождения снимка с ним."""
-    try:
-        manifest = json.loads(manifest_path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        manifest = None
-    if isinstance(manifest, dict) and sha256 is None:
-        sha256 = file_sha256(path)
-    return rust.snapshot_check(path.stem, manifest, sha256, CONVERTER)
+    return rust.inspect_snapshot(path, sha256, CONVERTER)
 
 
 def read_snapshot(path: Path) -> tuple[str, bytes, dict]:
     """Контрольная сумма и разметка получаются из одних прочитанных байтов."""
-    data = path.read_bytes()
-    digest = rust.snapshot_hash(data)
-    _, manifest, problems = check_snapshot(path, sha256=digest)
-    if manifest is None:
-        status = "missing"
-    elif manifest.get("sha256") != digest:
-        status = "mismatch"
-    else:
-        status = "match"
-    source = snapshot_metadata((manifest or {}) | {"sha256": digest, "manifest_status": status})
-    return source.get("name", ""), data, source | {"warnings": problems}
+    return rust.read_snapshot(path, PUBLIC_SOURCES, CONVERTER)
 
 
 def snapshot_metadata(raw: dict) -> dict:

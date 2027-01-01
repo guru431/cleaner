@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Protocol
 
 from cleaner.core.types import CacheLease, EntityType, Settings, Span
+from cleaner.native import rust
 
 _DATA = Path(__file__).resolve().parents[2] / "data"
 
@@ -29,22 +30,9 @@ class Builtin:
     tenant_suffixes: frozenset[str]
 
 
-def _read(name: str) -> frozenset[str]:
-    lines = (_DATA / name).read_text(encoding="utf-8").splitlines()
-    return frozenset(
-        line.strip().lower() for line in lines if line.strip() and not line.lstrip().startswith("#")
-    )
-
-
 @lru_cache(maxsize=1)
 def load_builtin() -> Builtin:
-    return Builtin(
-        well_known_domains=_read("well_known_domains.txt"),
-        generic_labels=_read("generic_labels.txt"),
-        builtin_accounts=_read("builtin_accounts.txt"),
-        ambiguous_suffixes=_read("ambiguous_suffixes.txt"),
-        tenant_suffixes=_read("tenant_suffixes.txt"),
-    )
+    return rust.builtin_lists(_DATA, Builtin)
 
 
 @dataclass(frozen=True)

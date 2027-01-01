@@ -4,11 +4,12 @@
 use super::{Dict, List, Obj, changed, flag, request_counts};
 use indexmap::IndexMap;
 use pyo3::{
+    exceptions::{PyKeyError, PyValueError},
     prelude::*,
     types::{PyDict, PyList, PyTuple},
 };
 use sha2::{Digest, Sha256};
-use std::sync::Mutex;
+use std::{collections::HashSet, sync::Mutex};
 
 type Key = [u8; 32];
 type Leak = (usize, usize, Option<String>);
@@ -37,7 +38,9 @@ impl ViewCache {
     fn new() -> Self {
         Self(Mutex::default())
     }
+}
 
+impl ViewCache {
     #[allow(clippy::too_many_arguments)]
     fn check<'py>(
         &self,
@@ -99,7 +102,7 @@ impl ViewCache {
         &self,
         inputs: &[u8],
         record: &[u8],
-        verify: &Obj<'_>,
+        verify: impl FnOnce() -> PyResult<Option<bool>>,
         limit: usize,
     ) -> PyResult<bool> {
         let key = fingerprint(inputs, record);
@@ -111,7 +114,7 @@ impl ViewCache {
                 return Ok(rows[&key]);
             }
         }
-        let Some(stale) = verify.call0()?.extract::<Option<bool>>()? else {
+        let Some(stale) = verify()? else {
             // A detector failure blocks the view but must not be cached.
             return Ok(true);
         };
@@ -196,16 +199,151 @@ fn marks<'py>(meta: &Dict<'py>, key: &str, segment: &Obj<'py>) -> PyResult<List<
     Ok(list)
 }
 
+struct ViewInputs<'py> {
+    inputs: [u8; 64],
+    denied: HashSet<String>,
+    patterns: Option<String>,
+    encode: Obj<'py>,
+    cache: Bound<'py, ViewCache>,
+    limit: usize,
+    max_found: usize,
+}
+
+impl<'py> ViewInputs<'py> {
+    fn new(service: &Obj<'py>, state: &Obj<'py>, settings: &Obj<'py>) -> PyResult<Self> {
+        let py = service.py();
+        let classes = py.import("cleaner.service")?;
+        // Hash the full serialized state and settings. Repr truncates long
+        // regular expressions, so it cannot identify cache entries.
+        let encode = py.import("pickle")?.getattr("dumps")?;
+        let mut inputs = [0; 64];
+        let raw_state = classes.call_method1("state_to_json", (state,))?;
+        let raw_settings = encode.call1((settings,))?;
+        inputs[..32].copy_from_slice(&Sha256::digest(raw_state.extract::<&[u8]>()?));
+        inputs[32..].copy_from_slice(&Sha256::digest(raw_settings.extract::<&[u8]>()?));
+        let mut denied = HashSet::new();
+        for (kind, policy) in settings.getattr("policies")?.cast::<PyDict>()?.iter() {
+            if policy.eq("block")? {
+                denied.insert(kind.extract()?);
+            }
+        }
+        Ok(Self {
+            inputs,
+            denied,
+            patterns: super::patterns(settings)?
+                .call_method1("get", ("pattern_digest",))?
+                .extract()?,
+            encode,
+            cache: service.getattr("_view_cache")?.cast_into::<ViewCache>()?,
+            limit: classes.getattr("_VIEW_RESULTS")?.extract()?,
+            max_found: classes.getattr("_VIEW_FOUND")?.extract()?,
+        })
+    }
+
+    fn stale(
+        &self,
+        service: &Obj<'py>,
+        state: &Obj<'py>,
+        settings: &Obj<'py>,
+        item: &Obj<'py>,
+    ) -> PyResult<bool> {
+        let py = service.py();
+        if item
+            .getattr("meta")?
+            .call_method1("get", ("pattern_digest",))?
+            .eq(&self.patterns)?
+        {
+            return Ok(false);
+        }
+        let chat = state.getattr("chat_id")?;
+        let lease = state.getattr("cache_lease")?;
+        if !lease.is_none() && !lease.getattr("active")?.is_truthy()? {
+            return Err(PyKeyError::new_err(chat.extract::<String>()?));
+        }
+        let enabled = service.call_method1("_enabled", (chat,))?;
+        let (layers, _) = super::cached(item, enabled.cast::<PyDict>()?)?;
+        let sanitized = item.getattr("sanitized")?;
+        let key = self.encode.call1(((
+            item.getattr("id")?,
+            item.getattr("original")?,
+            &sanitized,
+            item.getattr("strict_config")?,
+            layers.getattr("cached")?,
+        ),))?;
+        self.cache.get().stale(
+            &self.inputs,
+            key.extract()?,
+            || {
+                let copy = py.import("copy")?.call_method1("deepcopy", (state,))?;
+                let result = match super::input::clean(&copy, item, settings, &layers) {
+                    Err(e)
+                        if e.is_instance_of::<PyValueError>(py)
+                            || e.matches(
+                                py,
+                                py.import("cleaner.service")?.getattr("DetectorError")?,
+                            )? =>
+                    {
+                        return Ok(None);
+                    }
+                    other => other?,
+                };
+                Ok(Some(
+                    result.getattr("sanitized")?.ne(sanitized)?
+                        || result.getattr("blocked")?.is_truthy()?
+                        || result.getattr("blocked_surrogates")?.is_truthy()?,
+                ))
+            },
+            self.limit,
+        )
+    }
+
+    fn check(
+        &self,
+        service: &Obj<'py>,
+        state: &Obj<'py>,
+        settings: &Obj<'py>,
+        item: &Obj<'py>,
+    ) -> PyResult<Obj<'py>> {
+        let py = item.py();
+        let classes = py.import("cleaner.service")?;
+        let text = item.getattr("sanitized")?;
+        let text = if text.is_none() {
+            pyo3::types::PyString::new(py, "").into_any()
+        } else {
+            text
+        };
+        let leaks = self.cache.get().check(
+            &text,
+            state,
+            settings,
+            &self.inputs,
+            &py.import("cleaner.core.leakcheck")?.getattr("check")?,
+            &classes.getattr("Leak")?,
+            self.limit,
+            self.max_found,
+        )?;
+        let blocked = super::blocked_input(
+            item,
+            state.getattr("entities")?.cast::<PyDict>()?,
+            &self.denied,
+            &classes.getattr("EntityType")?,
+            state,
+            settings,
+        )?;
+        let stale = self.stale(service, state, settings, item)?;
+        classes
+            .getattr("InputView")?
+            .call1((item, leaks, blocked, stale))
+    }
+}
+
 #[pyfunction]
-fn chat_view<'py>(
-    repo: &Obj<'py>,
-    chat: &str,
-    id: Option<&str>,
-    state: &Obj<'py>,
-    settings: &Obj<'py>,
-    check_input: &Obj<'py>,
-) -> PyResult<Obj<'py>> {
-    let py = repo.py();
+fn chat_view<'py>(owner: &Obj<'py>, chat: &str, id: Option<&str>) -> PyResult<Obj<'py>> {
+    let py = owner.py();
+    let repo = owner.getattr("repo")?;
+    let state = &repo.call_method1("load_state", (chat,))?.get_item(0)?;
+    let settings = &repo.call_method0("settings")?;
+    let inputs = ViewInputs::new(owner, state, settings)?;
     let service = py.import("cleaner.service")?;
     let restore = py.import("cleaner.core.restore")?;
     let result_type = restore.getattr("RestoreResult")?;
@@ -223,7 +361,7 @@ fn chat_view<'py>(
         };
         worker.call1((original,))
     };
-    let items = selected(repo, chat, id, true)?;
+    let items = selected(&repo, chat, id, true)?;
     let counts = request_counts(&items, &PyTuple::empty(py), None)?;
     for (item, count) in items.iter().zip(counts) {
         if let Some(id) = id
@@ -233,7 +371,7 @@ fn chat_view<'py>(
         }
         if item.getattr("kind")?.eq("input")? {
             let entry = if item.getattr("status")?.eq("done")? {
-                check_input.call1((item,))?
+                inputs.check(owner, state, settings, &item)?
             } else {
                 service
                     .getattr("InputView")?
@@ -291,7 +429,26 @@ fn chat_view<'py>(
     service.getattr("ChatView")?.call1((state, settings, views))
 }
 
+#[pyfunction]
+fn input_readiness(entry: &Obj<'_>) -> PyResult<(&'static str, bool)> {
+    let item = entry.getattr("item")?;
+    Ok(match item.getattr("status")?.extract::<&str>()? {
+        "running" | "queued" => ("processing", false),
+        "done"
+            if entry.getattr("leaks")?.is_truthy()?
+                || entry.getattr("blocked")?.is_truthy()?
+                || entry.getattr("stale")?.is_truthy()? =>
+        {
+            ("blocked", false)
+        }
+        "done" if item.getattr("reviewed_at")?.is_truthy()? => ("reviewed", true),
+        "done" => ("review", true),
+        _ => ("failed", false),
+    })
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(input_readiness, m)?)?;
     m.add_class::<ViewCache>()?;
     m.add_function(wrap_pyfunction!(chat_view, m)?)?;
     m.add_function(wrap_pyfunction!(validate_chat_view, m)?)?;

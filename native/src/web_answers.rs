@@ -151,7 +151,7 @@ impl AnswerEvents {
 }
 
 #[pyfunction]
-fn deletion_token(token: &str) -> bool {
+pub(super) fn deletion_token(token: &str) -> bool {
     token.strip_prefix("sd1_").is_some_and(|s| {
         s.len() == 43
             && s.bytes()

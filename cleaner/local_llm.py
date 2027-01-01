@@ -26,7 +26,6 @@ OCR_TIMEOUT = 1300.0                    # у сквозного маршрута
 _BODY_BYTES = 32 * 1024 * 1024
 _OCR_MAX_BYTES = 20 * 1024 * 1024       # предел ocr-ru на поле image
 _OCR_ATTEMPTS = 10                      # очередь ocr-ru — две задачи, дальше 503 с Retry-After
-_OCR_MIMES = frozenset({"image/png", "image/jpeg"})
 _OCR_CODES = {413: "ocr_too_large", 422: "ocr_empty", 400: "ocr_bad_image"}
 _OCR_MESSAGES = {
     "ocr_too_large": "изображение страницы больше пределов распознавания (20 МБ, 12 000 точек по стороне)",
@@ -95,11 +94,6 @@ def _raise_for_status(response: httpx.Response) -> None:
     return rust.local_status(response.status_code, LocalLLMError)
 
 
-def _native_result(response: httpx.Response, mode: str):
-    return rust.local_result(response.status_code, response.content, mode, response.headers.get("Retry-After", "10"),
-                             _OCR_MESSAGES, LocalLLMError)
-
-
 class LocalLLM:
     def __init__(
         self, config: LocalLLMConfig, transport: httpx.BaseTransport | None = None,
@@ -120,8 +114,7 @@ class LocalLLM:
     @property
     def ocr_url(self) -> str:
         """Распознавание — сквозной маршрут шлюза вне /v1: http://узел:30000/pages/ocr."""
-        root = self._base[:-3] if self._base.endswith("/v1") else self._base
-        return f"{root}/pages/ocr"
+        return rust.local_ocr_url(self._base)
 
     def _post(self, url: str, body: dict, timeout: float) -> httpx.Response:
         try:
@@ -140,16 +133,11 @@ class LocalLLM:
 
     def complete(self, messages: list[dict[str, str]], *, max_tokens: int, json_schema: dict | None = None) -> str:
         """Ответ модели одним текстом; температура 0; схема JSON — параметром response_format (раздел 11)."""
-        content, truncated = self._chat(messages, max_tokens, json_schema, strict=True)
-        if truncated == "content_filter":
-            raise LocalLLMError("content_filter", "Ответ ограничен фильтром провайдера")
-        if truncated:
-            raise LocalLLMError("length", "ответ локальной модели обрезан по длине")
-        return content
+        return rust.local_chat(self, messages, max_tokens, json_schema, True)
 
     def answer(self, messages: list[dict[str, str]], *, max_tokens: int) -> tuple[str, bool | str]:
         """Ответ на вопрос пользователя (FR-9.4) и признак обрезки по длине: обрезанный ответ полезнее отказа."""
-        return self._chat(messages, max_tokens, None)
+        return rust.local_chat(self, messages, max_tokens, None, False)
 
     def answer_stream(self, messages, *, max_tokens, cancel, outcome, on_open):
         """Explicit local consultation, bounded SSE with the same cancellation contract as cloud answers."""
@@ -196,24 +184,6 @@ class LocalLLM:
         except ProviderError:
             raise LocalLLMError("bad_response", "локальная модель отказала или превысила предел ответа") from None
 
-    def _chat(self, messages: list[dict[str, str]], max_tokens: int, json_schema: dict | None,
-              *, strict: bool = False) -> tuple[str, bool | str]:
-        body = rust.local_request(self.config.model, messages, max_tokens, False, json_schema)
-        response = self._post(f"{self._base}/chat/completions", body, self.config.timeout)
-        return _native_result(response, "complete" if strict else "chat")
-
     def ocr_page(self, image: bytes, mime: str) -> str:
-        """Markdown одной страницы: службой ocr-ru или, если задана модель распознавания, моделью зрения (_ocr_chat). Очередь
-        ocr-ru занята или модель грузится — ждём Retry-After и повторяем (раздел 9)."""
-        if mime not in _OCR_MIMES:
-            raise LocalLLMError("ocr_format", "распознаются только изображения PNG и JPEG")
-        if len(image) > _OCR_MAX_BYTES:
-            raise LocalLLMError("ocr_too_large", _OCR_MESSAGES["ocr_too_large"])
-        vision = self.config.ocr_model
-        body = rust.local_ocr_request(vision or OCR_MODEL, image, mime, _OCR_MAX_TOKENS, _OCR_PROMPT if vision else None)
-        for _ in range(_OCR_ATTEMPTS):
-            result = _native_result(self._post(self.ocr_url, body, OCR_TIMEOUT), "vision" if vision else "ocr")
-            if isinstance(result, str):
-                return result
-            self._sleep(result)
-        raise LocalLLMError("unavailable", "очередь распознавания занята слишком долго")
+        """Markdown страницы от ocr-ru или модели зрения с учётом Retry-After (раздел 9)."""
+        return rust.local_ocr(self, image, mime)

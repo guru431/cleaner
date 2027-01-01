@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import importlib.metadata
-import json
 import os
 import shutil
 from collections.abc import Callable
@@ -22,8 +21,7 @@ MANIFEST = ".cleaner-manifest.json"
 RUBERT_DIR = "rubert-base-pii-ner"
 GLINER_DIR = "gliner-pii-base-v1.0"
 DOCLING_DIR = "docling"
-_SPECS = json.loads((Path(__file__).parent / "data" / "model-specs.json").read_text(encoding="utf-8"))
-_PINNED = {item["directory"]: item for item in _SPECS}
+_PINNED = rust.model_specs()
 CACHE = ".hf-download"
 _DOWNLOAD_CACHES = {"HF_HOME": "", "HF_HUB_CACHE": "hub", "HUGGINGFACE_HUB_CACHE": "hub", "HF_XET_CACHE": "xet"}
 _DOWNLOAD_ENV = (*_DOWNLOAD_CACHES, "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HUB_DISABLE_TELEMETRY")
@@ -39,55 +37,34 @@ class ModelSpec:
     hashes: tuple[str, ...] = ()
 
 
-def _fetch_rubert(target: Path) -> None:
+def _download(directory: str, target: Path) -> None:
     from huggingface_hub import snapshot_download
 
-    snapshot_download(
-        _PINNED[RUBERT_DIR]["source"], revision=_PINNED[RUBERT_DIR]["revision"], local_dir=target,
-        allow_patterns=["config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json", "LICENSE", "README.md"],
-    )
+    for source, revision, folder, patterns in rust.model_downloads(directory, target):
+        snapshot_download(source, revision=revision, local_dir=Path(folder), allow_patterns=patterns)
+
+
+def _fetch_rubert(target: Path) -> None:
+    _download(RUBERT_DIR, target)
 
 
 def _fetch_gliner(target: Path) -> None:
-    """GLiNER сохраняется своим save_pretrained: так в каталог попадают конфигурация основы и токенизатор."""
+    """Весам GLiNER нужна конвертация в safetensors после сверки контрольной суммы."""
     from gliner import GLiNER
-    from huggingface_hub import snapshot_download
 
-    source = target.with_name(target.name + ".source")
-    shutil.rmtree(source, ignore_errors=True)
-    snapshot_download(
-        _PINNED[GLINER_DIR]["source"], revision=_PINNED[GLINER_DIR]["revision"], local_dir=source,
-        allow_patterns=["gliner_config.json", "pytorch_model.bin", "onnx/model_quint8.onnx", "tokenizer*.json",
-                        "spm.model", "special_tokens_map.json", "added_tokens.json"],
-    )
-    try:
-        # This revision includes both the encoder configuration and its tokenizer.
-        config = json.loads((source / "gliner_config.json").read_text(encoding="utf-8"))
-        if not config.get("encoder_config") or not (source / "tokenizer.json").is_file():
-            raise ValueError("GLiNER: нет конфигурации основы или токенизатора")
-        weights = source / "pytorch_model.bin"
-        if rust.hash_model_file(weights) != "da21d12e61e3da22cb93d2663b8593e752c440479a68a647b061447bcd8f9e42":
-            raise ValueError("GLiNER: неверная контрольная сумма весов")
-        GLiNER.from_pretrained(str(source), local_files_only=True).save_pretrained(target, safe_serialization=True)
-        # Файл ONNX quint8 — для ветки B2 задачи 3 (ner_models.GLINER_ONNX): чтобы переключение не требовало загрузки.
-        (target / "onnx").mkdir(exist_ok=True)
-        shutil.copy2(source / "onnx" / "model_quint8.onnx", target / "onnx" / "model_quint8.onnx")
-    finally:
-        shutil.rmtree(source, ignore_errors=True)
+    with TemporaryDirectory(prefix=".gliner-source-", dir=target.parent) as work:
+        source = Path(work)
+        _download(GLINER_DIR, source)
+
+        def convert() -> None:
+            GLiNER.from_pretrained(str(source), local_files_only=True).save_pretrained(target, safe_serialization=True)
+
+        rust.model_gliner(source, target, convert)
 
 
 def _fetch_docling(target: Path) -> None:
-    """Только раскладка страниц и таблицы: собственное распознавание Docling не нужно — сканы идут в ocr-ru."""
-    from huggingface_hub import snapshot_download
-
-    for name, revision, patterns in (
-        ("docling-layout-heron", "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8",
-         ["config.json", "preprocessor_config.json", "model.safetensors"]),
-        ("docling-models", "fc0f2d45e2218ea24bce5045f58a389aed16dc23",
-         ["config.json", "model_artifacts/tableformer/*/*.json", "model_artifacts/tableformer/*/*.safetensors"]),
-    ):
-        snapshot_download(f"docling-project/{name}", revision=revision, allow_patterns=patterns,
-                          local_dir=target / f"docling-project--{name}")
+    """Только раскладка страниц и таблицы. Сканы идут в ocr-ru."""
+    _download(DOCLING_DIR, target)
 
 
 def _spec(directory: str, fetch: Callable[[Path], None]) -> ModelSpec:
@@ -131,36 +108,8 @@ def download_cache(models_dir: Path):
                 os.environ[name] = value
 
 
-def _verified_existing(models_dir: Path, spec: ModelSpec) -> Path:
-    if problems := verify(models_dir, spec):
-        raise ValueError(f"{spec.directory}: {'; '.join(problems)}. Удалите каталог и выполните "
-                         f"models download --only {spec.directory}")
-    return models_dir / spec.directory
-
-
 def install(models_dir: Path, spec: ModelSpec, fetch: Callable[[Path], None] | None = None) -> Path:
-    final = models_dir / spec.directory
-    if final.exists():
-        return _verified_existing(models_dir, spec)
-    models_dir.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=f".{spec.directory}.incoming-", dir=models_dir) as work:
-        incoming = Path(work) / spec.directory
-        incoming.mkdir()
-        (fetch or spec.fetch)(incoming)
-        for cache in sorted(incoming.rglob(".cache"), key=lambda path: len(path.parts), reverse=True):
-            if cache.is_dir():
-                shutil.rmtree(cache, ignore_errors=True)
-        files = rust.model_installation(incoming, spec.directory, spec.required, spec.hashes)
-        manifest = {"source": spec.source, "revision": spec.revision(), "files": files}
-        (incoming / MANIFEST).write_text(json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8")
-        try:
-            incoming.rename(final)
-        except OSError:
-            # Другой процесс мог опубликовать эту поставку раньше нас.
-            if not final.exists():
-                raise
-            return _verified_existing(models_dir, spec)
-    return final
+    return Path(rust.model_install(models_dir, spec, fetch or spec.fetch))
 
 
 def verify(models_dir: Path, spec: ModelSpec) -> list[str]:

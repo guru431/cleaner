@@ -296,7 +296,37 @@ fn eval_run<'py>(
     Ok(results)
 }
 
+#[pyfunction]
+fn eval_predict<'py>(
+    settings: &Obj<'py>,
+    layers: &Obj<'py>,
+    strict: bool,
+    sanitize: &Obj<'py>,
+    text: &Obj<'py>,
+) -> PyResult<Bound<'py, PyList>> {
+    let py = settings.py();
+    let state = py.import("cleaner.core.types")?.call_method1(
+        "ChatState",
+        ("eval", pyo3::types::PyBytes::new(py, &[0; 32])),
+    )?;
+    let result = sanitize.call(
+        (&state, text, settings, layers),
+        Some(&fields!(py, "strict_config" => strict)),
+    )?;
+    let entities = state.getattr("entities")?;
+    let hits = PyList::empty(py);
+    for span in result.getattr("spans")?.try_iter()? {
+        let span = span?;
+        let kind = entities
+            .get_item(span.getattr("entity_id")?)?
+            .getattr("type")?;
+        hits.append((span.getattr("start")?, span.getattr("end")?, kind))?;
+    }
+    Ok(hits)
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(eval_predict, m)?)?;
     m.add_function(wrap_pyfunction!(eval_candidates, m)?)?;
     m.add_function(wrap_pyfunction!(eval_covered, m)?)?;
     m.add_function(wrap_pyfunction!(eval_rows, m)?)?;

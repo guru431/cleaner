@@ -234,12 +234,7 @@ def _library_rules() -> tuple[tuple[re.Pattern[str], bool], ...]:
     без позиций."""
     from detect_secrets.core.plugins.util import get_mapping_from_secret_type_to_class
 
-    return tuple(
-        (regex, any(group in regex.pattern for group in _WORD_GROUPS))
-        for cls in get_mapping_from_secret_type_to_class().values()
-        if cls.__name__ not in _SKIPPED_PLUGINS
-        for regex in cls().denylist
-    )
+    return rust.secret_plugins(get_mapping_from_secret_type_to_class().values(), _SKIPPED_PLUGINS, _WORD_GROUPS)
 
 
 # Регулярные выражения хоста с проверками контекста и обратными ссылками.

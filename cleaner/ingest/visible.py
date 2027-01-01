@@ -56,9 +56,7 @@ def _word(data, omissions):
     except (ValueError, KeyError):
         from docling.backend.msword_backend import MsWordDocumentBackend
         doc = MsWordDocumentBackend.load_msword_file(io.BytesIO(data), "memory")
-    removed = rust.visible_word(doc, Run, qn, (CT.WML_FOOTNOTES, CT.WML_ENDNOTES), parse_xml, serialize_part_xml)
-    if removed:
-        omissions["runs"] = removed
+    rust.visible_word(doc, Run, qn, (CT.WML_FOOTNOTES, CT.WML_ENDNOTES), parse_xml, serialize_part_xml, omissions)
     return doc
 
 
@@ -68,31 +66,13 @@ def _slides(data, omissions):
 
     deck = Presentation(io.BytesIO(data))
     tags = {qn(f"p:{tag}") for tag in ("sp", "grpSp", "graphicFrame", "cxnSp", "pic")}
-    slides, shapes = rust.visible_slides(deck, tags, qn("p:grpSp"), "*/" + qn("p:cNvPr"), qn("r:id"))
-    if slides:
-        omissions["slides"] = slides
-    if shapes:
-        omissions["shapes"] = shapes
+    rust.visible_slides(deck, tags, qn("p:grpSp"), "*/" + qn("p:cNvPr"), qn("r:id"), omissions)
     return deck
 
 
 def office(data, kind, convert, max_chars=500_000):
     from cleaner.ingest.extract import ExtractError
 
-    omissions = {}
     with zipfile.ZipFile(io.BytesIO(data)) as package:
-        if "[Content_Types].xml" not in package.NameToInfo:
-            return convert(data, kind), omissions
-    try:
-        if kind == "xlsx":
-            return _workbook(data, omissions, max_chars), omissions
-        document = _word(data, omissions) if kind == "docx" else _slides(data, omissions)
-        if omissions:
-            result = io.BytesIO()
-            document.save(result)
-            data = result.getvalue()
-    except ExtractError:
-        raise
-    except Exception:
-        raise ExtractError("Файл повреждён или его не удалось разобрать") from None
-    return convert(data, kind), omissions
+        has_manifest = "[Content_Types].xml" in package.NameToInfo
+    return rust.office_content(data, kind, convert, max_chars, has_manifest, (_workbook, _word, _slides), ExtractError)

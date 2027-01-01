@@ -14,8 +14,8 @@ from dataclasses import dataclass, field
 
 from cleaner.native import rust
 from cleaner.core.agent import ledger
-from cleaner.core.agent.stream import DeltaRestorer, RestorationBudget, map_strings
-from cleaner.core.agent.walk import Unit, parsed_arguments
+from cleaner.core.agent.stream import DeltaRestorer
+from cleaner.core.agent.walk import Unit
 from cleaner.core.types import ChatState, Settings
 MEDIA = frozenset({"input_image", "input_file", "input_audio"})
 OPAQUE = frozenset({"reasoning", "compaction", "context_compaction", "web_search_call", "image_generation_call"})
@@ -23,17 +23,6 @@ KEEP = ("id", "status")         # из элемента агента при сб
 _MESSAGE_KEYS = frozenset({"type", "id", "role", "content", "status"})
 _TOOLS_ITEM_KEYS = frozenset({"type", "id", "role", "tools"})
 _USAGE = {"input_tokens": "input", "output_tokens": "output", "input_tokens_details.cached_tokens": "cache_read"}
-
-
-def _item_node(item: dict) -> dict:
-    return {key: value for key, value in item.items() if key not in ("id", "status")}
-
-
-def _call_node(item: dict) -> dict:
-    node = _item_node(item)
-    if "arguments" in node:
-        node["arguments"] = parsed_arguments(node["arguments"])
-    return node
 
 
 def responses_units(body: dict) -> list[Unit]:
@@ -110,69 +99,21 @@ class _Part:
     done: bool = False
 
 
-class ResponsesStream:
+class ResponsesStream(rust.AgentStream):
     """События потока для агента. pairs — для каждой части текста и каждого вызова пара «как агент пришлёт в истории —
     как прислала модель» (журнал out, 7.2); узлы — как в responses_units."""
 
     def __init__(self, state: ChatState, settings: Settings):
-        self.state = state
-        self.settings = settings
         self.texts: dict[tuple, _Part] = {}             # ((id, output_index без id), content_index) → часть текста
         self.items: dict[tuple, dict] = {}              # id или output_index → восстановленный элемент
         self.inputs: dict[tuple, list[str]] = {}        # id или output_index → части arguments или input
         self.restored_inputs: dict[tuple, tuple[str, str]] = {}
         self.item_keys: dict[tuple, tuple] = {}
         self.item_ids: dict[tuple, str] = {}
-        self.pairs: list[tuple[dict, dict]] = []
-        self.budget = RestorationBudget()
-        self._text: Callable[[str], str] | None = None
-        self._exact: Callable[[str], str] | None = None
-
-    def _restore_text(self, text: str) -> str:
-        if self._text is None:
-            self._text = self.budget.original(self.state, self.settings)
-        return self._text(text)
-
-    def _restore_exact(self, value: object) -> object:
-        if self._exact is None:
-            self._exact = self.budget.original(self.state, self.settings, exact=True)
-        return map_strings(value, self._exact)
-
-    def _tool_input(self, key: tuple, name: str, raw: str) -> str:
-        """Итоговые события повторяют аргументы одного вызова: восстановление и расход бюджета считаются один раз."""
-        slot = (*key, name)
-        return rust.agent_tool_input(self.restored_inputs, slot, name, raw, self._restore_exact)
 
     @staticmethod
     def finished(event: dict) -> bool:
         return rust.agent_finished("responses", event, None)
-
-    def _slot(self, event: dict) -> tuple[tuple, _Part]:
-        key = (self._item_key(event.get("item_id"), event.get("output_index")), event.get("content_index", 0))
-        if key not in self.texts:
-            self.texts[key] = _Part(DeltaRestorer(self.state, self.settings, self._restore_text), event.get("output_index"))
-        return key, self.texts[key]
-
-    def _delta(self, key: tuple, part: _Part, text: str) -> list[dict]:
-        if not text:
-            return []
-        part.shown.append(text)
-        return [{"type": "response.output_text.delta", "item_id": self.item_ids.get(key[0]), "output_index": part.output_index,
-                 "content_index": key[1], "delta": text}]
-
-    def _close(self, item_id: object = None, output_index: object = None) -> list[dict]:
-        """Остатки текста открытых частей элемента (всех — без id и индекса) перед его итоговым объектом."""
-        return rust.agent_responses_close(self, item_id, output_index)
-
-    def _pair(self, item: dict, restored: dict) -> None:
-        self.pairs.append((_call_node(restored), _item_node(item)))
-
-    def _item_key(self, item_id: object, output_index: object) -> tuple:
-        return rust.agent_item_key(self.item_keys, self.item_ids, item_id, output_index)
-
-    def _item(self, item: dict, output_index: object = None) -> dict:
-        """Элемент ответа с восстановленным текстом, аргументами, патчем, командой; пары — в pairs, один раз."""
-        return rust.agent_response_item(self, item, output_index)
 
     def feed(self, event: dict) -> list[dict]:
         return rust.agent_responses_feed(self, event)

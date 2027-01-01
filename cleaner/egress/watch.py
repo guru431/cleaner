@@ -39,8 +39,9 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 
 from cleaner.native import rust
 
-_LOOKUPS = frozenset({"socket.getaddrinfo", "socket.gethostbyname"})        # аргументы: имя, (порт, …)
-_EVENTS = _LOOKUPS | {"socket.connect", "socket.sendto", "socket.sendmsg", "socket.gethostbyaddr", "socket.getnameinfo"}
+# Отсеиваем прочие события до вызова расширения: перехватчик работает на всём процессе.
+_EVENTS = frozenset({"socket.getaddrinfo", "socket.gethostbyname", "socket.connect", "socket.sendto", "socket.sendmsg",
+                     "socket.gethostbyaddr", "socket.getnameinfo"})
 # Модули, через которые идёт соединение: источник — первый модуль вне их.
 _PLUMBING = (
     "socket", "ssl", "selectors", "asyncio", "concurrent", "threading", "anyio", "httpx", "httpcore", "h11", "h2",
@@ -54,18 +55,7 @@ class EgressRefused(ConnectionError):
     """Сторож службы не пустил соединение: адреса нет среди разрешённых."""
 
 
-def _name(host: object) -> str:
-    if isinstance(host, (bytes, bytearray)):
-        host = bytes(host).decode("ascii", "replace")
-    return str(host or "").strip().rstrip(".").lower()
-
-
-def _destination(event: str, args: tuple) -> object:
-    """Назначение события с адресом: кортеж (узел, порт, …) у connect, sendto и getnameinfo, (узел,) у gethostbyaddr;
-    у connect AF_UNIX — путь к файлу сокета."""
-    if event == "socket.gethostbyaddr":
-        return (args[0],)
-    return args[0] if event == "socket.getnameinfo" else args[1]
+_name = rust.agent_dns_host
 
 
 def _origin() -> str:
@@ -96,14 +86,6 @@ class Watch:
         self._inside = threading.local()
         self._scope = threading.local()                      # name, addresses — запрос с адресом провайдера клиента
 
-    def _hosts(self, port: object = None) -> frozenset[str]:
-        return frozenset(_name(t[0] if isinstance(t, tuple) else t) for t in self._targets()
-                         if t and (not isinstance(t, tuple) or port is None or t[1] == port))
-
-    def _scoped(self, name: str) -> bool:
-        """Имя из request_scope этого потока: его DNS-запрос пускается, адреса ответа — нет (только pin)."""
-        return bool(name) and getattr(self._scope, "name", None) == name
-
     @contextmanager
     def scope(self, name: str) -> Iterator[None]:
         previous = (getattr(self._scope, "name", None), getattr(self._scope, "addresses", None))
@@ -116,9 +98,7 @@ class Watch:
     def pin(self, host: str, address: str) -> None:
         """Адрес, проверенный pinned.public_target для имени scope этого потока: с ним одним соединение и пускается.
         Вне scope или для другого имени — ничего (соединение получит отказ)."""
-        ip = rust.agent_dns_ip(_name(address))
-        if ip is not None and self._scoped(_name(host)):
-            self._scope.addresses.add(ip)
+        rust.agent_dns_pin(self, host, address)
 
     def _learn(self, name: str, port: object) -> None:
         """Адреса разрешённого имени. Свой getaddrinfo проходит сторожа (то же имя), но без повторного запроса."""
@@ -157,53 +137,14 @@ class Watch:
 
     def decide(self, event: str, args: tuple) -> str | None:
         """None — можно; иначе вид назначения для журнала: name, private или public."""
-        if event in _LOOKUPS:
-            name = _name(args[0])
-            if not rust.agent_dns_name(name, getattr(self._scope, "name", None)):
-                return None
-            if name not in self._hosts():
-                return "name"
-            self._learn(name, args[1] if len(args) > 1 else None)
-            return None
-        address = _destination(event, args)
-        if not isinstance(address, tuple):
-            return None                                         # AF_UNIX: путь к файлу сокета
-        name = _name(address[0])
-        if rust.agent_dns_local(name):
-            return None
-        port = address[1] if len(address) > 1 else None
-        hosts = self._hosts(port)
-        pinned = event == "socket.connect" and port == 443
-        addresses = getattr(self._scope, "addresses", None)
-        with self._lock:
-            denied = self._resolved.denied(name, hosts, pinned, addresses, self._now())
-        if denied in (None, "name"):
-            return denied
-        return "private" if ipaddress.ip_address(denied).is_private else "public"
+        denied = rust.agent_watch(self, event, args, ipaddress.ip_address)
+        return denied[0] if denied else None
 
     def hook(self, event: str, args: tuple) -> None:
-        if event not in _EVENTS:
-            return
-        kind = self.decide(event, args)
-        if kind is None:
-            return
-        if event in _LOOKUPS:
-            port = args[1] if len(args) > 1 else None
-        else:
-            address = _destination(event, args)
-            port = address[1] if len(address) > 1 else None
-        origin = _origin()
-        key = (kind, port if isinstance(port, (int, str)) else None, origin)
-        with self._lock:
-            fresh = key not in self._reported and len(self._reported) < _KEEP_REPORTS
-            if fresh:
-                self._reported.add(key)
-        if fresh:
-            try:
-                self._report(*key)
-            except Exception:           # журнал недоступен — отказ всё равно в силе
-                pass
-        raise EgressRefused(f"выход в сеть запрещён сторожем службы ({origin}, порт {key[1]})")
+        if event in _EVENTS:
+            denied = rust.agent_watch(self, event, args, ipaddress.ip_address)
+            if denied is not None:
+                rust.agent_watch_refuse(self, *denied, _origin(), _KEEP_REPORTS, EgressRefused)
 
 
 _installed: Watch | None = None                  # сторож процесса службы (install), для request_scope

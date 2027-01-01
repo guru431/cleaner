@@ -56,7 +56,7 @@ impl AgentStateCache {
 }
 
 #[pyfunction]
-fn agent_conversation(
+pub(super) fn agent_conversation(
     service: &Obj<'_>,
     call: &Obj<'_>,
     proto: &Obj<'_>,
@@ -128,7 +128,11 @@ fn agent_conversation(
 }
 
 #[pyfunction]
-fn agent_require_client(service: &Obj<'_>, call: &Obj<'_>, chat_id: &str) -> PyResult<()> {
+pub(super) fn agent_require_client(
+    service: &Obj<'_>,
+    call: &Obj<'_>,
+    chat_id: &str,
+) -> PyResult<()> {
     if !chat_id.is_empty() {
         let chat = service.getattr("repo")?.call_method1("chat", (chat_id,))?;
         if !chat.is_none()
@@ -151,7 +155,7 @@ fn agent_require_client(service: &Obj<'_>, call: &Obj<'_>, chat_id: &str) -> PyR
 }
 
 #[pyfunction]
-fn agent_chat<'py>(
+pub(super) fn agent_chat<'py>(
     service: &Obj<'py>,
     call: &Obj<'py>,
     conversation: &str,

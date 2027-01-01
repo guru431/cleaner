@@ -6,6 +6,11 @@ use pyo3::{
     types::{PyBool, PyBytes, PyDict, PyInt, PyList},
 };
 use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
@@ -139,7 +144,124 @@ fn snapshot_metadata<'py>(
     Ok(meta)
 }
 
+fn atomic_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let nonce = crate::crypto::random::<16>()
+        .map_err(|_| io::Error::other("cannot allocate snapshot name"))?;
+    let temp = path.with_file_name(format!(".cleaner-{:032x}.tmp", u128::from_le_bytes(nonce)));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let written = file.write_all(bytes).and_then(|_| file.flush());
+    drop(file);
+    if let Err(err) = written.and_then(|_| fs::rename(&temp, path)) {
+        let _ = fs::remove_file(temp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn write_snapshot(
+    out: PathBuf,
+    name: &str,
+    records: &Obj<'_>,
+    source: &str,
+    revision: &str,
+    pinned: bool,
+    current: u32,
+) -> PyResult<PathBuf> {
+    let py = records.py();
+    let (data, digest, kept) = snapshot_data(records)?;
+    let path = out.join(format!("{name}.jsonl"));
+    let manifest = fields!(py, "name" => name, "source" => source, "revision" => revision,
+        "pinned" => pinned, "sha256" => &digest, "converter" => current, "examples" => kept);
+    let encoded = py.import("json")?.call_method(
+        "dumps",
+        (manifest,),
+        Some(&fields!(py, "ensure_ascii" => false, "indent" => 1)),
+    )?;
+    let text: &str = encoded.extract()?;
+    let raw = data.as_bytes();
+    py.detach(|| -> io::Result<()> {
+        let meta = path.with_extension("manifest.json");
+        if path.try_exists()? {
+            let previous = snapshot_hash(&fs::read(&path)?);
+            if previous != digest {
+                let old = out.join(format!("{name}-{}.jsonl", &previous[..12]));
+                fs::rename(&path, &old)?;
+                if meta.try_exists()? {
+                    fs::rename(&meta, old.with_extension("manifest.json"))?;
+                }
+            }
+        }
+        atomic_file(&path, raw)?;
+        atomic_file(&meta, text.as_bytes())
+    })?;
+    Ok(path)
+}
+
+type Snapshot<'py> = (String, Option<Dict<'py>>, Vec<String>);
+#[pyfunction]
+fn inspect_snapshot<'py>(
+    py: Python<'py>,
+    path: PathBuf,
+    sha: Option<String>,
+    current: u32,
+) -> PyResult<Snapshot<'py>> {
+    let raw = py.detach(|| fs::read_to_string(path.with_extension("manifest.json")));
+    let manifest = match raw {
+        Ok(text) => match py.import("json")?.call_method1("loads", (text,)) {
+            Ok(value) => value,
+            Err(error) if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) => {
+                py.None().into_bound(py)
+            }
+            Err(error) => return Err(error),
+        },
+        Err(_) => py.None().into_bound(py),
+    };
+    let digest = if sha.is_none() && manifest.is_instance_of::<PyDict>() {
+        Some(py.detach(|| fs::read(&path).map(|data| snapshot_hash(&data)))?)
+    } else {
+        sha
+    };
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    snapshot_check(&stem, &manifest, digest.as_deref(), current)
+}
+
+#[pyfunction]
+fn read_snapshot<'py>(
+    path: PathBuf,
+    public: &Dict<'py>,
+    current: u32,
+) -> PyResult<(String, Bound<'py, PyBytes>, Dict<'py>)> {
+    let py = public.py();
+    // Hash and parse the same bytes even if the snapshot is concurrently replaced.
+    let data = py.detach(|| fs::read(&path))?;
+    let digest = py.detach(|| snapshot_hash(&data));
+    let (_, manifest, warnings) = inspect_snapshot(py, path, Some(digest.clone()), current)?;
+    let status = match &manifest {
+        None => "missing",
+        Some(meta) if meta.call_method1("get", ("sha256",))?.eq(&digest)? => "match",
+        _ => "mismatch",
+    };
+    let raw = manifest.unwrap_or_else(|| PyDict::new(py));
+    raw.set_item("sha256", digest)?;
+    raw.set_item("manifest_status", status)?;
+    let source = snapshot_metadata(&raw, public, current)?;
+    source.set_item("warnings", warnings)?;
+    let name = source.call_method1("get", ("name", ""))?.extract()?;
+    Ok((name, PyBytes::new(py, &data), source))
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(write_snapshot, m)?)?;
+    m.add_function(wrap_pyfunction!(read_snapshot, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(snapshot_hash, m)?)?;
     m.add_function(wrap_pyfunction!(snapshot_data, m)?)?;
     m.add_function(wrap_pyfunction!(snapshot_check, m)?)?;

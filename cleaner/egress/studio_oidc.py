@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hmac
-import json
 import os
 import re
 import ssl
@@ -66,14 +65,10 @@ class StudioOIDC:
 
     @classmethod
     def from_env(cls) -> StudioOIDC | None:
-        issuer = os.environ.get(ISSUER_ENV, "").rstrip("/")
-        redirect = os.environ.get(REDIRECT_ENV, "")
-        secret = os.environ.get(SECRET_ENV, "")
-        ca = os.environ.get(CA_ENV, "")
-        if not any((issuer, redirect, secret, ca)):
+        config = rust.oidc_config(os.environ)
+        if config is None:
             return None
-        if not _https(issuer, "") or not _https(redirect, CALLBACK_PATH) or not TOKEN.fullmatch(secret):
-            raise ValueError(f"укажите HTTPS-адреса {ISSUER_ENV}, {REDIRECT_ENV} и секрет {SECRET_ENV}")
+        issuer, redirect, secret, ca = config
         try:
             tls = ssl.create_default_context(cafile=ca) if ca else True
         except (OSError, ValueError):
@@ -92,69 +87,40 @@ class StudioOIDC:
             started = self.monotonic()
             with httpx.Client(verify=self.tls, timeout=3.0, trust_env=False, follow_redirects=False) as client:
                 with client.stream(method, self.issuer + path, **options) as response:
-                    if response.status_code in {400, 401, 403}:
-                        raise Refused()
-                    if response.status_code != 200:
-                        raise Unavailable()
-                    body = bytearray()
-                    for chunk in response.iter_bytes():
-                        body.extend(chunk)
-                        if len(body) > 16_384 or self.monotonic() - started > 5:
-                            raise Unavailable()
-            payload = json.loads(body)
+                    return rust.oidc_response(response, started, self.monotonic)
         except (httpx.HTTPError, OSError, ValueError):
             raise Unavailable() from None
         finally:
             slots.release()
-        if not isinstance(payload, dict):
-            raise Unavailable()
-        return payload
+
+    def _verify_id_token(self, token: str, jwk: dict) -> dict:
+        key = jwt.PyJWK.from_dict(jwk, algorithm="RS256").key
+        if key.key_size not in {2048, 3072, 4096}:
+            raise Refused()
+        # Срок действия сверяет Rust с теми же часами, что и сеансы Cleaner.
+        return jwt.decode(token, key, algorithms=["RS256"], audience=CLIENT_ID, issuer=self.issuer, options={
+            "require": ["exp", "iat", "sub", "nonce", "at_hash"], "strict_aud": True,
+            "verify_exp": False, "verify_iat": False, "verify_nbf": False,
+        })
 
     def exchange(self, code: str, verifier: str, nonce: str, now: datetime) -> Identity:
-        tokens = self._request("POST", "/oidc/token", auth=(CLIENT_ID, self.client_secret), data={
-            "code": code, "grant_type": "authorization_code", "redirect_uri": self.redirect_uri, "code_verifier": verifier,
-        })
         try:
-            access, token = rust.oidc_tokens(tokens, TOKEN)
-            kid = rust.oidc_kid(jwt.get_unverified_header(token))
-            jwk = rust.oidc_key(self._request("GET", "/oidc/jwks"), kid)
-            key = jwt.PyJWK.from_dict(jwk, algorithm="RS256").key
-            if key.key_size not in {2048, 3072, 4096}:
-                raise Refused()
-            claims = jwt.decode(token, key, algorithms=["RS256"], audience=CLIENT_ID, issuer=self.issuer, options={
-                "require": ["exp", "iat", "sub", "nonce", "at_hash"], "strict_aud": True,
-                "verify_exp": False, "verify_iat": False, "verify_nbf": False,
-            })
-            # Время то же, что у сессий Cleaner. Проверка привязки — после подписи, issuer и audience.
-            rust.oidc_claims(claims, now.timestamp(), nonce.encode(), access.encode("ascii"), CLIENT_ID, hmac.compare_digest)
-            subject, login = rust.oidc_identity(claims, SUBJECT, None)
+            return rust.oidc_exchange(self, code, verifier, nonce, now.timestamp())
         except (jwt.PyJWTError, ValueError, TypeError, KeyError):
             raise Refused() from None
-        return Identity(subject, login, access)
 
     def check(self, subject: str, token: str) -> None:
-        if self._request("GET", "/oidc/userinfo", headers={"Authorization": f"Bearer {token}"}).get("sub") != subject:
-            raise Refused()
+        rust.oidc_check(self, subject, token)
 
     def workspace_identity(self, grant: str) -> Identity:
-        if not rust.oidc_workspace(grant):
-            raise Refused()
-        identity = self._request("POST", "/oidc/workspace-token", auth=(CLIENT_ID, self.client_secret),
-                                 json={"token": grant})
         try:
-            subject, login = rust.oidc_identity(identity, SUBJECT, TOKEN)
+            return rust.oidc_redeem(self, grant, True)
         except ValueError:
             raise Refused() from None
-        return Identity(subject, login, identity["access_token"])
 
     def manual_identity(self, bearer: str) -> tuple[str, str]:
         """Redeem a one-time token on the registered issuer, after checking its server proof."""
-        token = rust.oidc_manual(bearer, self.client_secret.encode("ascii"), MANUAL_PREFIX)
-        if token is None:
-            raise Refused()
-        identity = self._request("POST", "/oidc/manual-userinfo", auth=(CLIENT_ID, self.client_secret),
-                                 json={"token": token})
         try:
-            return rust.oidc_identity(identity, SUBJECT, None)
+            return rust.oidc_redeem(self, bearer, False)
         except ValueError:
             raise Refused() from None

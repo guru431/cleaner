@@ -6,11 +6,8 @@
 (SEC-11, FR-11.2): туда — идентификаторы, числа и коды."""
 from __future__ import annotations
 
-import logging
 import re
 import threading
-import time
-import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
@@ -52,7 +49,6 @@ CLIENT = "client"
 HOLD_TOOLS = 128                                    # X-Cleaner-Hold-Tools: имён не больше, каждое — _TOOL_NAME
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 MODELS_BYTES = 2 * 1024 * 1024                      # ответ провайдера на /models для ключа client
-_UPSTREAM_REFUSED = "Cleaner: адрес провайдера должен быть публичным https-адресом"
 
 
 @dataclass(frozen=True)
@@ -162,11 +158,6 @@ def _json(node: object) -> str:
     return rust.agent_json(node).decode("utf-8")
 
 
-def _ms(since: float) -> int:
-    """Миллисекунды от since по time.perf_counter — длительность, а не время суток (AC-5.7)."""
-    return int((time.perf_counter() - since) * 1000)
-
-
 GATEWAY_PROTOCOLS = frozenset(proto.provider_protocol for proto in PROTOCOLS.values())   # протоколы подключений шлюза
 
 
@@ -221,22 +212,7 @@ class AgentService:
 
     def _prune(self) -> None:
         """Раз в час — разговоры без запросов LEDGER_DAYS дней и осиротевшие чаты шлюза (7.3)."""
-        now = self._now()
-        with self._guard:
-            if self._pruning or self._pruned is not None and now - self._pruned < PRUNE_EVERY:
-                return
-            self._pruning = True
-        try:
-            self.repo.prune_agent((now - timedelta(days=LEDGER_DAYS)).isoformat(timespec="seconds"))
-            with self._guard:
-                self._pruned = now
-        except CheckpointBusy:
-            with self._guard:
-                self._pruned = now - PRUNE_EVERY + timedelta(minutes=5)
-            return
-        finally:
-            with self._guard:
-                self._pruning = False
+        rust.agent_prune(self)
 
     def _load(self, chat_id: str) -> tuple[ChatState, int]:
         """Снимок текущей версии, общий для запросов без новых блоков. Вызывается под замком чата."""
@@ -251,14 +227,6 @@ class AgentService:
         with self._guard:
             self._states.remember(chat_id, version, state, STATE_CACHE)
 
-    def _refuse(
-        self, call: AgentCall, status: int, kind: str, message: str, reason: str, headers: dict | None = None,
-        *, chat_id: str | None = None,
-    ) -> AgentRefused:
-        """Отказ шлюза — событие agent_refused с причиной (раздел 12): пользователь, чат, если уже известен, id ключа."""
-        self.repo.audit("agent_refused", call.user.id, chat_id, key=call.key.id, reason=reason)
-        return AgentRefused(status, kind, message, headers, reason=reason)
-
     # --- самопроверка агента ------------------------------------------------------------
 
     def check(
@@ -270,42 +238,7 @@ class AgentService:
         без ключа. family — anthropic | openai (путь маршрута); ok у проверки: True, False или None — не проверить отсюда.
         Ключ client: адрес провайдера (upstream — X-Cleaner-Upstream) и GET {адрес}/models с authorization клиента —
         только если адрес прислан (login — это ключ провайдера, а не ключ Cleaner)."""
-        checks, url = rust.agent_check_plan(self, key, user, family, model, login)
-        try:
-            layers = True if rust.agent_layers(self.engines, key) is not None else None
-        except DetectorError:
-            layers = False
-        client = key.upstream == CLIENT and family == "openai"
-        outcome = None
-        try:
-            if client and upstream:
-                outcome = self._check_client(upstream, authorization if login else "")
-            elif url:
-                outcome = self.reach(url)
-        except egress.ProviderTimeout:
-            outcome = "timeout"
-        except egress.ProviderLimit:
-            outcome = "limit"
-        except (ProviderError, ValueError):
-            outcome = "unavailable"
-        return rust.agent_check_result(checks, layers, tls, client, login and bool(authorization), outcome, MODELS_BYTES)
-
-    def _check_client(self, upstream: str, authorization: str) -> int | str:
-        """GET /models с ключом клиента — только внутри проверки и закрепления адреса провайдера."""
-        try:
-            host, _ = pinned.upstream_address(upstream)
-        except ValueError:
-            return "refused"
-        with watch.request_scope(host):
-            try:
-                target = self._target(upstream)
-            except ValueError:
-                return "refused"
-            status, _, _ = self.get(
-                f"{upstream.rstrip('/')}/models", {"authorization": authorization} if authorization else {}, target,
-                limit=MODELS_BYTES,
-            )
-            return status
+        return rust.agent_check(self, key, user, family, model, tls, login, upstream, authorization)
 
     @staticmethod
     def _client_scope(upstream: str) -> AbstractContextManager[None]:
@@ -320,125 +253,14 @@ class AgentService:
         watch.pin(target.host, target.address)
         return target
 
-    def _client_headers(self, call: AgentCall, proto: GatewayProtocol) -> _Access:
-        """Ключ client (план 2026-11-22): только Chat Completions; ключ Cleaner — только X-Cleaner-Key, ключ провайдера —
-        Authorization (на его месте ключ Cleaner ушёл бы провайдеру); адрес — X-Cleaner-Upstream, проверенный
-        client_target после проверки контекста чата. Ключ провайдера и ключ Cleaner живут только в памяти запроса:
-        ключ Cleaner — ключом подключения passthrough, он не отправляется, но вычищается из ответа провайдера."""
-        access = rust.agent_access(self, call, proto)
-        try:
-            pinned.upstream_address(access.connection.base_url)
-        except ValueError:
-            raise self._refuse(call, 400, "invalid_request_error", _UPSTREAM_REFUSED, "upstream") from None
-        return access
-
-    def _pin_client(self, call: AgentCall, access: _Access) -> _Access:
-        """Разрешить имя провайдера и закрепить адрес внутри _client_scope."""
-        try:
-            return replace(access, target=self._target(access.connection.base_url))
-        except ValueError:
-            raise self._refuse(call, 400, "invalid_request_error", _UPSTREAM_REFUSED, "upstream") from None
-
     def client_models(self, call: AgentCall) -> AgentReply:
-        """GET /agent/openai/v1/models ключом client: {X-Cleaner-Upstream}/models с Authorization клиента, ответ
-        провайдера как есть (данных пользователя в нём нет); сеть — 502/504 в форме OpenAI."""
-        access = self._client_headers(call, PROTOCOLS["chat"])
-        with self._client_scope(access.connection.base_url):
-            access = self._pin_client(call, access)
-            try:
-                status, headers, body = self.get(
-                    f"{access.connection.base_url.rstrip('/')}/models", {"authorization": call.headers["authorization"]},
-                    access.target, limit=MODELS_BYTES,
-                )
-            except egress.ProviderTimeout:
-                raise AgentRefused(504, "api_error", "Cleaner: провайдер не ответил вовремя", reason="provider_timeout") from None
-            except egress.ProviderLimit:
-                raise AgentRefused(502, "api_error", "Cleaner: список моделей провайдера больше предела",
-                                   reason="models_limit") from None
-            except (ProviderError, ValueError):
-                raise AgentRefused(502, "api_error", "Cleaner: провайдер недоступен", reason="provider_unavailable") from None
-        return AgentReply(status, headers, body=body)
+        """GET /models с ключом клиента внутри проверки и закрепления адреса."""
+        return rust.agent_client_models(self, call)
 
     # --- запрос ------------------------------------------------------------------------
 
-    def _layers(self, call: AgentCall) -> pipeline.Layers:
-        """Слои 4 и 5 ключа (решение владельца 4): включённый, но недоступный — 503, агент повторит."""
-        try:
-            return rust.agent_layers(self.engines, call.key) or pipeline.Layers()
-        except DetectorError:
-            raise self._refuse(
-                call, 503, "overloaded_error", "Cleaner: включённый для ключа слой очистки недоступен", "layer_down", _RETRY,
-            ) from None
-
     def handle(self, call: AgentCall) -> AgentReply:
-        started = time.perf_counter()
-
-        if not rust.agent_valid_lists(call.body):
-            raise self._refuse(call, 400, "invalid_request_error", "Cleaner: неверный список блоков", "body")
-        self._prune()
-        proto = PROTOCOLS[call.protocol]
-        if call.key.upstream != CLIENT:
-            return self._handle(call, proto, rust.agent_access(self, call, proto), started)
-        access = self._client_headers(call, proto)
-        chat_id = str(call.headers.get("x-cleaner-chat", "")).strip()
-        rust.agent_require_client(self, call, chat_id)
-        # Проверка адреса провайдера и соединение с ним — в одном контексте сторожа (watch.request_scope).
-        with self._client_scope(access.connection.base_url):
-            return self._handle(call, proto, self._pin_client(call, access), started, chat_id)
-
-    def _handle(self, call: AgentCall, proto: GatewayProtocol, access: _Access, started: float, chat_id: str = "") -> AgentReply:
-        client = access.id == CLIENT
-        context = chat_id if client else None
-        conv_id, session = rust.agent_conversation(self, call, proto, context)
-        layers = self._layers(call)
-        # Не дать уборке удалить разговор между выбором и продлением.
-        with self.repo.lock:
-            chat_id = rust.agent_chat(self, call, conv_id, session, context, timedelta(days=AGENT_CHAT_DAYS))
-        settings = self.repo.settings()
-        prepared = None
-        request_id = uuid.uuid4().hex   # id квитанции; ключу client — и заголовком ответа (X-Cleaner-Request)
-        try:
-            with self._lock(chat_id):
-                prepared = self._prepare(call, proto, chat_id, conv_id, access, settings, layers)
-            reply = self._dispatch(call, proto, chat_id, conv_id, access, prepared, started, request_id)
-        except AgentRefused as exc:
-            try:
-                self._receipt(call, proto, chat_id, conv_id, access, prepared, started, exc.status, exc.reason or exc.kind,
-                              request_id=request_id)
-            except Exception:
-                exc.headers.update({"x-cleaner-request": request_id, "x-cleaner-receipt": "unavailable",
-                                    "x-cleaner-delivery": prepared.delivery if prepared else "not_sent"})
-            if client:
-                exc.headers["x-cleaner-request"] = request_id
-            raise
-        if client:
-            reply.headers["x-cleaner-request"] = request_id
-        return reply
-
-    def _dispatch(
-        self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access,
-        prepared: _Prepared, started: float, request_id: str,
-    ) -> AgentReply:
-        rust.agent_touch(self.repo, call, chat_id, conv_id, prepared)
-        reply = self._send(call, proto, chat_id, conv_id, access, prepared, started, request_id)
-        if reply.events is None:
-            try:
-                self._receipt(call, proto, chat_id, conv_id, access, prepared, started, reply.status, request_id=request_id)
-            except Exception:
-                logging.getLogger(__name__).error("Receipt storage failed")
-                reply.headers.update({"x-cleaner-request": request_id, "x-cleaner-delivery": prepared.delivery,
-                                      "x-cleaner-receipt": "unavailable"})
-        return reply
-
-    def _receipt(
-        self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access,
-        prepared: _Prepared | None, started: float, status: int, reason: str = "", *, request_id: str | None = None,
-    ) -> None:
-        """Whole-request boundary, under the chat key; credential values and arbitrary header/query values are absent.
-        Ключу client — и sent, только если запрос ушёл провайдеру: для маршрута «что ушло модели»."""
-        rust.agent_save_receipt(
-            self.repo, call, proto, chat_id, conv_id, access, prepared, _ms(started), status, reason, request_id,
-        )
+        return rust.agent_handle(self, call)
 
     def _prepare(
         self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access, settings: Settings,
@@ -453,16 +275,7 @@ class AgentService:
         self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access, state: ChatState,
         settings: Settings, layers: pipeline.Layers,
     ) -> tuple[_Prepared, list[LedgerEntry]]:
-        # Rust отделяет снимок при первом новом блоке. Оба прохода получают именно этот снимок.
-        result = _Prepared(self.repo.chat_secret(chat_id), settings, state, {"in": [], "out": []})
-        entries = rust.agent_clean(
-            self, call, proto, chat_id, conv_id, access, result,
-            lambda direction, keys: self.repo.ledger_wire(chat_id, conv_id, direction, keys),
-            lambda unit, direction: self._new(proto, unit, direction, result.state, settings, layers),
-            lambda text: pipeline.sanitize(result.state, text, settings, layers),
-            lambda unit: proto.placeholder(unit, ledger.REASONS["failed"]),
-        )
-        return result, entries
+        return rust.agent_clean(self, call, proto, chat_id, conv_id, access, state, settings, layers)
 
     def _new(
         self, proto: GatewayProtocol, unit: walk.Unit, direction: str, state: ChatState, settings: Settings,
@@ -475,76 +288,15 @@ class AgentService:
         это текст модели, а не пользователя, и ждать локальную модель на каждом сжатии истории агента незачем.
         Неподписанные рассуждения агент получает как пришли, без восстановления (7.2.3): выведенных оригиналов в них
         нет — по-прежнему известные значения и словарь."""
-        detectors = (dictionary,) if unit.kind == "reasoning" else pipeline.DETECTORS
-        def sanitize(text):
-            return pipeline.sanitize(state, text, settings, layers)
-
-        def model(text):
-            return pipeline.sanitize(state, text, settings, detectors=detectors)
-
-        return rust.agent_new(
-            proto, unit, state, settings.policies if direction == "in" else None, Policy.BLOCK,
-            model if direction == "out" else sanitize, sanitize, ledger.REASONS, _LayerDown,
-        )
+        return rust.agent_new(proto, unit, direction, state, settings, layers)
 
     # --- отправка и ответ ---------------------------------------------------------------
 
-    def _send(
-        self, call: AgentCall, proto: GatewayProtocol, chat_id: str, conv_id: str, access: _Access, prepared: _Prepared,
-        started: float, request_id: str,
+    def _stream_reply(
+        self, proto: GatewayProtocol, headers: dict[str, str], upstream: egress.Upstream, stream: ProtocolStream,
+        end: Callable[[bool, dict], None],
     ) -> AgentReply:
-        delivery = rust.AgentDelivery(self, call, proto, chat_id, conv_id, access, prepared, started, request_id, _ms(started))
-        sent = time.perf_counter()
-        try:
-            pinned_to = {"target": access.target} if access.target is not None else {}     # ключ client
-            upstream = self.forward(prepared.out, access.connection, prepared.state, prepared.settings,
-                                    passed=proto.passed_back, **pinned_to)
-            passthrough, read = delivery.responded(upstream.status, _ms(sent))
-            raw = None
-            if read:
-                try:
-                    raw = upstream.read(_BODY_BYTES, strict=upstream.status < 300)
-                finally:
-                    upstream.close()
-        except (cloud.LeakDetected, ProviderError, ValueError) as exc:
-            try:
-                delivery.failure(exc, _ms(sent))
-            except AgentRefused as refusal:
-                raise refusal from None
-            raise
-        if passthrough:
-            return delivery.passthrough(upstream.status, upstream.headers, raw)
-        try:
-            stream = delivery.stream(chat.ChatStream, SecretGuard)
-        except BaseException:
-            if raw is None:
-                upstream.close()
-            raise
-        if raw is not None:
-            return delivery.complete(stream, upstream.status, upstream.headers, raw)
-        headers = rust.agent_reply_headers(upstream.headers, True, prepared.journal_error)
-        active = (chat_id, request_id, call.key.id)
-        with self._guard:
-            self._active_receipts.add(active)
-        once = threading.Lock()         # не отпускается: конец ответа — один раз, из какого бы потока его ни позвали
-
-        def end(finished: bool, usage: dict[str, int]) -> None:
-            nonlocal upstream, delivery, stream
-            if not once.acquire(blocking=False):
-                return
-            try:
-                try:
-                    upstream.close()
-                except Exception as exc:
-                    logging.getLogger(__name__).error("Agent stream close failed: kind=%s", type(exc).__name__)
-                delivery.finish(stream, finished, usage)
-            finally:
-                with self._guard:
-                    self._active_receipts.discard(active)
-                # close живёт до уничтожения HTTP-ответа: после записи он не должен держать тело запроса и снимок
-                # из 20 000 сущностей (и заставлять GC обходить их на следующих запросах).
-                del upstream, delivery, stream
-
+        """Закрытие генератора и явная отмена делят один вызов завершения в Rust."""
         events = self._events(proto, upstream, stream, end)
 
         def close() -> None:
@@ -559,9 +311,7 @@ class AgentService:
         self, proto: GatewayProtocol, chat_id: str, conv_id: str, prepared: _Prepared, stream: ProtocolStream,
     ) -> None:
         """Пары «отдано агенту — пришло от модели» — журнал out (7.2.2), своей транзакцией."""
-        entries = rust.agent_record(proto, stream.pairs, prepared.secret, conv_id, LedgerEntry)
-        if entries:
-            self.repo.add_ledger(chat_id, entries)
+        rust.agent_record(self.repo, proto, chat_id, stream.pairs, prepared.secret, conv_id, LedgerEntry)
 
     @staticmethod
     def _events(
@@ -572,11 +322,9 @@ class AgentService:
         frames = rust.AgentFrames(proto.name, stream)
         try:
             try:
-                for event in sse_events(upstream.lines()):
-                    frames.feed(None if event is DONE else event)
-                    yield from frames
-                    if frames.stop:
-                        break
+                source = iter(sse_events(upstream.lines()))
+                while (frame := frames.read_from(source, DONE)) is not None:
+                    yield frame
             except (RestoreLimit, ResponseLimit, egress.ProviderLimit):
                 raise
             except (ProviderError, ValueError, AttributeError, KeyError, TypeError, IndexError):

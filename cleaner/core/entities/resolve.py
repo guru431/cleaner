@@ -28,16 +28,11 @@ class ResolvedSpan:
 
 def canonical_key(type_: EntityType, value: str) -> str:
     """Ключ, по которому разные написания одного значения сводятся к одной сущности."""
-    return rust.org_key(value) if type_ is T.ORG else rust.canonical(type_, value)
+    return rust.canonical_entity(type_, value)
 
 
 def validate_structured_aliases(type_: EntityType | None, value: str, aliases: tuple[str, ...]) -> None:
-    if not aliases:
-        return
-    forms = (value, *aliases)
-    valid = rust.valid_aliases(type_ or "", forms)
-    if not valid:
-        raise ValueError("Варианты должны иметь тот же формат. Для IP нужна та же версия и длина префикса, для SID — префикс без RID.")
+    rust.validate_aliases(type_ or "", value, aliases)
 
 
 def name_parts(value: str, precedes: bool, ruled: Iterable[str] = ()) -> tuple[list[str], str]:
@@ -69,7 +64,7 @@ class Resolver:
         self.text = text
         self.generic = generic_labels
         self.reserve_text_labels = reserve_text_labels
-        self.name_rules = name_rules((r.value, r.type) for r in state.rules if r.action == "mask")
+        self.name_rules = rust.masked_names(state.rules)
 
     def run(self, text: str, spans: list[MergedSpan], people: dict[str, str] | None = None) -> list[ResolvedSpan]:
         """Снимок, выдача замен и публикация изменений выполняются за один проход в Rust."""
@@ -89,4 +84,4 @@ class Resolver:
 
     @staticmethod
     def reserve_names(state: ChatState, text: str) -> None:
-        state.reserved_names.update(rust.reserve_names([text.lower()], False))
+        rust.reserve_text_names(state, text)

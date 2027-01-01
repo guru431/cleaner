@@ -24,6 +24,19 @@ fn chat_part<'py>(owner: &Obj<'py>, index: &Obj<'py>, delta: &Obj<'py>) -> PyRes
     Ok(out)
 }
 
+fn chat_slot<'py>(owner: &Obj<'py>, index: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let choices = owner.getattr("choices")?.cast_into::<PyDict>()?;
+    if let Some(slot) = choices.get_item(index)? {
+        return Ok(slot);
+    }
+    let slot = owner
+        .py()
+        .import("cleaner.core.agent.chat")?
+        .call_method1("_Choice", (restoration::delta(owner)?,))?;
+    choices.set_item(index, &slot)?;
+    Ok(slot)
+}
+
 #[pyfunction(name = "agent_chat_close")]
 fn chat_close<'py>(owner: &Obj<'py>, slot: &Obj<'py>, complete: bool) -> PyResult<Obj<'py>> {
     let py = owner.py();
@@ -31,7 +44,7 @@ fn chat_close<'py>(owner: &Obj<'py>, slot: &Obj<'py>, complete: bool) -> PyResul
     let calls = slot.getattr("native")?.call_method1(
         "close",
         (
-            owner.getattr("_restore_arguments")?,
+            owner.getattr("_restore_exact")?,
             owner.getattr("hold")?,
             owner.getattr("tool_names")?,
             complete,
@@ -120,7 +133,7 @@ fn agent_chat_feed<'py>(owner: &Obj<'py>, event: &Dict<'py>) -> PyResult<Bound<'
                 .map_err(|_| invalid("delta"))?
                 .copy()?
         };
-        let slot = owner.call_method1("_slot", (&index,))?;
+        let slot = chat_slot(owner, &index)?;
         let content = pop(&delta, "content")?;
         if !content.is_none() && !content.is_instance_of::<PyString>() {
             return Err(invalid("content"));
@@ -176,6 +189,50 @@ fn agent_chat_feed<'py>(owner: &Obj<'py>, event: &Dict<'py>) -> PyResult<Bound<'
     Ok(before)
 }
 
+fn item_key<'py>(owner: &Obj<'py>, id: &Obj<'py>, index: &Obj<'py>) -> PyResult<Obj<'py>> {
+    tools::agent_item_key(
+        owner.getattr("item_keys")?.cast()?,
+        owner.getattr("item_ids")?.cast()?,
+        id,
+        index,
+    )
+}
+
+fn response_slot<'py>(owner: &Obj<'py>, event: &Obj<'py>) -> PyResult<(Obj<'py>, Obj<'py>)> {
+    let index = field(event, "output_index")?;
+    let item = item_key(owner, &field(event, "item_id")?, &index)?;
+    let part = event.call_method1("get", ("content_index", 0))?;
+    let key = (item, part).into_pyobject(owner.py())?.into_any();
+    let texts = owner.getattr("texts")?.cast_into::<PyDict>()?;
+    if let Some(slot) = texts.get_item(&key)? {
+        return Ok((key, slot));
+    }
+    let slot = owner
+        .py()
+        .import("cleaner.core.agent.responses")?
+        .call_method1("_Part", (restoration::delta(owner)?, index))?;
+    texts.set_item(&key, &slot)?;
+    Ok((key, slot))
+}
+
+fn tool_input<'py>(
+    owner: &Obj<'py>,
+    key: &Obj<'py>,
+    name: &str,
+    raw: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    // A provider can repeat the same arguments in a delta, item and whole
+    // response. Charge the exact-restoration budget once per item/field.
+    let slot = (key.get_item(0)?, key.get_item(1)?, name).into_pyobject(owner.py())?;
+    tools::agent_tool_input(
+        owner.getattr("restored_inputs")?.cast()?,
+        &slot,
+        name,
+        raw.extract()?,
+        &owner.getattr("_restore_exact")?,
+    )
+}
+
 fn input<'py>(owner: &Obj<'py>, key: &Obj<'py>, part: &Obj<'py>) -> PyResult<()> {
     let inputs = owner.getattr("inputs")?;
     let parts = inputs.call_method1("setdefault", (key, PyList::empty(owner.py())))?;
@@ -220,7 +277,7 @@ fn whole<'py>(
     event: &Obj<'py>,
     value: &Obj<'py>,
 ) -> PyResult<Obj<'py>> {
-    let (key, part): (Obj<'_>, Obj<'_>) = owner.call_method1("_slot", (event,))?.extract()?;
+    let (key, part) = response_slot(owner, event)?;
     let source = value
         .extract::<&str>()
         .map_err(|_| invalid("invalid output text"))?;
@@ -287,7 +344,7 @@ fn close_texts<'py>(
             continue;
         }
         if let Some((id, index)) = target.filter(|(id, index)| !id.is_none() || !index.is_none()) {
-            let current = owner.call_method1("_item_key", (id, index))?;
+            let current = item_key(owner, id, index)?;
             if !key.get_item(0)?.eq(current)? {
                 continue;
             }
@@ -324,13 +381,11 @@ fn agent_responses_feed<'py>(owner: &Obj<'py>, event: &Dict<'py>) -> PyResult<Bo
     let name = event_name(event)?;
     let id = field(event, "item_id")?;
     let index = field(event, "output_index")?;
-    let key = owner.call_method1("_item_key", (&id, &index))?;
+    let key = item_key(owner, &id, &index)?;
     let out = PyList::empty(py);
-    let slot =
-        || -> PyResult<(Obj<'py>, Obj<'py>)> { owner.call_method1("_slot", (event,))?.extract() };
     match name.as_str() {
         "response.output_text.delta" => {
-            let (key, part) = slot()?;
+            let (key, part) = response_slot(owner, event)?;
             let value = field(event, "delta")?;
             if !value.is_instance_of::<PyString>() {
                 return Err(invalid("output delta"));
@@ -377,7 +432,7 @@ fn agent_responses_feed<'py>(owner: &Obj<'py>, event: &Dict<'py>) -> PyResult<Bo
                     .call_method1("get", (&key, PyList::empty(py)))?;
                 raw = text(py, "").call_method1("join", (fragments,))?;
             }
-            let restored = owner.call_method1("_tool_input", (key, field_name, raw))?;
+            let restored = tool_input(owner, &key, field_name, &raw)?;
             if custom {
                 out.append(record!(py,"type"=>"response.custom_tool_call_input.delta","item_id"=>id,"output_index"=>index,"delta"=>&restored))?;
             }
@@ -388,7 +443,7 @@ fn agent_responses_feed<'py>(owner: &Obj<'py>, event: &Dict<'py>) -> PyResult<Bo
             for field_name in ["arguments", "input"] {
                 let value = field(&item, field_name)?;
                 if value.is_instance_of::<PyString>() && value.is_truthy()? {
-                    let k = owner.call_method1("_item_key", (field(&item, "id")?, index))?;
+                    let k = item_key(owner, &field(&item, "id")?, &index)?;
                     input(owner, &k, &value)?;
                     let start = changed(item.cast()?, field_name, &text(py, ""))?;
                     out.append(changed(event, "item", &start)?)?;
@@ -404,7 +459,7 @@ fn agent_responses_feed<'py>(owner: &Obj<'py>, event: &Dict<'py>) -> PyResult<Bo
             }
             complete_texts(owner, &out, &item, &index)?;
             close_texts(owner, &out, Some((&field(&item, "id")?, &index)))?;
-            let restored = owner.call_method1("_item", (item, index))?;
+            let restored = agent_response_item(owner, item.cast()?, &index)?;
             out.append(changed(event, "item", &restored)?)?;
         }
         "response.completed" | "response.incomplete" => {
@@ -423,7 +478,11 @@ fn agent_responses_feed<'py>(owner: &Obj<'py>, event: &Dict<'py>) -> PyResult<Bo
                     close_texts(owner, &out, None)?;
                     let restored = PyList::empty(py);
                     for (i, item) in items.iter().enumerate() {
-                        restored.append(owner.call_method1("_item", (item, i))?)?;
+                        restored.append(agent_response_item(
+                            owner,
+                            item.cast()?,
+                            i.into_pyobject(py)?.as_any(),
+                        )?)?;
                     }
                     let data = changed(d, "output", &restored)?;
                     out.append(changed(event, "response", &data)?)?;
@@ -495,7 +554,7 @@ fn agent_chat_complete<'py>(owner: &Obj<'py>, body: &Dict<'py>) -> PyResult<Dict
             let mut active = super::tools::AgentCalls::default();
             active.complete(&calls)?;
             let result = active.close(
-                &owner.getattr("_restore_arguments")?,
+                &owner.getattr("_restore_exact")?,
                 owner.getattr("hold")?.extract()?,
                 owner.getattr("tool_names")?.extract()?,
                 true,
@@ -564,7 +623,7 @@ fn agent_response_item<'py>(
     index: &Obj<'py>,
 ) -> PyResult<Obj<'py>> {
     let id = field(item, "id")?;
-    let key = owner.call_method1("_item_key", (&id, index))?;
+    let key = item_key(owner, &id, index)?;
     let kind = tag(item)?;
     let kind = kind
         .extract::<&str>()
@@ -582,7 +641,7 @@ fn agent_response_item<'py>(
         if !raw.is_instance_of::<PyString>() {
             return Err(invalid("tool input"));
         }
-        let data = owner.call_method1("_tool_input", (&key, name, &raw))?;
+        let data = tool_input(owner, &key, name, &raw)?;
         // A repeated event still has to agree with the first raw call.
         if let Some(previous) = cached {
             return Ok(previous);

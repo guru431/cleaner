@@ -22,51 +22,128 @@ fn report(progress: &Obj<'_>, model: &str, done: usize, total: usize) -> PyResul
     Ok(())
 }
 
-// Each model call retains the existing host lock. Results are shared only
-// inside this document, and every window keeps its own offsets.
+// Each model call retains the existing host lock. Never hold it while
+// reporting progress, or while serving the other tagger between batches.
+fn exclusive<T>(lock: &Obj<'_>, work: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+    lock.call_method0("acquire")?;
+    let result = work();
+    lock.call_method0("release")?;
+    result
+}
+
+// Results are shared only inside this document, and every window keeps its own offsets.
 #[pyfunction]
-fn rubert_outputs<'py>(
-    chunks: &List<'py>,
-    key: &Obj<'py>,
-    forward: &Obj<'py>,
+fn tag_rubert<'py>(
+    pipe: &Obj<'py>,
+    text: &Obj<'py>,
+    lock: &Obj<'py>,
     progress: &Obj<'py>,
+    factory: &Obj<'py>,
 ) -> PyResult<List<'py>> {
-    let cache = PyDict::new(chunks.py());
-    let output = PyList::empty(chunks.py());
-    for chunk in chunks {
-        let tokens = key.call1((&chunk,))?;
-        let logits = if let Some(value) = cache.get_item(&tokens)? {
-            value
-        } else {
-            let result = forward
-                .call1((chunk.call_method0("copy")?,))?
+    let py = pipe.py();
+    if text
+        .extract::<&str>()?
+        .trim_matches(crate::text::space)
+        .is_empty()
+    {
+        return Ok(PyList::empty(py));
+    }
+    let chunks = exclusive(lock, || {
+        let parameters = pipe
+            .getattr("_preprocess_params")?
+            .cast::<PyDict>()?
+            .copy()?;
+        parameters.set_item("is_split_into_words", false)?;
+        let iterator = pipe.call_method("preprocess", (text,), Some(&parameters))?;
+        Ok(py
+            .get_type::<PyList>()
+            .call1((iterator,))?
+            .cast_into::<PyList>()?)
+    })?;
+    let cache = PyDict::new(py);
+    let output = PyList::empty(py);
+    for chunk in &chunks {
+        let logits = exclusive(lock, || {
+            let mut keys = vec![];
+            for name in pipe
+                .getattr("tokenizer")?
+                .getattr("model_input_names")?
+                .try_iter()?
+            {
+                let name = name?;
+                if chunk.contains(&name)? {
+                    keys.push(
+                        chunk
+                            .get_item(name)?
+                            .call_method0("numpy")?
+                            .call_method0("tobytes")?,
+                    );
+                }
+            }
+            let tokens = PyTuple::new(py, keys)?;
+            if let Some(value) = cache.get_item(&tokens)? {
+                return Ok(value);
+            }
+            let value = pipe
+                .call_method1("forward", (chunk.call_method0("copy")?,))?
                 .get_item("logits")?;
-            cache.set_item(tokens, &result)?;
-            result
-        };
-        let row = chunks.py().get_type::<PyDict>().call1((&chunk,))?;
+            cache.set_item(tokens, &value)?;
+            Ok(value)
+        })?;
+        let row = py.get_type::<PyDict>().call1((&chunk,))?;
         row.set_item("logits", logits)?;
         output.append(row)?;
         if chunks.len() > 1 {
             report(progress, "RuBERT", output.len(), chunks.len())?;
         }
     }
-    Ok(output)
+    let entities = exclusive(lock, || {
+        let options = pipe.getattr("_postprocess_params")?;
+        pipe.call_method("postprocess", (output,), Some(options.cast::<PyDict>()?))
+    })?;
+    model_entities(factory, entities.cast::<PyList>()?, None)
 }
 
 #[pyfunction]
-fn gliner_entities<'py>(
+fn tag_gliner<'py>(
+    model: &Obj<'py>,
     text: &str,
-    offsets: Vec<(usize, usize)>,
-    infer: &Obj<'py>,
+    lock: &Obj<'py>,
+    labels: &Obj<'py>,
+    threshold: f64,
     progress: &Obj<'py>,
     factory: &Obj<'py>,
 ) -> PyResult<List<'py>> {
-    let py = infer.py();
+    let py = model.py();
+    let size = 200.min(
+        model
+            .getattr("config")?
+            .getattr("max_len")?
+            .extract::<usize>()?,
+    );
+    let splitter = model.getattr("data_processor")?.getattr("words_splitter")?;
+    let mut tokens = vec![];
+    for token in splitter.call1((text,))?.try_iter()? {
+        let token = token?;
+        tokens.push((token.get_item(1)?.extract()?, token.get_item(2)?.extract()?));
+    }
+    let offsets =
+        crate::detectors::ner::windows(text, size, 40.min(size.saturating_sub(1)), Some(tokens))
+            .ok_or_else(|| PyValueError::new_err("invalid GLiNER window"))?;
     let (unique, order) = unique_windows(py, text, offsets)?;
     let predictions = PyList::empty(py);
     for batch in unique.chunks(4) {
-        let rows = infer.call1((PyList::new(py, batch)?,))?;
+        let options = PyDict::new(py);
+        options.set_item("threshold", threshold)?;
+        options.set_item("batch_size", batch.len())?;
+        let rows = exclusive(lock, || {
+            let names = py.get_type::<PyList>().call1((labels,))?;
+            model.call_method(
+                "inference",
+                (PyList::new(py, batch)?, names),
+                Some(&options),
+            )
+        })?;
         let mut results = rows.try_iter()?;
         let mismatch = || PyValueError::new_err("unexpected GLiNER batch length");
         for _ in batch {
@@ -229,7 +306,7 @@ pub(crate) fn model_passes<'py>(
     layers: &Obj<'py>,
     config: &List<'py>,
     splits: &List<'py>,
-    callbacks: (&Obj<'py>, &Obj<'py>, &Obj<'py>),
+    callbacks: (impl Fn() -> PyResult<Obj<'py>>, &Obj<'py>, &Obj<'py>),
     detect: impl Fn(&List<'py>) -> PyResult<(List<'py>, List<'py>)>,
 ) -> PyResult<Detections<'py>> {
     let (context, visible, strict_error) = callbacks;
@@ -242,7 +319,7 @@ pub(crate) fn model_passes<'py>(
             .call1((&cached,))?
             .cast_into::<PyList>()?
     } else if !ner.is_none() {
-        ner.call_method1("detect", (text, context.call0()?))?
+        ner.call_method1("detect", (text, context()?))?
             .cast_into::<PyList>()?
     } else {
         PyList::empty(py)
@@ -286,8 +363,8 @@ pub(crate) fn model_passes<'py>(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(rubert_outputs, m)?)?;
-    m.add_function(wrap_pyfunction!(gliner_entities, m)?)?;
+    m.add_function(wrap_pyfunction!(tag_rubert, m)?)?;
+    m.add_function(wrap_pyfunction!(tag_gliner, m)?)?;
     m.add_function(wrap_pyfunction!(unique_windows, m)?)?;
     m.add_function(wrap_pyfunction!(model_entities, m)?)?;
     m.add_function(wrap_pyfunction!(dictionary_key, m)?)?;

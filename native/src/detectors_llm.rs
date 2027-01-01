@@ -187,6 +187,44 @@ impl RiskGuesses {
 use pyo3::prelude::*;
 
 #[cfg(feature = "python")]
+type Obj<'py> = Bound<'py, PyAny>;
+
+#[cfg(feature = "python")]
+struct Completion<'py> {
+    client: Obj<'py>,
+    system: Obj<'py>,
+    options: Bound<'py, pyo3::types::PyDict>,
+}
+
+#[cfg(feature = "python")]
+impl<'py> Completion<'py> {
+    fn new(client: Obj<'py>, prompt: Obj<'py>, budget: usize, schema: Obj<'py>) -> PyResult<Self> {
+        let py = client.py();
+        let options = pyo3::types::PyDict::new(py);
+        options.set_item("max_tokens", budget)?;
+        options.set_item("json_schema", schema)?;
+        Ok(Self {
+            client,
+            system: prompt,
+            options,
+        })
+    }
+
+    fn ask(&self, chunk: &str) -> PyResult<Obj<'py>> {
+        let py = self.client.py();
+        let system = pyo3::types::PyDict::new(py);
+        system.set_item("role", "system")?;
+        system.set_item("content", &self.system)?;
+        let user = pyo3::types::PyDict::new(py);
+        user.set_item("role", "user")?;
+        user.set_item("content", chunk)?;
+        let messages = pyo3::types::PyList::new(py, [system, user])?;
+        self.client
+            .call_method("complete", (messages,), Some(&self.options))
+    }
+}
+
+#[cfg(feature = "python")]
 #[pymethods]
 impl RiskGuesses {
     #[new]
@@ -207,12 +245,16 @@ impl RiskGuesses {
 #[cfg(feature = "python")]
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[pyfunction]
-    fn assess_risk(
+    fn assess_risk<'py>(
         sanitized: &str,
         kinds: Words,
         limits: (usize, usize, usize),
-        ask: &Bound<'_, PyAny>,
-    ) -> PyResult<(Vec<Guess>, bool)> {
+        request: (Obj<'py>, Obj<'py>, usize, Obj<'py>),
+        classes: (Obj<'py>, Obj<'py>, Obj<'py>),
+    ) -> PyResult<Obj<'py>> {
+        let (client, prompt, tokens, schema) = request;
+        let ask = Completion::new(client, prompt, tokens, schema)?;
+        let (guess, collection, error) = classes;
         let (size, overlap, maximum) = limits;
         let mut guesses = RiskGuesses::new(kinds, maximum);
         let offsets = sanitized
@@ -224,30 +266,78 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             super::ner::chunks(offsets.len() - 1, size, overlap).ok_or_else(super::invalid)?
         {
             let chunk = &sanitized[offsets[start]..offsets[end]];
-            let response = ask.call1((chunk,))?;
+            let response = ask.ask(chunk)?;
             let raw = response.extract::<&str>()?;
-            ask.py()
+            response
+                .py()
                 .detach(|| guesses.ingest(chunk, raw))
                 .ok_or_else(super::invalid)?;
         }
-        Ok((guesses.found, guesses.partial))
+        if guesses.partial && guesses.found.is_empty() {
+            return Err(PyErr::from_value(error.call1((
+                "Проверка остаточного риска: в ответе нет пригодных догадок",
+            ))?));
+        }
+        let out = collection.call0()?;
+        for row in guesses.found {
+            out.call_method1("append", (guess.call1(row)?,))?;
+        }
+        out.setattr("partial", guesses.partial)?;
+        Ok(out)
     }
     #[pyfunction]
     fn model_items(py: Python<'_>, raw: &str) -> PyResult<Vec<Item>> {
         py.detach(|| items(raw)).ok_or_else(super::invalid)
     }
     #[pyfunction]
-    fn second_model(
+    fn second_model<'py>(
         text: &str,
         sanitized: &str,
         table: &crate::python::Surrogates,
         kinds: Words,
         limits: (usize, usize, usize),
-        ask: &Bound<'_, PyAny>,
-    ) -> PyResult<Option<Vec<Detection>>> {
-        second_pass(text, sanitized, &table.0, &kinds, limits, |chunk, retry| {
-            ask.call1((chunk, retry))?.extract()
-        })
+        request: (Obj<'py>, Obj<'py>, usize, Obj<'py>),
+        classes: (Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>),
+    ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+        let (client, prompt, tokens, schema) = request;
+        let py = client.py();
+        let ask = Completion::new(client, prompt, tokens, schema)?;
+        let (span, entity, unavailable, invalid) = classes;
+        let result = second_pass(
+            text,
+            sanitized,
+            &table.0,
+            &kinds,
+            limits,
+            |chunk, retry| match ask.ask(chunk) {
+                Ok(response) => response.extract(),
+                Err(e) if e.is_instance(py, &unavailable) => {
+                    if retry
+                        && matches!(
+                            e.value(py).getattr("code")?.extract::<&str>()?,
+                            "length" | "empty"
+                        )
+                    {
+                        return Ok(None);
+                    }
+                    Err(PyErr::from_value(
+                        invalid.call1((format!("Слой 5: {}", e.value(py)),))?,
+                    ))
+                }
+                Err(e) if e.is_instance_of::<pyo3::exceptions::PyValueError>(py) => Ok(None),
+                Err(e) => Err(e),
+            },
+        )?;
+        let Some(hits) = result else {
+            return Err(PyErr::from_value(
+                invalid.call1(("Слой 5: ответ локальной модели не разбирается",))?,
+            ));
+        };
+        let rows = pyo3::types::PyList::empty(py);
+        for (start, end, kind) in hits {
+            rows.append(span.call1((start, end, entity.call1((kind,))?, "llm"))?)?;
+        }
+        Ok(rows)
     }
 
     m.add_function(wrap_pyfunction!(model_payload, m)?)?;

@@ -16,7 +16,7 @@ def unmasked(state: ChatState) -> frozenset[str]:
 
 def open_values(state: ChatState, settings: Settings) -> frozenset[str]:
     """Все открытые значения: список «никогда не скрывать» (FR-3.6) и правила «открыть» (FR-6.2), в нижнем регистре."""
-    return settings.never | unmasked(state)
+    return rust.open_values(state, settings)
 
 
 def mask(state: ChatState, value: str, type_: EntityType, bounds: str = "none") -> None:
@@ -32,9 +32,7 @@ def unmask(state: ChatState, value: str) -> None:
 
 
 def set_restore_value(state: ChatState, entity_id: str, value: str) -> None:
-    entity = state.entities[entity_id]
-    entity.restore_value = value
-    entity.restore_rank = FIXED_RANK        # разбор имён больше не меняет значение, заданное пользователем
+    rust.set_restore_value(state, entity_id, value, FIXED_RANK)
 
 
 def split_person(state: ChatState, item_id: str, occurrences: set[str], value: str, type_: EntityType = EntityType.PERSON) -> None:
@@ -45,11 +43,7 @@ def split_person(state: ChatState, item_id: str, occurrences: set[str], value: s
 
 def _original(state: ChatState, entity: Entity) -> str:
     """Значение из текста, которому выдана подмена сущности. Значение для восстановления мог задать пользователь."""
-    for slot, fake in state.issued.items():
-        surrogate = state.surrogates.get(fake)
-        if slot.startswith(f"{entity.id}|") and surrogate is not None and surrogate.original:
-            return surrogate.original
-    return entity.restore_value
+    return rust.entity_original(state, entity)
 
 
 def retype(state: ChatState, entity_id: str, new_type: EntityType) -> None:

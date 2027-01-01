@@ -19,6 +19,10 @@ use std::{collections::HashSet, net::Ipv4Addr};
 
 #[path = "restore_links.rs"]
 mod links;
+#[path = "restore_markup.rs"]
+mod markup;
+#[path = "restore_session.rs"]
+mod session;
 
 type Set = HashSet<String>;
 
@@ -345,8 +349,11 @@ fn restore_answer<'py>(
     guard: Option<&Obj<'py>>,
     fixed_rank: i64,
     grammar: Grammar<'py>,
-) -> PyResult<Output> {
-    Engine::new(restorer, fixed_rank, grammar)?.run(text, links, tolerant, guard)
+) -> PyResult<Vec<Piece>> {
+    let (pieces, counts) =
+        Engine::new(restorer, fixed_rank, grammar)?.run(text, links, tolerant, guard)?;
+    session::accumulate(restorer, counts)?;
+    Ok(pieces)
 }
 
 #[pyfunction]
@@ -426,16 +433,23 @@ fn restore_hit(
         .char_indices()
         .nth(b.saturating_sub(a))
         .map_or(text.len(), |(n, _)| i + n);
-    Ok(restore::render(
-        &value,
-        &text[i..j],
-        &text[..i],
-        &text[j..],
-        true,
-    ))
+    let result = restore::render(&value, &text[i..j], &text[..i], &text[j..], true);
+    if result.1 == "held" {
+        restorer.setattr("held", restorer.getattr("held")?.extract::<i64>()? + 1)?;
+    } else {
+        let key = if result.1 == "kept_by_policy" {
+            "kept"
+        } else {
+            result.1
+        };
+        session::accumulate(restorer, Counts::from([(key, 1)]))?;
+    }
+    Ok(result)
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    session::register(m)?;
+    markup::register(m)?;
     m.add_function(wrap_pyfunction!(restore_answer, m)?)?;
     m.add_function(wrap_pyfunction!(known_host, m)?)?;
     m.add_function(wrap_pyfunction!(original_hosts, m)?)?;

@@ -1,7 +1,6 @@
 """Разбор документов Docling без обращения к сети (раздел 9): модели — из каталога models_dir/docling."""
 from __future__ import annotations
 
-import io
 import logging
 import sys
 import threading
@@ -15,8 +14,6 @@ log = logging.getLogger("cleaner.ingest")
 
 THREADS = 4
 _FORMATS = {"pdf": "PDF", "docx": "DOCX", "xlsx": "XLSX", "pptx": "PPTX", "html": "HTML", "eml": "EMAIL", "msg": "EMAIL"}
-# Текст как есть: без экранирования «<» и «_» (иначе логин ivanov_backup стал бы ivanov\_backup) и без заглушек картинок.
-_EXPORT = {"escape_html": False, "escape_underscores": False, "image_placeholder": ""}
 
 
 class Docling:
@@ -60,40 +57,11 @@ class Docling:
             converter = self._converter_once()          # каталог моделей проверяется до импорта Docling
             from docling.datamodel.base_models import DocumentStream
 
-            # Имя потока — только вид файла: настоящее имя файла в библиотеку не передаётся.
-            stream = DocumentStream(name=f"document.{kind}", stream=io.BytesIO(data))
-            try:
-                result = converter.convert(stream)
-            except Exception as exc:
-                log.error("разбор документа %s: %s", kind, type(exc).__name__)
-                raise ExtractError("Файл повреждён или его не удалось разобрать") from None
-            # raises_on_error=True допускает PARTIAL_SUCCESS. Текст библиотеки и errors могут содержать документ:
-            # пользователю — постоянная причина, неполный фрагмент не превращается в готовый к передаче текст.
-            status = getattr(result.status, "value", result.status)
-            if status == "partial_success":
-                raise ExtractError("Документ извлечён не полностью: загрузите исправленный файл или отдельные части")
-            if status != "success":
-                raise ExtractError("Файл повреждён или его не удалось разобрать")
-            return result.document
+            return rust.docling_document(data, kind, converter, DocumentStream, log, ExtractError)
 
     def convert(self, data: bytes, kind: str) -> str:
-        document = self._document(data, kind)
-        if kind in {"docx", "pptx"}:
-            from docling_core.types.doc import ContentLayer
-
-            return document.export_to_markdown(included_content_layers={ContentLayer.BODY, ContentLayer.FURNITURE},
-                                               **_EXPORT)
-        return document.export_to_markdown(**_EXPORT)
+        return rust.docling_markdown(self._document(data, kind), kind)
 
     def pdf_pages(self, data: bytes, pages: Sequence[int], *, ocr_pages: Sequence[int] = ()) -> dict[int, str]:
         """Перенести продолжения на их физические страницы, если рядом с ними используется OCR."""
-        document = self._document(data, "pdf")
-        from docling_core.types.doc import ContentLayer, TextItem
-
-        # PDFium и нативный renderer по-разному относят цифровой заголовок к BODY/FURNITURE. Колонтитулы PDF —
-        # видимый текст документа: не теряем их при экспорте даже тогда, когда layout-модель считает их оформлением.
-        layers = {ContentLayer.BODY, ContentLayer.FURNITURE}
-        return rust.pdf_export(
-            list(pages), list(ocr_pages), document.iterate_items(included_content_layers=layers), TextItem,
-            lambda page: document.export_to_markdown(page_no=page, included_content_layers=layers, **_EXPORT),
-        )
+        return rust.docling_pages(self._document(data, "pdf"), list(pages), list(ocr_pages))

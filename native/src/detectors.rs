@@ -103,6 +103,56 @@ fn invalid() -> PyErr {
 
 #[cfg(feature = "python")]
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[pyfunction]
+    fn builtin_lists<'py>(
+        base: std::path::PathBuf,
+        factory: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = factory.py();
+        let lists = pyo3::types::PyDict::new(py);
+        for field in [
+            "well_known_domains",
+            "generic_labels",
+            "builtin_accounts",
+            "ambiguous_suffixes",
+            "tenant_suffixes",
+        ] {
+            let contents = std::fs::read_to_string(base.join(format!("{field}.txt")))?;
+            let entries = contents
+                .lines()
+                .map(|line| line.trim_matches(space))
+                .filter(|s| !s.is_empty() && !s.starts_with('#'))
+                .map(str::to_lowercase)
+                .collect::<Words>();
+            lists.set_item(field, pyo3::types::PyFrozenSet::new(py, entries)?)?;
+        }
+        factory.call((), Some(&lists))
+    }
+
+    #[pyfunction]
+    fn secret_plugins<'py>(
+        plugins: &Bound<'py, PyAny>,
+        skipped: Words,
+        groups: Vec<String>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+        let mut rules = vec![];
+        for plugin in plugins.try_iter()? {
+            let plugin = plugin?;
+            if skipped.contains(plugin.getattr("__name__")?.extract::<&str>()?) {
+                continue;
+            }
+            for pattern in plugin.call0()?.getattr("denylist")?.try_iter()? {
+                let pattern = pattern?;
+                let source = pattern.getattr("pattern")?;
+                let text = source.extract::<&str>()?;
+                let needs_words = groups.iter().any(|prefix| text.contains(prefix));
+                rules.push((pattern, needs_words));
+            }
+        }
+        pyo3::types::PyTuple::new(plugins.py(), rules)
+    }
+    m.add_function(wrap_pyfunction!(builtin_lists, m)?)?;
+    m.add_function(wrap_pyfunction!(secret_plugins, m)?)?;
     secrets::register(m)?;
     combine::register(m)?;
     composed::register(m)?;

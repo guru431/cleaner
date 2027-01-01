@@ -1,8 +1,6 @@
 """Request-local labels for the web UI. Russian strings are the fallback catalog."""
 from __future__ import annotations
 
-import json
-import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -13,37 +11,17 @@ from starlette.responses import Response
 
 from cleaner.native import rust
 
-LANGUAGES = ("ru", "en")
 LANGUAGE_COOKIE = "cleaner_language"
 WORKSPACE_LANGUAGE_COOKIE = "__Host-cleaner_workspace_language"
 _COOKIE_AGE = 365 * 24 * 60 * 60
 
 Translation = Callable[..., str]
 
-_directory = Path(__file__).with_name("locales")
-
-
-def _catalog(pairs):
-    messages = {}
-    for key, value in pairs:
-        if key in messages:
-            raise ValueError(f"Повтор перевода {key!r}")
-        messages[key] = value
-    return messages
-
-
-_ENGLISH: dict[str, str] = {}
-for _path in sorted(_directory.glob("*.json")):
-    _messages = json.loads(_path.read_text(encoding="utf-8"), object_pairs_hook=_catalog)
-    if _ENGLISH.keys() & _messages.keys():
-        raise ValueError(f"Повтор перевода в {_path.name}")
-    if _path.name == "client.json":
-        CLIENT_MESSAGES = _messages
-    _ENGLISH.update(_messages)
+_ENGLISH, CLIENT_MESSAGES = rust.locale_catalog(Path(__file__).with_name("locales"))
 
 
 # Numeric details in older stored errors and shared service errors are already formatted in Russian.
-_ERROR_DETAILS = tuple((re.compile(pattern), message) for pattern, message in (
+_ERROR_DETAILS = (
     (r"Файл больше (?P<limit>\d+) МБ", _ENGLISH["Файл больше {limit} МБ"]),
     (r"узла (?P<host>.+) нет в списке доверенных", "{host} is not on the trusted host list"),
     (r"(?P<host>.+) — не петлевой и не частный адрес, и его нет в списке доверенных",
@@ -78,14 +56,14 @@ _ERROR_DETAILS = tuple((re.compile(pattern), message) for pattern, message in (
     (r"Слой 4 недоступен: модели не загружены \((?P<models>[^\r\n]+)\); выполните models download",
      "Layer 4 is unavailable. Run models download to install {models}"),
     (r"шаблон «(?P<name>[^\r\n]*)» выполняется слишком долго", "Pattern {name} took too long to run"),
-))
+)
 _ERROR_PREFIXES = {
     "Распознавание текста не выполнено: ": "Text recognition failed",
     "Адрес локальной модели отклонён: ": "Local model address rejected",
     "Проверка остаточного риска: ": "Residual risk check",
     "Слой 5: ": "Layer 5",
 }
-_NATIVE_ERRORS = (rust.ErrorMessages([(pattern.pattern, text) for pattern, text in _ERROR_DETAILS], _ERROR_PREFIXES))
+_NATIVE_ERRORS = rust.ErrorMessages(_ERROR_DETAILS, _ERROR_PREFIXES)
 
 
 def identity(message: str, /, **values: object) -> str:
@@ -103,18 +81,11 @@ def error_text(translate: Translation, message: str) -> str:
 
 
 def progress_text(translate: Translation, meta: dict) -> str:
-    progress = meta.get("progress", "")
-    estimate = meta.get("estimate")
-    if translate is english and estimate and "pages" in estimate and progress.startswith("страниц "):
-        if estimate.get("ocr_pages") and "minutes" in estimate:
-            return translate("страниц {pages}, из них сканов {ocr_pages}, ≈{minutes} мин распознавания", **estimate)
-        return translate("страниц {pages}", pages=estimate["pages"])
-    return progress
+    return rust.progress_text(meta, translate, translate is english)
 
 
 def requested_language(request: Request) -> str | None:
-    values = request.query_params.getlist("lang")
-    return values[0] if request.method == "GET" and len(values) == 1 and values[0] in LANGUAGES else None
+    return rust.requested_language(request.method, request.query_params.getlist("lang"))
 
 
 def language_cookie(request: Request, workspace: bool) -> str:
@@ -124,7 +95,7 @@ def language_cookie(request: Request, workspace: bool) -> str:
 
 def language_for(request: Request, workspace: bool = False) -> str:
     language = requested_language(request) or language_cookie(request, workspace)
-    return language if language in LANGUAGES else "ru"
+    return "en" if language == "en" else "ru"
 
 
 def translator(language: str) -> Translation:

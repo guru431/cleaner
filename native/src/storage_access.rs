@@ -84,7 +84,12 @@ pub(super) fn chat_layers<'py>(row: &Obj<'py>) -> PyResult<Dict<'py>> {
 }
 
 #[pyfunction]
-fn set_chat_layer(conn: &Obj<'_>, chat: &str, name: &str, enabled: bool) -> PyResult<()> {
+pub(super) fn set_chat_layer(
+    conn: &Obj<'_>,
+    chat: &str,
+    name: &str,
+    enabled: bool,
+) -> PyResult<()> {
     transaction(conn)?;
     let row = required(
         one(conn, "SELECT layers FROM chats WHERE id = ?", (chat,))?,
@@ -132,7 +137,7 @@ pub(super) fn providers<'py>(repo: &Obj<'py>, key: &[u8]) -> PyResult<Vec<Obj<'p
 }
 
 #[pyfunction]
-fn api_keys<'py>(
+pub(super) fn api_keys<'py>(
     repo: &Obj<'py>,
     key: &[u8],
     defaults: &Dict<'py>,
@@ -158,7 +163,7 @@ fn api_keys<'py>(
 }
 
 #[pyfunction]
-fn save_provider(
+pub(super) fn save_provider(
     conn: &Obj<'_>,
     key: &[u8],
     id: &str,
@@ -224,7 +229,11 @@ fn save_provider(
 }
 
 #[pyfunction]
-fn provider_usage<'py>(conn: &Obj<'py>, id: &str, models: Vec<String>) -> PyResult<Dict<'py>> {
+pub(super) fn provider_usage<'py>(
+    conn: &Obj<'py>,
+    id: &str,
+    models: Vec<String>,
+) -> PyResult<Dict<'py>> {
     let mut chats = HashMap::<Option<String>, i64>::new();
     let mut total = 0;
     for row in query(
@@ -314,7 +323,7 @@ pub(super) fn api_key<'py>(key: &[u8], row: &Obj<'py>, defaults: &Dict<'py>) -> 
 }
 
 #[pyfunction]
-fn add_api_key(
+pub(super) fn add_api_key(
     conn: &Obj<'_>,
     key: &[u8],
     identity: (&str, &str, &str, &str, &str),

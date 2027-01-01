@@ -6,18 +6,11 @@ Sending uses the ordinary pipeline and egress, never the agent gateway's termina
 """
 from __future__ import annotations
 
-import hashlib
-import json
-import uuid
 from datetime import datetime, timezone
-from dataclasses import asdict
 
-from cleaner.core.entities import ops
-from cleaner.core.pipeline import Layers, Turn, build_outgoing, local_context, sanitize
-from cleaner.core.types import STRICTNESS, EntityType, Span
 from cleaner.native import rust
 from cleaner.service import LAYERS as LAYERS
-from cleaner.service import ChatService, SendRefused, admitted, link
+from cleaner.service import ChatService, SendRefused, admitted
 from cleaner.storage import crypto
 from cleaner.storage.repo import Item
 
@@ -51,23 +44,11 @@ class IntegrationService(ChatService):
             raise SendRefused("Локальная модель не подключена")
         return self.engines.client()  # Revalidates SEC-12; credentials stay on the server.
 
-    @staticmethod
-    def _local_binding(client):
-        return hashlib.sha256(json.dumps(asdict(client.config), sort_keys=True).encode()).hexdigest()
+    _local_binding = staticmethod(rust.studio_local_binding)
 
     @admitted("text")
     def prepare_local_request(self, chat_id, user_id, key, messages, *, receipt_limit: int):
-        rust.studio_input(messages, self.max_text_chars, True)
-        client = self._local_client()
-        preview = None
-
-        def validate() -> None:
-            nonlocal preview
-            preview = rust.studio_issue(self, chat_id, key, messages, client, None, "", (), receipt_limit)
-
-        self._apply(chat_id, lambda state, items, settings: ([], []), validate=validate)
-        self.repo.audit("request_prepared", user_id, chat_id, route="local", messages=len(messages))
-        return preview
+        return rust.studio_prepare(self, chat_id, user_id, key, messages, None, (), receipt_limit)
 
     def send_local_request(self, chat_id, user_id, key, receipt):
         return rust.studio_send(self, chat_id, user_id, key, receipt, True)
@@ -77,109 +58,19 @@ class IntegrationService(ChatService):
 
     @admitted("local")
     def _send_local_prepared(self, chat_id, user_id, payload, fingerprint):
-        self.require_no_transfer(chat_id)
-        client = rust.studio_local_client(self, user_id, payload, False)
-        messages = payload["messages"]
-        context = local_context(chat_id, client.config.model, messages)
-        item_id = uuid.uuid4().hex
-
-        def current_client():
-            return rust.studio_local_client(self, user_id, payload, True)
-
-        def work(state, items, settings):
-            item, _, _ = rust.studio_answer(
-                self, item_id, payload, fingerprint, items, state, settings, None, client.config.model,
-            )
-            return [item], []
-
-        self.live.start(item_id)
-        try:
-            [item] = self._apply(chat_id, work, expected=payload["version"],
-                                 validate=lambda: self.require_no_transfer(chat_id))
-        except BaseException:
-            self.live.finish(item_id)
-            raise
-        self._submit(self.send_submit, self.run_send, chat_id, item.id, user_id, context, None, 0, current_client,
-                     {"messages": len(messages), "via": "api"})        # local_answer — когда задание началось
-        return item
+        return rust.studio_dispatch(self, chat_id, user_id, None, payload, fingerprint)
 
     def _build_request(self, state, settings, messages, provider, model, layers, cached=None):
-        def clean(text, hits):
-            return sanitize(state, text, settings, layers if hits is None else Layers(cached=hits))
-
-        turns, models, replacements, blocked = rust.studio_turns(messages, state, clean, Turn, Span, EntityType, cached)
-        outgoing = build_outgoing(state, turns, settings, provider.id, model)
-        outgoing.blocked = max(outgoing.blocked, blocked)
-        return outgoing, models, replacements
+        return rust.studio_build(state, settings, messages, provider, model, layers, cached)
 
     @admitted("text")
     def prepare_request(self, chat_id: str, user_id: str, key, model: str, messages: list[dict], rules=(), *,
                         receipt_limit: int | None = None):
-        rust.studio_input(messages, self.max_text_chars, False)
-        provider, _ = provider_for(self.repo, key, model)
-        layers, ran = self._live_layers(chat_id)
-        prepared, preview = None, None
-
-        def work(state, items, settings):
-            nonlocal prepared
-            cache = None
-            if rules:
-                # Discover strict policies before accepting a manual enclosing replacement.
-                _, cache, _ = self._build_request(state, settings, messages, provider, model, layers)
-                rust.studio_apply_rules(messages, state, settings, rules, EntityType, STRICTNESS, ops)
-            prepared = self._build_request(state, settings, messages, provider, model, layers, cache)
-            return [], []
-
-        def validate() -> None:
-            nonlocal preview
-            preview = rust.studio_issue(self, chat_id, key, messages, provider, prepared, model, ran, receipt_limit)
-
-        self._apply(chat_id, work, validate=validate)
-        self.repo.audit("request_prepared", user_id, chat_id, messages=len(messages), layers=ran)
-        return preview
+        return rust.studio_prepare(self, chat_id, user_id, key, messages, model, rules, receipt_limit)
 
     def send_request(self, chat_id: str, user_id: str, key, receipt: str) -> tuple[str, str]:
         return rust.studio_send(self, chat_id, user_id, key, receipt, False)
 
     @admitted("send")
     def _send_prepared(self, chat_id: str, user_id: str, key, payload: dict, fingerprint: str) -> Item:
-        self.require_no_transfer(chat_id)
-        provider, _ = provider_for(self.repo, key, payload["model"])
-        if payload["provider"] != provider.binding():
-            raise SendRefused("Подключение или слои изменились: проверьте запрос ещё раз", code="receipt_changed")
-        context, count, guard = None, 0, None
-        item_id = uuid.uuid4().hex
-
-        def current_provider():
-            active_key = self._require_active_key(key.id, user_id)
-            return provider_for(self.repo, active_key, payload["model"])[0], payload["model"]
-
-        rust.studio_layers(self, chat_id, payload)
-
-        def before_send() -> None:
-            rust.studio_layers(self, chat_id, payload)
-            guard()
-
-        def validate() -> None:
-            self.require_no_transfer(chat_id)
-            rust.studio_layers(self, chat_id, payload)
-
-        def work(state, items, settings):
-            nonlocal context, count, guard
-            item, context, count = rust.studio_answer(
-                self, item_id, payload, fingerprint, items, state, settings, provider, payload["model"],
-            )
-            guard = self._queued_cloud_guard(user_id, provider, payload["model"], settings, current_provider)
-            return [item], []
-
-        # Как только элемент виден после COMMIT, повтор запроса уже может получить ID и остановить ответ.
-        self.live.start(item_id)
-        try:
-            [item] = self._apply(chat_id, work, expected=payload["version"], validate=validate)
-        except BaseException:
-            self.live.finish(item_id)
-            raise
-        sent = {"provider": provider.id, "model": payload["model"], "messages": len(context.messages)}
-        self._submit(self.send_submit, self.run_send, chat_id, item.id, user_id,
-                     context, link(provider), count, None, sent, before_send)
-        return item
+        return rust.studio_dispatch(self, chat_id, user_id, key, payload, fingerprint)

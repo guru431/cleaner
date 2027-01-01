@@ -1,4 +1,4 @@
-//! Offline verification of the pinned Cleaner model distributions.
+//! Offline verification and staging of pinned Cleaner model distributions.
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,6 +12,10 @@ const MANIFEST: &str = ".cleaner-manifest.json";
 const LINK: &str = "Ссылки в каталоге модели запрещены";
 const IO: &str = "не удалось прочитать файл модели";
 const DAMAGED: &str = "нет манифеста или он повреждён";
+
+#[cfg(feature = "python")]
+#[path = "models_install.rs"]
+mod install;
 
 #[derive(Deserialize)]
 pub struct Spec {
@@ -100,11 +104,10 @@ fn files(root: &Path) -> Result<BTreeMap<String, String>, &'static str> {
 const DOWNLOAD: &str = "удалите каталог и выполните models download";
 const NOT_PINNED: &str = "контрольные суммы не совпадают с закреплёнными";
 
-fn approved(expected: &BTreeMap<String, String>, hashes: &[String]) -> Result<(), &'static str> {
+fn ascii_json(encoded: &str) -> String {
     use std::fmt::Write as _;
     // Preserve the sorted, compact, ASCII-escaped JSON used by installed
     // manifests, including UTF-16 surrogate pairs in file names.
-    let encoded = serde_json::to_string(expected).map_err(|_| DAMAGED)?;
     let mut canonical = String::with_capacity(encoded.len());
     for unit in encoded.encode_utf16() {
         if unit < 127 {
@@ -113,7 +116,12 @@ fn approved(expected: &BTreeMap<String, String>, hashes: &[String]) -> Result<()
             write!(canonical, "\\u{unit:04x}").expect("write to string");
         }
     }
-    let digest = format!("{:x}", Sha256::digest(canonical.as_bytes()));
+    canonical
+}
+
+fn approved(expected: &BTreeMap<String, String>, hashes: &[String]) -> Result<(), &'static str> {
+    let encoded = serde_json::to_string(expected).map_err(|_| DAMAGED)?;
+    let digest = format!("{:x}", Sha256::digest(ascii_json(&encoded).as_bytes()));
     hashes.contains(&digest).then_some(()).ok_or(NOT_PINNED)
 }
 
@@ -193,9 +201,39 @@ pub fn verify(models: &Path, spec: &Spec) -> Result<(), String> {
 }
 
 #[cfg(feature = "python")]
+fn inventory(
+    root: &Path,
+    directory: &str,
+    required: &[String],
+    hashes: &[String],
+) -> pyo3::PyResult<BTreeMap<String, String>> {
+    use pyo3::exceptions::PyValueError;
+    let inventory = files(root).map_err(PyValueError::new_err)?;
+    if !hashes.is_empty() {
+        approved(&inventory, hashes)
+            .map_err(|err| PyValueError::new_err(format!("{directory}: {err}")))?;
+    }
+    if inventory.is_empty() || required.iter().any(|f| !inventory.contains_key(f)) {
+        return Err(PyValueError::new_err(format!(
+            "{directory}: загрузчик не подготовил все обязательные файлы"
+        )));
+    }
+    Ok(inventory)
+}
+
+#[cfg(feature = "python")]
+fn issues(models: &Path, spec: &Spec) -> Vec<String> {
+    match report(models, spec) {
+        Ok(issues) => issues,
+        Err(NOT_PINNED) => vec![format!("{}: {NOT_PINNED}", spec.directory)],
+        Err(error) => vec![error.to_string()],
+    }
+}
+
+#[cfg(feature = "python")]
 mod python {
     use super::*;
-    use pyo3::{exceptions::PyValueError, prelude::*};
+    use pyo3::prelude::*;
     use std::path::PathBuf;
 
     #[pyfunction]
@@ -206,19 +244,7 @@ mod python {
         required: Vec<String>,
         hashes: Vec<String>,
     ) -> PyResult<BTreeMap<String, String>> {
-        py.detach(|| {
-            let inventory = files(&root).map_err(PyValueError::new_err)?;
-            if !hashes.is_empty() {
-                approved(&inventory, &hashes)
-                    .map_err(|err| PyValueError::new_err(format!("{directory}: {err}")))?;
-            }
-            if inventory.is_empty() || required.iter().any(|f| !inventory.contains_key(f)) {
-                return Err(PyValueError::new_err(format!(
-                    "{directory}: загрузчик не подготовил все обязательные файлы"
-                )));
-            }
-            Ok(inventory)
-        })
+        py.detach(|| inventory(&root, &directory, &required, &hashes))
     }
 
     #[pyfunction]
@@ -238,13 +264,10 @@ mod python {
             required,
             hashes,
         };
-        py.detach(|| match report(&models, &spec) {
-            Ok(issues) => issues,
-            Err(NOT_PINNED) => vec![format!("{}: {NOT_PINNED}", spec.directory)],
-            Err(error) => vec![error.to_string()],
-        })
+        py.detach(|| issues(&models, &spec))
     }
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        install::register(m)?;
         m.add_function(wrap_pyfunction!(model_installation, m)?)?;
         m.add_function(wrap_pyfunction!(model_issues, m)?)
     }

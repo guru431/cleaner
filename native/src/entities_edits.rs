@@ -104,6 +104,24 @@ pub mod bindings {
     }
 
     #[pyfunction]
+    pub fn set_restore_value(
+        state: &Obj<'_>,
+        id: &str,
+        value: &Obj<'_>,
+        rank: usize,
+    ) -> PyResult<()> {
+        let entity = state.getattr("entities")?.get_item(id)?;
+        entity.setattr("restore_value", value)?;
+        entity.setattr("restore_rank", rank)
+    }
+
+    #[pyfunction]
+    pub fn open_values<'py>(state: &Obj<'py>, settings: &Obj<'py>) -> PyResult<Obj<'py>> {
+        let values = unmasked(state.getattr("rules")?.cast()?)?;
+        settings.getattr("never")?.call_method1("union", (values,))
+    }
+
+    #[pyfunction]
     pub fn put_chat_rule(rules: &Bound<'_, PyList>, rule: &Obj<'_>) -> PyResult<()> {
         let value = text(rule, "value")?.to_lowercase();
         let updated = PyList::empty(rules.py());
@@ -207,7 +225,8 @@ pub mod bindings {
         Ok(entity)
     }
 
-    fn original(state: &Obj<'_>, entity: &Obj<'_>) -> PyResult<String> {
+    #[pyfunction(name = "entity_original")]
+    pub fn original(state: &Obj<'_>, entity: &Obj<'_>) -> PyResult<String> {
         let prefix = format!("{}|", text(entity, "id")?);
         let surrogates = table(state, "surrogates")?;
         for (slot, fake) in table(state, "issued")? {

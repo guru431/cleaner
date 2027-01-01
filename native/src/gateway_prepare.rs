@@ -163,14 +163,26 @@ fn agent_clean<'py>(
     chat: &str,
     conv: &str,
     access: &Obj<'py>,
-    prepared: &Obj<'py>,
-    lookup: &Obj<'py>,
-    clean: &Obj<'py>,
-    sanitize: &Obj<'py>,
-    failed: &Obj<'py>,
-) -> PyResult<Bound<'py, PyList>> {
+    state: &Obj<'py>,
+    settings: &Obj<'py>,
+    layers: &Obj<'py>,
+) -> PyResult<(Obj<'py>, Bound<'py, PyList>)> {
     let py = call.py();
     let module = service_module(py)?;
+    let repo = service.getattr("repo")?;
+    let repeated = record!(py, "in" => PyList::empty(py), "out" => PyList::empty(py));
+    let prepared = module.call_method1(
+        "_Prepared",
+        (
+            repo.call_method1("chat_secret", (chat,))?,
+            settings,
+            state,
+            repeated,
+        ),
+    )?;
+    let lookup = py
+        .import("functools")?
+        .call_method1("partial", (repo.getattr("ledger_wire")?, chat, conv))?;
     let pipeline = module.getattr("pipeline")?;
     let body = call.getattr("body")?.cast_into::<PyDict>()?;
     if let Err(err) = coverage::agent_validate(&body) {
@@ -211,9 +223,9 @@ fn agent_clean<'py>(
     let history = AgentHistory::new(
         proto.getattr("name")?.extract()?,
         &body,
-        prepared,
+        &prepared,
         checks,
-        lookup,
+        &lookup,
         &module.getattr("walk")?.getattr("Unit")?,
     );
     let history = match history {
@@ -236,12 +248,11 @@ fn agent_clean<'py>(
         }
         Err(err) => return Err(err),
     };
-    let mut state = prepared.getattr("state")?;
+    let mut state = state.clone();
     if history.fresh > 0 {
         state = module.call_method1("_snapshot", (state,))?;
         prepared.setattr("state", &state)?;
     }
-    let settings = prepared.getattr("settings")?;
     let instruction = pipeline.call_method1("system_prompt", (state.getattr("label_style")?,))?;
     let client = access.getattr("id")?.eq("client")?;
     let trust = key.getattr("hold_secrets")?.is_truthy()? || client;
@@ -265,16 +276,8 @@ fn agent_clean<'py>(
     // A later tool definition can reveal a sensitive spelling in an earlier
     // block. On a leak, repeat once using the now-complete chat dictionary.
     for pass in 0..2 {
-        let (replaced, checked, entries) = history.rewrite(
-            prepared,
-            conv,
-            &structural,
-            clean,
-            sanitize,
-            failed,
-            &module.getattr("_LayerDown")?,
-            &module.getattr("LedgerEntry")?,
-        )?;
+        let (replaced, checked, entries) =
+            history.rewrite(&prepared, conv, &structural, service, proto, layers)?;
         let rebuilt = proto
             .call_method1("rebuild", (&body, replaced))?
             .cast_into::<PyDict>()?;
@@ -283,31 +286,33 @@ fn agent_clean<'py>(
         options.set_item("body", wrapped)?;
         options.set_item("checked", checked)?;
         options.set_item("frozen", PyTuple::new(py, frozen)?)?;
-        let (out, leaks): (Obj<'_>, Obj<'_>) =
-            match pipeline.call_method("build_agent_outgoing", (&state, &settings), Some(&options))
-            {
-                Ok(result) => result.extract()?,
-                Err(err) if err.is_instance_of::<PyValueError>(py) => {
-                    return reject(
-                        service,
-                        call,
-                        Some(chat),
-                        400,
-                        "query",
-                        "неподдерживаемые параметры URL",
-                    );
-                }
-                Err(err) => return Err(err),
-            };
+        let (out, leaks): (Obj<'_>, Obj<'_>) = match pipeline.call_method(
+            "build_agent_outgoing",
+            (&state, settings),
+            Some(&options),
+        ) {
+            Ok(result) => result.extract()?,
+            Err(err) if err.is_instance_of::<PyValueError>(py) => {
+                return reject(
+                    service,
+                    call,
+                    Some(chat),
+                    400,
+                    "query",
+                    "неподдерживаемые параметры URL",
+                );
+            }
+            Err(err) => return Err(err),
+        };
         if !leaks.is_truthy()? {
             prepared.setattr("out", out)?;
             if client {
                 prepared.setattr("sent", history.outline(&body, &instruction)?)?;
             }
-            return Ok(entries);
+            return Ok((prepared, entries));
         }
         if pass == 1 {
-            let known = pipeline.call_method1("checked_leaks", (&structural, &state, &settings))?;
+            let known = pipeline.call_method1("checked_leaks", (&structural, &state, settings))?;
             let reason = if known.is_truthy()? {
                 "leak_structural"
             } else {

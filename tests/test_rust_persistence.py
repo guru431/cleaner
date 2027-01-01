@@ -1,0 +1,94 @@
+"""Check transaction boundaries shared by the Rust services and Python host."""
+import sqlite3
+import weakref
+
+import pytest
+
+from cleaner import settings_impact
+from cleaner.core.types import EntityType, Policy
+from cleaner.native import rust
+from cleaner.service import ChatService, LiveAnswers
+from cleaner.storage.repo import Item, StaleState
+
+
+def test_stale_chat_write_rolls_back_consumption_inside_validation(repo):
+    owner = repo.create_user("test", "hash", "user")
+    chat = repo.create_chat(owner, "Пример")
+    state, version = repo.load_state(chat)
+    repo.save_manual_transfer(chat, "ticket", "digest", 0, state)
+    repo.commit_chat(chat, state, version)
+
+    def consume():
+        assert repo.conn.in_transaction
+        assert repo.consume_manual_transfer(chat, "ticket")
+
+    answer = Item("answer", 0, "answer", "Ответ", "Ответ")
+    with pytest.raises(StaleState):
+        repo.commit_chat(chat, state, version, [answer], validate=consume)
+    assert not repo.conn.in_transaction and not repo.items(chat)
+    assert repo.manual_transfer(chat)["id"] == "ticket"
+    repo.commit_chat(chat, state, version + 1, [answer], validate=consume)
+    assert repo.manual_transfer(chat) is None and repo.item(chat, answer.id) is not None
+
+
+def test_settings_receipt_survives_failure_at_commit(repo):
+    admin = repo.create_user("sample", "hash", "admin")
+    operation = {"kind": "policies", "policies": {"EMAIL": "block"}}
+    receipt = settings_impact.preview(repo, admin, operation)["receipt"]
+    # A deferred constraint is checked after the undo record and audit writes.
+    repo.conn.executescript("""
+        CREATE TABLE required_parent(id INTEGER PRIMARY KEY);
+        CREATE TABLE dependent(id INTEGER REFERENCES required_parent(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER delayed_failure AFTER INSERT ON policies
+        BEGIN INSERT INTO dependent VALUES (1); END;
+    """)
+    with pytest.raises(sqlite3.IntegrityError):
+        settings_impact.apply(repo, admin, receipt)
+    assert not repo.conn.in_transaction and receipt in repo.settings_previews
+    assert repo.policies()[EntityType.EMAIL] is Policy.MASK
+    assert repo.audit_events("policy_changed") == []
+    repo.conn.execute("DROP TRIGGER delayed_failure")
+    settings_impact.apply(repo, admin, receipt)
+    assert receipt not in repo.settings_previews
+    assert repo.policies()[EntityType.EMAIL] is Policy.BLOCK
+
+
+def test_cancellation_keeps_job_identity_without_retaining_upload(repo):
+    class Payload:
+        pass
+
+    class Pool:
+        def submit_reserved(self, fn, args, reservation, *, cancelled, **fields):
+            self.cancel = cancelled
+
+    owner = repo.create_user("worker", "hash", "user")
+    chat = repo.create_chat(owner, "Пример")
+    item = repo.add_item(chat, Item("queued", 0, "input", "", None, source="file", status="queued"))
+    pool = Pool()
+    service = ChatService(repo)
+    data = Payload()
+    reference = weakref.ref(data)
+    rust.submit_reserved(service, pool, service.process, (chat, item.id, owner, data), (None, owner, chat, "file"))
+    del data
+    assert reference() is None
+    pool.cancel("Отменено")
+    assert repo.item(chat, item.id).status == "failed"
+    assert repo.audit_events("job_cancelled")[0].details == {"item_id": item.id}
+
+
+def test_early_cancellation_survives_worker_start_and_reentrant_close():
+    active = LiveAnswers()
+    answer = active.start("job")
+    answer.stop("Отменено")
+    assert active.start("job") is answer and answer.cancel.is_set()
+    closed = []
+
+    def close():
+        closed.append(answer.text())
+        active.finish("job")
+
+    answer.on_open(close)
+    assert closed == [""] and answer.finished
+    assert active.get("job") is None
+    active.cancel_all()
+    assert answer.reason == "Отменено"

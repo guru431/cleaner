@@ -43,12 +43,33 @@ struct Cycle {
 }
 
 #[pyfunction]
-fn eval_restoration<'py>(cases: &Obj<'py>, check: &Obj<'py>) -> PyResult<Bound<'py, PyList>> {
+fn eval_restoration<'py>(
+    cases: &Obj<'py>,
+    sanitize: &Obj<'py>,
+    restore: &Obj<'py>,
+    mask: &Obj<'py>,
+) -> PyResult<Bound<'py, PyList>> {
     let py = cases.py();
+    let types = py.import("cleaner.core.types")?;
+    let hide = types.getattr("Policy")?.getattr("HIDE")?;
     let mut groups = IndexMap::<(String, String), Cycle>::new();
     for case in cases.try_iter()? {
         let case = case?;
-        let (cleaned, result): (Obj, Obj) = check.call1((&case,))?.extract()?;
+        let state = types.call_method1("ChatState", ("control", PyBytes::new(py, &[0; 32])))?;
+        let policies = PyDict::new(py);
+        for kind in case.getattr("hidden")?.try_iter()? {
+            policies.set_item(kind?, &hide)?;
+        }
+        let settings =
+            types.call_method("Settings", (), Some(&fields!(py, "policies" => policies)))?;
+        for rule in case.getattr("rules")?.try_iter()? {
+            let rule = rule?;
+            mask.call1((&state, rule.get_item(0)?, rule.get_item(1)?))?;
+        }
+        let cleaned = sanitize
+            .call1((&state, case.getattr("prompt")?, &settings))?
+            .getattr("sanitized")?;
+        let result = restore.call1((state, case.getattr("answer")?, settings))?;
         let expected = case.getattr("kind")?.extract::<String>()?;
         let issued = case.getattr("issued")?;
         let group = groups

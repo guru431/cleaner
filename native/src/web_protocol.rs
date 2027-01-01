@@ -7,6 +7,9 @@ use pyo3::{
 };
 use std::collections::BTreeMap;
 
+#[path = "web_locale.rs"]
+mod locale;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
     Browser,
@@ -225,6 +228,7 @@ fn update_gate(method: &str, path: &str, starting: bool, draining: bool) -> &'st
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    locale::register(m)?;
     m.add("HSTS", HSTS)?;
     m.add_function(wrap_pyfunction!(http_failure, m)?)?;
     m.add_function(wrap_pyfunction!(response_headers, m)?)?;

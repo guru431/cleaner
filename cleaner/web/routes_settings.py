@@ -1,15 +1,9 @@
 """Настройки администратора: политики, словарь и импорт, шаблоны, встроенные списки, пользователи, журнал."""
 import csv
-import io
 import ipaddress
-import json
-import sqlite3
 import threading
-import uuid
 from collections import Counter
 from contextlib import ExitStack
-from dataclasses import replace
-from cleaner.core.types import ChatState, CustomPattern
 from cleaner.core.pipeline import sanitize
 from datetime import date, datetime, time, timedelta, timezone
 from urllib.parse import urlencode
@@ -24,18 +18,16 @@ from starlette.types import Receive, Scope, Send
 from cleaner.core.detect.base import DetectorError, load_builtin
 from cleaner import settings_impact
 from cleaner.core import cache
-from cleaner.core.detect.dictionary import INFLECTED_TYPES, PATTERN_TIMEOUT, entry
+from cleaner.core.detect.dictionary import INFLECTED_TYPES, PATTERN_TIMEOUT
 from cleaner.core.detect.llm import CompletionError
 from cleaner.core.entities import hostmap
-from cleaner.core.entities.resolve import validate_structured_aliases
 from cleaner.core.types import EntityType, Policy, default_policies
 from cleaner.egress import ProviderError, cloud
 from cleaner.engines import GATEWAY_KEY_ENV, LocalSettings, local_settings, save_local_settings
 from cleaner.eval import coverage, runner
 from cleaner.eval.metrics import CLASSES
 from cleaner.native import rust
-from cleaner.storage.db import transaction
-from cleaner.storage.repo import SUFFIXES_KEY, Provider
+from cleaner.storage.repo import SUFFIXES_KEY
 from cleaner.web import auth, render
 from cleaner.web.deps import templates, Viewer, get_admin, get_form, page, repo_of, service_of
 from cleaner.web.deps import _local as local_time
@@ -85,7 +77,6 @@ POLICY_NAMES = {
     Policy.OFF: "не искать",
 }
 DELIMITERS = {"comma": ",", "semicolon": ";", "tab": "\t"}
-DUPLICATE = "Такое значение уже есть в этом списке словаря"
 EVENTS = (
     "login", "login_failed", "logout", "chat_created", "chat_deleted", "sanitize", "restore", "edit", "edit_undo", "leak",
     "dictionary_changed", "dictionary_import", "pattern_changed", "policy_changed",
@@ -118,21 +109,6 @@ def _list(value: str) -> str:
     if value not in ("always", "never"):
         raise HTTPException(400, "Неизвестный список")
     return value
-
-
-def _dictionary_return(form, entry_id=""):
-    if form.get("return_to") == "builtin" or form.get("back") == "builtin":
-        return {"builtin": True}
-    if "return_to" not in form:
-        return None
-    list_, type_ = form.get("return_list", ""), form.get("return_type", "")
-    if list_:
-        _list(list_)
-    if type_:
-        _type(type_)
-    nearby = form.get("return_nearby", "")
-    return {"list": list_, "type": type_, "page": form.get("return_page", "1"),
-            "q": form.get("return_q", ""), "focus": entry_id or nearby}
 
 
 def _impact(request, viewer, operation, **shown):
@@ -173,66 +149,9 @@ def preview_undo(request: Request, form: dict[str, str] = Depends(get_form), vie
 def _cards(request: Request, gold: dict) -> dict[str, tuple[str, str, str]]:
     """Главная настроек (идея аудита 09.11.2026): по разделу — состояние good / warn / bad, одно число словами и строка
     подробностей. Только из базы и памяти службы, без сетевых запросов."""
-    _ = for_request(request)
-    repo, engines = repo_of(request), request.app.state.engines
-    providers = repo.providers()
-    policies = repo.policies()
-    defaults = default_policies()
-    rows = repo.dictionary()
-    patterns = repo.patterns()
-    users = repo.users()
-    enabled, off, changed, always, active_patterns, disabled, admins = rust.settings_totals(
-        providers, policies, defaults, rows, patterns, users,
-    )
     since = (request.app.state.clock.now() - timedelta(days=1)).isoformat(timespec="seconds")
-    events = repo.audit_count(since=since)
-    errors = repo.audit_count("error", since=since)
-    access = request.app.state.network_access
-    if engines is None:
-        local = ("bad", _("не подключена"), _("слои 4 и 5 и сканы недоступны"))
-    elif not engines.status()["key"]:
-        local = ("bad", _("ключ шлюза не задан"), _("переменная {key} в окружении службы", key=GATEWAY_KEY_ENV))
-    else:
-        detail = (_("допроверка в новых чатах включена; доступность — кнопкой на странице") if repo.layer_defaults()["llm"]
-                  else _("допроверка в новых чатах выключена; доступность — кнопкой на странице"))
-        local = ("good", _("ключ шлюза задан"), detail)
-    return {
-        "/settings/providers": (
-            ("good", _("включено — {count}", count=enabled), _("всего — {count}", count=len(providers))) if enabled else
-            ("warn", _("включённых нет"), _("отправки из чата нет — только перенос вручную"))
-        ),
-        "/settings/local-llm": local,
-        "/settings/policies": (
-            ("warn", _("не ищется типов — {count}", count=off), _("изменено от умолчаний — {count}", count=changed)) if off else
-            ("good", _("изменено от умолчаний — {count}", count=changed), _("типов — {count}", count=len(policies)))
-        ),
-        "/settings/dictionary": (
-            ("good" if rows else "warn", _("записей — {count}", count=len(rows)),
-             _("скрывать — {always}, не скрывать — {never}", always=always, never=len(rows) - always)
-             if rows else _("словарь организации пуст"))
-        ),
-        "/settings/patterns": (
-            "good", _("включено — {count}", count=active_patterns), _("всего — {count}", count=len(patterns)),
-        ),
-        "/settings/builtin": (
-            "good", _("своих суффиксов — {count}", count=len(stored_suffixes(repo))),
-            _("своих «никогда не скрывать» — {count}", count=len(rows) - always),
-        ),
-        "/settings/gold": (gold["state"], _("эталон — %d из %d") % (gold["count"], GOLD_TARGET), gold["detail"]),
-        "/settings/labels": _labels_card(request),
-        "/settings/users": (
-            "good", _("пользователей — {count}", count=len(users) - disabled),
-            _("администраторов — {admins}, отключено — {disabled}", admins=admins, disabled=disabled),
-        ),
-        "/settings/networks": (
-            ("good", _("разрешено сетей — {count}", count=len(access.allowed)), _("Веб-интерфейс, API и шлюз агентов"))
-            if access else ("good", _("по правилам хоста"), _("Профиль клиентских сетей не задан"))
-        ),
-        "/settings/audit": (
-            ("warn" if errors else "good"), _("событий за сутки — {count}", count=events),
-            _("ошибок за сутки — {count}", count=errors),
-        ),
-    }
+    return rust.settings_cards(request.app.state, default_policies(), since, GATEWAY_KEY_ENV,
+                               gold, _labels_card(request), for_request(request))
 
 
 def _gold_state(request: Request) -> dict:
@@ -240,15 +159,9 @@ def _gold_state(request: Request) -> dict:
     какие классы QA-3 пусты — напоминание администратору (warn), пока набор не полон. Без текстов примеров."""
     _ = for_request(request)
     repo = repo_of(request)
-    count, matrix = repo.gold_overview()
-    empty = [_(row["title"]) for row in matrix["rows"] if not sum(row["cells"])]
     stored = runner.passport(repo).get(runner.GOLD)
-    measured = (_("последний замер — {date}", date=local_time(
-        stored["measured_at"], request.app.state.tz, "en" if _ is english else "ru")) if stored
-                else _("замера не было"))
-    detail = _("пустых классов — {count}: {names}", count=len(empty), names=", ".join(empty)) if empty else measured
-    state = "good" if count >= GOLD_TARGET and not empty else "warn"
-    return {"count": count, "target": GOLD_TARGET, "state": state, "detail": detail, "measured": measured}
+    measured = local_time(stored["measured_at"], request.app.state.tz, "en" if _ is english else "ru") if stored else None
+    return rust.gold_card(repo.gold_overview(), GOLD_TARGET, measured, _)
 
 
 # Пулы app.state.job_pools по порядку (app.create_app) — подписи для панели «Служба».
@@ -378,43 +291,18 @@ def search_dictionary(request: Request, form: dict[str, str] = Depends(get_form)
 
 @router.post("/dictionary")
 def add_entry(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    list_, value = _list(form.get("list", "")), form.get("value", "").strip()
-    if not value:
-        raise HTTPException(400, "Укажите значение")
-    type_ = _type(form.get("type", "")) if list_ == "always" else None
-    aliases = tuple(alias.strip() for alias in form.get("aliases", "").splitlines() if alias.strip())
-    try:
-        validate_structured_aliases(type_, value, aliases)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-    # Падежные формы — у людей, организаций, адресов и терминов списка «всегда скрывать»; у прочих отметка не хранится.
-    inflect = form.get("inflect") == "1" and type_ in INFLECTED_TYPES
-    repo = repo_of(request)
-    if repo.in_dictionary(list_, value):
-        raise HTTPException(400, DUPLICATE)
-    if form.get("action") == "impact":
-        row = {"id": "", "list": list_, "value": value, "type": type_.value if type_ else None,
-               "aliases": list(aliases), "comment": form.get("comment", "").strip(), "inflect": inflect}
-        forms = [form for form in entry(type_, value, aliases, True).aliases if form not in aliases] if inflect else []
-        return _impact(request, viewer, {"kind": "add", "rows": [row], "return": _dictionary_return(form)}, inflected_forms=forms)
-    try:
-        repo.add_dictionary(list_, value, type_, aliases, form.get("comment", "").strip(), inflect)
-    except ValueError:
-        raise HTTPException(400, DUPLICATE) from None
-    repo.audit("dictionary_changed", viewer.user.id, action="add", list=list_)
+    preview = rust.dictionary_change(repo_of(request), viewer.user.id, form, "add", "", None)
+    if preview is not None:
+        operation, forms = preview
+        return _impact(request, viewer, operation, inflected_forms=forms)
     return _redirect("/settings/builtin" if form.get("back") == "builtin" else "/settings/dictionary")
 
 
 @router.post("/dictionary/{entry_id}/delete")
 def delete_entry(request: Request, entry_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    repo = repo_of(request)
-    row = next((r for r in repo.dictionary() if r.id == entry_id), None)
-    if row is None:
-        raise HTTPException(404, "Запись не найдена")
-    if form.get("action") == "impact":
-        return _impact(request, viewer, {"kind": "delete", "id": entry_id, "return": _dictionary_return(form)})
-    repo.delete_dictionary(entry_id)
-    repo.audit("dictionary_changed", viewer.user.id, action="delete", list=row.list)
+    preview = rust.dictionary_change(repo_of(request), viewer.user.id, form, "delete", entry_id, None)
+    if preview is not None:
+        return _impact(request, viewer, preview[0])
     return _redirect("/settings/dictionary")
 
 
@@ -422,67 +310,18 @@ def delete_entry(request: Request, entry_id: str, form: dict[str, str] = Depends
 def edit_entry(request: Request, entry_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     """Правка записи — варианты, комментарий и отметка падежей — только через оценку влияния; значение, список и тип
     не меняются (другое значение — новая запись). Отметка падежей — по тем же правилам, что при добавлении."""
-    row = next((r for r in repo_of(request).dictionary() if r.id == entry_id), None)
-    if row is None:
-        raise HTTPException(404, "Запись не найдена")
-    aliases = tuple(alias.strip() for alias in form.get("aliases", "").splitlines() if alias.strip())
-    try:
-        validate_structured_aliases(row.type, row.value, aliases)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-    inflect = form.get("inflect") == "1" and row.list == "always" and row.type in INFLECTED_TYPES
-    edited = {"id": row.id, "list": row.list, "value": row.value, "type": row.type.value if row.type else None,
-              "aliases": list(aliases), "comment": form.get("comment", "").strip(), "inflect": inflect}
-    forms = [form for form in entry(row.type, row.value, aliases, True).aliases if form not in aliases] if inflect else []
-    return _impact(request, viewer, {"kind": "edit", "row": edited, "return": _dictionary_return(form, entry_id)}, inflected_forms=forms)
+    operation, forms = rust.dictionary_change(repo_of(request), viewer.user.id, form, "edit", entry_id, None)
+    return _impact(request, viewer, operation, inflected_forms=forms)
 
 
 @router.post("/dictionary/import")
 def import_csv(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    list_ = _list(form.get("list", ""))
-    delimiter = DELIMITERS.get(form.get("delimiter", ""))
-    if delimiter is None:
-        raise HTTPException(400, "Выберите разделитель")
-    type_ = _type(form.get("type", "")) if list_ == "always" else None
-    inflect = form.get("inflect") == "1" and type_ in INFLECTED_TYPES
-    text = form.get("csv", "")
-    destination = _dictionary_return(form)
-    repo = repo_of(request)
-    records = repo.dictionary()
-    known = {row.value.lower() for row in records if row.list == list_}
-    raw_alias = form.get("alias_index", "")
-    alias_index = int(raw_alias) if raw_alias.isascii() and raw_alias.isdecimal() and len(raw_alias) < 7 else None
-    choice = form.get("column_index", ""), form.get("column", "").strip()
-    with_alias = alias_index is not None and list_ == "always"
-    existing = {v.casefold() for row in records for v in (row.value, *row.aliases)} if with_alias else set()
-    try:
-        data, aliases, conflicts = rust.dictionary_csv(
-            text, delimiter, choice, known, csv.field_size_limit(), (alias_index, existing) if with_alias else None,
-        )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-    headers, column, new, values, skipped, count = data
-    if conflicts and form.get("action") in ("save", "impact") and form.get("skip_conflicts") != "yes":
-        raise HTTPException(400, "Исправьте спорные варианты или подтвердите их пропуск в предпросмотре")
-    if form.get("action") in ("save", "impact"):
-        if column is None:
-            raise HTTPException(400, "Выберите колонку из первой строки файла")
-        if form.get("action") == "impact":
-            return _impact(request, viewer, {"kind": "add", "import": True, "return": destination, "rows": [
-                {"id": "", "list": list_, "value": value, "type": type_.value if type_ else None, "aliases": aliases.get(value, []), "comment": "",
-                 "inflect": inflect}
-                for value in new]})
-        added = repo.add_dictionary_many(list_, new, type_, inflect, aliases)
-        if added:
-            repo.audit("dictionary_import", viewer.user.id, list=list_, count=added)
+    result = rust.dictionary_import(repo_of(request), viewer.user.id, form, DELIMITERS, csv.field_size_limit(), _SHOWN)
+    if result is None:
         return _redirect("/settings/dictionary")
-    return page(
-        request, "import_preview.html", viewer, csv_text=text, headers=headers, column=column,
-        aliases=aliases, conflicts=conflicts, alias_index=alias_index,
-        delimiter=form.get("delimiter", ""), list_=list_, type_=type_, new=new, total=len(values), shown=new[:_SHOWN],
-        inflect=inflect, records=count, skipped=skipped, counts=Counter(reason for _, reason in skipped),
-        destination=destination,
-    )
+    if result.get("import"):
+        return _impact(request, viewer, result)
+    return page(request, "import_preview.html", viewer, **result)
 
 
 # --- шаблоны (FR-10.4) -----------------------------------------------------------
@@ -510,33 +349,13 @@ def patterns(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
 
 @router.post("/patterns")
 def save_pattern(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    name, expression = form.get("name", "").strip(), form.get("regex", "")
-    if not name or not expression:
-        raise HTTPException(400, "Укажите название и выражение")
-    type_ = _type(form.get("type", ""))
-    matches, empty_matches = _try_pattern(request, expression, form.get("sample", ""))
-    repo = repo_of(request)
-    if form.get("action") == "save":
-        if empty_matches and not matches:
-            raise HTTPException(400, "На образце шаблон находит только пустые совпадения: скрывать нечего")
-        repo.add_pattern(name, expression, type_)
-        repo.audit("pattern_changed", viewer.user.id, action="add")
+    try:
+        shown = rust.pattern_change(request, viewer.user.id, form, _try_pattern, sanitize)
+    except DetectorError as exc:
+        raise HTTPException(400, str(exc)) from None
+    if shown is None:
         return _redirect("/settings/patterns")
-    sample = form.get("sample", "")
-    settings = repo.settings()
-    candidates = (*settings.patterns, CustomPattern(name, expression, type_))
-    trial = replace(settings, patterns=tuple(sorted(candidates, key=lambda pattern: pattern.name)))
-    results = []
-    for options in (settings, trial):
-        state = ChatState("sample", bytes(32))
-        try:
-            result = sanitize(state, sample, options)
-        except DetectorError as exc:
-            raise HTTPException(400, str(exc)) from None
-        results.append((result.sanitized, len(result.blocked) + len(result.blocked_surrogates),
-                        [(s.start, s.end, state.entities[s.entity_id].type.value, s.sources) for s in result.spans]))
-    return page(request, "patterns.html", viewer, rows=repo.patterns(), types=render.TYPE_NAMES, form=form,
-                matches=matches, empty_matches=empty_matches, results=results)
+    return page(request, "patterns.html", viewer, rows=repo_of(request).patterns(), types=render.TYPE_NAMES, form=form, **shown)
 
 
 @router.post("/patterns/{pattern_id}/delete")
@@ -583,18 +402,7 @@ def builtin(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
 
 @router.post("/builtin/suffixes")
 def add_suffix(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    raw = form.get("value", "")
-    value = rust.internal_suffix(raw)
-    if value is None:
-        raise HTTPException(400, "Суффикс — части из латинских букв, цифр и дефиса через точку: «loc», «corp.example»")
-    repo = repo_of(request)
-    with repo.lock:
-        current = stored_suffixes(repo)
-        if value in current or value in hostmap.INTERNAL_SUFFIXES or hostmap.has_known_suffix(f"name.{value}"):
-            raise HTTPException(400, "Этот суффикс уже известен")
-        repo.set_setting(SUFFIXES_KEY, json.dumps([*current, value]))
-        apply_suffixes(repo)
-    repo.audit("settings_changed", viewer.user.id, section="internal_suffixes", action="add")
+    rust.change_suffix(repo_of(request), viewer.user.id, form.get("value", ""), True, SUFFIXES_KEY, apply_suffixes)
     return _redirect("/settings/builtin")
 
 
@@ -602,14 +410,7 @@ def add_suffix(request: Request, form: dict[str, str] = Depends(get_form), viewe
 def delete_suffix(
     request: Request, value: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin),
 ) -> Response:
-    repo = repo_of(request)
-    with repo.lock:
-        current = stored_suffixes(repo)
-        if value not in current:
-            raise HTTPException(404, "Суффикс не найден")
-        repo.set_setting(SUFFIXES_KEY, json.dumps([suffix for suffix in current if suffix != value]))
-        apply_suffixes(repo)
-    repo.audit("settings_changed", viewer.user.id, section="internal_suffixes", action="delete")
+    rust.change_suffix(repo_of(request), viewer.user.id, value, False, SUFFIXES_KEY, apply_suffixes)
     return _redirect("/settings/builtin")
 
 
@@ -659,12 +460,7 @@ def check_local_llm(request: Request, form: dict[str, str] = Depends(get_form), 
 @router.post("/layers")
 def save_layers(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     """Умолчания слоёв 4 и 5 для чатов, где пользователь не выбирал сам (FR-3.8)."""
-    values = {"ner": form.get("ner") == "yes", "llm": form.get("llm") == "yes"}
-    repo = repo_of(request)
-    if values["llm"] and not gateway_ready(request) and not repo.layer_defaults()["llm"]:
-        raise HTTPException(400, "Укажите CLEANER_GATEWAY_KEY в окружении службы")
-    repo.set_layer_defaults(values)
-    repo.audit("settings_changed", viewer.user.id, section="layers", **values)
+    rust.default_layers(repo_of(request), viewer.user.id, form, gateway_ready(request))
     return _redirect("/settings/local-llm")
 
 
@@ -680,27 +476,12 @@ def _providers_page(request: Request, viewer: Viewer, result: str = "", failed: 
     )
 
 
-def _provider_form(request: Request, form: dict[str, str], provider_id: str = "") -> tuple[Provider, str | None]:
-    """Подключение из формы и новый ключ (None — прежний). HTTPException 400 с причиной."""
+def _save_provider(request: Request, viewer: Viewer, form: dict[str, str], provider_id: str = "") -> None:
     try:
-        name, url, protocol, auth_style, models, key = rust.provider_fields(
-            form, set(PROTOCOL_NAMES), set(AUTH_NAMES), bool(provider_id),
-        )
-        models = tuple(models)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-    try:
-        cloud.check_url(url)
-        max_tokens = int(form.get("max_tokens", "") or 4096)
-        extra = json.loads(form.get("extra_body", "").strip() or "{}")
-        cloud.check_extra_body(extra, protocol)
+        rust.save_provider(repo_of(request), viewer.user.id, provider_id, form, set(PROTOCOL_NAMES), set(AUTH_NAMES), cloud)
     except ValueError as exc:
         _ = for_request(request)
         raise HTTPException(400, _("Подключение не сохранено: {detail}", detail=error_text(_, str(exc)))) from None
-    if not 1 <= max_tokens <= 1_000_000:
-        raise HTTPException(400, "Предел длины ответа — от 1 до 1 000 000 токенов")
-    enabled = form.get("enabled") == "yes"
-    return Provider(provider_id, name, protocol, url, auth_style, key or "", models, max_tokens, extra, enabled), key
 
 
 @router.get("/providers")
@@ -710,24 +491,13 @@ def providers(request: Request, viewer: Viewer = Depends(get_admin)) -> Response
 
 @router.post("/providers")
 def add_provider(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    provider, _ = _provider_form(request, form)
-    provider_id = repo_of(request).add_provider(provider)
-    repo_of(request).audit("provider_changed", viewer.user.id, action="add", id=provider_id)
+    _save_provider(request, viewer, form)
     return _redirect("/settings/providers")
 
 
 @router.post("/providers/{provider_id}")
 def update_provider(request: Request, provider_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    old = repo_of(request).provider(provider_id)
-    if old is None:
-        raise HTTPException(404, "Подключение не найдено")
-    provider, key = _provider_form(request, form, provider_id)
-    # Ключ уходит туда, куда указывает адрес: без нового ключа сменой адреса его можно было бы увести на свой узел
-    # кнопкой «Проверить соединение» (FR-8.10). Схема — тоже: у адреса без порта она задаёт порт (443 или 80).
-    if key is None and rust.provider_moved(old, provider):
-        raise HTTPException(400, "Адрес или способ передачи ключа изменился: укажите ключ заново")
-    repo_of(request).update_provider(provider, key)
-    repo_of(request).audit("provider_changed", viewer.user.id, action="update", id=provider_id, key_changed=key is not None)
+    _save_provider(request, viewer, form, provider_id)
     return _redirect("/settings/providers")
 
 
@@ -771,33 +541,11 @@ def networks(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
 
 @router.post("/networks")
 def change_networks(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    repo = repo_of(request)
-    with repo.lock:
-        access = request.app.state.network_access
-        if access is None:
-            raise HTTPException(400, "Профиль клиентских сетей не задан")
-        if form.get("revision") != access.revision:
-            raise HTTPException(409, "Правила изменились. Обновите страницу")
-        action = form.get("action", "")
-        try:
-            updated = access.change(action, form.get("network", ""), request.client.host if request.client else "")
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
-        with transaction(repo.conn):
-            repo.set_setting(NETWORKS_KEY, " ".join(map(str, updated.allowed)))
-            repo.audit("settings_changed", viewer.user.id, section="networks", action=action, count=len(updated.allowed))
-        request.app.state.network_access = updated
+    rust.change_networks(request.app.state, viewer.user.id, form, request.client.host if request.client else "", NETWORKS_KEY)
     return _redirect("/settings/networks")
 
 
 # --- пользователи (FR-12.1) -------------------------------------------------------
-
-def _hash(form: dict[str, str]) -> str:
-    try:
-        return auth.hash_password(form.get("password", ""))
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-
 
 @router.get("/users")
 def users(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
@@ -811,18 +559,7 @@ def users(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
 
 @router.post("/users")
 def create_user(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    raw, role = form.get("login", ""), form.get("role", "")
-    if role not in ("admin", "user"):
-        raise HTTPException(400, "Укажите логин и роль")
-    repo = repo_of(request)
-    try:
-        login = auth.local_login(raw)
-        user_id = repo.create_local_user(login, _hash(form), role)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-    except sqlite3.IntegrityError:
-        raise HTTPException(400, "Такой логин уже есть") from None
-    repo.audit("user_created", viewer.user.id, target=user_id, role=role)
+    rust.admin_create(repo_of(request), viewer.user.id, form)
     return _redirect("/settings/users")
 
 
@@ -922,14 +659,9 @@ def export_audit(
     repo = repo_of(request)
 
     def stream(batches, logins):
-        out = io.StringIO()
-        writer = csv.writer(out, lineterminator="\r\n")
-        writer.writerow(["time_utc", "login", "user_id", "chat_id", "event", "details"])
-        yield "﻿" + out.getvalue()
+        yield "\ufefftime_utc,login,user_id,chat_id,event,details\r\n"
         for rows in batches:
-            values = [(row.ts, logins.get(row.user_id, ""), row.user_id, row.chat_id, row.event,
-                       json.dumps(row.details, ensure_ascii=False)) for row in rows]
-            yield rust.audit_csv(values)
+            yield rust.audit_chunk(rows, logins)
 
     def prepare(resources):
         count, batches = resources.enter_context(repo.audit_export(
@@ -979,13 +711,7 @@ def _labels_card(request: Request) -> tuple[str, str, str]:
     _ = for_request(request)
     since, until = _label_dates(request)
     rows = _label_report(repo_of(request), _day_start(request, since), _day_start(request, until, 1))
-    flagged = {(row["provider_id"], row["model"]) for row in rows if row["flagged"]}
-    period = f"{since} — {until}"
-    if flagged:
-        return ("warn", _("отклонения в метках — {count}", count=len(flagged)),
-                ", ".join(name for _, name in sorted(flagged)) + " · " + period)
-    return ("good", _("ответов за {days} дней — {count}", days=LABEL_DAYS, count=sum(row["answers"] for row in rows)),
-            _("замен в них — {count}", count=sum(row["labels"] for row in rows)) + " · " + period)
+    return rust.labels_card(rows, since, until, LABEL_DAYS, _)
 
 
 @router.get("/labels")
@@ -1026,38 +752,6 @@ GOLD_TARGET = 200          # QA-1: не меньше 200 примеров
 _MEASURING = threading.Lock()     # проверка «замер уже идёт» и постановка нового — одним шагом
 
 
-# Паспорта хранят строки сравнения для CLI. Разбираем знакомые строки только при показе страницы.
-_COMPARISON_NOTE = regex.compile(r"слои (?P<layers>[\d-]+)(?:, «(?P<title>[^»]+)»)?: (?P<note>.+)")
-_COMPARISON_DETAILS = tuple((regex.compile(pattern), label) for pattern, label in (
-    (r"базовый замер снят на другом наборе \(примеров было (?P<before>\d+), сейчас (?P<after>\d+)\)",
-     "базовый замер снят на другом наборе (примеров было {before}, сейчас {after})"),
-    (r"лишне скрытых знаков было (?P<before>\d+), стало (?P<after>\d+)",
-     "лишне скрытых знаков было {before}, стало {after}"),
-    (r"ложных срабатываний было (?P<before>\d+), стало (?P<after>\d+)",
-     "ложных срабатываний было {before}, стало {after}"),
-    (r"сущностей класса было (?P<before>\d+), сейчас (?P<after>\d+)",
-     "сущностей класса было {before}, сейчас {after}"),
-    (r"(?P<before>[\d.]+) → (?P<after>[\d.]+) \((?P<was>\d+) → (?P<now>\d+) из (?P<total>\d+)\)",
-     "{before} → {after} ({was} → {now} из {total})"),
-))
-
-
-def _comparison_note(translate: Translation, text: str) -> str:
-    matched = _COMPARISON_NOTE.fullmatch(text) if translate is not identity else None
-    if matched is None:
-        return text
-    layers, title, note = matched.group("layers", "title", "note")
-    for pattern, message in _COMPARISON_DETAILS:
-        if match := pattern.fullmatch(note):
-            note = translate(message, **match.groupdict())
-            break
-    else:
-        note = translate(note)
-    if title:
-        return translate("слои {layers}, «{title}»: {note}", layers=layers, title=translate(title), note=note)
-    return translate("слои {layers}: {note}", layers=layers, note=note)
-
-
 _QUALITY_LABELS = (
     "Точность по пересечению (задели эталон / найдено)",
     "Точность типа (тот же тип / задели эталон)",
@@ -1078,166 +772,28 @@ def _quality_tables(layers, translate):
 def _passport_view(request: Request, dataset: str, entry: dict, current: str | None) -> dict:
     """Паспорт замера для страницы: только счётчики, знаменатели и отпечатки (тексты в паспорт не входят)."""
     _ = for_request(request)
-    layers = entry["layers"]
-    names = list(layers)
-    first = layers[names[0]] if names else {"classes": {}, "types": {}}
-    own = not dataset.startswith(runner.OPEN_PREFIX)
-    classes = [
-        {
-            "title": title, "total": first["classes"][title][1],
-            "recalls": [runner.confidence(*layers[name]["classes"].get(title, (0, 0))) for name in names],
-            "target": "не задана" if target is None else f"{target:.2f}",
-        }
-        for title, _match, target in CLASSES if title in first["classes"]
-    ]
-    quality, by_type = _quality_tables(layers, _)
-    versions = entry["versions"]
-    shown = [("Код ядра", versions["code"][:12]), ("Настройки распознавания", versions["settings"][:12])]
-    shown += [(_("Модель {model}", model=directory), revision[:12])
-              for directory, revision in versions.get("models", {}).items()]
-    if "local_model" in versions:
-        shown.append(("Локальная модель слоя 5", versions["local_model"]))
-        if versions.get("local_schema"):
-            shown.append(("Схема ответа слоя 5", versions["local_schema"]))
-    source = entry.get("source") or {}
-    manifest_status = source.get("manifest_status")
-    source_digest = source.get("sha256", "") if manifest_status else ""
-    source_warnings = source.get("warnings", [])
-    if source.get("source"):
-        pinned = "" if source.get("pinned") else _(", ревизия на момент загрузки")
-        shown.append((
-            "Снимок",
-            _("{source} @ {revision}{pinned}; конвертер {converter}", source=source["source"],
-              revision=str(source.get("revision") or "—")[:12], pinned=pinned, converter=source.get("converter")),
-        ))
-    if not own and not manifest_status:
-        source_warnings = ["В прежнем замере SHA-256 прочитанного файла не записан. Для сверки повторите замер."]
-    return {
-        "title": ("Собственный набор" if dataset == runner.GOLD else
-                  runner.PARTITIONS.get(dataset.removeprefix("gold:"),
-                                        _("Открытый набор «{dataset}»", dataset=dataset.removeprefix(runner.OPEN_PREFIX)))),
-        "measured_at": entry["measured_at"], "examples": entry["examples"], "unit": entry["unit"],
-        "fingerprint": entry["fingerprint"][:12], "changed": current is not None and current != entry["fingerprint"],
-        "versions": shown, "layers": names, "classes": classes, "quality": quality, "types": by_type,
-        "transitions": entry.get("transitions", []), "changes": entry.get("changes", {}),
-        "misses": [(name, title, total - hidden, runner.confidence(hidden, total))
-                   for name in names for title, (hidden, total) in layers[name]["classes"].items()]
-                  if dataset == "gold:control" else [],
-        "variants": entry.get("variants", {}), "strict": entry.get("strict", 0), "unknown_mode": entry.get("unknown_mode", entry["examples"]),
-        "controls": entry.get("controls", {}),
-        "own": own, "source_digest": source_digest, "source_warnings": source_warnings,
-        "composition_changes": [
-            (runner.PARTITIONS.get(purpose, "Не назначено"), dict(coverage.SCENARIOS).get(scenario, "Не указан"),
-             added, removed, changed)
-            for purpose, scenario, added, removed, changed in entry.get("composition_changes", ())
-        ],
-        "manifest_checked": manifest_status == "match",
-        "drops": [_comparison_note(_, note) for note in entry["drops"]],
-        "unchecked": [_comparison_note(_, note) for note in entry["unchecked"]],
-        "warnings": [_comparison_note(_, note) for note in entry.get("warnings", [])],
-        "scenarios": [(dict(coverage.SCENARIOS).get(scenario, "Не указан"), title,
-                       [runner.confidence(*layers[n].get("scenarios", {}).get(scenario, {}).get(title, (0, 0))) for n in names])
-                      for scenario, counts in first.get("scenarios", {}).items() for title in counts],
-        "sources": first.get("sources", 0),
-    }
-
-
-def _measure_layers(repo) -> list[str]:
-    """Слой 5 — только если он включён по умолчанию: иначе замер шёл бы с тем, чем чаты не пользуются."""
-    return ["1-3", "1-4"] + (["1-5"] if repo.layer_defaults()["llm"] else [])
+    return rust.passport_page(dataset, entry, current, _, _ is not identity,
+                              (runner, CLASSES, dict(coverage.SCENARIOS)), _quality_tables)
 
 
 def _measure(app, user_id: str, layers: list[str]) -> None:
-    """Фоновый замер собственного набора: итог — в паспорт (runner.measure), в журнал — только счётчики (FR-11.2)."""
-    state, repo, engines = app.state.measure, app.state.repo, app.state.engines
-    state["status"] = "running"
-    try:
-        with repo.lock:
-            rows = repo.gold()
-            snapshot = {"id": uuid.uuid4().hex, "time": repo.clock.now().isoformat(timespec="seconds"),
-                        "settings": repo.settings(apply_suffixes=False), "baseline": runner.baselines(repo),
-                        "rows": rows, "passport": runner.passport(repo)}
-        snapshot["layers"] = {name: runner.layers_for(name, engines) for name in layers}
-        snapshot["predictions"] = {}
-        pending, parts = {}, {}
-        datasets = [runner.GOLD] + [f"gold:{purpose}" for purpose in runner.PARTITIONS]
-        for dataset in datasets:
-            examples = runner.gold_examples(repo, dataset.partition(":")[2], rows=rows)
-            if not examples and dataset != runner.GOLD:
-                parts[dataset] = {"status": "empty", "drops": 0, "unchecked": 0}
-                continue
-            done = runner.measure(repo, dataset, examples, layers, engines, engines.models_dir,
-                                  snapshot=snapshot, pending=pending)
-            result = done.comparison
-            parts[dataset] = {"status": "failed" if result.drops else "unchecked" if result.unchecked else "passed",
-                              "drops": len(result.drops), "unchecked": len(result.unchecked)}
-        with repo.lock, transaction(repo.conn):
-            stored = runner.passport(repo)
-            for dataset in datasets:
-                stored.pop(dataset, None)
-            repo.set_setting(runner.PASSPORT_KEY, json.dumps(stored | pending, ensure_ascii=False))
-    except DetectorError as exc:
-        state.update(status="failed", error="Замер не выполнен: {detail}", error_detail=str(exc))
-        repo.audit("eval_run", user_id, dataset=runner.GOLD, layers=layers, outcome="failed")
-        return
-    except Exception:
-        state.update(status="failed", error="Замер не выполнен: внутренняя ошибка")
-        repo.audit("eval_run", user_id, dataset=runner.GOLD, layers=layers, outcome="failed")
-        raise                                   # вид ошибки — в журнал службы (jobs._run), без текста
-    repo.audit(
-        "eval_run", user_id, dataset=runner.GOLD, layers=layers, outcome="done", examples=len(rows),
-        run_id=snapshot["id"], parts=parts, drops=sum(p["drops"] for p in parts.values()),
-        unchecked=sum(p["unchecked"] for p in parts.values()),
-    )
-    state["status"] = "done"
+    """Замер на общем снимке всех частей эталона. В журнал идут только счётчики."""
+    rust.measure_gold(app, user_id, layers, runner, DetectorError)
 
 
 @router.get("/gold")
 def gold(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
     """Число примеров и разметка по типам — без текстов: чужие тексты администратор не видит (раздел 4 ТЗ).
     Паспорт качества — последний замер собственного набора и открытых наборов, раздельно."""
-    repo = repo_of(request)
-    logins = {user.id: user.login for user in repo.users()}
-    examples = repo.gold()
-    valid = [row for row in examples if runner.valid_annotation(row)]
-    rows = [
-        {
-            "id": row.id, "created_at": row.created_at, "login": logins.get(row.user_id, "—"), "length": len(row.text),
-            "invalid": not runner.valid_annotation(row),
-            "types": ", ".join(f"{type_} — {count}" for type_, count in sorted(Counter(s["type"] for s in row.spans).items())),
-            "scenario": dict(coverage.SCENARIOS).get(row.metadata.get("scenario"), "Не указан"),
-            "purpose": runner.PARTITIONS.get(row.metadata.get("purpose"), "Не назначено"),
-        }
-        for row in examples
-    ]
-    stored = runner.passport(repo)
-    current = runner.fingerprint(runner.gold_examples(repo, rows=valid), repo.global_key)
-    own = _passport_view(request, runner.GOLD, stored[runner.GOLD], current) if runner.GOLD in stored else None
-    opened = [_passport_view(request, name, entry, None) for name, entry in sorted(stored.items())
-              if name.startswith(runner.OPEN_PREFIX)]
-    partitions = [_passport_view(request, f"gold:{purpose}", stored[f"gold:{purpose}"],
-                                runner.fingerprint(runner.gold_examples(repo, purpose, rows=valid), repo.global_key))
-                  for purpose in runner.PARTITIONS if f"gold:{purpose}" in stored]
-    return page(
-        request, "gold.html", viewer, rows=rows, target=GOLD_TARGET, own=own, opened=opened,
-        measure=request.app.state.measure, measure_layers=_measure_layers(repo), engines=request.app.state.engines is not None,
-        coverage=coverage.matrix(valid), independence=coverage.independence(valid), scenario_names=dict(coverage.SCENARIOS),
-        partitions=partitions,
-    )
+    context = rust.gold_page(request, runner, coverage, _passport_view, dict(coverage.SCENARIOS))
+    return page(request, "gold.html", viewer, target=GOLD_TARGET, **context)
 
 
 @router.post("/gold/measure")
 def measure_gold(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     """Замер собственного набора фоновым заданием; повторное нажатие, пока он идёт, второго не запускает."""
-    app, repo = request.app, repo_of(request)
-    if app.state.engines is None:
-        raise HTTPException(400, "Модели слоя 4 не подключены к приложению")
-    rows = repo.gold()
-    if not rows:
-        raise HTTPException(400, "Эталонный набор пуст: измерять нечего")
-    if not all(map(runner.valid_annotation, rows)):
-        raise HTTPException(409, "Разметка эталона требует сверки с исходным текстом")
-    layers = _measure_layers(repo)
+    app = request.app
+    layers = rust.check_gold(app.state, runner)
     with _MEASURING:
         if app.state.measure["status"] in ("queued", "running"):
             return _redirect("/settings/gold")

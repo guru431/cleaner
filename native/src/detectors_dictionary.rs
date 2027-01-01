@@ -4,6 +4,10 @@ use crate::matching::{Bounds, Buckets, Digits, Forms, Hit, digit_keys};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+#[cfg(feature = "python")]
+#[path = "detectors_cache.rs"]
+mod cache;
+
 struct Base {
     written: Forms,
     order: Buckets,
@@ -247,6 +251,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         )
     }
     m.add_class::<Dictionary>()?;
+    cache::register(m)?;
     m.add_function(wrap_pyfunction!(dictionary_forms, m)?)?;
     Ok(())
 }

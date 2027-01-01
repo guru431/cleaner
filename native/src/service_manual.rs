@@ -1,9 +1,10 @@
 //! Manual transfers, both for the web chat and Studio. A saved answer keeps
 //! separate marks for the original delivery and for the chosen revision.
+use super::mutation;
 use super::{
     Dict, List, Obj, changed, copy_attrs, flag, history, manual_turn, metadata, reject, replace,
 };
-use crate::{chat, crypto};
+use crate::{chat, crypto, storage::lock};
 use pyo3::{
     exceptions::{PyKeyError, PyValueError},
     prelude::*,
@@ -141,7 +142,6 @@ fn received_digest<'py>(repo: &Obj<'py>, chat: &str, text: &Obj<'py>) -> PyResul
     repo.call_method1("manual_digest", (chat, format!("{:x}", hash.finalize())))
 }
 
-#[pyfunction]
 fn transfer_answer<'py>(
     repo: &Obj<'py>,
     chat: &str,
@@ -187,7 +187,6 @@ fn record_marks(meta: &Dict<'_>, restored: &Obj<'_>, raw: &Obj<'_>) -> PyResult<
     Ok(())
 }
 
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn chat_manual_answer<'py>(
     state: &Obj<'py>,
@@ -252,6 +251,121 @@ fn chat_manual_answer<'py>(
         Some(&fields!(py, "source" => source, "meta" => meta)),
     )?;
     Ok((item, audit))
+}
+
+#[pyfunction]
+fn remember_manual(service: &Obj<'_>, chat: &str, receipt: &str) -> PyResult<()> {
+    let py = service.py();
+    let repo = service.getattr("repo")?;
+    let _lock = lock(&repo)?;
+    let (_, _, digest) = manual_snapshot(&repo, chat, receipt)?;
+    let Some(digest) = digest.filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let preview = match service.call_method1(
+        "manual",
+        (chat, repo.call_method1("excluded_seqs", (chat,))?),
+    ) {
+        Err(err) if err.matches(py, py.import("cleaner.service")?.getattr("EditRefused")?)? => {
+            return Ok(());
+        }
+        result => result?,
+    };
+    if preview.getattr("manual_receipt")?.is_truthy()?
+        && preview
+            .getattr("outgoing")?
+            .getattr("context")?
+            .call_method0("digest")?
+            .eq(digest)?
+    {
+        repo.call_method1("remember_request", (chat, preview.getattr("elements")?))?;
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn consume(repo: &Obj<'_>, chat: &str, transfer: &str) -> PyResult<()> {
+    if !repo
+        .call_method1("consume_manual_transfer", (chat, transfer))?
+        .is_truthy()?
+    {
+        return reject(repo.py(), STALE);
+    }
+    Ok(())
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn add_manual_answer<'py>(
+    service: &Obj<'py>,
+    chat: &str,
+    user: &str,
+    text: &Obj<'py>,
+    studio: bool,
+    transfer: Option<&str>,
+    receipt: &str,
+    strict: bool,
+) -> PyResult<Obj<'py>> {
+    let py = service.py();
+    let repo = service.getattr("repo")?;
+    service.call_method1("_check_length", (text,))?;
+    let (snapshot, count, turn) = if let Some(id) = transfer {
+        let _lock = lock(&repo)?;
+        if let Some(existing) = transfer_answer(&repo, chat, id, text)? {
+            return Ok(existing);
+        }
+        let current = repo.call_method1("manual_transfer", (chat,))?;
+        if current.is_none() || current.get_item("id")?.ne(id)? {
+            return reject(py, STALE);
+        }
+        let snapshot = repo.call_method1("manual_transfer_state", (chat, &current))?;
+        (
+            Some(snapshot),
+            current.get_item("replacement_count")?.extract()?,
+            None,
+        )
+    } else if !receipt.is_empty() {
+        let (turn, count, _) = manual_snapshot(&repo, chat, receipt)?;
+        (None, count, Some(turn))
+    } else {
+        (None, 0, None)
+    };
+    let id = match transfer {
+        Some(id) => id.to_owned(),
+        None => mutation::uuid(py)?,
+    };
+    let written = mutation::apply(&repo, chat, None, |attempt| {
+        let (item, counters) = chat_manual_answer(
+            &attempt.state,
+            &attempt.items,
+            &attempt.settings,
+            &id,
+            text,
+            studio,
+            snapshot.as_ref(),
+            count,
+            turn.clone(),
+            strict,
+        )?;
+        attempt.new.append(&item)?;
+        if transfer.is_some() {
+            // The transfer is consumed inside the insertion transaction.
+            attempt.validate = Some(callback!(py, consume, &repo, chat, &id));
+        }
+        Ok((item, counters))
+    });
+    let ((item, counters), _) = match written {
+        Err(err)
+            if transfer.is_some()
+                && err.matches(py, py.import("cleaner.service")?.getattr("EditRefused")?)? =>
+        {
+            // A concurrent restoration may already have committed this same answer.
+            return transfer_answer(&repo, chat, &id, text)?.ok_or(err);
+        }
+        other => other?,
+    };
+    repo.call_method("audit", ("restore", user, chat), Some(&counters))?;
+    Ok(item)
 }
 
 fn revise_input<'py>(item: &Obj<'py>, text: &Obj<'py>, state: &Obj<'py>) -> PyResult<Obj<'py>> {
@@ -459,8 +573,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(manual_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(manual_request, m)?)?;
     m.add_function(wrap_pyfunction!(remember_card, m)?)?;
-    m.add_function(wrap_pyfunction!(transfer_answer, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_manual_answer, m)?)?;
+    m.add_function(wrap_pyfunction!(remember_manual, m)?)?;
+    m.add_function(wrap_pyfunction!(add_manual_answer, m)?)?;
     m.add_function(wrap_pyfunction!(manual_revision, m)?)?;
     Ok(())
 }

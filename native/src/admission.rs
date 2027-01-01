@@ -58,7 +58,7 @@ impl QueueUsage {
 }
 
 type Key = [u8; 32];
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "_cleaner_core"))]
+#[cfg_attr(feature = "python", pyo3::pyclass(subclass, module = "_cleaner_core"))]
 pub struct Attempts {
     entries: IndexMap<Key, (usize, i64)>,
     free: usize,
@@ -252,6 +252,9 @@ pub fn change_networks(
 }
 
 #[cfg(feature = "python")]
+#[path = "server_networks.rs"]
+mod profile;
+#[cfg(feature = "python")]
 #[path = "reservations.rs"]
 mod reservations;
 #[cfg(feature = "python")]
@@ -289,31 +292,90 @@ mod python {
         }
     }
 
+    fn login_key(login: &Bound<'_, PyAny>) -> PyResult<Key> {
+        use sha2::{Digest, Sha256};
+        // Keep CPython's Unicode case conversion and lone-surrogate handling.
+        let encoded = login
+            .call_method0("lower")?
+            .call_method1("encode", ("utf-8", "surrogatepass"))?;
+        Ok(Sha256::digest(encoded.cast::<PyBytes>()?.as_bytes()).into())
+    }
+
+    #[pyfunction]
+    fn throttle_key<'py>(login: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
+        Ok(PyBytes::new(login.py(), &login_key(login)?))
+    }
+
+    enum Attempt {
+        Inspect,
+        Record,
+        Failure,
+    }
+    fn check_attempt(
+        slf: &Bound<'_, Attempts>,
+        login: &Bound<'_, PyAny>,
+        action: Attempt,
+    ) -> PyResult<f64> {
+        let key = login_key(login)?;
+        let free = slf.getattr("FREE")?.extract()?;
+        let limit = slf.getattr("LIMIT")?.extract()?;
+        let keep = slf.getattr("_KEEP")?.extract()?;
+        let now = slf
+            .getattr("clock")?
+            .call_method0("now")?
+            .call_method1("__sub__", (slf.getattr("_EPOCH")?,))?
+            .call_method1("__floordiv__", (slf.getattr("_MICROSECOND")?,))?
+            .extract()?;
+        // No interpreter calls or GIL release between checking the delay
+        // and accounting for this attempt. Argon2 runs after this returns.
+        let mut table = slf.try_borrow_mut()?;
+        (table.free, table.limit, table.keep) = (free, limit, keep);
+        let wait = table.wait(&key, now);
+        if matches!(action, Attempt::Failure) || (wait == 0.0 && matches!(action, Attempt::Record))
+        {
+            table.fail(key, now);
+        }
+        Ok(wait)
+    }
+
     #[pymethods]
     impl Attempts {
         #[new]
         fn create(free: usize, limit: f64, keep: usize) -> Self {
             Self::new(free, limit, keep)
         }
-        fn check(&mut self, key: Key, now: i64, record: bool, limits: (usize, f64, usize)) -> f64 {
-            (self.free, self.limit, self.keep) = limits;
-            let wait = self.wait(&key, now);
-            if wait == 0.0 && record {
-                self.fail(key, now);
-            }
-            wait
+        #[pyo3(name = "wait")]
+        fn inspect(slf: &Bound<'_, Self>, login: &Bound<'_, PyAny>) -> PyResult<f64> {
+            check_attempt(slf, login, Attempt::Inspect)
         }
-        fn failed(&mut self, key: Key, now: i64, limits: (usize, f64, usize)) {
-            (self.free, self.limit, self.keep) = limits;
-            self.fail(key, now);
+        fn attempt(slf: &Bound<'_, Self>, login: &Bound<'_, PyAny>) -> PyResult<f64> {
+            check_attempt(slf, login, Attempt::Record)
         }
-        fn reset(&mut self, key: Key, success: bool) {
-            self.cancel(key, success);
+        fn failed(slf: &Bound<'_, Self>, login: &Bound<'_, PyAny>) -> PyResult<()> {
+            check_attempt(slf, login, Attempt::Failure).map(|_| ())
         }
-        fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        #[pyo3(name = "cancel")]
+        fn revoke(slf: &Bound<'_, Self>, login: &Bound<'_, PyAny>) -> PyResult<()> {
+            let key = login_key(login)?;
+            slf.try_borrow_mut()?.cancel(key, false);
+            Ok(())
+        }
+        fn succeeded(slf: &Bound<'_, Self>, login: &Bound<'_, PyAny>) -> PyResult<()> {
+            let key = login_key(login)?;
+            slf.try_borrow_mut()?.cancel(key, true);
+            Ok(())
+        }
+        #[getter]
+        fn failures<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
+            let py = slf.py();
+            let epoch = slf.getattr("_EPOCH")?;
+            let unit = slf.getattr("_MICROSECOND")?;
             let out = PyDict::new(py);
-            for (key, entry) in &self.entries {
-                out.set_item(PyBytes::new(py, key), entry)?;
+            let entries = slf.try_borrow()?.entries.clone();
+            for (key, (count, micros)) in entries {
+                let delta = unit.call_method1("__mul__", (micros,))?;
+                let time = epoch.call_method1("__add__", (delta,))?;
+                out.set_item(PyBytes::new(py, &key), (count, time))?;
             }
             Ok(out)
         }
@@ -323,38 +385,13 @@ mod python {
     fn account_name(value: &str, limit: usize, login: bool) -> PyResult<&str> {
         name(value, limit, login).map_err(PyValueError::new_err)
     }
-    #[pyfunction]
-    fn client_networks(
-        left: Vec<Network>,
-        right: Vec<Network>,
-        operation: &str,
-    ) -> PyResult<Vec<Network>> {
-        networks(left, right, operation).ok_or_else(|| PyValueError::new_err("invalid network"))
-    }
-    #[pyfunction]
-    fn client_permitted(peer: &str, host: &str, allowed: Vec<Network>) -> bool {
-        permits(peer, host, &allowed)
-    }
-    #[pyfunction]
-    fn client_change(
-        pool: Vec<Network>,
-        allowed: Vec<Network>,
-        action: &str,
-        network: Network,
-        peer: &str,
-        host: &str,
-    ) -> PyResult<Vec<Network>> {
-        change_networks(pool, allowed, action, network, peer, host).map_err(PyValueError::new_err)
-    }
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         reservations::register(m)?;
         m.add_class::<QueueUsage>()?;
         m.add_class::<Attempts>()?;
+        m.add_function(wrap_pyfunction!(throttle_key, m)?)?;
         m.add_function(wrap_pyfunction!(account_name, m)?)?;
-        m.add_function(wrap_pyfunction!(client_networks, m)?)?;
-        m.add_function(wrap_pyfunction!(client_permitted, m)?)?;
-        m.add_function(wrap_pyfunction!(client_change, m)?)?;
-        Ok(())
+        profile::register(m)
     }
 }
 

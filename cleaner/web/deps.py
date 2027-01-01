@@ -1,8 +1,6 @@
 """Общее для маршрутов: вошедший пользователь, токен формы, страница по шаблону."""
-import hmac
 import io
-import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 
@@ -10,15 +8,13 @@ from jinja2 import pass_context
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
-from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from cleaner import version
-from cleaner.agent_service import AgentRefused
 from cleaner.egress import studio_oidc
 from cleaner.native import rust
 from cleaner.queueing import Reservation
-from cleaner.service import STUDIO_MANUAL, ChatService
+from cleaner.service import ChatService
 from cleaner.storage.repo import ApiKey, Chat, Repository, Session, User
 from cleaner.web import auth, i18n
 
@@ -29,6 +25,7 @@ IDLE = timedelta(hours=8)
 # сессия, как и украденная cookie, жила бы вечно. 12 часов — рабочий день с запасом: днём сессию это не обрывает,
 # а до следующего утра она не доживёт и с открытой вкладкой.
 MAX_AGE = timedelta(hours=12)
+SESSION_LIMITS = (IDLE, MAX_AGE)
 # Предел тела запроса (app.BodyLimit) и одного поля формы: 500 000 знаков даже четырёхбайтных —
 # около 6 МБ в закодированной форме. У Starlette поле формы по умолчанию не больше 1 МБ.
 MAX_BODY_BYTES = 8 * 1024 * 1024
@@ -90,44 +87,20 @@ def service_of(request: Request) -> ChatService:
 def display_chat(request: Request, chat: Chat) -> Chat:
     """Прежнее стандартное название показываем в новом виде без записи в базу."""
     translate = i18n.for_request(request)
-    if chat.kind == STUDIO_MANUAL:
-        title = chat.title
-        if title == "Studio":
-            title = translate("Чат от {date}", date=_local(chat.created_at, request.app.state.tz, "en" if translate is i18n.english else "ru"))
-        return replace(chat, kind="chat", title=title)
-    if chat.kind == "chat" and chat.created_at and chat.title.startswith(("Консультация от ", "Чат от ")):
-        created = _local(chat.created_at, request.app.state.tz)
-        if chat.title in {f"Консультация от {created}", f"Чат от {created}"}:
-            if translate is i18n.english:
-                created = _local(chat.created_at, request.app.state.tz, "en")
-            return replace(chat, title=translate("Чат от {date}", date=created))
-    if translate is i18n.english and chat.kind == "agent" and chat.created_at and chat.title.startswith("Агент: "):
-        key, separator, date = chat.title.removeprefix("Агент: ").rpartition(", ")
-        if separator and date == datetime.fromisoformat(chat.created_at).strftime("%d.%m.%Y"):
-            return replace(chat, title=translate("Агент: {name}, {date}", name=key, date=datetime.fromisoformat(chat.created_at).strftime("%Y-%m-%d")))
-    return chat
+    return rust.display_chat(chat, request.app.state.tz, translate, translate is i18n.english)
 
 
 def own_chat(request: Request, chat_id: str, viewer: Viewer, allow_client: bool = False) -> Chat:
     """Чат вошедшего пользователя. Чужой и несуществующий неотличимы — 404 (FR-1.5). Контекст Studio (чат client) —
     тоже 404 для любого входа, и администратора: его текст, таблицу замен и журнал интерфейс не показывает (спецификация
     Studio 6.2 п. 11). allow_client — только страница сведений (даты и числа) и удаление."""
-    chat = repo_of(request).chat(chat_id)
-    if not rust.web_chat_allowed(chat, viewer.user.id, allow_client):
-        raise HTTPException(404, "Чат не найден")
-    return display_chat(request, chat)
-
-
-AGENT_READ_ONLY = "Чат агента только для просмотра: в него пишет шлюз, правки распознавания — в таблице соответствий"
+    return display_chat(request, rust.authorized_chat(repo_of(request), chat_id, viewer, True, allow_client, False))
 
 
 def writable_chat(request: Request, chat_id: str, viewer: Viewer) -> Chat:
     """Чат вошедшего пользователя, в который пишет он сам. Чат шлюза пишет только шлюз (спецификация 2026-10-28, 16):
     ввод, ответ, отправка, слои и подключение в нём — отказ 400."""
-    chat = own_chat(request, chat_id, viewer)
-    if chat.kind == "agent":
-        raise HTTPException(400, AGENT_READ_ONLY)
-    return chat
+    return display_chat(request, rust.authorized_chat(repo_of(request), chat_id, viewer, True, False, True))
 
 
 def get_viewer(request: Request) -> Viewer:
@@ -140,26 +113,13 @@ def cached_viewer(request: Request) -> Viewer:
 
 
 def _viewer(request: Request, *, check_studio: bool) -> Viewer:
-    repo = repo_of(request)
     framed = is_workspace(request)
     token = request.cookies.get(WORKSPACE_COOKIE if framed else SESSION_COOKIE, "")
     recheck = timedelta(seconds=15) if framed else studio_oidc.RECHECK
     grant = rust.viewer_session(request.app.state, token, framed, check_studio, (IDLE, MAX_AGE, recheck))
     if grant is None:
         raise LoginRequired()
-    user, session, studio = grant
-    if studio is not None:
-        try:
-            request.app.state.studio_oidc.check(studio.subject, repo.studio_session_token(session.token_hash, studio))
-        except studio_oidc.Refused:
-            repo.delete_session(session.token_hash)
-            raise LoginRequired() from None
-        except studio_oidc.Unavailable:
-            raise HTTPException(503, "Студия пока недоступна для проверки входа. Попробуйте ещё раз.") from None
-        if not repo.checked_studio_session(session.token_hash):
-            raise LoginRequired()
-    repo.touch_session(session.token_hash)
-    return Viewer(user, session)
+    return Viewer(*grant)
 
 
 @dataclass(frozen=True)
@@ -182,56 +142,23 @@ def _presented_key(request: Request) -> str:
                               request.headers.get("x-cleaner-key"), request.headers.get("x-api-key"))
 
 
-def _client_refused(request: Request, status: int, code: str, message: str) -> Exception:
-    """Отказ ключу client: на маршрутах шлюза — в форме OpenAI с code (контракт Studio), на /api/v1 — как у прочих."""
-    if request.url.path.startswith("/agent/"):
-        kind = "authentication_error" if status == 401 else "permission_error"
-        return AgentRefused(status, kind, f"Cleaner: {message}", reason=code)
-    return HTTPException(status, message[:1].upper() + message[1:])
-
-
-def failed_key_attempt(request: Request) -> None:
-    throttle: auth.Throttle = request.app.state.key_throttle
-    host = request.client.host if request.client else ""
-    wait = throttle.attempt(host)
-    if wait > 0:
-        raise HTTPException(429, "Слишком много неверных ключей", headers={"Retry-After": str(math.ceil(wait))})
-    repo_of(request).audit("api_auth_failed")
-
-
 def get_api_caller(request: Request) -> ApiCaller:
     """Ключ из X-Cleaner-Key или Authorization: Bearer; cookie сессии /api/v1 не открывает. После пяти неверных
     ключей с одного адреса — нарастающая пауза для неверных ключей. Ключ отозван или его
     владелец отключён — тот же отказ, что у неизвестного (спецификация 2026-10-28, раздел 6.1)."""
-    grant = rust.api_grant(request.app.state, _presented_key(request), auth.API_KEY_PREFIX,
-                           request.headers.get("x-cleaner-key", ""))
-    if grant is None:
-        failed_key_attempt(request)
-        raise HTTPException(401, "Нужен действующий ключ доступа")
-    user, key, reason = grant
-    if reason == "client_login":
-        raise _client_refused(request, 401, reason,
-                              "ключ Cleaner — в X-Cleaner-Key, ключ провайдера — в Authorization: Bearer")
-    if reason:
-        raise _client_refused(request, 403, reason, "ключ Studio действует только у администратора")
-    return ApiCaller(user, key)
+    return ApiCaller(*rust.api_caller(request, _presented_key(request), auth.API_KEY_PREFIX,
+                                      request.headers.get("x-cleaner-key", "")))
 
 
 def api_chat(request: Request, chat_id: str, caller: ApiCaller, *, allow_manual: bool = False) -> Chat:
     """Чат владельца ключа. Чужой и несуществующий неотличимы — 404 (FR-1.5). Контекст Studio (чат client) — только
     ключу client, и ключу client — только контексты: прочие ключи владельца его не видят."""
-    chat = repo_of(request).chat(chat_id)
-    if not rust.api_chat_allowed(chat, caller, allow_manual):
-        raise HTTPException(404, "Чат не найден")
-    return chat
+    return rust.authorized_chat(repo_of(request), chat_id, caller, False, allow_manual, False)
 
 
 def api_writable_chat(request: Request, chat_id: str, caller: ApiCaller) -> Chat:
     """Чат владельца ключа для текстов, ответов и правил; в чат шлюза их не добавить — 409."""
-    chat = api_chat(request, chat_id, caller)
-    if chat.kind == "agent":
-        raise HTTPException(409, AGENT_READ_ONLY)
-    return chat
+    return rust.authorized_chat(repo_of(request), chat_id, caller, False, False, True)
 
 
 def get_admin(viewer: Viewer = Depends(get_viewer)) -> Viewer:
@@ -248,10 +175,7 @@ async def get_form(request: Request, viewer: Viewer = Depends(get_viewer)) -> di
 
 async def session_form(request: Request, csrf: str) -> dict[str, str]:
     async with request.form(max_part_size=MAX_BODY_BYTES, max_files=0) as form:
-        # Байты, а не строки: compare_digest не сравнивает строки с не-ASCII знаками (TypeError).
-        if not hmac.compare_digest(str(form.get("csrf", "")).encode("utf-8"), csrf.encode("utf-8")):
-            raise HTTPException(403, "Форма устарела — обновите страницу")
-        return {key: value for key, value in form.items() if isinstance(value, str)}
+        return rust.form_strings(form, csrf)
 
 
 _UPLOAD_OVERHEAD = 64 * 1024        # поля формы и заголовки частей multipart
@@ -316,7 +240,6 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
     reserve = budget.reserve(user_id, cost(0, 1))
     parser = None
     form = None
-    uploads = []
     try:
         received = 0
 
@@ -336,26 +259,7 @@ async def _read_upload(request: Request, csrf: str | None, user_id: str = "", mu
                                  max_part_size=_UPLOAD_OVERHEAD)
         parser.reserve_file = reserve_file
         form = await parser.parse()
-        if csrf is not None and not hmac.compare_digest(str(form.get("csrf", "")).encode("utf-8"), csrf.encode("utf-8")):
-            raise HTTPException(403, "Форма устарела — обновите страницу")
-        files = form.getlist("file")
-        if not files or any(not isinstance(f, UploadFile) or not f.filename for f in files):
-            raise HTTPException(400, "Выберите файл")
-        if any(isinstance(value, UploadFile) and key != "file" for key, value in form.multi_items()):
-            raise HTTPException(400, "Неверное поле файла")
-        options = rust.upload_options({k: v for k, v in form.items() if isinstance(v, str)}, len(files))
-        total = 0
-        for number, upload in enumerate(files):
-            data = await upload.read(limit + 1)
-            total += len(data)
-            if total > limit:
-                raise HTTPException(413, too_large)
-            ocr, strict, encoding, raw = options[number]
-            uploads.append(Upload(upload.filename, data, ocr, strict_config=strict, encoding=encoding, csv_raw=raw))
-        sizes = [len(upload.data) for upload in uploads]
-        reservations = reserve.split(plan.allocations(sizes))
-        return [Upload(upload.filename, upload.data, upload.ocr_all, ticket, upload.strict_config, upload.encoding, upload.csv_raw)
-                for upload, ticket in zip(uploads, reservations)]
+        return plan.unpack(form, csrf, reserve, too_large, Upload, MemoryBuffer)
     except MultiPartException:
         raise HTTPException(400, translate("Неверная форма загрузки (не больше {count} файлов)", count=count)) from None
     finally:

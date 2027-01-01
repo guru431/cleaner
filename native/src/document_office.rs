@@ -25,7 +25,7 @@ fn relative(parent: &str, target: &str) -> String {
 }
 
 #[pyfunction]
-fn office_hidden(
+pub(super) fn office_hidden(
     read: &Obj<'_>,
     types: Vec<String>,
     fallback: String,
@@ -69,7 +69,7 @@ fn office_hidden(
 }
 
 #[pyfunction]
-fn office_parts(
+pub(super) fn office_parts(
     reader: &Obj<'_>,
     package: &Obj<'_>,
     parts: &Bound<'_, PyList>,

@@ -42,14 +42,14 @@ fn state(items: &[ItemState]) -> &'static str {
 }
 
 #[pyfunction]
-fn chat_list_state(items: Vec<ItemState>) -> &'static str {
+pub(super) fn chat_list_state(items: Vec<ItemState>) -> &'static str {
     state(&items)
 }
 
 type Listed = (usize, String, String, &'static str, usize, bool);
 
 #[pyfunction]
-fn chat_index(
+pub(super) fn chat_index(
     chats: Vec<(String, String, String)>,
     keys: HashMap<String, String>,
     states: HashMap<String, Vec<ItemState>>,
@@ -98,7 +98,7 @@ fn chat_index(
 }
 
 #[pyfunction]
-fn chat_route<'py>(
+pub(super) fn chat_route<'py>(
     py: Python<'py>,
     entries: &Obj<'py>,
     chat: &str,
@@ -205,13 +205,44 @@ fn chat_route<'py>(
     )
 }
 
-#[pyfunction]
-fn request_numbers(values: Vec<String>) -> HashSet<u32> {
-    values
-        .into_iter()
+fn numbers(form: &Dict<'_>, name: &str) -> PyResult<HashSet<u32>> {
+    let Some(field) = form.get_item(name)? else {
+        return Ok(HashSet::new());
+    };
+    Ok(field
+        .extract::<&str>()?
+        .split(',')
         .filter(|s| s.len() < 10 && s.bytes().all(|b| b.is_ascii_digit()))
         .filter_map(|s| s.parse().ok())
-        .collect()
+        .collect())
+}
+
+// A pick updates only checkboxes whose state changed since the page was
+// shown, so an unrelated edit in a second tab survives the rebuild.
+#[pyfunction]
+fn request_selection(form: &Dict<'_>, sending: bool) -> PyResult<(HashSet<u32>, HashSet<u32>)> {
+    let mut shown = numbers(form, "shown")?;
+    let mut excluded = HashSet::new();
+    for &seq in &shown {
+        if !form.contains(format!("in-{seq}"))? {
+            excluded.insert(seq);
+        }
+    }
+    if sending {
+        let confirmed = numbers(form, "exclude")?;
+        if form.contains("shown")? && excluded != confirmed {
+            return Err(super::admin::http_error(
+                form.py(),
+                400,
+                "Состав изменился. Пересоберите запрос.",
+            )?);
+        }
+        excluded = confirmed;
+    } else if form.contains("initial")? {
+        let original = numbers(form, "initial")?;
+        shown.retain(|seq| original.contains(seq) != excluded.contains(seq));
+    }
+    Ok((shown, excluded))
 }
 
 type Candidate = (usize, String, usize);
@@ -242,12 +273,11 @@ fn glued_turns(candidates: &[Candidate], excluded: &HashSet<usize>) -> Vec<usize
     result
 }
 
-#[pyfunction]
-fn request_choices<'py>(
+pub(super) fn request_choices<'py>(
     preview: &Obj<'py>,
     items: &Obj<'py>,
     roles: &Dict<'py>,
-    partial: &Obj<'py>,
+    max_pages: usize,
     tr: &Obj<'py>,
 ) -> PyResult<Dict<'py>> {
     let py = preview.py();
@@ -269,8 +299,6 @@ fn request_choices<'py>(
     let mut picks = vec![];
     let mut ignored = vec![];
     let mut numbers = vec![];
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("tr", tr)?;
     for (seq, role, chars) in candidates {
         let row = PyDict::new(py);
         let on = !off.contains(&seq);
@@ -300,7 +328,11 @@ fn request_choices<'py>(
         {
             row.set_item(
                 "partial",
-                partial.call((i.getattr("meta")?,), Some(&kwargs))?,
+                super::review::extraction_summary(
+                    i.getattr("meta")?.cast::<PyDict>()?,
+                    tr,
+                    max_pages,
+                )?,
             )?;
         } else {
             row.set_item("partial", "")?;
@@ -331,7 +363,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(chat_list_state, m)?)?;
     m.add_function(wrap_pyfunction!(chat_index, m)?)?;
     m.add_function(wrap_pyfunction!(chat_route, m)?)?;
-    m.add_function(wrap_pyfunction!(request_numbers, m)?)?;
-    m.add_function(wrap_pyfunction!(request_choices, m)?)?;
+    m.add_function(wrap_pyfunction!(request_selection, m)?)?;
     Ok(())
 }

@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import asyncio
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from cleaner.native import rust
 from cleaner.queueing import Budget
 
 
@@ -15,40 +15,32 @@ class AgentExecutor(ThreadPoolExecutor):
 
     def __init__(self, max_workers: int):
         super().__init__(max_workers=max_workers, thread_name_prefix="cleaner-agent")
-        self._work_lock = threading.Lock()
-        self._pending_work = 0
+        self._work = rust.PendingWork()
 
     def submit(self, fn, /, *args, **kwargs):
-        with self._work_lock:
-            self._pending_work += 1
+        self._work.begin()
         try:
             future = super().submit(fn, *args, **kwargs)
         except BaseException:
-            self._finished()
+            self._work.finish()
             raise
-        future.add_done_callback(self._finished)
+        future.add_done_callback(self._work.finish)
         return future
 
     def on_done(self, future, callback):
         """Keep drain busy until the follow-up close has been scheduled, even if the read finishes first."""
-        with self._work_lock:
-            self._pending_work += 1
+        self._work.begin()
 
         def done(result):
             try:
                 callback(result)
             finally:
-                self._finished()
+                self._work.finish()
 
         future.add_done_callback(done)
 
-    def _finished(self, _future=None) -> None:
-        with self._work_lock:
-            self._pending_work -= 1
-
     def pending(self) -> int:
-        with self._work_lock:
-            return self._pending_work
+        return self._work.count()
 
 
 class UpdateDrain:

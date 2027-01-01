@@ -7,30 +7,52 @@ use pyo3::{
 
 #[path = "web_access.rs"]
 mod access;
+#[path = "web_actions.rs"]
+mod actions;
 #[path = "web_admin.rs"]
 mod admin;
 #[path = "web_answers.rs"]
 mod answers;
 #[path = "web_chats.rs"]
 mod chats;
+#[path = "web_config.rs"]
+mod config;
+#[path = "web_conversation.rs"]
+mod conversation;
 #[path = "web_dashboard.rs"]
 mod dashboard;
 #[path = "web_details.rs"]
 mod details;
+#[path = "web_dictionary.rs"]
+mod dictionary;
+#[path = "web_edits.rs"]
+mod edits;
 #[path = "web_entities.rs"]
 mod entities;
+#[path = "web_extraction.rs"]
+mod extraction;
 #[path = "web_history.rs"]
 mod history;
 #[path = "web_http.rs"]
 mod http;
+#[path = "web_jobs.rs"]
+mod jobs;
+#[path = "web_ledger.rs"]
+mod ledger;
 #[path = "web_manual.rs"]
 mod manual;
+#[path = "web_passport.rs"]
+mod passport;
 #[path = "web_protocol.rs"]
 mod protocol;
+#[path = "web_quality.rs"]
+mod quality;
 #[path = "web_requests.rs"]
 mod requests;
 #[path = "web_review.rs"]
 mod review;
+#[path = "web_send.rs"]
+mod send;
 #[path = "web_settings.rs"]
 mod settings;
 #[path = "web_state.rs"]
@@ -40,6 +62,23 @@ mod timeline;
 
 type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
+
+fn message<'py, T: IntoPyObject<'py>>(
+    tr: &Obj<'py>,
+    label: &str,
+    fields: impl IntoIterator<Item = (&'static str, T)>,
+) -> PyResult<String> {
+    let kw = PyDict::new(tr.py());
+    for (name, value) in fields {
+        kw.set_item(name, value)?;
+    }
+    tr.call((label,), Some(&kw))?.extract()
+}
+
+fn html(py: Python<'_>, value: &str, marks: &[crate::review::Mark]) -> PyResult<String> {
+    py.detach(|| crate::review::render(value, marks))
+        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("invalid mark attribute"))
+}
 
 // Keep Python's full Unicode case folding for searches and alias collisions.
 fn casefold(py: Python<'_>, value: &str) -> PyResult<String> {
@@ -64,18 +103,29 @@ fn pagination(count: usize, size: usize, page: &str) -> PyResult<(usize, usize)>
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     access::register(m)?;
+    actions::register(m)?;
     admin::register(m)?;
     answers::register(m)?;
     chats::register(m)?;
+    config::register(m)?;
+    conversation::register(m)?;
     dashboard::register(m)?;
     details::register(m)?;
+    dictionary::register(m)?;
+    edits::register(m)?;
     entities::register(m)?;
+    extraction::register(m)?;
     history::register(m)?;
     http::register(m)?;
+    jobs::register(m)?;
+    ledger::register(m)?;
     manual::register(m)?;
+    passport::register(m)?;
     protocol::register(m)?;
+    quality::register(m)?;
     requests::register(m)?;
     review::register(m)?;
+    send::register(m)?;
     settings::register(m)?;
     state::register(m)?;
     timeline::register(m)?;

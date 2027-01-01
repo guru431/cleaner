@@ -33,7 +33,7 @@ pub(super) fn sessions<'py>(repo: &Obj<'py>, id: &str) -> PyResult<Vec<Obj<'py>>
 }
 
 #[pyfunction]
-fn studio_access<'py>(repo: &Obj<'py>, issuer: &str) -> PyResult<Vec<Obj<'py>>> {
+pub(super) fn studio_access<'py>(repo: &Obj<'py>, issuer: &str) -> PyResult<Vec<Obj<'py>>> {
     let rows = repo.call_method1(
         "_all",
         (
@@ -72,7 +72,7 @@ fn login_exists(conn: &Obj<'_>, login: &Obj<'_>) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn create_local_user<'py>(
+pub(super) fn create_local_user<'py>(
     repo: &Obj<'py>,
     login: &Obj<'py>,
     hash: &str,
@@ -87,7 +87,7 @@ fn create_local_user<'py>(
 }
 
 #[pyfunction]
-fn set_password(
+pub(super) fn set_password(
     conn: &Obj<'_>,
     id: &str,
     hash: &str,
@@ -120,7 +120,7 @@ fn set_password(
 }
 
 #[pyfunction]
-fn set_role(conn: &Obj<'_>, id: &str, role: &str) -> PyResult<bool> {
+pub(super) fn set_role(conn: &Obj<'_>, id: &str, role: &str) -> PyResult<bool> {
     Ok(run(
         conn,
         "UPDATE users SET role = ? WHERE id = ? AND (? = 'admin' OR role != 'admin' OR disabled = 1 \
@@ -130,7 +130,7 @@ fn set_role(conn: &Obj<'_>, id: &str, role: &str) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn set_disabled(conn: &Obj<'_>, id: &str, disabled: bool) -> PyResult<bool> {
+pub(super) fn set_disabled(conn: &Obj<'_>, id: &str, disabled: bool) -> PyResult<bool> {
     transaction(conn)?;
     let changed = run(
         conn,
@@ -145,7 +145,7 @@ fn set_disabled(conn: &Obj<'_>, id: &str, disabled: bool) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn create_session(
+pub(super) fn create_session(
     conn: &Obj<'_>,
     token: &str,
     id: &str,
@@ -173,7 +173,12 @@ pub(super) fn session<'py>(row: &Obj<'py>) -> PyResult<Obj<'py>> {
 }
 
 #[pyfunction]
-fn set_studio_access(conn: &Obj<'_>, issuer: &str, subject: &str, enabled: bool) -> PyResult<bool> {
+pub(super) fn set_studio_access(
+    conn: &Obj<'_>,
+    issuer: &str,
+    subject: &str,
+    enabled: bool,
+) -> PyResult<bool> {
     transaction(conn)?;
     let changed = run(
         conn,
@@ -191,7 +196,12 @@ fn set_studio_access(conn: &Obj<'_>, issuer: &str, subject: &str, enabled: bool)
 }
 
 #[pyfunction]
-fn consume_studio_flow(conn: &Obj<'_>, hash: &str, expires: &str, now: &str) -> PyResult<bool> {
+pub(super) fn consume_studio_flow(
+    conn: &Obj<'_>,
+    hash: &str,
+    expires: &str,
+    now: &str,
+) -> PyResult<bool> {
     transaction(conn)?;
     run(
         conn,
@@ -206,7 +216,7 @@ fn consume_studio_flow(conn: &Obj<'_>, hash: &str, expires: &str, now: &str) -> 
 }
 
 #[pyfunction]
-fn studio_user<'py>(
+pub(super) fn studio_user<'py>(
     repo: &Obj<'py>,
     issuer: &str,
     subject: &str,
@@ -255,7 +265,7 @@ fn studio_user<'py>(
 }
 
 #[pyfunction]
-fn create_studio_session<'py>(
+pub(super) fn create_studio_session<'py>(
     repo: &Obj<'py>,
     issuer: &str,
     subject: &str,

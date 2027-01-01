@@ -12,7 +12,11 @@ fn new_key() -> PyResult<Zeroizing<[u8; 32]>> {
 }
 
 #[pyfunction]
-fn global_key<'py>(conn: &Obj<'py>, master: &[u8], create: bool) -> PyResult<Bound<'py, PyBytes>> {
+pub(super) fn global_key<'py>(
+    conn: &Obj<'py>,
+    master: &[u8],
+    create: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
     let py = conn.py();
     let row = one(
         conn,
@@ -46,7 +50,11 @@ fn global_key<'py>(conn: &Obj<'py>, master: &[u8], create: bool) -> PyResult<Bou
 }
 
 #[pyfunction]
-fn chat_key<'py>(conn: &Obj<'py>, master: &[u8], id: &str) -> PyResult<Bound<'py, PyBytes>> {
+pub(super) fn chat_key<'py>(
+    conn: &Obj<'py>,
+    master: &[u8],
+    id: &str,
+) -> PyResult<Bound<'py, PyBytes>> {
     let row = required(
         one(conn, "SELECT dek_wrapped FROM chats WHERE id = ?", (id,))?,
         id,
@@ -64,7 +72,12 @@ fn dek(master: &[u8], row: &Obj<'_>, chat: &str) -> PyResult<Zeroizing<Vec<u8>>>
 }
 
 #[pyfunction]
-fn rotate_master(conn: &Obj<'_>, master: &[u8], next: &[u8], global: &[u8]) -> PyResult<usize> {
+pub(super) fn rotate_master(
+    conn: &Obj<'_>,
+    master: &[u8],
+    next: &[u8],
+    global: &[u8],
+) -> PyResult<usize> {
     transaction(conn)?;
     let py = conn.py();
     let rows = query(conn, "SELECT id, dek_wrapped FROM chats", ())?
@@ -90,7 +103,7 @@ fn rotate_master(conn: &Obj<'_>, master: &[u8], next: &[u8], global: &[u8]) -> P
 }
 
 #[pyfunction]
-fn create_chat(
+pub(super) fn create_chat(
     conn: &Obj<'_>,
     master: &[u8],
     chat: &str,
@@ -166,7 +179,13 @@ pub(super) fn chats<'py>(
 }
 
 #[pyfunction]
-fn rename_chat(conn: &Obj<'_>, key: &[u8], id: &str, title: &str, now: &str) -> PyResult<()> {
+pub(super) fn rename_chat(
+    conn: &Obj<'_>,
+    key: &[u8],
+    id: &str,
+    title: &str,
+    now: &str,
+) -> PyResult<()> {
     let sealed = seal(
         conn.py(),
         key,
@@ -233,7 +252,11 @@ fn state<'py>(key: &[u8], blob: &Obj<'py>, aad: &str) -> PyResult<Obj<'py>> {
 }
 
 #[pyfunction]
-fn load_state<'py>(conn: &Obj<'py>, master: &[u8], id: &str) -> PyResult<(Obj<'py>, i64)> {
+pub(super) fn load_state<'py>(
+    conn: &Obj<'py>,
+    master: &[u8],
+    id: &str,
+) -> PyResult<(Obj<'py>, i64)> {
     let row = required(
         one(
             conn,
@@ -253,7 +276,7 @@ fn load_state<'py>(conn: &Obj<'py>, master: &[u8], id: &str) -> PyResult<(Obj<'p
 }
 
 #[pyfunction]
-fn save_undo(
+pub(super) fn save_undo(
     conn: &Obj<'_>,
     key: &[u8],
     id: &str,
@@ -270,7 +293,7 @@ fn save_undo(
 }
 
 #[pyfunction]
-fn undo_snapshot<'py>(
+pub(super) fn undo_snapshot<'py>(
     conn: &Obj<'py>,
     master: &[u8],
     id: &str,
@@ -297,7 +320,12 @@ fn undo_snapshot<'py>(
 }
 
 #[pyfunction]
-fn remember_request(conn: &Obj<'_>, master: &[u8], id: &str, elements: &Obj<'_>) -> PyResult<()> {
+pub(super) fn remember_request(
+    conn: &Obj<'_>,
+    master: &[u8],
+    id: &str,
+    elements: &Obj<'_>,
+) -> PyResult<()> {
     let row = one(conn, "SELECT dek_wrapped FROM chats WHERE id = ?", (id,))?;
     if !row.is_none() {
         let key = dek(master, &row, id)?;
@@ -312,7 +340,11 @@ fn remember_request(conn: &Obj<'_>, master: &[u8], id: &str, elements: &Obj<'_>)
 }
 
 #[pyfunction]
-fn last_request<'py>(conn: &Obj<'py>, master: &[u8], id: &str) -> PyResult<Option<Dict<'py>>> {
+pub(super) fn last_request<'py>(
+    conn: &Obj<'py>,
+    master: &[u8],
+    id: &str,
+) -> PyResult<Option<Dict<'py>>> {
     let row = one(
         conn,
         "SELECT dek_wrapped, last_request_enc FROM chats WHERE id = ?",
@@ -337,7 +369,7 @@ fn last_request<'py>(conn: &Obj<'py>, master: &[u8], id: &str) -> PyResult<Optio
 }
 
 #[pyfunction]
-fn manual_digest(key: &[u8], digest: &[u8]) -> String {
+pub(super) fn manual_digest(key: &[u8], digest: &[u8]) -> String {
     let secret = Zeroizing::new(crate::ledger::key(key, false));
     let mut mac = Hmac::<Sha256>::new_from_slice(&*secret).expect("HMAC accepts any key size");
     mac.update(b"manual-transfer\0");
@@ -346,7 +378,7 @@ fn manual_digest(key: &[u8], digest: &[u8]) -> String {
 }
 
 #[pyfunction]
-fn protect_manual_digests(conn: &Obj<'_>, master: &[u8]) -> PyResult<()> {
+pub(super) fn protect_manual_digests(conn: &Obj<'_>, master: &[u8]) -> PyResult<()> {
     transaction(conn)?;
     let rows = query(
         conn,
@@ -373,7 +405,7 @@ fn protect_manual_digests(conn: &Obj<'_>, master: &[u8]) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn save_manual_transfer(
+pub(super) fn save_manual_transfer(
     conn: &Obj<'_>,
     key: &[u8],
     id: &str,
@@ -397,7 +429,11 @@ fn save_manual_transfer(
 }
 
 #[pyfunction]
-fn manual_transfer_state<'py>(key: &[u8], id: &str, transfer: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn manual_transfer_state<'py>(
+    key: &[u8],
+    id: &str,
+    transfer: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
     let tid: String = transfer.get_item("id")?.extract()?;
     state(
         key,

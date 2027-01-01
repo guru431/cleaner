@@ -87,51 +87,31 @@ class BodyLimit:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        received = 0
-        limit, reserve, agent = self._admission(scope, scope.get("method", ""), scope.get("headers", ()))
-        reservation = None
-        complete = False
+        plan = self._admission(scope, scope.get("method", ""), scope.get("headers", ()))
+        try:
+            body = rust.begin_body(scope, plan, ADDRESS_BODY_BYTES)
+        except QueueFull as exc:
+            await _queue_error(Request(scope), exc)(scope, receive, send)
+            return
+        if body is None:
+            await _agent_busy(scope, scope["app"].state.agent_slots.limit)(scope, receive, send)
+            return
 
         async def limited() -> Message:
-            nonlocal received, complete
-            if complete:
+            if body.complete:
                 return await receive()          # после тела ответ ждёт разрыва соединения минутами: без срока
             try:
                 async with asyncio.timeout(BODY_PAUSE):
                     message = await receive()
             except TimeoutError:
                 raise StarletteHTTPException(408, "Тело запроса не пришло вовремя") from None
-            received += len(message.get("body", b""))
-            if received > limit:
-                raise StarletteHTTPException(413, "Слишком большой запрос")
-            if message["type"] == "http.disconnect" or not message.get("more_body", False):
-                complete = True
-                if reservation:
-                    reservation.release()       # тело принято целиком: поток ответа резерв не держит
+            body.receive(message)
             return message
 
-        slots = scope["app"].state.agent_slots if agent else None
-        if slots is not None and not slots.acquire():
-            await _agent_busy(scope, slots.limit)(scope, receive, send)
-            return
         try:
-            if reserve:
-                client = scope.get("client")
-                address = f"адрес {client[0] if client else ''}"
-                try:
-                    reservation = scope["app"].state.jobs.budget.reserve(
-                        address, limit, count=0, user_bytes=ADDRESS_BODY_BYTES)
-                except QueueFull as exc:
-                    await _queue_error(Request(scope), exc)(scope, receive, send)
-                    return
-            try:
-                await self.app(scope, limited, send)
-            finally:
-                if reservation:
-                    reservation.release()
+            await self.app(scope, limited, send)
         finally:
-            if slots is not None:
-                slots.release()
+            body.close()
 
 
 def _failure(request: Request, status: int, detail: str = "", *, event: str = "", headers=None,

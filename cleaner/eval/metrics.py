@@ -15,9 +15,6 @@ from cleaner.core.detect.infra import well_known
 from cleaner.core.types import EntityType, Settings
 from cleaner.native import rust
 
-T = EntityType
-
-
 @dataclass(frozen=True)
 class GoldSpan:
     start: int
@@ -41,35 +38,12 @@ Predicted = tuple[int, int, EntityType]
 Predict = Callable[[str], list[Predicted]]
 
 # Классы QA-3: название, отбор сущности (тип, происхождение), целевая полнота; None — цель не задана, значение измеряется.
-CLASSES: tuple[tuple[str, Callable[[EntityType, str, str], bool], float | None], ...] = (
-    ("Жёсткий формат и контрольная сумма", lambda t, o, c: t in {T.EMAIL, T.IP, T.MAC, T.INN, T.SNILS, T.OGRN, T.CARD}, 0.99),
-    ("Секреты: формат или ключ", lambda t, o, c: t is T.SECRET and c == "format_key", 0.99),
-    ("Секреты: свободный контекст", lambda t, o, c: t is T.SECRET and c == "free", None),
-    ("Секреты: не классифицированы", lambda t, o, c: t is T.SECRET and c not in ("format_key", "free"), None),
-    ("Словарь организации", lambda t, o, c: o == "dictionary", 1.00),
-    ("ФИО", lambda t, o, c: t is T.PERSON, 0.90),
-    ("Организации и почтовые адреса", lambda t, o, c: t in {T.ORG, T.ADDRESS}, 0.80),
-    ("Хосты и учётные записи", lambda t, o, c: t in {T.HOST, T.ACCOUNT} and o != "dictionary", None),
-    ("TERM", lambda t, o, c: t is T.TERM and o != "dictionary", None),
-    *((type_.value, lambda t, o, c, expected=type_: t is expected, None) for type_ in
-      (T.PHONE, T.PASSPORT, T.BANK_ACCOUNT, T.KPP, T.OMS, T.BIRTHDATE, T.DOMAIN, T.SID, T.DN)),
-)
-_HOST_CLASS = "Хосты и учётные записи"
-_EXCLUDE_DICTIONARY = frozenset({_HOST_CLASS, "TERM"})
+CLASSES = tuple(rust.eval_classes())
 
 
 @lru_cache(maxsize=1)
 def class_table():
-    """Compile the QA-3 predicates once for both metrics and coverage."""
-    classes = {}
-    for kind in EntityType:
-        for origin in ("", "dictionary"):
-            for context in ("", "free", "format_key"):
-                classes[kind.value, bool(origin), context] = [
-                    i for i, (_, belongs, _) in enumerate(CLASSES) if belongs(kind, origin, context)
-                ]
-    titles = [title for title, _, _ in CLASSES]
-    return titles, classes, {i for i, title in enumerate(titles) if title in _EXCLUDE_DICTIONARY}
+    return rust.eval_class_table(list(EntityType))
 
 
 def entity_classes(mentions: Iterable[tuple[EntityType, str, str]]) -> tuple[str, ...]:

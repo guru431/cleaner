@@ -12,6 +12,22 @@ use pyo3::{
 };
 use std::collections::{HashMap, HashSet};
 
+fn advice<'py>(tr: &Obj<'py>, name: &str, blocked: bool, sources: &[&str]) -> PyResult<Obj<'py>> {
+    if blocked {
+        let kwargs = PyDict::new(tr.py());
+        kwargs.set_item("type_name", name)?;
+        return tr.call(("Тип «{type_name}» администратор велел блокировать: текст не выдаётся, пока фрагмент в нём. Ошибка распознавания — снимите замену; неверный тип — смените его в таблице замен; политику меняет администратор.",), Some(&kwargs));
+    }
+    let label = if sources.contains(&"manual") {
+        "Скрыто решением пользователя в этом чате. Отменить — «Снять замену во всём чате»."
+    } else if sources == ["dict"] {
+        "Значение есть в словаре организации или шаблонах либо уже скрыто в этом чате. Не нужно скрывать — снимите замену; во всех чатах — администратор добавит его в «никогда не скрывать»."
+    } else {
+        "Ложное срабатывание — «Снять замену во всём чате»; неверный тип — «Сменить тип» в таблице замен; два написания одного значения — «Присоединить» там же."
+    };
+    tr.call1((label,))
+}
+
 type SourceLabels = IndexMap<String, (String, String)>;
 type TypeLabels<'py> = HashMap<String, (String, Obj<'py>, String)>;
 
@@ -22,13 +38,10 @@ fn review_reasons<'py>(
     types: TypeLabels<'py>,
     sources: SourceLabels,
     seniority: &str,
-    advice: &Obj<'py>,
     tr: &Obj<'py>,
 ) -> PyResult<Dict<'py>> {
     let py = item.py();
     let result = PyDict::new(py);
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("tr", tr)?;
     let mut tips = HashMap::<(String, Vec<&str>), Obj<'py>>::new();
     for span in item.getattr("spans")?.try_iter()? {
         let span = span?.cast_into::<PyDict>()?;
@@ -78,7 +91,7 @@ fn review_reasons<'py>(
             if let Some(tip) = tips.get(&rule) {
                 tip.clone()
             } else {
-                let tip = advice.call((name, policy, &codes), Some(&kwargs))?;
+                let tip = advice(tr, name, policy.eq("block")?, &codes)?;
                 tips.insert(rule, tip.clone());
                 tip
             }

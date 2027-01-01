@@ -1,9 +1,8 @@
 """Вход и выход."""
-import hmac
 import math
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
@@ -11,7 +10,8 @@ from cleaner.native import rust
 from cleaner.storage.repo import ApiKey, Session, User
 from cleaner.web import auth
 from cleaner.web.deps import (
-    IDLE, MAX_AGE, SESSION_COOKIE, WORKSPACE_COOKIE, Viewer, get_form, get_viewer, is_workspace, page, repo_of, session_form,
+    IDLE, MAX_AGE, SESSION_COOKIE, SESSION_LIMITS, WORKSPACE_COOKIE, Viewer, get_form, get_viewer, is_workspace,
+    page, repo_of, session_form,
     session_hash,
 )
 from cleaner.web.i18n import for_request, requested_language
@@ -44,7 +44,7 @@ def login_form(request: Request) -> Response:
 
 async def _login_fields(request: Request) -> dict[str, str]:
     async with request.form(max_files=0) as form:
-        return {key: value for key, value in form.items() if isinstance(value, str)}
+        return rust.form_strings(form, None)
 
 
 # async: место для Argon2 (десятки миллисекунд и 64 МБ на попытку) вход ждёт в цикле событий и не держит
@@ -53,10 +53,10 @@ async def _login_fields(request: Request) -> dict[str, str]:
 @router.post("/login")
 async def login(request: Request, form: dict[str, str] = Depends(_login_fields)) -> Response:
     expected = request.cookies.get(LOGIN_COOKIE, "")
-    if not expected or not hmac.compare_digest(str(form.get("csrf", "")).encode("utf-8"), expected.encode("utf-8")):
+    fields = rust.login_fields(form, expected)
+    if fields is None:
         return _login_page(request, auth.new_token(), 403, "Форма устарела — попробуйте ещё раз")
-    raw_name = str(form.get("login", ""))
-    name = raw_name.strip()
+    name, raw_name = fields
     wait, user = await run_in_threadpool(_account, request, name, raw_name)
     if wait:
         error = _retry_error(request, wait)
@@ -80,12 +80,9 @@ def _logged_in(request: Request, expected: str, name: str, user: User | None, pa
     user — снимок до проверки пароля: пока она шла, пароль могли сменить, а учётную запись — отключить. Сессия
     открывается, только если проверенный хэш всё ещё действует (create_session); нет — проверенный пароль
     уже не тот, и это та же неудача."""
-    repo = repo_of(request)
     token, csrf = auth.new_token(), auth.new_token()
-    if not rust.accept_login(request.app.state, name, user, password_ok, token, csrf):
+    if not rust.accept_login(request.app.state, name, user, password_ok, token, csrf, SESSION_LIMITS):
         return _login_page(request, expected, 401, "Неверный логин или пароль")
-    _drop_expired(request)
-    repo.audit("login", user.id)
     response = RedirectResponse("/", status_code=303)
     _set_session_cookie(request, response, token)
     return response
@@ -112,9 +109,7 @@ async def _logout_session(request: Request) -> Session | None:
 @router.post("/logout")
 def logout(request: Request, session: Session | None = Depends(_logout_session)) -> Response:
     if session is not None:
-        repo = repo_of(request)
-        repo.delete_session(session.token_hash)
-        repo.audit("logout", session.user_id)
+        rust.end_sessions(repo_of(request), session.user_id, session.token_hash)
     return _signed_out(request)
 
 
@@ -137,10 +132,7 @@ def _signed_out(request: Request) -> Response:
 def _drop_expired(request: Request) -> None:
     """Истёкшие сессии всех пользователей — при входе, на странице сессий и перед «Выйти везде»: иначе
     брошенная сессия, которую браузер больше не пришлёт (get_viewer), жила бы в базе вечно."""
-    now = request.app.state.clock.now()
-    repo_of(request).delete_expired_sessions(
-        (now - IDLE).isoformat(timespec="seconds"), (now - MAX_AGE).isoformat(timespec="seconds"),
-    )
+    rust.drop_expired(request.app.state, SESSION_LIMITS)
 
 
 # --- своя учётная запись: сессии и пароль ------------------------------------------------
@@ -164,8 +156,7 @@ def _active_keys(request: Request, viewer: Viewer) -> list[ApiKey]:
 def logout_all(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     """Выйти на всех устройствах — и на этом тоже. В событии — число действовавших сессий."""
     _drop_expired(request)
-    repo = repo_of(request)
-    repo.audit("logout_all", viewer.user.id, sessions=repo.delete_sessions(viewer.user.id))
+    rust.end_sessions(repo_of(request), viewer.user.id, None)
     return _signed_out(request)
 
 
@@ -176,8 +167,7 @@ def _password_page(request: Request, viewer: Viewer, status_code: int = 200, err
 
 @router.get("/account/password")
 def password_form(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
-    if viewer.user.auth_source == "studio":
-        raise HTTPException(403, "Пароль этой учётной записи меняется в Студии")
+    rust.password_form(viewer.user, None, auth.MIN_PASSWORD, for_request(request))
     return _password_page(request, viewer)
 
 
@@ -187,16 +177,12 @@ def password_form(request: Request, viewer: Viewer = Depends(get_viewer)) -> Res
 async def change_own_password(
     request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer),
 ) -> Response:
-    if viewer.user.auth_source == "studio":
-        raise HTTPException(403, "Пароль этой учётной записи меняется в Студии")
-    login, throttle = viewer.user.login, request.app.state.throttle
-    new = str(form.get("password", ""))
     # Страница читает базу (число ключей) — в пуле потоков, как и таблица неудач.
-    if new != str(form.get("repeat", "")):
-        return await run_in_threadpool(_password_page, request, viewer, 400, "Новый пароль и повтор не совпадают")
-    if len(new) < auth.MIN_PASSWORD:
-        error = for_request(request)("Новый пароль короче {length} знаков", length=auth.MIN_PASSWORD)
+    error = rust.password_form(viewer.user, form, auth.MIN_PASSWORD, for_request(request))
+    if error is not None:
         return await run_in_threadpool(_password_page, request, viewer, 400, error)
+    login, throttle = viewer.user.login, request.app.state.throttle
+    new = form["password"]
     wait = await run_in_threadpool(throttle.attempt, login)          # в счёт паузы до проверки, как у входа
     if wait:
         error = _retry_error(request, wait)
@@ -211,14 +197,6 @@ async def change_own_password(
 
 
 def _change_own_password(request: Request, viewer: Viewer, password_ok: bool, new: str) -> Response:
-    repo, throttle = repo_of(request), request.app.state.throttle
-    if not password_ok:
-        repo.audit("login_failed", viewer.user.id, stage="password_change")
+    if not rust.change_own_password(request.app.state, viewer, password_ok, new, SESSION_LIMITS):
         return _password_page(request, viewer, 400, "Текущий пароль неверен")
-    _drop_expired(request)
-    if not repo.set_password(viewer.user.id, new, expected_hash=viewer.user.password_hash,
-                             session_hash=viewer.session.token_hash):
-        return _signed_out(request)
-    throttle.succeeded(viewer.user.login)
-    repo.audit("password_changed", viewer.user.id, target=viewer.user.id, by="self")
     return _signed_out(request)

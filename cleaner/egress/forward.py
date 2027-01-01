@@ -10,9 +10,7 @@ from __future__ import annotations
 import socket
 import sys
 import threading
-from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from urllib.parse import urlsplit
 
@@ -40,14 +38,7 @@ _clients_lock = threading.Lock()
 PINNED_CLIENTS = 64
 
 
-@dataclass
-class _Lease:
-    client: httpx.Client
-    users: int = 0              # идущие запросы и ответы: вытесненный клиент закрывается после последнего
-    evicted: bool = False
-
-
-_pinned: OrderedDict[str, _Lease] = OrderedDict()           # старые первыми
+_pinned = rust.AgentPool()
 
 
 def _origin(url: str) -> tuple[str, str]:
@@ -79,43 +70,18 @@ def _lease(url: str, address: str) -> tuple[httpx.Client, Callable[[], None]]:
     достаётся другому, смена адреса не берёт старое. Сверх PINNED_CLIENTS вытесняется давно не нужный: свободный
     закрывается сразу, занятый — своим последним release (close оборвал бы идущий поток)."""
     scheme, origin = _origin(url)
-    origin = f"{origin}@{address}"
     with _clients_lock:
-        lease = _pinned.get(origin)
-        if lease is None:
-            lease = _pinned[origin] = _Lease(_new_client(scheme))
-        _pinned.move_to_end(origin)
-        lease.users += 1
-        idle = []
-        while len(_pinned) > PINNED_CLIENTS:
-            _, old = _pinned.popitem(last=False)
-            old.evicted = True
-            if old.users == 0:
-                idle.append(old.client)
-    for client in idle:
-        client.close()
-    released = False
-
-    def release() -> None:
-        nonlocal released
-        with _clients_lock:
-            if released:
-                return
-            released = True
-            lease.users -= 1
-            close = lease.evicted and lease.users == 0
-        if close:
-            lease.client.close()
-
-    return lease.client, release
+        client, release, idle = _pinned.acquire(origin, address, scheme, _new_client, _clients_lock, PINNED_CLIENTS)
+    for old in idle:
+        old.close()
+    return client, release
 
 
 def close_clients() -> None:
     """Закрыть клиенты пула — при остановке службы (после пула шлюза) и в тестах."""
     with _clients_lock:
-        clients = [*_clients.values(), *(lease.client for lease in _pinned.values())]
+        clients = [*_clients.values(), *_pinned.drain()]
         _clients.clear()
-        _pinned.clear()
     for client in clients:
         client.close()
 
@@ -274,14 +240,12 @@ def get(
             if 300 <= response.status_code < 400:
                 raise ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code)
             try:
-                raw = native_body(response.iter_bytes(), limit)
+                raw = native_body(response.iter_bytes(), limit, secrets=secrets)
             except OverflowError:
                 raise ProviderLimit() from None
         finally:
             response.close()
-        for secret in secrets:
-            raw = raw.replace(secret, b"***")
-        return response.status_code, _passed_headers(response, _PASSED, secrets), bytes(raw)
+        return response.status_code, _passed_headers(response, _PASSED, secrets), raw
     except httpx.TimeoutException:
         raise ProviderTimeout() from None
     except (httpx.HTTPError, httpx.StreamError):
@@ -296,15 +260,7 @@ def forward(
 ) -> Upstream:
     """passed — заголовки ответа провайдера, которые уходят агенту (по протоколу). target — проверенный адрес провайдера,
     присланного клиентом (pinned.public_target): соединение — с его IP, SNI и Host — имя из адреса подключения."""
-    if not isinstance(out, AgentOutgoing):
-        raise TypeError("egress.forward принимает только AgentOutgoing, собранный pipeline")
-    query, checked = rust.agent_recheck(out)
-    leaks = checked_leaks(checked, state, settings)
-    if leaks:
-        raise LeakDetected(len(leaks))
-    check_url(connection.base_url)
-    url = f"{connection.base_url.rstrip('/')}{out.path}"
-    headers = {**dict(out.headers), **_headers(connection)}
+    url, query, headers, secrets = rust.agent_outbound(out, connection, state, settings)
     extensions: dict[str, str] = {}
     release: Callable[[], None] | None = None
     if target is not None:
@@ -344,6 +300,4 @@ def forward(
             release()
         raise ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code,
                             delivery="responded")
-    agent = dict(out.headers).get("authorization", "")        # вход агента по подписке
-    return Upstream(client, response, (connection.api_key, agent, agent.partition(" ")[2].strip()), passed, owns_client=False,
-                    release=release)
+    return Upstream(client, response, secrets, passed, owns_client=False, release=release)

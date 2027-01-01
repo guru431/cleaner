@@ -47,21 +47,14 @@ class Guesses(list[Guess]):
 
 
 def check(completer: Completer, sanitized: str, send_schema: bool = True) -> list[Guess]:
-    def ask(chunk):
-        messages = [{"role": "system", "content": PROMPT}, {"role": "user", "content": chunk}]
-        return completer.complete(messages, max_tokens=MAX_TOKENS, json_schema=SCHEMA if send_schema else None)
-
+    request = (completer, PROMPT, MAX_TOKENS, SCHEMA if send_schema else None)
     try:
-        rows, partial = rust.assess_risk(sanitized, set(KINDS), (CHUNK, OVERLAP, MAX_GUESSES), ask)
+        return rust.assess_risk(sanitized, set(KINDS), (CHUNK, OVERLAP, MAX_GUESSES),
+                                request, (Guess, Guesses, DetectorError))
     except CompletionError as exc:
         raise DetectorError(f"Проверка остаточного риска: {exc}") from None
     except ValueError:
         raise DetectorError("Проверка остаточного риска: ответ локальной модели не разбирается") from None
-    result = Guesses(Guess(*row) for row in rows)
-    if partial and not result:
-        raise DetectorError("Проверка остаточного риска: в ответе нет пригодных догадок")
-    result.partial = partial
-    return result
 
 
 def to_dict(guesses: list[Guess]) -> dict:

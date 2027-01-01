@@ -1,12 +1,14 @@
-//! Request delivery and response accounting. HTTP I/O, cancellation and the
-//! one-shot lock live in Python. This object owns the snapshot only until the
-//! reply is finalized. It never keeps the transport or any of its iterators.
+//! Request delivery and response accounting. The transport remains a Python
+//! callback. Stream finalization drops the snapshot even if a client retains
+//! a reference to the close callback.
 use super::access::{error, reject, service_module};
+use super::request::under;
 use super::*;
 use pyo3::exceptions::{PyAttributeError, PyException, PyKeyError, PyTypeError};
 use pyo3::types::PyFrozenSet;
+use std::sync::Mutex;
+use std::time::Instant;
 
-#[pyfunction]
 fn agent_touch(
     repo: &Obj<'_>,
     call: &Obj<'_>,
@@ -33,7 +35,6 @@ fn agent_touch(
     Ok(())
 }
 
-#[pyclass(module = "_cleaner_core")]
 struct AgentDelivery {
     service: Py<PyAny>,
     call: Py<PyAny>,
@@ -43,7 +44,7 @@ struct AgentDelivery {
     access: Py<PyAny>,
     prepared: Py<PyAny>,
     audit: Py<PyDict>,
-    started: f64,
+    started: Instant,
     request: String,
 }
 
@@ -178,11 +179,7 @@ impl AgentDelivery {
             message,
         )
     }
-}
 
-#[pymethods]
-impl AgentDelivery {
-    #[new]
     #[allow(clippy::too_many_arguments)]
     fn new<'py>(
         service: Obj<'py>,
@@ -192,7 +189,7 @@ impl AgentDelivery {
         conversation: String,
         access: Obj<'py>,
         prepared: Obj<'py>,
-        started: f64,
+        started: Instant,
         request: String,
         elapsed: usize,
     ) -> PyResult<Self> {
@@ -415,23 +412,19 @@ impl AgentDelivery {
         if !attempt(py, "audit", self.status(py, status, &reason))? {
             reason = "stream_record_failed".to_owned();
         }
-        let options = PyDict::new(py);
-        options.set_item("request_id", &self.request)?;
         let status = if reason.is_empty() { 200 } else { 502 };
-        let receipt = self.service.bind(py).call_method(
-            "_receipt",
-            (
-                self.call.bind(py),
-                self.proto.bind(py),
-                &self.chat,
-                &self.conversation,
-                self.access.bind(py),
-                prepared,
-                self.started,
-                status,
-                reason,
-            ),
-            Some(&options),
+        let receipt = receipts::agent_save_receipt(
+            &self.repo(py)?,
+            self.call.bind(py),
+            self.proto.bind(py),
+            &self.chat,
+            &self.conversation,
+            self.access.bind(py),
+            Some(prepared),
+            self.started.elapsed().as_millis() as usize,
+            status,
+            reason,
+            Some(&self.request),
         );
         attempt(py, "receipt", receipt)?;
         attempt(py, "restore", self.restored(py, stream))?;
@@ -439,7 +432,171 @@ impl AgentDelivery {
     }
 }
 
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    export!(m, agent_touch);
-    m.add_class::<AgentDelivery>()
+struct Running {
+    delivery: AgentDelivery,
+    upstream: Py<PyAny>,
+    stream: Py<PyAny>,
+    active: Py<PyAny>,
+}
+
+// The generator and the HTTP cancellation path can race. Extract ownership
+// before any callback, so concurrent end() calls never wait on network I/O.
+#[pyclass(frozen, module = "_cleaner_core")]
+struct End(Mutex<Option<Running>>);
+
+#[pymethods]
+impl End {
+    fn __call__(&self, py: Python<'_>, finished: bool, usage: &Dict<'_>) -> PyResult<()> {
+        let running = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(running) = running else {
+            return Ok(());
+        };
+        let service = running.delivery.service.bind(py);
+        let result = attempt(py, "close", running.upstream.bind(py).call_method0("close"))
+            .and_then(|_| {
+                running
+                    .delivery
+                    .finish(py, running.stream.bind(py), finished, usage)
+            });
+        under(service.getattr("_guard")?, || {
+            service
+                .getattr("_active_receipts")?
+                .call_method1("discard", (running.active,))?;
+            Ok(())
+        })?;
+        result
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn send<'py>(
+    service: &Obj<'py>,
+    call: &Obj<'py>,
+    proto: &Obj<'py>,
+    chat: &str,
+    conv: &str,
+    access: &Obj<'py>,
+    prepared: &Obj<'py>,
+    started: Instant,
+    request: &str,
+) -> PyResult<Obj<'py>> {
+    let py = service.py();
+    let module = service_module(py)?;
+    agent_touch(&service.getattr("repo")?, call, chat, conv, prepared)?;
+    let delivery = AgentDelivery::new(
+        service.clone(),
+        call.clone(),
+        proto.clone(),
+        chat.to_owned(),
+        conv.to_owned(),
+        access.clone(),
+        prepared.clone(),
+        started,
+        request.to_owned(),
+        started.elapsed().as_millis() as usize,
+    )?;
+    let sent = Instant::now();
+    let elapsed = || sent.elapsed().as_millis() as usize;
+    let send = || -> PyResult<_> {
+        let options = PyDict::new(py);
+        let target = access.getattr("target")?;
+        if !target.is_none() {
+            options.set_item("target", target)?;
+        }
+        options.set_item("passed", proto.getattr("passed_back")?)?;
+        let upstream = service.call_method(
+            "forward",
+            (
+                prepared.getattr("out")?,
+                access.getattr("connection")?,
+                prepared.getattr("state")?,
+                prepared.getattr("settings")?,
+            ),
+            Some(&options),
+        )?;
+        let read = || -> PyResult<_> {
+            let status = upstream.getattr("status")?.extract::<u16>()?;
+            let (passthrough, read) = delivery.responded(py, status, elapsed())?;
+            let raw = if read {
+                let options = PyDict::new(py);
+                options.set_item("strict", status < 300)?;
+                Some(upstream.call_method(
+                    "read",
+                    (module.getattr("_BODY_BYTES")?,),
+                    Some(&options),
+                )?)
+            } else {
+                None
+            };
+            Ok((status, passthrough, raw))
+        };
+        let result = read();
+        if !matches!(result, Ok((_, _, None))) {
+            upstream.call_method0("close")?;
+        }
+        let (status, passthrough, raw) = result?;
+        Ok((upstream, status, passthrough, raw))
+    };
+    let (upstream, status, passthrough, raw) = match send() {
+        Ok(values) => values,
+        Err(err)
+            if err.is_instance_of::<PyValueError>(py)
+                || err.is_instance(py, &module.getattr("ProviderError")?)
+                || err.is_instance(py, &module.getattr("cloud")?.getattr("LeakDetected")?) =>
+        {
+            delivery.failure(py, err.value(py), elapsed())?;
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
+    let headers = upstream.getattr("headers")?.cast_into::<PyDict>()?;
+    if let Some(raw) = &raw
+        && passthrough
+    {
+        return delivery.passthrough(py, status, &headers, raw);
+    }
+    let stream = match delivery.stream(
+        py,
+        &module.getattr("chat")?.getattr("ChatStream")?,
+        &module.getattr("SecretGuard")?,
+    ) {
+        Ok(stream) => stream,
+        Err(err) => {
+            if raw.is_none() {
+                upstream.call_method0("close")?;
+            }
+            return Err(err);
+        }
+    };
+    if let Some(raw) = raw {
+        return delivery.complete(py, &stream, status, &headers, &raw);
+    }
+    let headers = wire::agent_reply_headers(
+        &headers,
+        true,
+        prepared.getattr("journal_error")?.is_truthy()?,
+    )?;
+    let active = (chat, request, call.getattr("key")?.getattr("id")?)
+        .into_pyobject(py)?
+        .into_any();
+    let end = Bound::new(
+        py,
+        End(Mutex::new(Some(Running {
+            delivery,
+            upstream: upstream.clone().unbind(),
+            stream: stream.clone().unbind(),
+            active: active.clone().unbind(),
+        }))),
+    )?;
+    under(service.getattr("_guard")?, || {
+        service
+            .getattr("_active_receipts")?
+            .call_method1("add", (active,))?;
+        Ok(())
+    })?;
+    let reply = service.call_method1("_stream_reply", (proto, headers, upstream, stream, &end));
+    if reply.is_err() {
+        end.get().__call__(py, false, &PyDict::new(py))?;
+    }
+    reply
 }

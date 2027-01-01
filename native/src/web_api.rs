@@ -1,0 +1,459 @@
+//! Program API. Routing is based on the resolved endpoint, never a path
+//! fragment supplied by the caller. A cleanup token has no ordinary API rights.
+use super::{Dict, Obj, api_chat_allowed, api_grant, token_hash, web_chat_allowed};
+use crate::{
+    api::api_restore,
+    storage,
+    text::space,
+    web::{admin::http_error, answers::deletion_token},
+};
+use pyo3::{
+    exceptions::PyKeyError,
+    prelude::*,
+    types::{PyDict, PyList},
+};
+
+const READ_ONLY: &str = "Чат агента только для просмотра: в него пишет шлюз, правки распознавания — в таблице соответствий";
+const MISSING: &str = "Чат не найден";
+
+fn if_present<T>(py: Python<'_>, result: PyResult<T>) -> PyResult<T> {
+    match result {
+        Err(e) if e.is_instance_of::<PyKeyError>(py) => Err(http_error(py, 404, MISSING)?),
+        other => other,
+    }
+}
+
+// Keep the refusal code for clients that can request a new preview.
+// For cloud preparation a detector exception is always a generic failure,
+// never a validation message containing the text sent to a detector.
+fn request_result<T>(
+    py: Python<'_>,
+    result: PyResult<T>,
+    local: bool,
+    preview: bool,
+) -> PyResult<T> {
+    let error = match if_present(py, result) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let service = py.import("cleaner.service")?;
+    let instance = error.value(py);
+    if preview && error.is_instance(py, &service.getattr("TextTooLong")?) {
+        return Err(http_error(py, 413, instance.str()?.extract()?)?);
+    }
+    let detector = error.is_instance(
+        py,
+        &py.import("cleaner.core.detect.base")?
+            .getattr("DetectorError")?,
+    );
+    if !local
+        && preview
+        && (detector
+            || error.is_instance(
+                py,
+                &py.import("cleaner.core.detect.llm")?
+                    .getattr("CompletionError")?,
+            ))
+    {
+        return Err(http_error(
+            py,
+            503,
+            "Очистка не выполнена: запрос не отправлен облачной модели",
+        )?);
+    }
+    let send = error.is_instance(py, &service.getattr("SendRefused")?);
+    if send || (detector && local) || error.is_instance(py, &service.getattr("EditRefused")?) {
+        let conflict = http_error(py, 409, instance.str()?.extract()?)?;
+        if send {
+            conflict
+                .value(py)
+                .setattr("reason", instance.getattr("code")?)?;
+        } else {
+            conflict.value(py).setattr("reason", "conflict")?;
+        }
+        return Err(conflict);
+    }
+    Err(error)
+}
+
+#[pyfunction]
+fn api_stop(state: &Obj<'_>, chat: &str, item: &str, caller: &Obj<'_>) -> PyResult<()> {
+    let repo = state.getattr("repo")?;
+    authorized_chat(&repo, chat, caller, false, false, false)?;
+    let answer = repo.call_method1("item", (chat, item))?;
+    let py = state.py();
+    if answer.is_none()
+        || !answer.getattr("kind")?.eq("answer")?
+        || !matches!(
+            answer.getattr("source")?.extract::<&str>()?,
+            "api" | "local"
+        )
+    {
+        return Err(http_error(py, 404, "Ответ не найден")?);
+    }
+    match state.getattr("service")?.call_method1("stop", (chat, item)) {
+        // The worker may finish after the ownership check.
+        Err(error) if error.is_instance_of::<PyKeyError>(py) => Ok(()),
+        result => request_result(py, result.map(|_| ()), false, false),
+    }
+}
+
+fn failed_key(request: &Obj<'_>, message: &str) -> PyResult<PyErr> {
+    let py = request.py();
+    let state = request.getattr("app")?.getattr("state")?;
+    let client = request.getattr("client")?;
+    let host: String = if client.is_none() {
+        String::new()
+    } else {
+        client.getattr("host")?.extract()?
+    };
+    let wait: f64 = state
+        .getattr("key_throttle")?
+        .call_method1("attempt", (host,))?
+        .extract()?;
+    if wait > 0.0 {
+        let headers = PyDict::new(py);
+        headers.set_item("Retry-After", wait.ceil().to_string())?;
+        let error = http_error(py, 429, "Слишком много неверных ключей")?;
+        error.value(py).setattr("headers", headers)?;
+        return Ok(error);
+    }
+    state
+        .getattr("repo")?
+        .call_method1("audit", ("api_auth_failed",))?;
+    http_error(py, 401, message)
+}
+
+#[pyfunction]
+fn api_caller<'py>(
+    request: &Obj<'py>,
+    presented: &str,
+    prefix: &str,
+    header: &str,
+) -> PyResult<(Obj<'py>, Obj<'py>)> {
+    let py = request.py();
+    let state = request.getattr("app")?.getattr("state")?;
+    let Some((user, key, reason)) = api_grant(&state, presented, prefix, header)? else {
+        return Err(failed_key(request, "Нужен действующий ключ доступа")?);
+    };
+    let (status, kind, message) = match reason {
+        "" => return Ok((user, key)),
+        "client_login" => (
+            401,
+            "authentication_error",
+            "ключ Cleaner — в X-Cleaner-Key, ключ провайдера — в Authorization: Bearer",
+        ),
+        _ => (
+            403,
+            "permission_error",
+            "ключ Studio действует только у администратора",
+        ),
+    };
+    if request
+        .getattr("url")?
+        .getattr("path")?
+        .extract::<&str>()?
+        .starts_with("/agent/")
+    {
+        let options = PyDict::new(py);
+        options.set_item("reason", reason)?;
+        return Err(PyErr::from_value(
+            py.import("cleaner.agent_service")?
+                .getattr("AgentRefused")?
+                .call(
+                    (status, kind, format!("Cleaner: {message}")),
+                    Some(&options),
+                )?,
+        ));
+    }
+    let mut chars = message.chars();
+    let capitalized = chars
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .chain(chars)
+        .collect::<String>();
+    Err(http_error(py, status, &capitalized)?)
+}
+
+#[pyfunction]
+fn api_scope(
+    key: &Obj<'_>,
+    endpoint: &Obj<'_>,
+    create: &Obj<'_>,
+    cleaning: &Obj<'_>,
+) -> PyResult<()> {
+    let upstream = key.getattr("upstream")?;
+    if !endpoint.is(create) {
+        if upstream.eq("isolated")? && !cleaning.contains(endpoint)? {
+            return Err(http_error(
+                key.py(),
+                403,
+                "Изолированный ключ действует только для очистки и восстановления в собственных чатах",
+            )?);
+        }
+        if upstream.eq("client")? {
+            return Err(http_error(
+                key.py(),
+                403,
+                "Ключу Studio (client) на /api/v1 открыты только создание и удаление контекстов",
+            )?);
+        }
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn authorized_chat<'py>(
+    repo: &Obj<'py>,
+    chat_id: &str,
+    actor: &Obj<'py>,
+    browser: bool,
+    special: bool,
+    write: bool,
+) -> PyResult<Obj<'py>> {
+    let chat = repo.call_method1("chat", (chat_id,))?;
+    let allowed = if browser {
+        web_chat_allowed(
+            &chat,
+            actor.getattr("user")?.getattr("id")?.extract()?,
+            special,
+        )?
+    } else {
+        api_chat_allowed(&chat, actor, special)?
+    };
+    if !allowed {
+        return Err(http_error(repo.py(), 404, MISSING)?);
+    }
+    if write && chat.getattr("kind")?.eq("agent")? {
+        return Err(http_error(
+            repo.py(),
+            if browser { 400 } else { 409 },
+            READ_ONLY,
+        )?);
+    }
+    Ok(chat)
+}
+
+#[pyfunction]
+fn api_delete(
+    request: &Obj<'_>,
+    chat_id: &str,
+    token: &str,
+    authenticate: &Obj<'_>,
+) -> PyResult<()> {
+    let state = request.getattr("app")?.getattr("state")?;
+    let repo = state.getattr("repo")?;
+    let opts = PyDict::new(request.py());
+    opts.set_item("via", "api")?;
+    let owner = if deletion_token(token) {
+        let digest = token_hash(token, false);
+        let _lock = storage::lock(&repo)?;
+        let owner = repo.call_method1("studio_manual_owner", (chat_id, &digest))?;
+        if owner.is_none() {
+            return Err(failed_key(request, "Нужен действующий ключ удаления")?);
+        }
+        opts.set_item("cleanup_digest", digest)?;
+        owner
+    } else {
+        let caller = authenticate.call1((request,))?;
+        let upstream = caller.getattr("key")?.getattr("upstream")?;
+        let manual = !upstream.is_truthy()? || upstream.extract::<&str>()?.starts_with("provider:");
+        authorized_chat(&repo, chat_id, &caller, false, manual, false)?.getattr("user_id")?
+    };
+    if_present(
+        request.py(),
+        state
+            .getattr("service")?
+            .call_method("delete_chat", (chat_id, owner), Some(&opts)),
+    )?;
+    Ok(())
+}
+
+#[pyfunction]
+fn api_upload<'py>(
+    state: &Obj<'py>,
+    chat: &str,
+    caller: &Obj<'py>,
+    upload: &Obj<'py>,
+) -> PyResult<Dict<'py>> {
+    let py = state.py();
+    authorized_chat(&state.getattr("repo")?, chat, caller, false, false, true)?;
+    let name = upload.getattr("filename")?;
+    let data = upload.getattr("data")?;
+    if caller.getattr("key")?.getattr("upstream")?.eq("isolated")? {
+        let extract = py.import("cleaner.ingest.extract")?;
+        match extract.call_method1("detect_kind", (&name, &data)) {
+            Ok(kind) if kind.eq("text")? => (),
+            Ok(_) => {
+                return Err(http_error(
+                    py,
+                    403,
+                    "Изолированный ключ принимает только текстовые файлы без OCR",
+                )?);
+            }
+            Err(e) if e.is_instance(py, &extract.getattr("ExtractError")?) => {
+                return Err(http_error(py, 400, e.value(py).str()?.extract()?)?);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let options = PyDict::new(py);
+    for field in ["strict_config", "reservation", "encoding"] {
+        options.set_item(field, upload.getattr(field)?)?;
+    }
+    let item = if_present(
+        py,
+        state.getattr("service")?.call_method(
+            "add_file",
+            (
+                chat,
+                caller.getattr("user")?.getattr("id")?,
+                name,
+                data,
+                upload.getattr("ocr_all")?,
+            ),
+            Some(&options),
+        ),
+    )?;
+    let result = PyDict::new(py);
+    result.set_item("item_id", item.getattr("id")?)?;
+    result.set_item("status", item.getattr("status")?)?;
+    if let Some(estimate) = item
+        .getattr("meta")?
+        .cast::<PyDict>()?
+        .get_item("estimate")?
+    {
+        result.set_item("estimate", estimate)?;
+    }
+    Ok(result)
+}
+
+#[pyfunction]
+fn api_input<'py>(
+    state: &Obj<'py>,
+    chat: &str,
+    caller: &Obj<'py>,
+    body: &Obj<'py>,
+    answer: bool,
+) -> PyResult<Obj<'py>> {
+    authorized_chat(&state.getattr("repo")?, chat, caller, false, false, true)?;
+    let py = state.py();
+    let text = body.getattr("text")?;
+    if text.extract::<&str>()?.trim_matches(space).is_empty() {
+        return Err(http_error(py, 422, "Пустой текст")?);
+    }
+    let user = caller.getattr("user")?.getattr("id")?;
+    let service = state.getattr("service")?;
+    if !answer {
+        let options = PyDict::new(py);
+        options.set_item("strict_config", body.getattr("strict_config")?)?;
+        let item =
+            service.call_method("add_input", (chat, user, text, "program"), Some(&options))?;
+        return item.getattr("id");
+    }
+    let id = service
+        .call_method1("add_answer", (chat, user, text))?
+        .getattr("id")?;
+    let items = service
+        .call_method1("view", (chat, &id))?
+        .getattr("items")?;
+    if items.len()? != 1 {
+        return Err(PyKeyError::new_err(MISSING));
+    }
+    let result = items.get_item(0)?.getattr("result")?;
+    Ok(api_restore(id.extract()?, &result)?.into_any())
+}
+
+fn dump_models<'py>(values: &Obj<'py>) -> PyResult<Bound<'py, PyList>> {
+    let models = PyList::empty(values.py());
+    for model in values.try_iter()? {
+        models.append(model?.call_method0("model_dump")?)?;
+    }
+    Ok(models)
+}
+
+#[pyfunction]
+fn api_preview<'py>(
+    service: &Obj<'py>,
+    chat: &str,
+    caller: &Obj<'py>,
+    body: &Obj<'py>,
+    limit: usize,
+    local: bool,
+) -> PyResult<Obj<'py>> {
+    let py = body.py();
+    let messages = body.getattr("messages")?;
+    if messages.is_empty()? || !messages.get_item(-1)?.getattr("role")?.eq("user")? {
+        return Err(http_error(
+            py,
+            422,
+            "Последним в запросе должен быть вопрос",
+        )?);
+    }
+    let options = PyDict::new(py);
+    options.set_item("receipt_limit", limit)?;
+    let messages = dump_models(&messages)?;
+    let user = caller.getattr("user")?.getattr("id")?;
+    let key = caller.getattr("key")?;
+    let result = if local {
+        service.call_method(
+            "prepare_local_request",
+            (chat, user, key, messages),
+            Some(&options),
+        )
+    } else {
+        let rules = dump_models(&body.getattr("rules")?)?;
+        service.call_method(
+            "prepare_request",
+            (chat, user, key, body.getattr("model")?, messages, rules),
+            Some(&options),
+        )
+    };
+    request_result(py, result, local, true)
+}
+
+#[pyfunction]
+fn api_send<'py>(
+    service: &Obj<'py>,
+    chat: &str,
+    caller: &Obj<'py>,
+    receipt: &str,
+    local: bool,
+) -> PyResult<Dict<'py>> {
+    let method = if local {
+        "send_local_request"
+    } else {
+        "send_request"
+    };
+    let item = request_result(
+        service.py(),
+        service.call_method1(
+            method,
+            (
+                chat,
+                caller.getattr("user")?.getattr("id")?,
+                caller.getattr("key")?,
+                receipt,
+            ),
+        ),
+        local,
+        false,
+    )?;
+    let result = PyDict::new(service.py());
+    result.set_item("item_id", item.get_item(0)?)?;
+    result.set_item("status", item.get_item(1)?)?;
+    Ok(result)
+}
+
+pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(api_stop, m)?)?;
+    m.add_function(wrap_pyfunction!(api_caller, m)?)?;
+    m.add_function(wrap_pyfunction!(api_scope, m)?)?;
+    m.add_function(wrap_pyfunction!(authorized_chat, m)?)?;
+    m.add_function(wrap_pyfunction!(api_delete, m)?)?;
+    m.add_function(wrap_pyfunction!(api_upload, m)?)?;
+    m.add_function(wrap_pyfunction!(api_input, m)?)?;
+    m.add_function(wrap_pyfunction!(api_preview, m)?)?;
+    m.add_function(wrap_pyfunction!(api_send, m)?)
+}

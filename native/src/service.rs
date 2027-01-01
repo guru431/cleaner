@@ -17,16 +17,30 @@ macro_rules! fields {
 }
 pub(crate) use fields;
 
+// Keep callbacks as ordinary Python callables for queue and storage adapters.
+macro_rules! callback {
+    ($py:expr, $function:ident, $($arg:expr),+ $(,)?) => {
+        $py.import("functools")?.call_method1("partial", (pyo3::wrap_pyfunction!($function, $py)?, $($arg,)+))?
+    };
+}
+pub(crate) use callback;
+
 #[path = "service_delivery.rs"]
 pub(crate) mod delivery;
+#[path = "service_dispatch.rs"]
+pub(crate) mod dispatch;
 #[path = "service_edits.rs"]
 mod edits;
 #[path = "service_gold.rs"]
 mod gold;
 #[path = "service_input.rs"]
 mod input;
+#[path = "service_jobs.rs"]
+mod jobs;
 #[path = "service_manual.rs"]
 mod manual;
+#[path = "service_mutation.rs"]
+pub(crate) mod mutation;
 #[path = "service_rules.rs"]
 mod rules;
 #[path = "service_view.rs"]
@@ -130,7 +144,7 @@ fn request_counts(
 }
 
 #[pyfunction]
-fn last_included<'py>(items: &List<'py>) -> PyResult<Option<Obj<'py>>> {
+pub(crate) fn last_included<'py>(items: &List<'py>) -> PyResult<Option<Obj<'py>>> {
     for i in (0..items.len()).rev() {
         let item = items.get_item(i)?;
         if item.getattr("excluded")?.is_truthy()?
@@ -169,7 +183,7 @@ fn manual_turn(items: &List<'_>) -> PyResult<String> {
 }
 
 #[pyfunction]
-fn local_pending(items: &Obj<'_>) -> PyResult<bool> {
+pub(crate) fn local_pending(items: &Obj<'_>) -> PyResult<bool> {
     pending_answer(items, Some("local"))
 }
 
@@ -224,6 +238,32 @@ fn cached_layers<'py>(
         }
     }
     Ok((PyTuple::new(item.py(), cached)?, ran))
+}
+
+fn cached<'py>(item: &Obj<'py>, on: &Dict<'py>) -> PyResult<(Obj<'py>, Vec<String>)> {
+    let py = item.py();
+    let service = py.import("cleaner.service")?;
+    let (hits, ran) = cached_layers(
+        item,
+        on,
+        &service.getattr("Span")?,
+        &service.getattr("EntityType")?,
+    )?;
+    let layers = service
+        .getattr("Layers")?
+        .call((), Some(&fields!(py, "cached" => hits)))?;
+    Ok((layers, ran))
+}
+
+fn patterns<'py>(settings: &Obj<'py>) -> PyResult<Dict<'py>> {
+    use sha2::{Digest, Sha256};
+    let fields = PyDict::new(settings.py());
+    let patterns = settings.getattr("patterns")?;
+    if patterns.is_truthy()? {
+        let hash = Sha256::digest(patterns.repr()?.to_str()?.as_bytes());
+        fields.set_item("pattern_digest", format!("{hash:x}"))?;
+    }
+    Ok(fields)
 }
 
 type Turns<'py> = (
@@ -328,6 +368,29 @@ fn local_messages<'py>(
 }
 
 #[pyfunction]
+fn preview_changes<'py>(
+    repo: &Obj<'py>,
+    chat: &str,
+    preview: &Obj<'py>,
+) -> PyResult<Option<List<'py>>> {
+    let outgoing = preview.getattr("outgoing")?;
+    if outgoing.is_none()
+        || !outgoing.getattr("sendable")?.is_truthy()?
+        || preview.getattr("stale")?.is_truthy()?
+    {
+        return Ok(None);
+    }
+    let previous = repo.call_method1("last_request", (chat,))?;
+    if previous.is_none() {
+        return Ok(None);
+    }
+    request_changes(
+        previous.cast::<PyDict>()?,
+        preview.getattr("elements")?.cast::<PyDict>()?,
+    )
+    .map(Some)
+}
+
 fn request_changes<'py>(previous: &Dict<'py>, current: &Dict<'py>) -> PyResult<List<'py>> {
     let mut keys = BTreeSet::new();
     for map in [previous, current] {
@@ -485,13 +548,13 @@ fn sanitize_report<'py>(
     Ok(report)
 }
 
-#[pyfunction]
 fn blocked_input<'py>(
     item: &Obj<'py>,
     entities: &Dict<'py>,
-    denied: HashSet<String>,
+    denied: &HashSet<String>,
     kind: &Obj<'py>,
-    rescan: &Obj<'py>,
+    state: &Obj<'py>,
+    settings: &Obj<'py>,
 ) -> PyResult<List<'py>> {
     let blocked = PyList::empty(item.py());
     let held = |row: &Obj<'py>| -> PyResult<bool> {
@@ -518,8 +581,16 @@ fn blocked_input<'py>(
                 notice?.get_item("code")?.extract::<&str>()?,
                 "surrogate_in_input" | "surrogate_private_ip"
             ) {
-                for notice in rescan.call0()?.try_iter()? {
-                    let notice = notice?;
+                let py = state.py();
+                let finder = py
+                    .import("cleaner.core.surrogates")?
+                    .getattr("Finder")?
+                    .call((state,), Some(&fields!(py, "loose" => true)))?;
+                let hits = finder.call_method1("finditer", (item.getattr("original")?,))?;
+                let notices = py
+                    .import("cleaner.core.pipeline")?
+                    .call_method1("pasted_notices", (state, settings, hits))?;
+                for notice in &record_spans(&notices, true)? {
                     if held(&notice)? {
                         blocked.append(notice)?;
                     }
@@ -655,9 +726,10 @@ fn text_changes<'py>(
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     delivery::register(m)?;
-    edits::register(m)?;
+    dispatch::register(m)?;
     gold::register(m)?;
     input::register(m)?;
+    jobs::register(m)?;
     manual::register(m)?;
     rules::register(m)?;
     view::register(m)?;
@@ -668,12 +740,11 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cached_layers, m)?)?;
     m.add_function(wrap_pyfunction!(cloud_turns, m)?)?;
     m.add_function(wrap_pyfunction!(local_messages, m)?)?;
-    m.add_function(wrap_pyfunction!(request_changes, m)?)?;
+    m.add_function(wrap_pyfunction!(preview_changes, m)?)?;
     m.add_function(wrap_pyfunction!(extraction_meta, m)?)?;
     m.add_function(wrap_pyfunction!(record_spans, m)?)?;
     m.add_function(wrap_pyfunction!(record_models, m)?)?;
     m.add_function(wrap_pyfunction!(sanitize_report, m)?)?;
-    m.add_function(wrap_pyfunction!(blocked_input, m)?)?;
     m.add_function(wrap_pyfunction!(gold_spans, m)?)?;
     m.add_function(wrap_pyfunction!(text_changes, m)?)?;
     Ok(())

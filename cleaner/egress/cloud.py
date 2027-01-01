@@ -7,7 +7,6 @@
 """
 from __future__ import annotations
 
-import json
 import secrets
 import threading
 from collections.abc import Callable, Iterator, Mapping
@@ -21,7 +20,7 @@ from cleaner.core.pipeline import OutgoingContext
 from cleaner.core.types import ChatState, Settings
 from cleaner.egress import ProviderError
 from cleaner.egress.protocols import anthropic, openai, provider_error, responses
-from cleaner.egress.streaming import DONE, EVENT_BYTES, RESPONSE_BYTES, bounded_lines, events, native_body
+from cleaner.egress.streaming import DONE, EVENT_BYTES, RESPONSE_BYTES, bounded_lines, events
 from cleaner.native import rust
 
 PROTOCOLS = {"openai": openai, "anthropic": anthropic, "responses": responses}
@@ -102,19 +101,7 @@ def _scrub(error: ProviderError, key: str) -> ProviderError:
 
 
 def _error(response: httpx.Response, key: str) -> ProviderError:
-    if 300 <= response.status_code < 400:
-        return ProviderError("провайдер ответил переадресацией — она не выполняется", status=response.status_code)
-    try:
-        raw = native_body(response.iter_bytes(), _ERROR_BYTES)
-    except OverflowError:
-        return ProviderError(status=response.status_code)
-    try:
-        body = json.loads(raw)
-    except ValueError:
-        body = raw.decode("utf-8", "replace").strip()
-    if isinstance(body, dict):
-        body = body.get("error") or body
-    return _scrub(provider_error(body, response.status_code), key)
+    return rust.cloud_error(response, key, _ERROR_BYTES)
 
 
 def _lines(chunks: Iterator[bytes]) -> Iterator[str]:
@@ -129,25 +116,9 @@ def _events(lines: Iterator[str]) -> Iterator[dict]:
 def _native_answer(source, protocol, read_text, cancel, outcome, key):
     """HTTP and cancellation stay on the calling thread. Rust owns the stop and redaction state."""
     answer = rust.ModelAnswer(protocol)
-    for event in source:
-        if cancel is not None and cancel.is_set():
-            return True
-        try:
-            piece, stop = answer.advance(None if event is DONE else event, outcome, read_text, key)
-        except ValueError as exc:
-            reason = {
-                "choices": "провайдер вернул неверное число вариантов ответа",
-                "index": "провайдер вернул неожиданный индекс варианта ответа",
-            }.get(str(exc), "неверный формат события потока ответа")
-            raise ProviderError(reason) from None
-        except ProviderError as exc:
-            raise _scrub(exc, key) from None
-        if piece:
-            yield piece
-        if stop:
-            break
-    if answer.ended and answer.pending:
-        yield answer.pending
+    events_in = iter(source)
+    while (piece := answer.read_from(events_in, DONE, outcome, read_text, key, cancel)) is not None:
+        yield piece
     return answer.ended
 
 
@@ -160,21 +131,7 @@ def send(
     """Фрагменты ответа по мере получения. state — для проверки утечек (у проверки подключения его нет).
     outcome получает {"truncated": True}, если провайдер остановился по пределу длины ответа. on_open получает
     функцию, закрывающую соединение: «Остановить» прерывает и ожидание провайдера, который молчит."""
-    if not isinstance(ctx, OutgoingContext):
-        raise TypeError("egress принимает только OutgoingContext, собранный pipeline")
-    if state is not None:
-        leaks = sum(len(leakcheck.check(text, state, settings)) for text in ctx.texts())
-        if leaks:
-            raise LeakDetected(leaks)
-    check_url(connection.base_url)
-    try:
-        check_extra_body(dict(connection.extra_body), connection.protocol)
-    except ValueError as exc:
-        raise ProviderError(str(exc)) from None
-    protocol = PROTOCOLS[connection.protocol]
-    url, headers, body = protocol.request(ctx, connection)
-    # Пустой chat_id — у проверки подключения: сессия на один запрос.
-    headers = {**headers, **session_headers(connection.base_url, ctx.chat_id or secrets.token_hex(16))}
+    protocol, url, headers, body = rust.cloud_outbound(ctx, connection, state, settings)
     key = connection.api_key
     if cancel is not None and cancel.is_set():
         return                                      # остановили, пока задание ждало в пуле: запрос не уходит
@@ -186,7 +143,7 @@ def send(
                 return
             if before_send is not None:
                 before_send()
-            with client.stream("POST", url, json=body, headers={**headers, **_headers(connection)}) as response:
+            with client.stream("POST", url, json=body, headers=headers) as response:
                 if on_open is not None:
                     on_open(response.close)
                 if response.status_code >= 300:

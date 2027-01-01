@@ -6,21 +6,19 @@
 """
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from cleaner import models
 from cleaner.core.entities import hostmap
 from cleaner.core.pipeline import Layers, sanitize
-from cleaner.core.types import ChatState, Settings
-from cleaner.eval import controls
-from cleaner.eval.datasets import snapshot_metadata
+from cleaner.core.types import Settings
+from cleaner.eval import controls as controls
 from cleaner.eval.metrics import CLASSES, Example, Predict, Report
 from cleaner.native import rust
-from cleaner.storage.db import transaction
 
 LAYER_SETS = ("1-3", "1-4", "1-5")
 BASELINE_KEY = "eval.baseline"
@@ -63,12 +61,7 @@ def layers_for(name: str, engines: Any) -> Layers:
 
 def predictor(settings: Settings, layers: Layers, *, strict=False) -> Predict:
     """Каждый пример — в новом чате, с общими настройками (словарь организации, политики)."""
-    def predict(text: str):
-        state = ChatState(chat_id="eval", net_key=bytes(32))
-        result = sanitize(state, text, settings, layers, strict_config=strict)
-        return [(s.start, s.end, state.entities[s.entity_id].type) for s in result.spans]
-
-    return predict
+    return partial(rust.eval_predict, settings, layers, strict, sanitize)
 
 
 def run(
@@ -84,7 +77,7 @@ def run(
 
 def share(part: int, whole: int) -> str:
     """Доля с числителем и знаменателем — для отчёта и страницы замера."""
-    return f"{part / whole:.3f} ({part}/{whole})" if whole else "—"
+    return rust.eval_share(part, whole)
 
 
 def confidence(part: int, whole: int) -> str:
@@ -139,15 +132,7 @@ def code_fingerprint() -> str:
 
 def model_revisions(models_dir: Path | None) -> dict[str, str]:
     """Ревизии моделей слоя 4 из манифестов models download; «нет» — модель не загружена или манифест повреждён."""
-    if models_dir is None:
-        return {}
-    found = {}
-    for directory in (models.RUBERT_DIR, models.GLINER_DIR):
-        try:
-            found[directory] = str(json.loads((models_dir / directory / models.MANIFEST).read_text(encoding="utf-8"))["revision"])
-        except (OSError, ValueError, KeyError, TypeError):
-            found[directory] = "нет"
-    return found
+    return rust.eval_revisions(models_dir, (models.RUBERT_DIR, models.GLINER_DIR), models.MANIFEST)
 
 
 def summary(report: Report) -> dict:
@@ -167,43 +152,21 @@ class Comparison:
     warnings: list[str] = field(default_factory=list)    # цена маскирования; предупреждение отдельно от запрета QA-6
 
     def verdict(self) -> str:
-        if self.drops:
-            return "QA-6: полнота упала — изменение не принимается."
-        if self.unchecked:
-            return "QA-6 не проверена: сопоставимого базового замера нет — это не «ухудшений нет»."
-        return "QA-6: ни один класс не упал против базового замера."
+        return rust.eval_verdict(self)
 
     def lines(self) -> list[str]:
-        return (
-            [f"ПОЛНОТА УПАЛА: {d}" for d in self.drops] + [f"НЕ ПРОВЕРЕНО: {u}" for u in self.unchecked]
-            + [f"{layer} · {title} · исправлено {row['gained']}, новых пропусков {row['lost']}"
-               for layer, changes in self.changes.items() for title, row in changes.items()]
-            + [f"ПОЛЕЗНОСТЬ: {w}" for w in self.warnings] + [self.verdict()]
-        )
+        return rust.eval_lines(self)
 
 
 def baselines(repo) -> dict[str, dict[str, dict]]:
     """Набор -> слои -> {fingerprint, examples, classes: {класс: [скрыто, всего]}}."""
-    raw = repo.setting(BASELINE_KEY)
-    data = json.loads(raw) if raw else {}
-    if data and data.get("version") != 2:
-        # Прежний формат — только полноты собственного набора по слоям: без отпечатка и знаменателей сравнивать не с чем.
-        return {GOLD: {name: {} for name in data}}
-    return data.get("datasets", {})
+    return rust.eval_baselines(repo, BASELINE_KEY)
 
 
 def save_baseline(repo, dataset: str, results: dict[str, Report], fp: str, examples: int,
                   *, replace: bool = False) -> Comparison:
     """Сохраняет результаты измеренных слоёв и сохраняет совместимые результаты остальных."""
-    with repo.lock, transaction(repo.conn):
-        stored = baselines(repo)
-        previous = stored.get(dataset, {})
-        comparison = compare(results, previous, fp, examples)
-        layers = rust.eval_update_baseline(previous, results, comparison, fp, examples, replace)
-        if layers is not None:
-            stored[dataset] = layers
-            repo.set_setting(BASELINE_KEY, json.dumps({"version": 2, "datasets": stored}, ensure_ascii=False))
-    return comparison
+    return rust.eval_save(repo, dataset, results, fp, examples, replace)
 
 
 def target_failures(results: dict[str, Report]) -> list[str]:
@@ -237,11 +200,7 @@ def json_report(
 
 def passport(repo) -> dict[str, dict]:
     """Последний замер каждого набора: набор -> запись measure."""
-    raw = repo.setting(PASSPORT_KEY)
-    stored = json.loads(raw) if raw else {}
-    for entry in stored.values():
-        entry["source"] = snapshot_metadata(entry.get("source") or {})
-    return stored
+    return rust.eval_passport(repo, PASSPORT_KEY)
 
 
 def measure(
@@ -249,38 +208,5 @@ def measure(
     unit: str = UNIT_GOLD, source: dict | None = None, *, snapshot=None, pending=None,
 ) -> Measurement:
     """Замер, сравнение с базовым и запись в паспорт как последнего замера этого набора."""
-    settings = snapshot["settings"] if snapshot else repo.settings(apply_suffixes=False)
-    transitions: list[dict] = []
-    fp, identifiers = rust.eval_fingerprints(examples, repo.global_key, True)
-    versions = {
-        "code": code_fingerprint(), "settings": settings_fingerprint(settings, repo.global_key),
-        "models": model_revisions(models_dir) if any(name != "1-3" for name in layer_sets) else {},
-    }
-    negative_controls = {} if dataset == GOLD else None
-    results = run(examples, settings, layer_sets, engines, transitions=transitions, versions=versions,
-                  negative_controls=negative_controls, prepared_layers=snapshot["layers"] if snapshot else None,
-                  predictions=snapshot.get("predictions") if snapshot else None,
-                  identifiers=identifiers)
-    measured_at = snapshot["time"] if snapshot else repo.clock.now().isoformat(timespec="seconds")
-    entry = rust.eval_measurement(
-        examples, results, fp, versions, transitions, negative_controls, unit, snapshot_metadata(source or {}),
-        measured_at, snapshot["id"] if snapshot else "", controls,
-    )
-    if snapshot and "rows" in snapshot:
-        purpose = dataset.partition(":")[2]
-        current = composition(snapshot["rows"], repo.global_key, purpose)
-        previous = snapshot["passport"].get(dataset, {}).get("composition")
-        entry["composition"] = current
-        entry["composition_changes"] = composition_changes(previous, current) if previous is not None else []
-
-    def record(baseline, stored):
-        return rust.eval_record(dataset, results, entry, baseline, stored, Comparison)
-
-    if snapshot:
-        comparison = record(snapshot["baseline"], pending)
-    else:
-        with repo.lock, transaction(repo.conn):
-            stored = passport(repo)
-            comparison = record(baselines(repo), stored)
-            repo.set_setting(PASSPORT_KEY, json.dumps(stored, ensure_ascii=False))
-    return Measurement(results, comparison, fp, len(examples), transitions, entry["controls"])
+    return rust.eval_measure(repo, dataset, examples, layer_sets, engines, models_dir, unit,
+                             source or {}, snapshot, pending)

@@ -12,7 +12,7 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Executor, Future, ThreadPoolExecutor, wait
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from cleaner.native import rust
 from cleaner.queueing import Budget, Reservation
@@ -30,24 +30,20 @@ MAX_WAIT = 300.0
 CANCELLED = "Отменено до начала обработки: запустите её ещё раз"
 FILE_CANCELLED = "Отменено до начала обработки, а исходный файл не хранится: загрузите файл ещё раз"
 EXPIRED = "Время ожидания истекло: запустите обработку ещё раз"
-# Без срока ожидания: разбор файла. Его память уже учтена в бюджете (Budget), отменить его можно в очереди, а пакет
-# сканов на двух потоках идёт дольше любого срока (5 страниц по ≈72 с — 6 минут на файл): хвост пакета истекал бы
-# всегда, а повторить нечего — файл не хранится.
-_NO_DEADLINE = frozenset({"file"})
 
 
 def _cancelled(kind: str) -> str:
     return FILE_CANCELLED if kind == "file" else CANCELLED
 
 
-class Task:
-    def __init__(self, fn, args, reservation, user, chat, item, kind, cancelled, now):
-        self.id = uuid.uuid4().hex
+class Task(rust.Job):
+    def __new__(cls, fn, args, reservation, user, chat, item, kind, cancelled, now, max_wait):
+        return super().__new__(cls, uuid.uuid4().hex, (user, chat, item), kind, now().isoformat(),
+                               time.monotonic(), max_wait)
+
+    def __init__(self, fn, args, reservation, user, chat, item, kind, cancelled, now, max_wait):
         self.fn, self.args, self.reservation = fn, args, reservation
-        self.user, self.chat, self.item, self.kind = user, chat, item, kind
         self.cancelled = cancelled
-        self.state = "queued"
-        self.created = now().isoformat()
         self.lock = threading.RLock()
         self.future: Future | None = None
         self.cancellation_done = threading.Event()
@@ -55,27 +51,26 @@ class Task:
 
     def run(self):
         with self.lock:
-            work = rust.claim_job(self, time.monotonic())
+            work = self.claim(time.monotonic())
         if work is None:
             return
-        fn, args = work
-        if fn is None:
-            self._cancelled(EXPIRED, args)
+        if self.state == "cancelled":
+            self._cancelled(EXPIRED, *work)
         else:
-            _run(fn, args)
+            _run(*work)
 
     def cancel(self, reason):
         with self.lock:
-            work = rust.claim_job(self, None)
+            work = self.claim(None)
         if work is None:
             return False
-        self._cancelled(reason, work[1])
+        self._cancelled(reason, *work)
         return True
 
-    def _cancelled(self, reason, future):
+    def _cancelled(self, reason, callback, future):
         try:
-            if self.cancelled:
-                self.cancelled(reason)
+            if callback:
+                callback(reason)
         except Exception as exc:
             log.error("отмена задания: %s", type(exc).__name__)
         finally:
@@ -105,8 +100,7 @@ class Jobs:
 
     def submit_reserved(self, fn, args, reservation: Reservation, *, user="", chat="", item="", kind="",
                         cancelled=None) -> None:
-        task = Task(fn, args, reservation, user, chat, item, kind, cancelled, self.now)
-        task.deadline = None if kind in _NO_DEADLINE else time.monotonic() + self.max_wait
+        task = Task(fn, args, reservation, user, chat, item, kind, cancelled, self.now, self.max_wait)
         reservation.attached = True
         with self._lock:
             self._tasks[task.id] = task
@@ -122,16 +116,7 @@ class Jobs:
         self._pending.add(settled)
 
         def finished(future):
-            with task.lock:
-                cancelling = task.state == "cancelled"
-            if future.cancelled():
-                task.cancel(FILE_INTERRUPTED if kind == "file" else INTERRUPTED)
-            elif not cancelling:
-                reservation.release()
-            if cancelling:
-                task.cancellation_done.wait()
-            if task.timer:
-                task.timer.cancel()
+            task.settle(INTERRUPTED, FILE_INTERRUPTED)
             with self._lock:
                 self._tasks.pop(task.id, None)
             settled.set_result(None)
@@ -139,10 +124,7 @@ class Jobs:
 
         future.add_done_callback(finished)
         with task.lock:
-            if task.state == "queued" and not future.done() and kind not in _NO_DEADLINE:
-                task.timer = threading.Timer(self.max_wait, task.cancel, (EXPIRED,))
-                task.timer.daemon = True
-                task.timer.start()
+            task.arm(threading.Timer, self.max_wait, EXPIRED)
 
     def owned(self, user: str) -> list[dict]:
         with self._lock:
@@ -152,12 +134,7 @@ class Jobs:
         """Для панели состояния службы: потоки, сколько в работе и в очереди, самое давнее ожидающее и его срок — без
         владельцев, чатов и элементов. expires — когда истечёт самое давнее ожидающее со сроком (у разбора файлов срока нет)."""
         with self._lock:
-            running, waiting, oldest, timed = rust.job_overview(self._tasks, set(_NO_DEADLINE))
-        expires = ((datetime.fromisoformat(timed) + timedelta(seconds=self.max_wait)).isoformat() if timed else "")
-        return {
-            "workers": getattr(self._executor, "_max_workers", 0), "running": running,
-            "queued": waiting, "oldest": oldest, "expires": expires,
-        }
+            return rust.job_overview(self._tasks, getattr(self._executor, "_max_workers", 0), self.max_wait)
 
     def cancel(self, task_id: str, user: str) -> bool | None:
         with self._lock:
@@ -184,13 +161,7 @@ def shutdown(*pools: Jobs) -> int:
     ждём вместе не дольше stop_wait секунд. По очереди пул файлов брал бы следующий скан, пока ждётся общий,
     а остановка росла бы на stop_wait с каждым пулом. Возвращает число недождавшихся: их элементы помечает
     прерванными вызывающий, пока соединение с базой открыто (app.lifespan)."""
-    for pool in pools:
-        pool._executor.shutdown(wait=False, cancel_futures=True)
-    started, unfinished = time.monotonic(), 0
-    for pool in pools:                   # срок у каждого пула свой, отсчёт — от общего начала
-        _, left = wait(set(pool._pending), timeout=max(0.0, pool._stop_wait - (time.monotonic() - started)))
-        unfinished += len(left)
-    return unfinished
+    return rust.shutdown_jobs(pools, time.monotonic, wait)
 
 
 def _run(fn: Callable[..., None], args: tuple[object, ...]) -> None:

@@ -1,5 +1,5 @@
 //! Payloads, completion status and OCR validation for the local gateway.
-//! The client owns the HTTP connection, sleep, credentials and model selection.
+//! The Python adapter owns the HTTP connection, credentials and sleep callback.
 use super::*;
 use crate::text::space;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -250,13 +250,196 @@ fn local_result<'py>(
     Ok((content, truncated).into_pyobject(py)?.into_any())
 }
 
+fn post<'py>(
+    client: &Obj<'py>,
+    url: &str,
+    body: &Obj<'py>,
+    timeout: &Obj<'py>,
+    mode: &str,
+) -> PyResult<Obj<'py>> {
+    let response = client.call_method1("_post", (url, body, timeout))?;
+    let module = client.py().import("cleaner.local_llm")?;
+    local_result(
+        response.getattr("status_code")?.extract()?,
+        &response.getattr("content")?,
+        mode,
+        &response
+            .getattr("headers")?
+            .call_method1("get", ("Retry-After", "10"))?,
+        &module.getattr("_OCR_MESSAGES")?,
+        &module.getattr("LocalLLMError")?,
+    )
+}
+
+#[pyfunction]
+fn local_chat<'py>(
+    client: &Obj<'py>,
+    messages: &Obj<'py>,
+    limit: &Obj<'py>,
+    schema: &Obj<'py>,
+    strict: bool,
+) -> PyResult<Obj<'py>> {
+    let config = client.getattr("config")?;
+    let body = local_request(
+        config.getattr("model")?.extract()?,
+        messages,
+        limit,
+        false,
+        schema,
+    )?;
+    let url = format!("{}/chat/completions", client.getattr("_base")?);
+    // Detection and risk require a complete answer. A consultation may display
+    // an incomplete answer together with its reason.
+    let result = post(
+        client,
+        &url,
+        &body,
+        &config.getattr("timeout")?,
+        if strict { "complete" } else { "chat" },
+    )?;
+    if strict {
+        result.get_item(0)
+    } else {
+        Ok(result)
+    }
+}
+
+#[pyfunction]
+fn local_ocr_url(base: &str) -> String {
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    format!("{root}/pages/ocr")
+}
+
+#[pyfunction]
+fn local_ocr<'py>(client: &Obj<'py>, image: &[u8], mime: &str) -> PyResult<Obj<'py>> {
+    let py = client.py();
+    let module = py.import("cleaner.local_llm")?;
+    let errors = module.getattr("LocalLLMError")?;
+    if !matches!(mime, "image/png" | "image/jpeg") {
+        return Err(error(
+            &errors,
+            "ocr_format",
+            "распознаются только изображения PNG и JPEG",
+        ));
+    }
+    if image.len() > module.getattr("_OCR_MAX_BYTES")?.extract::<usize>()? {
+        let detail = module.getattr("_OCR_MESSAGES")?.get_item("ocr_too_large")?;
+        return Err(error(&errors, "ocr_too_large", detail.extract()?));
+    }
+    let vision = client.getattr("config")?.getattr("ocr_model")?;
+    let (model, mode, prompt) = if vision.is_truthy()? {
+        (vision, "vision", module.getattr("_OCR_PROMPT")?)
+    } else {
+        (
+            module.getattr("OCR_MODEL")?,
+            "ocr",
+            py.None().into_bound(py),
+        )
+    };
+    let body = local_ocr_request(
+        py,
+        model.extract()?,
+        image,
+        mime,
+        module.getattr("_OCR_MAX_TOKENS")?.extract()?,
+        prompt.extract()?,
+    )?;
+    let url = client.getattr("ocr_url")?;
+    let timeout = module.getattr("OCR_TIMEOUT")?;
+    for _ in 0..module.getattr("_OCR_ATTEMPTS")?.extract::<usize>()? {
+        let result = post(client, url.extract()?, &body, &timeout, mode)?;
+        if result.is_instance_of::<PyString>() {
+            return Ok(result);
+        }
+        client.call_method1("_sleep", (result,))?;
+    }
+    Err(error(
+        &errors,
+        "unavailable",
+        "очередь распознавания занята слишком долго",
+    ))
+}
+
+#[pyfunction]
+fn local_client<'py>(engines: &Obj<'py>, settings: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let py = engines.py();
+    let module = py.import("cleaner.engines")?;
+    let settings = if settings.is_none() {
+        module.call_method1("local_settings", (engines.getattr("repo")?,))?
+    } else {
+        settings.clone()
+    };
+    let key = engines.getattr("key")?;
+    let rejected = |message: String| -> PyResult<_> {
+        Err(PyErr::from_value(
+            module.call_method1("DetectorError", (message,))?,
+        ))
+    };
+    if !key.is_truthy()? {
+        return rejected(format!(
+            "Локальная модель недоступна: в окружении службы не задан ключ шлюза {}",
+            module.getattr("GATEWAY_KEY_ENV")?
+        ));
+    }
+    // Validate before the cache lookup: authorization may have changed even
+    // if the endpoint, model, key and existing HTTP client are unchanged.
+    let url = settings.getattr("url")?;
+    if let Err(err) = module.call_method1("check_address", (&url, settings.getattr("trusted")?)) {
+        if err.is_instance_of::<PyValueError>(py) {
+            return rejected(format!(
+                "Адрес локальной модели отклонён: {}",
+                err.value(py)
+            ));
+        }
+        return Err(err);
+    }
+    let options = PyDict::new(py);
+    options.set_item("ocr_model", settings.getattr("ocr_model")?)?;
+    let config = module.call_method(
+        "LocalLLMConfig",
+        (url, settings.getattr("model")?, key),
+        Some(&options),
+    )?;
+    request::under(engines.getattr("_lock")?, || {
+        let current = engines.getattr("_client")?;
+        if !current.is_none() && current.getattr("config")?.eq(&config)? {
+            return Ok(current);
+        }
+        let client = module.call_method1("LocalLLM", (config, engines.getattr("_transport")?))?;
+        engines.setattr("_client", &client)?;
+        Ok(client)
+    })
+}
+
+#[pyfunction]
+fn local_layer<'py>(engines: &Obj<'py>, risk: bool) -> PyResult<Obj<'py>> {
+    let py = engines.py();
+    let module = py.import("cleaner.engines")?;
+    let settings = module.call_method1("local_settings", (engines.getattr("repo")?,))?;
+    let client = engines.call_method1("client", (&settings,))?;
+    let options = PyDict::new(py);
+    options.set_item("send_schema", settings.getattr("schema")?)?;
+    if risk {
+        let check = module.getattr("risk")?.getattr("check")?;
+        py.import("functools")?
+            .call_method("partial", (check, client), Some(&options))
+    } else {
+        module.call_method("LlmLayer", (client,), Some(&options))
+    }
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(
         m,
         local_request,
         local_ocr_request,
         local_status,
-        local_result
+        local_result,
+        local_chat,
+        local_ocr,
+        local_ocr_url,
+        local_client,
+        local_layer
     );
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! Build the timeline only from a ChatService view. The renderer is
 //! responsible for HTML escaping and locale-specific message formatting.
-use super::{Dict, Obj};
+use super::{Dict, Obj, review};
 use indexmap::IndexSet;
 use pyo3::{
     prelude::*,
@@ -50,12 +50,13 @@ fn layers_ran(item: &Obj<'_>) -> PyResult<String> {
 struct Timeline<'py> {
     state: Obj<'py>,
     names: Dict<'py>,
-    render: Bound<'py, PyModule>,
+    types: Dict<'py>,
+    segments: Dict<'py>,
+    markup: Obj<'py>,
     i18n: Bound<'py, PyModule>,
     tr: Obj<'py>,
-    options: Dict<'py>,
     editing: bool,
-    partial: Obj<'py>,
+    max_pages: usize,
     damaged: Obj<'py>,
 }
 
@@ -108,20 +109,26 @@ impl<'py> Timeline<'py> {
         row.set_item("deliverable", deliverable)?;
         row.set_item("leaks", leaks.len()?)?;
         row.set_item("blocked", blocked.len()?)?;
-        row.set_item("partial", self.partial.call((meta,), Some(&self.options))?)?;
+        row.set_item(
+            "partial",
+            review::extraction_summary(meta.cast::<PyDict>()?, &self.tr, self.max_pages)?,
+        )?;
         row.set_item("layers", layers_ran(item)?)?;
         let pages = meta.call_method1("get", ("ocr_pages",))?;
         row.set_item("ocr", if pages.is_none() { 0 } else { pages.len()? })?;
         row.set_item("exposed", super::review::exposed_names(&self.names, item)?)?;
-        let positions = self.render.call_method1("blocked_at", (blocked,))?;
-        let marks = self.render.call_method(
-            "sanitized_marks",
-            (item, &self.state, leaks, positions),
-            Some(&self.options),
+        let marks = review::review_marks(
+            item,
+            self.state.getattr("entities")?.cast::<PyDict>()?,
+            review::blocked_at(&blocked)?,
+            Some(review::leak_ranges(&leaks)?),
+            &self.types,
+            &self.tr,
         )?;
         row.set_item(
             "html",
-            self.render.call_method1("highlight", (text, marks))?,
+            self.markup
+                .call1((super::html(item.py(), text.extract()?, &marks)?,))?,
         )?;
         row.set_item("pickable", true)
     }
@@ -163,12 +170,12 @@ impl<'py> Timeline<'py> {
             ("html", &restored, "segments"),
             ("raw_html", &raw, "raw_segments"),
         ] {
-            let marks = self.render.call_method(
-                "restored_marks",
-                (result.getattr(attr)?,),
-                Some(&self.options),
+            let marks = review::restored_marks(&result.getattr(attr)?, &self.segments, &self.tr)?;
+            row.set_item(
+                name,
+                self.markup
+                    .call1((super::html(item.py(), text.extract()?, &marks)?,))?,
             )?;
-            row.set_item(name, self.render.call_method1("highlight", (text, marks))?)?;
         }
         let ready = matches!(
             item.getattr("status")?.extract::<&str>()?,
@@ -190,30 +197,27 @@ impl<'py> Timeline<'py> {
 }
 
 #[pyfunction]
-fn chat_timeline<'py>(
+pub(super) fn chat_timeline<'py>(
     view: &Obj<'py>,
     editing: bool,
     tr: Obj<'py>,
-    partial: Obj<'py>,
+    max_pages: usize,
     damaged: Obj<'py>,
 ) -> PyResult<Vec<Dict<'py>>> {
     let py = view.py();
     let state = view.getattr("state")?;
     let render = py.import("cleaner.web.render")?;
-    let names = render
-        .call_method1("surrogates_by_entity", (&state,))?
-        .cast_into::<PyDict>()?;
-    let options = PyDict::new(py);
-    options.set_item("tr", &tr)?;
+    let names = review::surrogate_names(state.getattr("surrogates")?.cast::<PyDict>()?)?;
     let table = Timeline {
         state,
-        names,
-        render,
+        names: names.into_pyobject(py)?,
+        types: render.getattr("TYPE_NAMES")?.cast_into::<PyDict>()?,
+        segments: render.getattr("SEGMENT_NAMES")?.cast_into::<PyDict>()?,
+        markup: py.import("markupsafe")?.getattr("Markup")?,
         i18n: py.import("cleaner.web.i18n")?,
         tr,
-        options,
         editing,
-        partial,
+        max_pages,
         damaged,
     };
     let mut rows = vec![];

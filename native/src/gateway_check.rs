@@ -1,5 +1,6 @@
 //! Self-check uses the same key, provider and layer rules as dispatch. It never
-//! receives provider credentials, response bodies, or request text.
+//! persists credentials or response bodies. Only an authenticated Studio
+//! client can supply the provider credential for its own pinned models probe.
 use super::access::{provider, service_module};
 use super::*;
 
@@ -150,7 +151,7 @@ pub(super) fn checks(key: &Obj<'_>) -> PyResult<Vec<&'static str>> {
 }
 
 #[pyfunction]
-fn agent_layers<'py>(engines: &Obj<'py>, key: &Obj<'py>) -> PyResult<Option<Obj<'py>>> {
+pub(super) fn agent_layers<'py>(engines: &Obj<'py>, key: &Obj<'py>) -> PyResult<Option<Obj<'py>>> {
     let enabled = checks(key)?;
     if enabled.is_empty() {
         return Ok(None);
@@ -255,7 +256,101 @@ fn agent_check_result<'py>(
     Ok(record!(rows.py(), "ok" => ok, "checks" => rows))
 }
 
+fn check_client<'py>(
+    service: &Obj<'py>,
+    url: &str,
+    auth: &str,
+    limit: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let py = service.py();
+    let module = service_module(py)?;
+    let host = match module
+        .getattr("pinned")?
+        .call_method1("upstream_address", (url,))
+    {
+        Ok(parts) => parts.get_item(0)?,
+        Err(err) if err.is_instance_of::<PyValueError>(py) => return Ok(text(py, "refused")),
+        Err(err) => return Err(err),
+    };
+    request::under(
+        module
+            .getattr("watch")?
+            .call_method1("request_scope", (host,))?,
+        || {
+            let target = match service.call_method1("_target", (url,)) {
+                Ok(target) => target,
+                Err(err) if err.is_instance_of::<PyValueError>(py) => {
+                    return Ok(text(py, "refused"));
+                }
+                Err(err) => return Err(err),
+            };
+            request::models(service, url, auth, &target, limit)?.get_item(0)
+        },
+    )
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn agent_check<'py>(
+    service: &Obj<'py>,
+    key: &Obj<'py>,
+    user: &Obj<'py>,
+    family: &str,
+    model: &str,
+    tls: bool,
+    login: bool,
+    upstream: &str,
+    authorization: &str,
+) -> PyResult<Obj<'py>> {
+    let py = service.py();
+    let module = service_module(py)?;
+    let (rows, url) = agent_check_plan(service, key, user, family, model, login)?;
+    let layers = match agent_layers(&service.getattr("engines")?, key) {
+        Ok(active) => active.map(|_| true),
+        Err(err) if err.is_instance(py, &module.getattr("DetectorError")?) => Some(false),
+        Err(err) => return Err(err),
+    };
+    let client = key.getattr("upstream")?.eq("client")? && family == "openai";
+    let limit = module.getattr("MODELS_BYTES")?;
+    let auth = if login { authorization } else { "" };
+    let probe = if client && !upstream.is_empty() {
+        check_client(service, upstream, auth, &limit)
+    } else if !url.is_empty() {
+        service.call_method1("reach", (url,))
+    } else {
+        Ok(py.None().into_bound(py))
+    };
+    let egress = module.getattr("egress")?;
+    let outcome = match probe {
+        Ok(result) => result,
+        Err(err) if err.is_instance(py, &egress.getattr("ProviderTimeout")?) => text(py, "timeout"),
+        Err(err) if err.is_instance(py, &egress.getattr("ProviderLimit")?) => text(py, "limit"),
+        Err(err)
+            if err.is_instance_of::<PyValueError>(py)
+                || err.is_instance(py, &module.getattr("ProviderError")?) =>
+        {
+            text(py, "unavailable")
+        }
+        Err(err) => return Err(err),
+    };
+    agent_check_result(
+        &rows,
+        layers,
+        tls,
+        client,
+        !auth.is_empty(),
+        &outcome,
+        limit.extract()?,
+    )
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    export!(m, agent_check_plan, agent_check_result, agent_layers);
+    export!(
+        m,
+        agent_check_plan,
+        agent_check_result,
+        agent_layers,
+        agent_check
+    );
     Ok(())
 }

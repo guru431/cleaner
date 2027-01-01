@@ -84,12 +84,45 @@ fn end_if_match(
     }
 }
 
+// Merge the two ordered regex cursors lazily. Equal offsets must keep the
+// link opener before the reference, matching the complete-answer grammar.
+fn openers<'py>(
+    text: &Obj<'py>,
+    end: usize,
+    link: &Obj<'py>,
+    reference: &Obj<'py>,
+) -> PyResult<impl Iterator<Item = PyResult<Obj<'py>>> + 'py> {
+    let scan = |pattern: &Obj<'py>| -> PyResult<_> {
+        Ok(pattern
+            .call_method1("finditer", (text, 0, end))?
+            .try_iter()?
+            .peekable())
+    };
+    let mut left = scan(link)?;
+    let mut right = scan(reference)?;
+    let before = |a: &Obj<'py>, b: &Obj<'py>| -> PyResult<bool> {
+        a.call_method0("start")?.le(b.call_method0("start")?)
+    };
+    Ok(std::iter::from_fn(move || {
+        let take_left = match (left.peek(), right.peek()) {
+            (None, _) => false,
+            (_, None) | (Some(Err(_)), _) => true,
+            (_, Some(Err(_))) => false,
+            (Some(Ok(a)), Some(Ok(b))) => match before(a, b) {
+                Ok(first) => first,
+                Err(err) => return Some(Err(err)),
+            },
+        };
+        if take_left { left.next() } else { right.next() }
+    }))
+}
+
 #[pyfunction]
-fn link_spans(
-    text: &Obj<'_>,
-    openers: &Obj<'_>,
-    limit: usize,
-    reference: &Obj<'_>,
+fn link_spans<'py>(
+    text: &Obj<'py>,
+    opener: &Obj<'py>,
+    bounds: (usize, usize),
+    reference: &Obj<'py>,
     stylesheet: &Obj<'_>,
     markdown: &Obj<'_>,
     link: &Obj<'_>,
@@ -97,7 +130,8 @@ fn link_spans(
     let mut spans = vec![];
     let mut covered = 0;
     let mut ahead = None;
-    for (count, hit) in openers.try_iter()?.enumerate() {
+    let (end, limit) = bounds;
+    for (count, hit) in openers(text, end, opener, reference)?.enumerate() {
         let hit = hit?;
         if count >= limit {
             return Ok(None);
@@ -162,10 +196,10 @@ fn link_spans(
 }
 
 #[pyfunction]
-fn open_ends(
-    text: &str,
-    openers: &Obj<'_>,
-    reference: &Obj<'_>,
+fn open_ends<'py>(
+    text: &Obj<'py>,
+    opener: &Obj<'py>,
+    reference: &Obj<'py>,
     spans: Option<Vec<Span>>,
 ) -> PyResult<Vec<String>> {
     let pending = match spans {
@@ -175,9 +209,13 @@ fn open_ends(
             None => return Ok(vec![]),
         },
     };
-    let whitespace = text.trim_end_matches([' ', '\t', '\r']).chars().count();
+    let whitespace = text
+        .extract::<&str>()?
+        .trim_end_matches([' ', '\t', '\r'])
+        .chars()
+        .count();
     let mut ends = vec![];
-    for hit in openers.try_iter()? {
+    for hit in openers(text, text.len()?, opener, reference)? {
         let hit = hit?;
         if hit.call_method0("start")?.extract::<usize>()? < pending {
             continue;
@@ -207,6 +245,16 @@ fn open_ends(
         }
     }
     Ok(ends)
+}
+
+#[pyfunction]
+fn opener_tail(text: &Obj<'_>, end: usize, pattern: &Obj<'_>) -> PyResult<Option<usize>> {
+    let hit = pattern.call_method1("search", (text, 0, end))?;
+    if hit.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(hit.call_method0("start")?.extract()?))
+    }
 }
 
 #[pyfunction]
@@ -274,6 +322,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AnswerStream>()?;
     m.add_function(wrap_pyfunction!(link_spans, m)?)?;
     m.add_function(wrap_pyfunction!(open_ends, m)?)?;
+    m.add_function(wrap_pyfunction!(opener_tail, m)?)?;
     m.add_function(wrap_pyfunction!(pending_opener, m)?)?;
     m.add_function(wrap_pyfunction!(stream_prefix, m)?)?;
     Ok(())

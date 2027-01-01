@@ -11,7 +11,7 @@ type Filters = (
 );
 
 #[pyfunction]
-fn audit_row(
+pub(super) fn audit_row(
     conn: &Obj<'_>,
     now: &str,
     event: &str,
@@ -28,7 +28,7 @@ fn audit_row(
 }
 
 #[pyfunction]
-fn purge_audit(conn: &Obj<'_>, now: &str, before: &str, days: i64) -> PyResult<()> {
+pub(super) fn purge_audit(conn: &Obj<'_>, now: &str, before: &str, days: i64) -> PyResult<()> {
     transaction(conn)?;
     let removed = run(conn, "DELETE FROM audit WHERE ts < ?", (before,))?;
     if removed > 0 {
@@ -95,7 +95,7 @@ fn selection(filters: Filters) -> (String, Vec<String>) {
 }
 
 #[pyfunction]
-fn audit_events<'py>(
+pub(super) fn audit_events<'py>(
     repo: &Obj<'py>,
     filters: Filters,
     limit: Option<i64>,
@@ -137,7 +137,7 @@ fn audit_snapshot(conn: &Obj<'_>, snapshot: &Obj<'_>, filters: Filters) -> PyRes
 }
 
 #[pyfunction]
-fn audit_sums<'py>(
+pub(super) fn audit_sums<'py>(
     conn: &Obj<'py>,
     event: String,
     fields: Vec<String>,

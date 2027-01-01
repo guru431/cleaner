@@ -16,14 +16,18 @@ fn conversation<'py>(row: &Obj<'py>) -> PyResult<Obj<'py>> {
 }
 
 #[pyfunction]
-fn chat_conversations<'py>(repo: &Obj<'py>, chat: &str, cutoff: &str) -> PyResult<Vec<Obj<'py>>> {
+pub(super) fn chat_conversations<'py>(
+    repo: &Obj<'py>,
+    chat: &str,
+    cutoff: &str,
+) -> PyResult<Vec<Obj<'py>>> {
     let rows=repo.call_method1("_all",("SELECT * FROM agent_conversations WHERE chat_id = ? AND last_seen > ? ORDER BY last_seen DESC, id",
         chat,cutoff))?;
     rows.try_iter()?.map(|row| conversation(&row?)).collect()
 }
 
 #[pyfunction]
-fn active_conversation<'py>(repo: &Obj<'py>, id: &str) -> PyResult<Option<Obj<'py>>> {
+pub(super) fn active_conversation<'py>(repo: &Obj<'py>, id: &str) -> PyResult<Option<Obj<'py>>> {
     let conn = repo.getattr("conn")?;
     let row = one(
         &conn,
@@ -49,7 +53,11 @@ fn active_conversation<'py>(repo: &Obj<'py>, id: &str) -> PyResult<Option<Obj<'p
 }
 
 #[pyfunction]
-fn conversation_activity<'py>(repo: &Obj<'py>, user: &str, cutoff: &str) -> PyResult<Dict<'py>> {
+pub(super) fn conversation_activity<'py>(
+    repo: &Obj<'py>,
+    user: &str,
+    cutoff: &str,
+) -> PyResult<Dict<'py>> {
     let rows=repo.call_method1("_all",("SELECT a.chat_id, a.key_id, a.last_seen FROM chats c JOIN agent_conversations a ON a.chat_id = c.id \
         WHERE c.user_id = ? AND c.kind = 'agent' AND a.last_seen > ? ORDER BY a.last_seen DESC, a.id",user,cutoff))?.cast_into::<PyList>()?;
     let result = PyDict::new(rows.py());
@@ -69,7 +77,7 @@ fn conversation_activity<'py>(repo: &Obj<'py>, user: &str, cutoff: &str) -> PyRe
 }
 
 #[pyfunction]
-fn add_conversation<'py>(
+pub(super) fn add_conversation<'py>(
     conn: &Obj<'py>,
     id: &str,
     chat: &str,
@@ -118,7 +126,10 @@ fn entry<'py>(factory: &Obj<'py>, key: &[u8], row: &Obj<'py>) -> PyResult<Obj<'p
 }
 
 #[pyfunction]
-fn ledger_page<'py>(key: &[u8], rows: &Bound<'py, PyList>) -> PyResult<Vec<(Obj<'py>, Obj<'py>)>> {
+pub(super) fn ledger_page<'py>(
+    key: &[u8],
+    rows: &Bound<'py, PyList>,
+) -> PyResult<Vec<(Obj<'py>, Obj<'py>)>> {
     let factory = class(rows.py(), "LedgerEntry")?;
     rows.iter()
         .map(|row| Ok((entry(&factory, key, &row)?, row.get_item("first_seen")?)))
@@ -134,7 +145,7 @@ fn distinct(digests: Vec<String>) -> Vec<String> {
 }
 
 #[pyfunction]
-fn ledger_get<'py>(
+pub(super) fn ledger_get<'py>(
     repo: &Obj<'py>,
     key: &Bound<'py, PyBytes>,
     id: &str,
@@ -182,7 +193,7 @@ fn ledger_get<'py>(
 }
 
 #[pyfunction]
-fn touch_ledger(
+pub(super) fn touch_ledger(
     conn: &Obj<'_>,
     id: &str,
     direction: &str,
@@ -208,7 +219,7 @@ fn touch_ledger(
 }
 
 #[pyfunction]
-fn receipt_data<'py>(receipt: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn receipt_data<'py>(receipt: &Obj<'py>) -> PyResult<Obj<'py>> {
     let data = dumps(receipt, false)?.call_method1("encode", ("utf-8",))?;
     receipt
         .py()
@@ -217,7 +228,7 @@ fn receipt_data<'py>(receipt: &Obj<'py>) -> PyResult<Obj<'py>> {
 }
 
 #[pyfunction]
-fn store_receipt(
+pub(super) fn store_receipt(
     conn: &Obj<'_>,
     key: &[u8],
     id: &str,
@@ -263,12 +274,12 @@ pub(super) fn receipt<'py>(key: &[u8], row: &Obj<'py>) -> PyResult<Dict<'py>> {
 }
 
 #[pyfunction]
-fn receipts<'py>(key: &[u8], rows: &Bound<'py, PyList>) -> PyResult<Vec<Dict<'py>>> {
+pub(super) fn receipts<'py>(key: &[u8], rows: &Bound<'py, PyList>) -> PyResult<Vec<Dict<'py>>> {
     rows.iter().map(|row| receipt(key, &row)).collect()
 }
 
 #[pyfunction]
-fn prune_agent(conn: &Obj<'_>, before: &str) -> PyResult<(i64, Vec<String>)> {
+pub(super) fn prune_agent(conn: &Obj<'_>, before: &str) -> PyResult<(i64, Vec<String>)> {
     transaction(conn)?;
     let expired = run(
         conn,

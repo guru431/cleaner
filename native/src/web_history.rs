@@ -82,7 +82,7 @@ fn blocks(record: &Obj<'_>) -> PyResult<Vec<(String, String)>> {
 }
 
 #[pyfunction]
-fn ledger_view<'py>(
+pub(super) fn ledger_view<'py>(
     repo: &Obj<'py>,
     chat: &str,
     query: &Obj<'py>,
@@ -175,7 +175,7 @@ fn ledger_view<'py>(
 }
 
 #[pyfunction]
-fn ledger_opened(
+pub(super) fn ledger_opened(
     nodes: &Obj<'_>,
     state: &Obj<'_>,
     settings: &Obj<'_>,

@@ -4,12 +4,7 @@ OpenAI — base_url https://<cleaner>:5464/agent/openai/v1. Открываетс
 ошибки — в виде протокола (обработчики — app.py)."""
 import asyncio
 import functools
-import gzip
-import io
-import json
 import logging
-import re
-import zlib
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import Executor, Future
 
@@ -29,7 +24,6 @@ openai_router = APIRouter(prefix="/agent/openai")
 MAX_BODY = AGENT_BODY_BYTES         # и после распаковки (8.2)
 MAX_DEPTH = 64                      # обходы очистки рекурсивны: тело у предела разбора JSON уронило бы их (500)
 _END = object()
-_SURROGATE = re.compile(r"[\ud800-\udfff]")
 log = logging.getLogger(__name__)
 
 
@@ -39,53 +33,15 @@ def _refused(status: int, message: str) -> AgentRefused:
 
 
 def _inflate(raw: bytes, encoding: str) -> bytes:
-    """gzip и deflate (zlib или без обёртки) с пределом распакованного: сжатая «бомба» не распаковывается целиком."""
-    limit_error = f"тело запроса после распаковки больше {MAX_BODY // (1024 * 1024)} МиБ"
-    if encoding == "gzip":
-        try:
-            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
-                out = stream.read(MAX_BODY + 1)
-        except (OSError, EOFError, zlib.error):
-            raise _refused(400, "тело запроса не распаковывается") from None
-        if len(out) > MAX_BODY:
-            raise _refused(413, limit_error)
-        return out
-    for wbits in (15, -15):
-        decoder = zlib.decompressobj(wbits)
-        try:
-            out = decoder.decompress(raw, MAX_BODY + 1)
-        except zlib.error:
-            continue
-        if len(out) > MAX_BODY or decoder.unconsumed_tail:
-            raise _refused(413, limit_error)
-        if decoder.eof and not decoder.unused_data:
-            return out
-    raise _refused(400, "тело запроса не распаковывается")
+    return rust.agent_inflate(raw, encoding, MAX_BODY)
 
 
 def _validate_json(value: object) -> None:
-    """Проверить глубину и кодируемость строк. В стеке по одному итератору на уровень, даже для широкого массива."""
-    try:
-        if not rust.valid_request_strings(value, MAX_DEPTH):
-            raise _refused(400, f"тело запроса вложено глубже {MAX_DEPTH} уровней")
-    except UnicodeError:
-        raise _refused(400, "тело запроса — не JSON в UTF-8") from None
-    return
+    rust.agent_validate_json(value, MAX_DEPTH)
 
 
 def _decode_body(raw: bytes, encoding: str) -> dict:
-    if encoding in ("gzip", "deflate"):
-        raw = _inflate(raw, encoding)
-    elif encoding not in ("", "identity"):
-        raise _refused(415, "такое сжатие тела не поддерживается — выключите его в агенте или выберите gzip")
-    try:
-        body = json.loads(raw)
-    except (ValueError, RecursionError):
-        raise _refused(400, "тело запроса — не JSON в UTF-8") from None
-    _validate_json(body)
-    if not isinstance(body, dict):
-        raise _refused(400, "тело запроса — не объект JSON")
-    return body
+    return rust.agent_decode_body(raw, encoding, MAX_BODY, MAX_DEPTH)
 
 
 async def _body(request: Request) -> dict:

@@ -386,6 +386,12 @@ fn extract_pdf<'py>(
     extracted.call((text, "pdf", found.len()), Some(&kwargs))
 }
 
+#[path = "document_docling.rs"]
+mod docling;
+
+#[path = "document_xml.rs"]
+mod xml;
+
 #[path = "document_pages.rs"]
 mod pages;
 
@@ -399,6 +405,8 @@ mod office;
 mod intake;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    docling::register(m)?;
+    xml::register(m)?;
     intake::register(m)?;
     office::register(m)?;
     ocr::register(m)?;

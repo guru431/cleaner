@@ -1,6 +1,6 @@
 //! Operations on the repository's existing sqlite3 connection.
-//! The caller owns its lock, BEGIN IMMEDIATE and rollback on any exception.
-//! No second connection, commit, file path or independent clock here.
+//! RepositoryQueries acquires the shared lock and manages BEGIN IMMEDIATE,
+//! COMMIT and rollback. Time comes from the repository's injected clock.
 use crate::crypto;
 use pyo3::{
     exceptions::{PyKeyError, PyRuntimeError, PyValueError},
@@ -11,6 +11,29 @@ use zeroize::Zeroizing;
 
 type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
+
+// Use the very same reentrant lock as the Python connection owner. The
+// guard releases it even when a nested operation returns an exception.
+pub(crate) struct RepositoryLock<'py>(Obj<'py>);
+
+pub(crate) fn lock<'py>(repo: &Obj<'py>) -> PyResult<RepositoryLock<'py>> {
+    let lock = repo.getattr("lock")?;
+    lock.call_method0("acquire")?;
+    Ok(RepositoryLock(lock))
+}
+
+impl Drop for RepositoryLock<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.call_method0("release") {
+            err.write_unraisable(self.0.py(), Some(&self.0));
+        }
+    }
+}
+
+pub(crate) fn write<T>(repo: &Obj<'_>, work: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+    let _lock = lock(repo)?;
+    database::atomic(&repo.getattr("conn")?, work)
+}
 
 macro_rules! export {
     ($m:ident, $($func:ident),+ $(,)?) => {
@@ -48,6 +71,49 @@ fn required<'py>(row: Obj<'py>, id: &str) -> PyResult<Obj<'py>> {
 
 fn class<'py>(py: Python<'py>, name: &str) -> PyResult<Obj<'py>> {
     py.import("cleaner.storage.repo")?.getattr(name)
+}
+
+#[pyfunction]
+fn encode_key(value: &[u8]) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    STANDARD.encode(value)
+}
+
+#[pyfunction]
+fn master_key<'py>(name: &str, value: &Obj<'py>) -> PyResult<Bound<'py, PyBytes>> {
+    use base64::{
+        Engine as _, alphabet,
+        engine::general_purpose::{GeneralPurpose, PAD},
+    };
+    let py = value.py();
+    let error = |message: String| -> PyResult<Bound<'py, PyBytes>> {
+        Err(PyErr::from_value(
+            py.import("cleaner.storage.crypto")?
+                .getattr("CryptoError")?
+                .call1((message,))?,
+        ))
+    };
+    if !value.is_truthy()? {
+        return error(format!("не задана переменная {name}"));
+    }
+    // Match b64decode(validate=True) for existing environment files: the
+    // standard alphabet and padding are required, unused pad bits ignored.
+    const DECODER: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        PAD.with_decode_allow_trailing_bits(true),
+    );
+    let Some(key) = value
+        .extract::<&str>()
+        .ok()
+        .and_then(|s| DECODER.decode(s).ok())
+        .map(Zeroizing::new)
+    else {
+        return error(format!("{name} — не base64"));
+    };
+    if key.len() != 32 {
+        return error(format!("{name} должна содержать 32 байта"));
+    }
+    Ok(PyBytes::new(py, &key))
 }
 
 // Keep the exact JSON representation, including floats, arbitrary precision
@@ -95,7 +161,7 @@ fn open_text<'py>(key: &[u8], data: &Obj<'py>, aad: &str) -> PyResult<Bound<'py,
     Ok(PyString::new(data.py(), std::str::from_utf8(&raw)?))
 }
 
-fn seal_json<'py>(
+pub(crate) fn seal_json<'py>(
     key: &[u8],
     data: &Obj<'py>,
     aad: &str,
@@ -105,7 +171,7 @@ fn seal_json<'py>(
     seal(data.py(), key, json.extract::<&str>()?.as_bytes(), aad)
 }
 
-fn open_json<'py>(key: &[u8], data: &Obj<'py>, aad: &str) -> PyResult<Obj<'py>> {
+pub(crate) fn open_json<'py>(key: &[u8], data: &Obj<'py>, aad: &str) -> PyResult<Obj<'py>> {
     loads(open_text(key, data, aad)?.as_any())
 }
 
@@ -132,9 +198,9 @@ mod item_rows;
 #[path = "storage_queries.rs"]
 mod queries;
 #[path = "storage_dictionary.rs"]
-mod shared;
+pub(crate) mod shared;
 #[path = "storage_verify.rs"]
-mod verify;
+pub(crate) mod verify;
 
 struct Write<'py> {
     conn: Obj<'py>,
@@ -355,6 +421,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(enqueue_item, m)?)?;
     m.add_function(wrap_pyfunction!(store_ledger, m)?)?;
     let storage = PyModule::new(m.py(), "storage")?;
+    storage.add_function(wrap_pyfunction!(encode_key, &storage)?)?;
+    storage.add_function(wrap_pyfunction!(master_key, &storage)?)?;
     queries::register(&storage)?;
     item_rows::register(&storage)?;
     audit::register(&storage)?;

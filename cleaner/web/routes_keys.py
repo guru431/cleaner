@@ -8,9 +8,7 @@ from fastapi.responses import RedirectResponse, Response
 
 from cleaner.agent_service import CLIENT, GATEWAY_PROTOCOLS, gateway_access
 from cleaner.native import rust
-from cleaner.storage.db import transaction
 from cleaner.storage.repo import ApiKey
-from cleaner.web import auth
 from cleaner.web.deps import Viewer, get_form, get_viewer, page, repo_of
 from cleaner.web.i18n import for_request
 
@@ -73,21 +71,8 @@ def keys(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
 
 @router.post("/keys")
 def create_key(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
-    try:
-        name = auth.api_key_name(form.get("name", ""))
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-    repo = repo_of(request)
-    try:
-        options = rust.web_key_form(repo, form, viewer.is_admin, set(SUBSCRIPTION_NAMES), CLIENT, gateway_access)
-    except ValueError as exc:
-        translate = for_request(request)
-        raise HTTPException(400, translate("Доступ к модели: {reason}", reason=translate(str(exc)))) from None
-    if options is None:
-        raise HTTPException(400, "Режим ключа не соответствует выбранному доступу к модели")
-    # Отказ выдачи билета должен откатить и ключ, и событие журнала.
-    with repo.lock, transaction(repo.conn):
-        ticket = rust.web_key_issue(repo, viewer, name, options, request.app.state.issued_keys, auth)
+    ticket = rust.issue_key(request.app.state, viewer, form, set(SUBSCRIPTION_NAMES), CLIENT,
+                            gateway_access, for_request(request))
     return RedirectResponse(f"/keys?issued={ticket}", status_code=303, headers={"cache-control": "no-store"})
 
 
@@ -96,10 +81,7 @@ def revoke_all_keys(request: Request, form: dict[str, str] = Depends(get_form), 
     """Все свои действующие ключи — насовсем (кнопка страниц сессий и пароля): смена пароля и «Выйти везде» их
     не отзывают (раздел 6.1), а выпустить ключ мог и тот, кто завладел открытой сессией. Ключи других — нет и
     у администратора."""
-    repo = repo_of(request)
-    with repo.lock, transaction(repo.conn):
-        if not rust.web_key_revoke_all(repo, viewer.user.id, form.get("key_set")):
-            raise HTTPException(409, "Список ключей изменился: откройте подтверждение заново")
+    rust.revoke_keys(repo_of(request), viewer.user.id, form.get("key_set"))
     return RedirectResponse("/keys", status_code=303)
 
 

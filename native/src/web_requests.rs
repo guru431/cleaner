@@ -1,9 +1,13 @@
 //! Parse form and protocol fields before entering the FastAPI authorization
 //! and resource reservation paths. This module has no repository access.
-use super::{Dict, Obj};
+use super::{Dict, Obj, access::sessions::same_secret, admin::http_error};
 use crate::text::space;
 use indexmap::{IndexMap, IndexSet};
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyBytes, PyDict, PyString},
+};
 use std::collections::HashSet;
 
 fn bearer(value: &str) -> Option<&str> {
@@ -44,6 +48,7 @@ struct UploadBudget {
     per_file: u64,
     capacity: u64,
     limit: u64,
+    file_limit: u64,
 }
 
 #[pymethods]
@@ -69,6 +74,7 @@ impl UploadBudget {
             per_file,
             capacity,
             limit: limit.saturating_add(overhead),
+            file_limit: limit,
         })
     }
     // Return the two distinct 413 causes to the localized application.
@@ -92,6 +98,96 @@ impl UploadBudget {
             })
             .collect()
     }
+
+    // MemoryMultipart replaces every Starlette spool before receiving bytes.
+    // Read only those in-memory buffers and keep the original reservation
+    // intact until the whole batch, including all form fields, is valid.
+    fn unpack<'py>(
+        &self,
+        form: &Obj<'py>,
+        csrf: Option<&str>,
+        reserve: &Obj<'py>,
+        too_large: &str,
+        upload_class: &Obj<'py>,
+        memory_class: &Obj<'py>,
+    ) -> PyResult<Vec<Obj<'py>>> {
+        let py = form.py();
+        let fields = form_strings(form, csrf)?;
+        let files = form.call_method1("getlist", ("file",))?;
+        let required = || http_error(py, 400, "Выберите файл");
+        if files.is_empty()? {
+            return Err(required()?);
+        }
+        let file_type = py
+            .import("starlette.datastructures")?
+            .getattr("UploadFile")?;
+        let mut batch = Vec::new();
+        for file in files.try_iter()? {
+            let file = file?;
+            if !file.is_instance(&file_type)? || !file.getattr("filename")?.is_truthy()? {
+                return Err(required()?);
+            }
+            let buffer = file.getattr("file")?;
+            if !buffer.is_instance(memory_class)? {
+                return Err(required()?);
+            }
+            batch.push((file.getattr("filename")?, buffer));
+        }
+        for pair in form.call_method0("multi_items")?.try_iter()? {
+            let pair = pair?;
+            if !pair.get_item(0)?.eq("file")? && pair.get_item(1)?.is_instance(&file_type)? {
+                return Err(http_error(py, 400, "Неверное поле файла")?);
+            }
+        }
+        let options = upload_options(fields.extract()?, batch.len());
+        let mut remaining = self.file_limit;
+        let mut sizes = Vec::with_capacity(batch.len());
+        let mut parts = Vec::with_capacity(batch.len());
+        for ((filename, buffer), flags) in batch.into_iter().zip(options) {
+            let data = buffer.call_method1("read", (remaining.saturating_add(1),))?;
+            let size = data.cast::<PyBytes>()?.as_bytes().len() as u64;
+            let Some(left) = remaining.checked_sub(size) else {
+                return Err(http_error(py, 413, too_large)?);
+            };
+            remaining = left;
+            sizes.push(size);
+            parts.push((filename, data, flags));
+        }
+        let tickets = reserve.call_method1("split", (self.allocations(sizes)?,))?;
+        let result: PyResult<Vec<_>> = parts
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, data, (ocr, strict, encoding, raw)))| {
+                upload_class.call1((name, data, ocr, tickets.get_item(i)?, strict, encoding, raw))
+            })
+            .collect();
+        if result.is_err() {
+            for ticket in tickets.try_iter()? {
+                ticket?.call_method0("release")?;
+            }
+        }
+        result
+    }
+}
+
+#[pyfunction]
+fn form_strings<'py>(form: &Obj<'py>, csrf: Option<&str>) -> PyResult<Dict<'py>> {
+    let py = form.py();
+    if let Some(expected) = csrf {
+        let provided = form.call_method1("get", ("csrf", ""))?.str()?;
+        if !same_secret(py, provided.extract()?, expected)? {
+            return Err(http_error(py, 403, "Форма устарела — обновите страницу")?);
+        }
+    }
+    let fields = PyDict::new(py);
+    for pair in form.call_method0("items")?.try_iter()? {
+        let pair = pair?;
+        let value = pair.get_item(1)?;
+        if value.is_instance_of::<PyString>() {
+            fields.set_item(pair.get_item(0)?, value)?;
+        }
+    }
+    Ok(fields)
 }
 
 #[pyfunction]
@@ -114,7 +210,7 @@ fn upload_options(
 }
 
 // The issuer callback accepts the original four fields and a legacy
-// fifth, empty field only. Session binding and expiry are checked by Python.
+// fifth, empty field only. The session layer verifies binding and expiry.
 fn token(s: &str) -> bool {
     (43..=128).contains(&s.len())
         && s.bytes()
@@ -122,7 +218,7 @@ fn token(s: &str) -> bool {
 }
 
 #[pyfunction]
-fn studio_flow(raw: &[u8], code: &str) -> PyResult<(String, String, String, String)> {
+pub(super) fn studio_flow(raw: &[u8], code: &str) -> PyResult<(String, String, String, String)> {
     let refused = || PyValueError::new_err("Invalid Studio login flow");
     let mut fields: Vec<String> = serde_json::from_slice(raw).map_err(|_| refused())?;
     if fields.len() == 5 && fields.last().is_some_and(String::is_empty) {
@@ -173,7 +269,7 @@ fn session_rows<'py>(
 
 type ProviderFields = (String, String, String, String, Vec<String>, Option<String>);
 #[pyfunction]
-fn provider_fields(
+pub(super) fn provider_fields(
     form: IndexMap<String, String>,
     protocols: HashSet<String>,
     auth: HashSet<String>,
@@ -217,6 +313,7 @@ fn provider_fields(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(form_strings, m)?)?;
     m.add_function(wrap_pyfunction!(bearer_token, m)?)?;
     m.add_function(wrap_pyfunction!(presented_key, m)?)?;
     m.add_function(wrap_pyfunction!(upload_options, m)?)?;

@@ -30,8 +30,6 @@ def _native_outside(
     text: str, spans: list[MergedSpan], ranges: list[tuple[int, int]], ctx: DetectContext,
     originals: Callable[[str], str],
 ) -> list[MergedSpan]:
-    if not ranges and not any(s.parted for s in spans):
-        return spans
     rules = name_rules((value, type_) for value, type_, _ in ctx.manual)
     return rust.outside_spans(
         text, spans, ranges, ctx, (STRICTNESS, STRICTNESS[Policy.BLOCK]),
@@ -83,31 +81,6 @@ class SanitizeResult:
         return not self.leaks and not self.blocked and not self.blocked_surrogates
 
 
-class _KnownForms:
-    """Reuse the two columns on each pass without allocating a tuple per form."""
-    def __init__(self, state: ChatState):
-        self.forms, self.types = rust.known_forms(state)
-
-    def __iter__(self):
-        return zip(self.forms, self.types)
-
-
-def _context(state: ChatState, settings: Settings) -> DetectContext:
-    from cleaner.core.cache import lease_of
-
-    domains = labels.domain_labels(state)
-    issued_domains, issued_names = rust.issued_names(state.issued, domains)
-    return DetectContext(
-        settings=settings,
-        cache_lease=lease_of(state),
-        known=_KnownForms(state),
-        manual=tuple((r.value, r.type, r.bounds) for r in state.rules if r.action == "mask" and r.type is not None),
-        unmask=ops.unmasked(state),
-        issued_domains=issued_domains,
-        issued_names=issued_names,
-    )
-
-
 def pasted_notices(state: ChatState, settings: Settings, hits: list[surrogates.Hit]) -> list[Notice]:
     """Проверка владельцев подмен и вложенных типов по политике на момент выдачи (FR-5.9)."""
     return rust.pasted_notices(
@@ -122,18 +95,14 @@ def sanitize(
 ) -> SanitizeResult:
     """Заменяет чувствительные фрагменты и обновляет state. Исключения слоёв не перехватываются (FR-3.7).
     detectors — слои 1–3; у ответа модели в исходящем запросе — только известные значения (FR-8.11)."""
-    def resolve(hits, ctx, protected, people, originals):
-        merged = _native_outside(text, merge(text, hits, ctx), protected, ctx, originals)
-        if not merged:
-            return []
-        resolver = Resolver(state, settings, text, ctx.builtin.generic_labels, reserve_text_labels=False)
-        return resolver.run(text, merged, people)
+    from cleaner.core.cache import lease_of
 
     api = SimpleNamespace(
         stable=(secrets, orgs, credentials), rules=rules, limit=_MAX_PASSES, detect_config=secrets.detect_config,
         span=Span, notice=Notice, kind=EntityType, result=SanitizeResult, strict_error=StrictConfigError,
-        context=lambda: _context(state, settings), visible=ner.visible, originals=restore.originals,
-        finder=surrogates.Finder, resolve=resolve, opened=ops.open_values, leaks=leakcheck.check,
+        context=DetectContext, lease=lease_of, domains=labels.domain_labels, unmasked=ops.unmasked,
+        visible=ner.visible, originals=restore.originals, finder=surrogates.Finder, merge=merge,
+        outside=_native_outside, resolver=Resolver, opened=ops.open_values, leaks=leakcheck.check,
     )
     return rust.sanitize_chat(state, text, settings, layers, detectors, (strict_config, item_id, answer), api)
 
@@ -231,32 +200,12 @@ def build_outgoing(
     в ответах модели заменяются известные значения (FR-8.11). Соседние ходы одной роли склеиваются:
     Anthropic требует чередования. Ответы до первого вопроса пропускаются — первым идёт вопрос.
     """
-    def clean(turn, answer, supplied):
-        if supplied:
-            return sanitize(state, turn.text, settings, answer=True)
-        if answer:
-            return sanitize(state, turn.text, settings, detectors=(dictionary,))
-        return sanitize(state, turn.text, settings, Layers(cached=turn.cached), strict_config=turn.strict_config,
-                        item_id=turn.item_id)
-
-    prompt = system_prompt(state.label_style)
-    refusal = "Последним в чате должен быть вопрос: вставьте текст и дождитесь очистки"
-    result = rust.outgoing_turns(turns, prompt, clean)
+    result = rust.outgoing_turns(turns, system_prompt(state.label_style), state, settings,
+                                 (sanitize, dictionary, Layers, OutMessage, leakcheck.check))
     if result is None:
-        raise NotSendable(refusal)
-    rows, blocked, skipped, elements, counts = result
-    instruction, *messages = rows
-    system = [instruction[1]]
-    context = OutgoingContext(
-        state.chat_id, provider_id, model, "\n\n".join(system),
-        tuple(OutMessage(role, text) for role, text in messages),
-    )
-    # Утечки — по итоговым текстам: проверяется ровно то, что уйдёт (SEC-2).
-    leaks = [(-1, leak) for leak in leakcheck.check(context.system, state, settings)]
-    leaks += [
-        (number, leak) for number, message in enumerate(context.messages)
-        for leak in leakcheck.check(message.text, state, settings)
-    ]
+        raise NotSendable("Последним в чате должен быть вопрос: вставьте текст и дождитесь очистки")
+    system, messages, leaks, blocked, skipped, elements, counts = result
+    context = OutgoingContext(state.chat_id, provider_id, model, system, messages)
     return Outgoing(context, leaks, blocked, skipped, elements, counts)
 
 
@@ -293,14 +242,10 @@ def build_agent_outgoing(
     """Заголовки агента — только из списка протокола (allowed) и с его началами имён (prefixes); остальные отбрасываются,
     ключи агента и X-Cleaner-Key тоже. Значение не из ASCII заголовком HTTP не отправить — такой заголовок отбрасывается,
     а не роняет запрос."""
-    query, _ = agent_transport(query, (), path)
-    kept = tuple(rust.agent_headers(list(headers.items()), set(allowed), prefixes))
-    raw = rust.agent_json(body)
-    _, transport = agent_transport(query, kept, path)
-    if protocol:
-        from cleaner.core.agent.coverage import checked as body_checked
-        checked = [*checked, *body_checked(body, protocol, frozen)]
-    out = AgentOutgoing(chat_id, provider_id, path, query, kept, raw, (*checked, *transport), protocol, frozen)
+    query, kept, raw, fields = rust.agent_envelope(
+        path, query, list(headers.items()), (allowed, prefixes), body, checked, (protocol, frozen),
+    )
+    out = AgentOutgoing(chat_id, provider_id, path, query, kept, raw, fields, protocol, frozen)
     return out, checked_leaks(out.checked, state, settings)
 
 

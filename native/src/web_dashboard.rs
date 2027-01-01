@@ -1,12 +1,13 @@
 //! Administrative counters are computed solely from snapshots already
 //! selected for the administrator. No request text enters the quality report.
-use super::{Dict, Obj};
+use super::{Dict, Obj, message};
+use crate::service::fields;
 use crate::text::space;
 use pyo3::{prelude::*, types::PyDict};
 use std::collections::{BTreeSet, HashMap};
 
 #[pyfunction]
-fn internal_suffix(value: &str) -> Option<String> {
+pub(super) fn internal_suffix(value: &str) -> Option<String> {
     let value = value.trim_matches(space).to_lowercase();
     let value = value.trim_start_matches(['*', '.']);
     value
@@ -299,7 +300,274 @@ fn quality_tables(layers: Vec<Layer>, template: &str) -> Quality {
     (metrics, by_type)
 }
 
+#[pyfunction]
+fn gold_card<'py>(
+    overview: (usize, Obj<'py>),
+    target: usize,
+    measured: Option<&str>,
+    tr: &Obj<'py>,
+) -> PyResult<Dict<'py>> {
+    let (count, matrix) = overview;
+    let mut empty = vec![];
+    for row in matrix.get_item("rows")?.try_iter()? {
+        let row = row?;
+        if row
+            .get_item("cells")?
+            .extract::<Vec<usize>>()?
+            .iter()
+            .all(|n| *n == 0)
+        {
+            empty.push(tr.call1((row.get_item("title")?,))?.extract::<String>()?);
+        }
+    }
+    let measured = match measured {
+        Some(date) => message(tr, "последний замер — {date}", [("date", date)])?,
+        None => tr.call1(("замера не было",))?.extract()?,
+    };
+    let detail = if empty.is_empty() {
+        measured.clone()
+    } else {
+        message(
+            tr,
+            "пустых классов — {count}: {names}",
+            [
+                ("count", empty.len().to_string()),
+                ("names", empty.join(", ")),
+            ],
+        )?
+    };
+    let state = if count >= target && empty.is_empty() {
+        "good"
+    } else {
+        "warn"
+    };
+    Ok(
+        fields!(tr.py(), "count"=>count,"target"=>target,"state"=>state,"detail"=>detail,"measured"=>measured),
+    )
+}
+
+#[pyfunction]
+fn labels_card(
+    rows: &Obj<'_>,
+    since: &str,
+    until: &str,
+    days: usize,
+    tr: &Obj<'_>,
+) -> PyResult<(&'static str, String, String)> {
+    let mut flagged = BTreeSet::new();
+    let (mut answers, mut labels) = (0i128, 0i128);
+    for row in rows.try_iter()? {
+        let row = row?;
+        if row.get_item("flagged")?.is_truthy()? {
+            flagged.insert((
+                row.get_item("provider_id")?.extract::<String>()?,
+                row.get_item("model")?.extract::<String>()?,
+            ));
+        }
+        answers += row.get_item("answers")?.extract::<i128>()?;
+        labels += row.get_item("labels")?.extract::<i128>()?;
+    }
+    let period = format!(" · {since} — {until}");
+    if !flagged.is_empty() {
+        let status = message(
+            tr,
+            "отклонения в метках — {count}",
+            [("count", flagged.len())],
+        )?;
+        let names = flagged
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Ok(("warn", status, names + &period));
+    }
+    Ok((
+        "good",
+        message(
+            tr,
+            "ответов за {days} дней — {count}",
+            [("days", days as i128), ("count", answers)],
+        )?,
+        message(tr, "замен в них — {count}", [("count", labels)])? + &period,
+    ))
+}
+
+#[pyfunction]
+fn settings_cards<'py>(
+    state: &Obj<'py>,
+    defaults: &Dict<'py>,
+    since: &str,
+    key: &str,
+    gold: &Obj<'py>,
+    labels: &Obj<'py>,
+    tr: &Obj<'py>,
+) -> PyResult<Dict<'py>> {
+    let py = state.py();
+    let repo = state.getattr("repo")?;
+    let providers = repo.call_method0("providers")?;
+    let policies = repo.call_method0("policies")?.cast_into::<PyDict>()?;
+    let rows = repo.call_method0("dictionary")?;
+    let patterns = repo.call_method0("patterns")?;
+    let users = repo.call_method0("users")?;
+    let (enabled, off, changed, always, active, disabled, admins) =
+        settings_totals(&providers, &policies, defaults, &rows, &patterns, &users)?;
+    let never = rows.len()? - always;
+    let period = fields!(py,"since"=>since);
+    let events = repo
+        .call_method("audit_count", (), Some(&period))?
+        .extract::<usize>()?;
+    let errors = repo
+        .call_method("audit_count", ("error",), Some(&period))?
+        .extract::<usize>()?;
+    let access = state.getattr("network_access")?;
+    let engines = state.getattr("engines")?;
+    let title = |label: &str| tr.call1((label,))?.extract::<String>();
+    let count = |label: &str, n: usize| message(tr, label, [("count", n)]);
+    let cards = PyDict::new(py);
+    let local = if engines.is_none() {
+        (
+            "bad",
+            title("не подключена")?,
+            title("слои 4 и 5 и сканы недоступны")?,
+        )
+    } else if !engines
+        .call_method0("status")?
+        .get_item("key")?
+        .is_truthy()?
+    {
+        (
+            "bad",
+            title("ключ шлюза не задан")?,
+            message(tr, "переменная {key} в окружении службы", [("key", key)])?,
+        )
+    } else {
+        let note = if repo
+            .call_method0("layer_defaults")?
+            .get_item("llm")?
+            .is_truthy()?
+        {
+            "допроверка в новых чатах включена; доступность — кнопкой на странице"
+        } else {
+            "допроверка в новых чатах выключена; доступность — кнопкой на странице"
+        };
+        ("good", title("ключ шлюза задан")?, title(note)?)
+    };
+    cards.set_item("/settings/local-llm", local)?;
+    cards.set_item(
+        "/settings/providers",
+        if enabled > 0 {
+            (
+                "good",
+                count("включено — {count}", enabled)?,
+                count("всего — {count}", providers.len()?)?,
+            )
+        } else {
+            (
+                "warn",
+                title("включённых нет")?,
+                title("отправки из чата нет — только перенос вручную")?,
+            )
+        },
+    )?;
+    let changes = count("изменено от умолчаний — {count}", changed)?;
+    cards.set_item(
+        "/settings/policies",
+        if off > 0 {
+            ("warn", count("не ищется типов — {count}", off)?, changes)
+        } else {
+            ("good", changes, count("типов — {count}", policies.len())?)
+        },
+    )?;
+    cards.set_item(
+        "/settings/dictionary",
+        (
+            if rows.is_truthy()? { "good" } else { "warn" },
+            count("записей — {count}", rows.len()?)?,
+            if rows.is_truthy()? {
+                message(
+                    tr,
+                    "скрывать — {always}, не скрывать — {never}",
+                    [("always", always), ("never", never)],
+                )?
+            } else {
+                title("словарь организации пуст")?
+            },
+        ),
+    )?;
+    cards.set_item(
+        "/settings/patterns",
+        (
+            "good",
+            count("включено — {count}", active)?,
+            count("всего — {count}", patterns.len()?)?,
+        ),
+    )?;
+    cards.set_item(
+        "/settings/builtin",
+        (
+            "good",
+            count(
+                "своих суффиксов — {count}",
+                repo.call_method0("internal_suffixes")?.len()?,
+            )?,
+            count("своих «никогда не скрывать» — {count}", never)?,
+        ),
+    )?;
+    let status = tr.call1(("эталон — %d из %d",))?.call_method1(
+        "__mod__",
+        ((gold.get_item("count")?, gold.get_item("target")?),),
+    )?;
+    cards.set_item(
+        "/settings/gold",
+        (gold.get_item("state")?, status, gold.get_item("detail")?),
+    )?;
+    cards.set_item("/settings/labels", labels)?;
+    cards.set_item(
+        "/settings/users",
+        (
+            "good",
+            count("пользователей — {count}", users.len()? - disabled)?,
+            message(
+                tr,
+                "администраторов — {admins}, отключено — {disabled}",
+                [("admins", admins), ("disabled", disabled)],
+            )?,
+        ),
+    )?;
+    cards.set_item(
+        "/settings/networks",
+        if access.is_truthy()? {
+            (
+                "good",
+                count(
+                    "разрешено сетей — {count}",
+                    access.getattr("allowed")?.len()?,
+                )?,
+                title("Веб-интерфейс, API и шлюз агентов")?,
+            )
+        } else {
+            (
+                "good",
+                title("по правилам хоста")?,
+                title("Профиль клиентских сетей не задан")?,
+            )
+        },
+    )?;
+    cards.set_item(
+        "/settings/audit",
+        (
+            if errors > 0 { "warn" } else { "good" },
+            count("событий за сутки — {count}", events)?,
+            count("ошибок за сутки — {count}", errors)?,
+        ),
+    )?;
+    Ok(cards)
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(settings_cards, m)?)?;
+    m.add_function(wrap_pyfunction!(labels_card, m)?)?;
+    m.add_function(wrap_pyfunction!(gold_card, m)?)?;
     m.add_function(wrap_pyfunction!(database_size, m)?)?;
     m.add_function(wrap_pyfunction!(service_panel, m)?)?;
     m.add_function(wrap_pyfunction!(settings_totals, m)?)?;

@@ -1,11 +1,5 @@
 """Чаты: список с поиском, лента, ввод текста и ответа модели, состояние обработки, скачивание."""
-import hashlib
-import json
-import uuid
-from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -14,18 +8,17 @@ from cleaner.agent_service import CLIENT
 from cleaner.core.entities import labels
 from cleaner.core import leakcheck
 from cleaner.core.agent import walk
-from cleaner.core.types import ChatState, EntityType, Settings
 from cleaner.engines import local_settings
 from cleaner.local_llm import is_loopback
 from cleaner.native import rust
-from cleaner.service import LOCAL_PENDING, ChatView, ConfirmRevision, EditRefused, InputView, TextTooLong, last_included, local_pending
+from cleaner.service import ChatView, ConfirmRevision, EditRefused, InputView, TextTooLong
 from cleaner.storage.repo import Chat, Item, StaleState
 from cleaner.web import auth, render
 from cleaner.web.deps import (
     Upload, Viewer, display_chat, get_form, get_upload, get_viewer, is_workspace, own_chat, page, repo_of, service_of, templates,
     writable_chat,
 )
-from cleaner.web.i18n import for_request, identity, progress_text
+from cleaner.web.i18n import for_request, progress_text
 
 router = APIRouter()
 _TITLE = 200
@@ -35,16 +28,6 @@ LAYER_NAMES = {"ner": "Слой 4 — модели распознавания и
 LAYER_LABELS = {"ner": "Имена и организации", "llm": "Допроверка локальной моделью"}
 OCR_ALL = "Распознать текст на всех страницах PDF"      # подпись отметки в форме «Файл» и совет в предупреждениях
 _LISTED_PAGES = 5           # больше — в заголовке ленты число, а не номера: список целиком — на экране проверки
-
-
-def partial_extraction(meta: dict[str, object], *, tr=identity) -> str:
-    """Что из файла не попало в текст или могло не попасть — для «извлечено частично» в ленте. Только номера
-    страниц и счётчики из meta (FR-11.2)."""
-    return rust.extraction_summary(meta, tr, _LISTED_PAGES)
-
-
-def extraction_ocr_pages(meta: dict) -> list[int]:
-    return rust.ocr_pages(meta)
 
 
 @dataclass(frozen=True)
@@ -63,42 +46,17 @@ def chat_filter(request: Request) -> str:
     return selected if selected in ("all", "chat", "agent") else "all"
 
 
-def list_state(items: list[tuple[str, str, bool]]) -> str:
-    """Значок чата в списке (идея аудита 09.11.2026) — по состоянию элементов, без расшифровки и без
-    проверки утечек: в том же порядке, что маршрут чата (route). Неотмеченный текст — «требуется проверка», и
-    заблокированный тоже: блокировку и «проверено» решают проверка утечек и нынешние политики, их знает только страница
-    чата, поэтому в списке ни «проверено», ни «блокировка» не утверждаются."""
-    return rust.chat_list_state(items)
-
-
-def _day_group(request: Request, iso: str) -> str:
-    tz = request.app.state.tz
-    today = request.app.state.clock.now().astimezone(tz).date()
-    days = (today - datetime.fromisoformat(iso).astimezone(tz).date()).days
-    return "Сегодня" if days <= 0 else "Вчера" if days == 1 else "Раньше"
-
-
 def chat_list(request: Request, viewer: Viewer, query: str = "") -> list[ListedChat]:
     """Поиск по названиям и именам ключей — только среди чатов владельца. need=1 — только обычные чаты,
     которые требуют действия (NEEDS_ACTION)."""
-    repo = repo_of(request)
     selected = request.state.chat_kind = chat_filter(request)
-    keys = {key.id: key.name for key in repo.api_keys(viewer.user.id)}
-    states = repo.item_states(viewer.user.id)
-    displayed = [display_chat(request, chat) for chat in repo.chats(viewer.user.id, skip_kind=CLIENT)]
-    agent_activity = (repo.agent_conversation_activity(viewer.user.id)
-                      if selected in ("agent", "all") and any(chat.kind == "agent" for chat in displayed) else {})
-    rows = rust.chat_index([(c.id, c.title, c.kind) for c in displayed], keys, states, agent_activity, selected,
-                           request.query_params.get("need") == "1", query)
-    return [ListedChat(**vars(displayed[i]), agent_key=names, last_request=last, state=state,
-                       messages=count, duplicate=duplicate, group=_day_group(request, displayed[i].updated_at))
-            for i, names, last, state, count, duplicate in rows]
+    return rust.chat_sidebar(request, viewer.user.id, query, selected, CLIENT, display_chat, ListedChat)
 
 
 def queued_jobs(request: Request, viewer: Viewer) -> int:
     """Значок «Задания» в шапке: сколько заданий вошедшего в очереди и в работе — по памяти пулов, без базы. Те же
     задания, что на /jobs (у замера эталона чата нет — его там нет и здесь)."""
-    return sum(1 for pool in request.app.state.job_pools for job in pool.owned(viewer.user.id) if job["chat_id"])
+    return rust.queued_jobs(request.app.state.job_pools, viewer.user.id)
 
 
 templates.env.globals["queued_jobs"] = queued_jobs          # шапка base.html — на каждой странице вошедшего
@@ -132,69 +90,8 @@ def shown_digest(item: Item) -> str:
 STAGES = ("Исходник", "Проверка", "Передача", "Восстановленный ответ")
 
 
-def no_question(view: ChatView) -> str:
-    """Почему передавать нечего — подсказка недоступных кнопок передачи: последним в запросе должен быть вопрос
-    (раздел 10.1). Ответ, не полученный или оборванный ошибкой, не ход диалога — вопрос уходит снова (FR-8.9).
-    Пусто — передать можно."""
-    last = last_included([entry.item for entry in view.items])
-    if last is None:
-        return "В чате ещё нет текста: сначала добавьте текст или вопрос"
-    if last.kind == "answer":
-        return "Последним в чате стоит ответ: сначала добавьте текст или вопрос"
-    return ""
-
-
-def route(view: ChatView, chat_id: str, chosen: bool, off: str = "") -> dict[str, object]:
-    """Маршрут чата (аудит интерфейса 21.10.2026): этап по последним элементам, готовность текстов и основное действие
-    следующего шага. Готовность — по всем входным текстам чата: запрос собирается из всей истории (раздел 10.1), и
-    текст, изменённый правкой после прошлого ответа, уйдёт в новом виде. Подсказка, а не запрет: копирование и
-    отправку решают проверка утечек и политики, как прежде. chosen — выбранная модель доступна для отправки;
-    off — почему выбранная недоступна (подключение выключено): тогда ручной перенос с этой подсказкой."""
-    return rust.chat_route(view.items, chat_id, chosen, off, last_included([e.item for e in view.items]))
-
-
 def _unavailable(request: Request, provider_id: str | None, model: str) -> str:
-    """Почему выбранную в чате модель нельзя использовать (те же условия, что у отправки, ChatService._connection);
-    пусто — можно или модель не выбрана. Список моделей тогда показывает ручной режим, маршрут — эту подсказку."""
-    if not provider_id:
-        return ""
-    provider = repo_of(request).provider(provider_id)
-    if provider is None or model not in provider.models:
-        return "Выбранной модели больше нет в подключениях: выберите модель ниже или скопируйте очищенное вручную"
-    if not provider.enabled:
-        return for_request(request)(
-            "Подключение «{provider}» выключено администратором: выберите другую модель ниже или скопируйте "
-            "очищенное вручную, ответ — во вкладку «Ответ вручную»", provider=provider.name,
-        )
-    return ""
-
-
-def _entries(view: ChatView, *, tr=identity, editing: bool = False) -> list[dict[str, object]]:
-    return rust.chat_timeline(view, editing, tr, partial_extraction, labels.DAMAGED)
-
-
-def _local_hint(request: Request, target) -> str:
-    """Куда уходят оригиналы с вопросом локальной модели (FR-9.4). Адрес бывает и частным, и доверенным (FR-9.1, SEC-12),
-    и тогда это уже другой сервер. Показываются только узел и порт: учётные данные в адресе — не для подсказки."""
-    parts = urlsplit(target.url)
-    host = parts.hostname or ""
-    try:
-        port = parts.port
-    except ValueError:
-        port = None
-    node = (f"[{host}]" if ":" in host else host) + (f":{port}" if port else "")
-    tr = for_request(request)
-    if is_loopback(target.url):
-        return tr("Без очистки: оригиналы остаются на этом сервере (локальная модель по адресу {node})", node=node)
-    return tr("Без очистки: оригиналы уходят локальной модели на узел {node}", node=node)
-
-
-def _choices(request: Request) -> list[tuple[str, str]]:
-    """Подключения и модели для выбора в чате (FR-8.3): значение «id|модель» и подпись."""
-    return [
-        (f"{provider.id}|{model}", f"{provider.name} — {model}")
-        for provider in repo_of(request).providers() if provider.enabled for model in provider.models
-    ]
+    return rust.provider_unavailable(repo_of(request), provider_id, model, for_request(request))
 
 
 def _chat_index(request: Request, viewer: Viewer, q: str = "") -> Response:
@@ -225,11 +122,8 @@ def search_chats(request: Request, form: dict[str, str] = Depends(get_form), vie
 
 @router.post("/chats")
 def create_chat(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
-    now = request.app.state.clock.now()
-    title = form.get("title", "").strip()[:_TITLE] or f"Чат от {now.astimezone(request.app.state.tz):%d.%m.%Y %H:%M}"
-    chat_id = repo_of(request).create_chat(viewer.user.id, title, created_at=now)
-    repo_of(request).audit("chat_created", viewer.user.id, chat_id)
-    return RedirectResponse(f"/chats/{chat_id}", status_code=303)
+    target = rust.chat_title(request.app.state, viewer.user.id, form, _TITLE, None)
+    return RedirectResponse(target, status_code=303)
 
 
 LEDGER_PAGE = 50
@@ -240,39 +134,6 @@ BLOCK_NAMES = {
 _UNREADABLE_NODE = {"type": "unreadable", "text": "Запись журнала повреждена: содержимое недоступно"}
 
 
-def _ledger_node(raw: str) -> object:
-    try:
-        return json.loads(raw)
-    except (ValueError, UnicodeError):
-        return _UNREADABLE_NODE
-
-
-def _ledger_html(node: object, tr):
-    if node is _UNREADABLE_NODE:
-        node = _UNREADABLE_NODE | {"text": tr(_UNREADABLE_NODE["text"])}
-    return render.highlight(json.dumps(node, ensure_ascii=False, indent=1), [])
-
-
-def _block_name(node: object, *, tr=identity) -> str:
-    if isinstance(node, dict) and "input_schema" in node:
-        return tr("описание инструмента")
-    kind = node.get("type") if isinstance(node, dict) else None
-    return tr(BLOCK_NAMES.get(kind, "блок")) if kind in BLOCK_NAMES or not kind else str(kind)
-
-
-def _type_name(value: str, *, tr=identity) -> str:
-    try:
-        return tr(render.TYPE_NAMES[EntityType(value)])
-    except (ValueError, KeyError):
-        return value
-
-
-def _opened(nodes: list[object], state: ChatState, settings: Settings) -> list[bool]:
-    """В каких блоках известное значение открыто (FR-6.8, спецификация 2026-10-28, 7.3): одна проверка утечек на все
-    строки страницы — таблица чата собирается один раз, — находки разносятся по блокам по позиции."""
-    return rust.ledger_opened(nodes, state, settings, walk.strings_of, leakcheck.check)
-
-
 def _agent_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
     """Чат шлюза: журнал отправленного по LEDGER_PAGE записей, новые первыми; запись — блок у агента и у провайдера
     рядом, только для чтения (спецификация 2026-10-28, раздел 16).
@@ -281,32 +142,11 @@ def _agent_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
     а журнал хранит все разговоры за 30 дней."""
     repo = repo_of(request)
     tr = for_request(request)
-    history, shown = rust.ledger_view(repo, chat.id, request.query_params, LEDGER_PAGE)
-    conversations = {c.id: c for c in repo.chat_conversations(chat.id)}
-    key_ids = {c.key_id for c in conversations.values()}
-    keys = [key for key in repo.api_keys(chat.user_id) if key.id in key_ids]
-    state, _ = repo.load_state(chat.id)
-    nodes = [(_ledger_node(entry.local), _ledger_node(entry.wire)) for entry, _ in shown]
-    opened = _opened([wire if not entry.withheld else {} for (entry, _), (_, wire) in zip(shown, nodes)], state, repo.settings())
-    if history["every"]:
-        kept = [number for number, open_here in enumerate(opened) if open_here]
-        shown, nodes, opened = [shown[n] for n in kept], [nodes[n] for n in kept], [True] * len(kept)
-    rows = []
-    for (entry, first_seen), (local, wire), open_here in zip(shown, nodes, opened):
-        conversation = conversations.get(entry.conversation)
-        rows.append({
-            "time": first_seen, "conversation": entry.conversation[:8], "session": conversation.session if conversation else "",
-            "direction": tr("агент → модель" if entry.direction == "in" else "модель → агент"),
-            "kind": _block_name(local, tr=tr), "size": len(entry.local), "open": open_here,
-            "withheld": tr(REASON_NAMES[entry.withheld]) if entry.withheld in REASON_NAMES else entry.withheld,
-            "counts": ", ".join(f"{_type_name(type_, tr=tr)}: {count}" for type_, count in sorted(entry.counts.items())),
-            "local": _ledger_html(local, tr), "wire": _ledger_html(wire, tr),
-        })
-    return page(
-        request, "agent_chat.html", viewer, chat=chat, chats=chat_list(request, viewer), rows=rows,
-        opened=sum(opened), keys=", ".join(key.name for key in keys if key), conversations=len(conversations),
-        **history,
+    history = rust.ledger_page(
+        repo, chat, request.query_params, LEDGER_PAGE, tr,
+        (render.TYPE_NAMES, BLOCK_NAMES, REASON_NAMES, _UNREADABLE_NODE), (walk.strings_of, leakcheck.check),
     )
+    return page(request, "agent_chat.html", viewer, chat=chat, chats=chat_list(request, viewer), **history)
 
 
 # Причины удержания блока (7.4) — для журнала отправленного; значения не показываются.
@@ -319,17 +159,8 @@ REASON_NAMES = {
 def _client_chat(request: Request, chat: Chat, viewer: Viewer) -> Response:
     """Контекст Studio (спецификация Studio 6.2 п. 11): даты, число запросов и замены по типам — только числа, и
     удаление. Журнал отправленного и квитанции (параметры open и request страницы чата шлюза) — 404."""
-    if "open" in request.query_params or "request" in request.query_params:
-        raise HTTPException(404, "Чат не найден")
-    repo = repo_of(request)
-    tr = for_request(request)
-    state, _ = repo.load_state(chat.id)
-    types = Counter(entity.type for entity in state.entities.values())
-    return page(
-        request, "client_chat.html", viewer, chat=chat, chats=chat_list(request, viewer),
-        requests=sum(c.requests for c in repo.chat_conversations(chat.id)),
-        types=[(_type_name(type_.value, tr=tr), count) for type_, count in sorted(types.items(), key=lambda pair: pair[0].value)],
-    )
+    totals = rust.client_totals(repo_of(request), chat.id, request.query_params, render.TYPE_NAMES, for_request(request))
+    return page(request, "client_chat.html", viewer, chat=chat, chats=chat_list(request, viewer), **totals)
 
 
 @router.get("/chats/{chat_id}")
@@ -343,29 +174,14 @@ def chat_page(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewe
         view = service_of(request).view(chat_id)
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
-    return page(request, "conversation.html", viewer, chat=chat, chats=chat_list(request, viewer),
-                no_question=no_question(view), max_chars=service_of(request).max_text_chars,
-                can_pick=any(e.item.kind == "input" and e.item.status == "done" for e in view.items),
-                entries=_entries(view, tr=for_request(request), editing=True), transfer=repo_of(request).manual_transfer(chat_id),
-                gold_count=len(links := repo_of(request).gold_links(chat_id)),
-                gold_purposes=[meta.get("purpose") or None for meta in links.values()],
-                 gold_revision=repo_of(request).gold_links_digest(links),
-                 gold_changed=request.query_params.get("gold_changed") == "1")
+    context = rust.conversation_page(request, chat_id, view, for_request(request), _LISTED_PAGES, labels.DAMAGED, None)
+    return page(request, "conversation.html", viewer, chat=chat, chats=chat_list(request, viewer), **context)
 
 
 @router.get("/chats/{chat_id}/demo")
 def demo(request: Request, chat_id: str, viewer: Viewer = Depends(get_viewer)) -> Response:
     chat = own_chat(request, chat_id, viewer)
-    if chat.kind == "agent":
-        repo = repo_of(request)
-        state, _ = repo.load_state(chat_id)
-        nodes = [_ledger_node(entry.wire) for entry, _ in repo.ledger_page(chat_id, 0, LEDGER_PAGE)
-                 if entry.direction == "in" and not entry.withheld]
-        texts = [node["text"] for node, opened in zip(nodes, _opened(nodes, state, repo.settings()))
-                 if not opened and isinstance(node, dict) and node.get("type") == "text" and isinstance(node.get("text"), str)]
-    else:
-        view = service_of(request).view(chat_id)
-        texts = [e.item.sanitized for e in view.items if isinstance(e, InputView) and e.deliverable]
+    texts = rust.demo_texts(request.app.state, chat, LEDGER_PAGE, _UNREADABLE_NODE, walk.strings_of, leakcheck.check)
     return page(request, "demo.html", None, texts=texts, chat_id=chat_id)
 
 
@@ -376,34 +192,13 @@ def advanced_chat(request: Request, chat_id: str, viewer: Viewer = Depends(get_v
         view = service_of(request).view(chat_id)
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
-    provider_id, model = repo_of(request).chat_provider(chat_id)
-    off = _unavailable(request, provider_id, model)
-    transfer = repo_of(request).manual_transfer(chat_id)
     target = local_settings(repo_of(request))
-    selection, numbers = service_of(request).local_selection(target, view)
-    local_turn = next((e.item for e in reversed(view.items)
-                       if not e.item.excluded and e.item.source != "instruction" and e.item.original
-                       and not e.item.meta.get("aborted") and (e.item.kind == "input" or e.item.status in ("done", "partial"))), None)
-    progress = route(view, chat_id, bool(provider_id) and not off, off)
-    if transfer and progress["action"] and progress["action"][1].endswith(("/manual", "/send")):
-        progress["action"] = None
+    context = rust.conversation_page(request, chat_id, view, for_request(request), _LISTED_PAGES, labels.DAMAGED,
+                                     (target, not is_loopback(target.url)))
     return page(
         request, "chat.html", viewer, chat=chat, chats=chat_list(request, viewer),
-        max_chars=service_of(request).max_text_chars, gateway=gateway_ready(request),
-        entries=_entries(view, tr=for_request(request)), transfer=transfer,
-        max_file_mb=request.app.state.max_file_bytes // (1024 * 1024), ocr_all=OCR_ALL,
-        layers=service_of(request).layers(chat_id), layer_names=LAYER_NAMES, layer_labels=LAYER_LABELS,
-        choices=_choices(request), chosen=f"{provider_id}|{model}" if provider_id else "",
-        route=progress, stages=STAGES,
-        local=request.app.state.engines is not None,
-        local_selection=selection, local_numbers=numbers, local_model=target.model,
-        remote_gateway=not is_loopback(target.url),
-        local_hint=_local_hint(request, target) if request.app.state.engines is not None else "",
-        local_pending=(LOCAL_PENDING if local_pending(entry.item for entry in view.items) else
-                       "Добавьте вопрос" if not local_turn or local_turn.kind != "input" else ""),
-        gold_count=len(links := repo_of(request).gold_links(chat_id)),
-        gold_purposes=[meta.get("purpose") or None for meta in links.values()], no_question=no_question(view),
-        gold_revision=repo_of(request).gold_links_digest(links), gold_changed=request.query_params.get("gold_changed") == "1",
+        gateway=gateway_ready(request), ocr_all=OCR_ALL, layer_names=LAYER_NAMES,
+        layer_labels=LAYER_LABELS, stages=STAGES, **context,
     )
 
 
@@ -416,70 +211,40 @@ def conversation(request: Request, chat_id: str, viewer: Viewer = Depends(get_vi
 @router.post("/chats/{chat_id}/rename")
 def rename(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     own_chat(request, chat_id, viewer)
-    title = form.get("title", "").strip()[:_TITLE]
-    if not title:
-        raise HTTPException(400, "Название не может быть пустым")
-    repo_of(request).rename_chat(chat_id, title)
-    target = f"/chats/{chat_id}/advanced" if form.get("back") == "advanced" else f"/chats/{chat_id}"
+    target = rust.chat_title(request.app.state, viewer.user.id, form, _TITLE, chat_id)
     return RedirectResponse(target, status_code=303)
 
 
 @router.post("/chats/{chat_id}/delete")
 def delete(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     own_chat(request, chat_id, viewer, allow_client=True)
-    if form.get("confirm") != "yes":
-        raise HTTPException(400, "Подтвердите удаление")          # FR-1.4
-    # Отметка «и примеры эталона» включена по умолчанию; снятой её видно только по полю gold_shown: форма без отметки
-    # (примеров не было при показе, прежние формы) удаляет и примеры, появившиеся с тех пор.
-    keep = form.get("gold_shown") == "yes" and form.get("gold") != "yes"
-    try:
-        service_of(request).delete_chat(chat_id, viewer.user.id, gold=not keep, shown=form.get("gold_revision"))
-    except StaleState:
-        mode = "/advanced" if form.get("back") == "advanced" else ""
-        return RedirectResponse(f"/chats/{chat_id}{mode}?gold_changed=1#delete-chat", status_code=303)
-    return RedirectResponse("/chats", status_code=303)
+    target = rust.confirm_deletion(service_of(request), viewer.user.id, chat_id, form)
+    return RedirectResponse(target, status_code=303)
 
 
 @router.post("/chats/{chat_id}/input")
 def add_input(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     writable_chat(request, chat_id, viewer)
-    text = form.get("text", "").replace("\r\n", "\n")
-    if not text.strip():
-        raise HTTPException(400, "Вставьте текст")
     try:
-        source = "config" if form.get("strict_config") == "yes" else form.get("source", "paste")
-        item = service_of(request).add_input(chat_id, viewer.user.id, text, source)
+        target = rust.chat_text(service_of(request), chat_id, viewer.user.id, form,
+                                request.headers.get("x-cleaner-back") == "advanced")
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
     except EditRefused as exc:
         raise HTTPException(400, str(exc)) from None
-    if request.headers.get("x-cleaner-back") == "advanced":
-        return RedirectResponse(f"/chats/{chat_id}/advanced#item-{item.id}", status_code=303)
-    if form.get("back") == "conversation":
-        return RedirectResponse(f"/chats/{chat_id}#item-{item.id}", status_code=303)
-    return RedirectResponse(f"/chats/{chat_id}/items/{item.id}", status_code=303)
+    return RedirectResponse(target, status_code=303)
 
 
 @router.post("/chats/{chat_id}/upload")
 def upload(request: Request, chat_id: str, upload: list[Upload] = Depends(get_upload), viewer: Viewer = Depends(get_viewer)) -> Response:
     writable_chat(request, chat_id, viewer)
-    items = []
-    batch = uuid.uuid4().hex
     try:
-        while upload:
-            file = upload[0]
-            items.append(service_of(request).add_file(chat_id, viewer.user.id, file.filename, file.data, file.ocr_all,
-                                                    strict_config=file.strict_config, reservation=file.reservation,
-                                                    batch=batch, position=len(items) + 1, encoding=file.encoding,
-                                                    csv_raw=file.csv_raw))
-            upload.pop(0)                # зависимости больше не держат копию исходных bytes принятого задания
+        target = rust.chat_upload(service_of(request), chat_id, viewer.user.id, upload,
+                                  request.headers.get("x-cleaner-back") == "advanced")
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
-    if request.headers.get("x-cleaner-back") == "advanced":
-        return RedirectResponse(f"/chats/{chat_id}/advanced#item-{items[-1].id}", status_code=303)
-    target = f"/chats/{chat_id}/items/{items[0].id}" if len(items) == 1 else f"/chats/{chat_id}/advanced"
     return RedirectResponse(target, status_code=303)
 
 
@@ -487,29 +252,8 @@ JOB_NAMES = {"file": "Извлечение файла", "text": "Очистка 
              "local": "Ответ локальной модели", "send": "Ответ облачной модели"}
 
 
-def _my_jobs(request: Request, viewer: Viewer) -> list[dict]:
-    repo = repo_of(request)
-    tr = for_request(request)
-    rows = []
-    for pool in request.app.state.job_pools:
-        for job in pool.owned(viewer.user.id):
-            chat = repo.chat(job["chat_id"])
-            if chat is None or chat.user_id != viewer.user.id:
-                continue
-            item = repo.item(chat.id, job["item_id"])
-            rows.append(job | {"chat_title": display_chat(request, chat).title,
-                               "name": tr(JOB_NAMES.get(job["kind"], "Обработка")),
-                               "progress": progress_text(tr, item.meta) if item else ""})
-    return rust.job_positions(rows)
-
-
 def _jobs_snapshot(request: Request, viewer: Viewer) -> dict:
-    recent = repo_of(request).recent_batches(viewer.user.id)
-    batches, active = rust.job_batches(recent)
-    jobs = _my_jobs(request, viewer)
-    active = bool(jobs) or active
-    version = hashlib.sha256(json.dumps([jobs, batches], sort_keys=True).encode()).hexdigest()
-    return dict(jobs=jobs, batches=batches, active=active, version=version)
+    return rust.jobs_snapshot(request, viewer.user.id, JOB_NAMES, for_request(request), display_chat, progress_text)
 
 
 @router.get("/jobs")
@@ -538,8 +282,7 @@ def my_jobs_status(request: Request, viewer: Viewer = Depends(get_viewer)) -> Re
     snapshot = _jobs_snapshot(request, viewer)
     batches = snapshot.pop("batches")
     snapshot["queued_jobs"] = queued_jobs(request, viewer)
-    snapshot["batches"] = {key: Counter("cancelled" if r["cancelled"] else r["status"] for r in rows)
-                           for key, rows in batches.items()}
+    snapshot["batches"] = rust.job_status(batches)
     since = request.query_params.get("since")
     if since and since != snapshot["version"]:
         snapshot["html"] = page(request, "_job_list.html", viewer, jobs=snapshot["jobs"], batches=batches).body.decode()
@@ -549,41 +292,22 @@ def my_jobs_status(request: Request, viewer: Viewer = Depends(get_viewer)) -> Re
 @router.post("/jobs/{job_id}/cancel")
 def cancel_job(request: Request, job_id: str, form: dict[str, str] = Depends(get_form),
                viewer: Viewer = Depends(get_viewer)) -> Response:
-    for pool in request.app.state.job_pools:
-        cancelled = pool.cancel(job_id, viewer.user.id)
-        if cancelled is None:
-            continue
-        if not cancelled:
-            raise HTTPException(409, "Обработка уже началась: отмена ожидающего задания недоступна")
-        return RedirectResponse("/jobs", status_code=303)
-    raise HTTPException(404, "Задание не найдено")
+    rust.cancel_job(request.app.state.job_pools, viewer.user.id, job_id)
+    return RedirectResponse("/jobs", status_code=303)
 
 
 @router.post("/chats/{chat_id}/answer")
 def add_answer(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     writable_chat(request, chat_id, viewer)
-    answer = form.get("answer", "").replace("\r\n", "\n")
-    if not answer.strip():
-        raise HTTPException(400, "Вставьте ответ модели")
     try:
-        service = service_of(request)
-        active = repo_of(request).manual_transfer(chat_id)
-        transfer = form.get("transfer") or (active["id"] if active else "")
-        if transfer:
-            item = service.restore_transfer(chat_id, viewer.user.id, transfer, answer)
-        else:
-            item = service.add_answer(
-                chat_id, viewer.user.id, answer, form.get("manual_receipt", ""),
-                remembered_receipt=request.app.state.manual_copies.receipt(viewer.session.token_hash, chat_id),
-            )
+        target = rust.chat_answer(request.app.state, chat_id, viewer, form)
     except KeyError:
         raise HTTPException(404, "Чат не найден") from None
     except TextTooLong as exc:
         raise HTTPException(413, str(exc)) from None
     except EditRefused as exc:
         raise HTTPException(409, str(exc)) from None
-    mode = "/advanced" if form.get("back") == "advanced" else ""
-    return RedirectResponse(f"/chats/{chat_id}{mode}#item-{item.id}", status_code=303)
+    return RedirectResponse(target, status_code=303)
 
 
 @router.post("/chats/{chat_id}/manual/cancel")
@@ -622,12 +346,8 @@ def retry(request: Request, chat_id: str, item_id: str, form: dict[str, str] = D
 def edit_text(request: Request, chat_id: str, item_id: str, form: dict[str, str] = Depends(get_form),
               viewer: Viewer = Depends(get_viewer)) -> Response:
     writable_chat(request, chat_id, viewer)
-    text = form.get("text", "").replace("\r\n", "\n")
-    if not text.strip():
-        raise HTTPException(422, "Вставьте текст")
     try:
-        service_of(request).replace_manual_text(chat_id, viewer.user.id, item_id, text, form.get("digest", ""),
-                                                raw_digest=form.get("raw_digest") or None, revision=form.get("revision", ""))
+        rust.revise_text(service_of(request), chat_id, viewer.user.id, item_id, form)
     except ConfirmRevision as exc:
         return page(request, "confirm_revision.html", viewer, choice=exc, form=form, cid=chat_id, item_id=item_id)
     except KeyError:

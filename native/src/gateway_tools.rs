@@ -279,7 +279,7 @@ pub(super) fn agent_anthropic_input<'py>(
 }
 
 #[pyfunction]
-fn agent_item_key<'py>(
+pub(super) fn agent_item_key<'py>(
     keys: &Dict<'py>,
     ids: &Dict<'py>,
     item: &Obj<'py>,
@@ -326,7 +326,7 @@ fn agent_item_key<'py>(
 }
 
 #[pyfunction]
-fn agent_tool_input<'py>(
+pub(super) fn agent_tool_input<'py>(
     cache: &Dict<'py>,
     slot: &Obj<'py>,
     name: &str,
