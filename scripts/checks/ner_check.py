@@ -32,7 +32,7 @@ SAMPLE = (
 
 
 def glued(found: list[tuple[int, int, str]]) -> set[tuple[int, int, str]]:
-    """Обрывки одного слова одной метки («Леонтьев» + «ич») — одна находка, как склеивает их слой 4 (ner._joined)."""
+    """Объединить фрагменты слова с одной меткой («Леонтьев» + «ич») для оценки по каждой метке."""
     out: list[list] = []
     for start, end, label in sorted(found):
         if out and out[-1][2] == label and start <= out[-1][1]:

@@ -26,7 +26,6 @@ OCR_TIMEOUT = 1300.0                    # у сквозного маршрута
 _BODY_BYTES = 32 * 1024 * 1024
 _OCR_MAX_BYTES = 20 * 1024 * 1024       # предел ocr-ru на поле image
 _OCR_ATTEMPTS = 10                      # очередь ocr-ru — две задачи, дальше 503 с Retry-After
-_OCR_CODES = {413: "ocr_too_large", 422: "ocr_empty", 400: "ocr_bad_image"}
 _OCR_MESSAGES = {
     "ocr_too_large": "изображение страницы больше пределов распознавания (20 МБ, 12 000 точек по стороне)",
     "ocr_empty": "на странице не распознано ни одного знака",
@@ -80,14 +79,6 @@ def check_address(url: str, trusted: frozenset[str]) -> None:
     except (ValueError, httpx.InvalidURL):
         raise ValueError("Недопустимый адрес или порт") from None
     rust.agent_check_url(url, parts, parsed.host, port, trusted)
-
-
-def _code(response: httpx.Response) -> str:
-    try:
-        body = response.json()
-    except ValueError:
-        return ""
-    return str(body.get("code", "")) if isinstance(body, dict) else ""
 
 
 def _raise_for_status(response: httpx.Response) -> None:

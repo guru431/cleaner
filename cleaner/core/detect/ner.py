@@ -1,7 +1,6 @@
 """Слой 4: модели распознавания имён (раздел 5.5). Здесь — разбор находок; сами модели — в ner_models.py."""
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -25,25 +24,7 @@ _CATEGORY = {
     # Номера документов без своего типа в ТЗ и без правила в слоях 1–3.
     "DRIVER_LICENSE": "document", "MILITARY_ID": "document", "BIRTH_CERTIFICATE": "document",
 }
-# Адреса GLiNER («location address») здесь нет: это часть адреса наравне с частями русской модели (_addresses).
-_TYPES = {"person": EntityType.PERSON, "org": EntityType.ORG, "document": EntityType.PASSPORT}
 ADDRESS_GAP_MAX = 40
-# Адрес GLiNER — адрес и без улицы: открытые наборы размечают адресом и место («в Москве», «на Мойке»), и правило
-# русской модели «город сам не скрывается» снизило бы полноту «Организаций и почтовых адресов» на hivetrace с 0,886
-# до 0,858. Кроме находки с числом, которое не похоже на дом: «location address» GLiNER называет и «1С». Дом — число
-# отдельным словом («Ленина 5», «10 Downing St»), от двух цифр («12к1»; номер документа тоже остаётся скрытым — слои 1–3
-# без контекста его не находят) или слово улицы рядом с номером («ул. Мира 5А»).
-_HOUSE = re.compile(
-    r"\d{2}|(?<![^\W\d_])\d(?![^\W\d_])"
-    r"|\b(?:ул|улиц\w*|пр|просп|пр-т|проспект\w*|пер|переул\w*|ш|шоссе|наб|набережн\w*|б-р|бульвар\w*|пл|площад\w*"
-    r"|проезд\w*|тупик\w*|алле[яиюе]|мкр|микрорайон\w*|street|st|avenue|ave|road|rd|lane|ln|boulevard|blvd|drive|dr)\b",
-    re.IGNORECASE,
-)
-_WORD = re.compile(r"\S+")
-# Строчные буквы вплотную к цифрам — пароль: «sunflower77», «Qwerty2024». Не серия документа «АА1234567» и не логин
-# или имя через подчёркивание («ivanov_test», «ИВАНОВА_МАРИЯ»): слой 5 их пропускает, а без находки слоя 4 они
-# открыты (замер слоёв 1–5 на открытых наборах: три номера документов и одно имя).
-_IDENTIFIER = re.compile(r"[a-zа-яё]{3}\d")
 
 
 @dataclass(frozen=True)
@@ -67,18 +48,6 @@ def windows(
     """Окна по токенам модели с перекрытием и смещениями в исходном тексте."""
     tokens = [(start, end) for _, start, end in splitter(text)] if splitter is not None else None
     return rust.model_windows(text, size, overlap, tokens)
-
-
-def _joined(found: list[Found]) -> list[Found]:
-    """Обрывки одной сущности (модель начинает её заново посреди слова) и повторы из перекрытых окон — одна находка."""
-    out: list[Found] = []
-    for item in sorted(found, key=lambda f: (f.start, f.end)):
-        last = out[-1] if out else None
-        if last is not None and _CATEGORY[last.label] == _CATEGORY[item.label] and item.start <= last.end:
-            out[-1] = Found(last.start, max(last.end, item.end), last.label, max(last.score, item.score))
-        else:
-            out.append(item)
-    return out
 
 
 # Не организации, хотя GLiNER при пороге 0,25 называет их так, заглавными и без названия рядом: номера документов
@@ -106,23 +75,8 @@ _NOT_ORGANISATIONS = frozenset({
     "публичное акционерное общество", "непубличное акционерное общество", "закрытое акционерное общество",
     "открытое акционерное общество", "llc", "ltd", "inc", "gmbh", "jsc", "plc",
 })
-_EDGE = " \t\r\n.,;:!?\"'«»„“”()"
-
-
-_SOFTWARE = re.compile(r"(?:Ubuntu|Excel|PostgreSQL|Microsoft Teams|Zoom)(?:\s+\d+(?:\.\d+)*)?", re.I)
-_COLUMN = re.compile(r"(?:столб(?:ец|ц[аеуы])\s+)?(?P<column>[A-Z]{1,3})(?:\.\s*Даты)?")
 _TABLE_WORDS = frozenset("месяц продажи товар цена количество стоимость сумма".split())
 _MONTHS = frozenset("январь февраль март апрель май июнь июль август сентябрь октябрь ноябрь декабрь".split())
-_SEPARATOR = re.compile(r"\s*\|?\s*:?-{3,}:?\s*\|")
-
-
-# Перед началом предложения — конец предыдущего («.», «!», «?», «…») или перевод строки; между ними — пробелы,
-# кавычки, скобки, тире и знаки списка. Точка после слова до четырёх букв — сокращение («проф. Лебедь», «исп. Берёза»).
-_OPENERS = "\"'«„“([—–-•*"
-_SENTENCE_END = ".!?…"
-_ABBREVIATION = 4
-_LETTERS = re.compile(r"[^\W\d_]+")
-_RUSSIAN_PERSON = frozenset({"FIRST_NAME", "LAST_NAME", "MIDDLE_NAME"})
 
 
 def identifier(text: str, span: Span) -> bool:

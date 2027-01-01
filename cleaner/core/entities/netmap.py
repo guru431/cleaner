@@ -11,21 +11,6 @@ Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 # CPython 3.12 and 3.14 format IPv4-mapped addresses differently.
 MAPPED_DOTTED = "." in str(ipaddress.IPv6Address("::ffff:192.0.2.1"))
 
-_KEEP_V4 = tuple(
-    ipaddress.ip_network(net)
-    for net in (
-        "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
-        "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24",
-    )
-)
-_PRIVATE_V4 = tuple(
-    (ipaddress.ip_network(net), bits)
-    for net, bits in (("10.0.0.0/8", 8), ("172.16.0.0/12", 12), ("192.168.0.0/16", 16), ("100.64.0.0/10", 10))
-)
-_DOC_V4 = ("203.0.113.", "198.51.100.", "192.0.2.")
-_KEEP_V6 = tuple(ipaddress.ip_network(net) for net in ("::/127", "ff00::/8", "2001:db8::/32"))
-_LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
-
 
 def unpadded(address: str) -> str:
     """«010.001.002.005» из таблиц и выгрузок — это 10.1.2.5: ipaddress нулей впереди не принимает.

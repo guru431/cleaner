@@ -1,13 +1,10 @@
 """Decompressed response limits shared by application and agent SSE transports."""
-import re
-
 from cleaner.egress import ProviderError
 from cleaner.native import rust
 
 RESPONSE_BYTES = 32 * 1024 * 1024
 EVENT_BYTES = 2 * 1024 * 1024
 DONE: dict = {}
-_LINEBREAK = re.compile(rb"\r\n|\r|\n")
 
 
 class ResponseLimit(ProviderError):

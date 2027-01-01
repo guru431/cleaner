@@ -6,7 +6,6 @@
 egress: 32 МиБ ответа и 2 МиБ одной строки SSE, включая аргументы инструментов."""
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -15,16 +14,8 @@ from cleaner.core.restore import (
     LinkContext, RestoreLimit, link_spans, open_ends,
     opener_tail, originals, pending_opener,
 )
-from cleaner.core.types import ChatState, EntityType, Settings
+from cleaner.core.types import ChatState, Settings
 
-_TYPES = "|".join(t.value.replace("_", r"\\?_") for t in sorted(EntityType, key=lambda t: -len(t.value)))
-# Конец текста, который может оказаться началом искажённой записи метки (restore._TOLERANT): у неё пробелы бывают после
-# открывающего знака, вокруг «_» и перед закрывающим («< EMAIL _ 1 >»). Граница по пробелу её бы разрезала — граница
-# отступает перед ней. Записи без пробелов граница по пробелу не режет.
-_LABEL_TAIL = re.compile(
-    rf"(?:(?:\\?<|&lt;|\\?\[\\?\[)\s*(?:(?ai:{_TYPES})\s*(?:\\?_\s*(?:\d+\s*)?)?)?"
-    rf"|(?<![\w<\[])(?ai:{_TYPES})\s*(?:\\?_\s*(?:\d+\s*)?)?)\Z"
-)
 RESTORED_BYTES = 32 * 1024 * 1024
 ARGUMENT_BYTES = 2 * 1024 * 1024
 LINK_BYTES = 32 * 1024          # удержание незакрытой ссылки в тексте для браузера (ключ client), дальше — без восстановления
@@ -35,8 +26,6 @@ LINK_BYTES = 32 * 1024          # удержание незакрытой ссы
 RestorationBudget = rust.RestorationBudget
 
 
-_WS = " \n\t\r"                 # границы, после которых режет safe_cut
-_WS_CHAR = re.compile(r"[ \n\t\r]")
 LINK_OPENERS = 64               # ссылок в удержанном тексте ключа client; больше — как прислала модель
 PARSE_FACTOR = 128              # повторный разбор удержанного: не больше PARSE_FACTOR знаков на знак удержанного
 

@@ -6,7 +6,6 @@
 (SEC-11, FR-11.2): туда — идентификаторы, числа и коды."""
 from __future__ import annotations
 
-import re
 import threading
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
@@ -46,8 +45,7 @@ SUBSCRIPTIONS = {
 # Доступ Studio (план 2026-11-22): адрес провайдера и его ключ присылает клиент в каждом запросе. На /api/v1 ключу открыты
 # только создание и удаление контекстов (чатов вида client); выпускает его только администратор.
 CLIENT = "client"
-HOLD_TOOLS = 128                                    # X-Cleaner-Hold-Tools: имён не больше, каждое — _TOOL_NAME
-_TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+HOLD_TOOLS = 128                                    # Максимум имён в X-Cleaner-Hold-Tools
 MODELS_BYTES = 2 * 1024 * 1024                      # ответ провайдера на /models для ключа client
 
 
@@ -143,10 +141,6 @@ class _Prepared:
 def _trusted_text(proto: GatewayProtocol, body: dict) -> str:
     """Текст пользователя и оператора в очищенном теле, до добавления служебной инструкции Cleaner."""
     return rust.agent_trusted_text(proto.name, body)
-
-
-# Имя поля или значение type, которое можно показать в квитанции: имя протокола, а не данные пользователя.
-_SHAPE_NAME = re.compile(r"[A-Za-z_$][\w.$-]{0,63}")
 
 
 def _snapshot(state: ChatState) -> ChatState:
