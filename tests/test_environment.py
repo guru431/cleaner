@@ -20,6 +20,21 @@ def test_windows_temp_off_system_drive(tmp_path, pytestconfig):
         assert tmp_path.drive.lower() != system
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="временные файлы Cargo на Windows")
+def test_windows_build_temp_respects_other_drives(tmp_path, monkeypatch):
+    from native import build
+
+    system = "C:" if tmp_path.drive.upper() != "C:" else "D:"
+    monkeypatch.setenv("SystemDrive", system)
+    monkeypatch.setattr(tempfile, "tempdir", system + "\\Temp")
+    folder = tmp_path / ".tmp"
+    assert build.temp_environment(tmp_path) == dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(folder))
+    assert folder.is_dir()
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    assert build.temp_environment(tmp_path) == {}
+
+
 def test_tldextract_works_offline_with_bundled_list():
     extract = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None, extra_suffixes=("local",))
     public = extract("srv-dc01.msk.corp.contoso.ru")
