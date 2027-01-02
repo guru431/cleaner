@@ -3,6 +3,7 @@
 //! silently change which host is pinned.
 use super::*;
 use crate::{gateway::network, text::space};
+use pyo3::exceptions::PyOSError;
 use std::net::IpAddr;
 
 fn ip(value: &str) -> Option<IpAddr> {
@@ -18,6 +19,51 @@ fn ip(value: &str) -> Option<IpAddr> {
 #[pyfunction]
 fn local_loopback(host: &str) -> bool {
     host == "localhost" || ip(host).is_some_and(|addr| addr.to_canonical().is_loopback())
+}
+
+#[pyfunction]
+fn agent_checked_url<'py>(
+    url: &str,
+    trusted: Option<&Obj<'py>>,
+    split: &Obj<'py>,
+    http: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    // Validate the port with urlsplit and return the exact object that
+    // passed the HTTP transport parser. Pinning never parses it again.
+    let parse = || -> PyResult<_> {
+        let parts = split.call1((url,))?;
+        let parsed = http.call_method1("URL", (url,))?;
+        let port = parts.getattr("port")?.extract::<Option<u16>>()?;
+        Ok((parts, parsed, port))
+    };
+    let py = http.py();
+    let (parts, parsed, port) = match parse() {
+        Err(error)
+            if error.is_instance_of::<PyValueError>(py)
+                || error.is_instance(py, &http.getattr("InvalidURL")?) =>
+        {
+            return Err(invalid("Недопустимый адрес или порт"));
+        }
+        result => result?,
+    };
+    agent_check_url(
+        url,
+        &parts,
+        parsed.getattr("host")?.extract()?,
+        port,
+        trusted,
+    )?;
+    Ok(parsed)
+}
+
+pub(super) fn provider_url<'py>(py: Python<'py>, url: &str) -> PyResult<Obj<'py>> {
+    let adapter = py.import("cleaner.egress.cloud")?;
+    agent_checked_url(
+        url,
+        None,
+        &adapter.getattr("urlsplit")?,
+        &adapter.getattr("httpx")?,
+    )
 }
 
 #[pyfunction]
@@ -193,7 +239,38 @@ fn agent_target(parsed: &Obj<'_>) -> PyResult<(String, i64, bool)> {
 }
 
 #[pyfunction]
-fn agent_pin<'py>(
+pub(super) fn upstream_address(py: Python<'_>, url: &str) -> PyResult<(String, i64)> {
+    let (host, port, _) = agent_target(&provider_url(py, url)?)?;
+    Ok((host, port))
+}
+
+#[pyfunction]
+fn agent_public_target<'py>(
+    url: &str,
+    resolve: &Obj<'py>,
+    stream: &Obj<'py>,
+    target: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let py = resolve.py();
+    let (host, port, literal) = agent_target(&provider_url(py, url)?)?;
+    let address = if literal {
+        host.clone()
+    } else {
+        let options = PyDict::new(py);
+        options.set_item("type", stream)?;
+        let records = match resolve.call((&host, port), Some(&options)) {
+            Err(error) if error.is_instance_of::<PyOSError>(py) => {
+                return Err(invalid("имя провайдера не разрешилось"));
+            }
+            records => records?,
+        };
+        agent_resolved(py, &records)?
+    };
+    target.call1((url, host, port, address))
+}
+
+#[pyfunction]
+pub(super) fn agent_pin<'py>(
     parsed: &Obj<'py>,
     target: &Obj<'py>,
 ) -> PyResult<(Obj<'py>, Dict<'py>, Dict<'py>)> {
@@ -217,6 +294,17 @@ fn agent_pin<'py>(
 }
 
 #[pyfunction]
+pub(super) fn provider_session<'py>(
+    py: Python<'py>,
+    base_url: &str,
+    seed: &str,
+) -> PyResult<Dict<'py>> {
+    let adapter = py.import("cleaner.egress.cloud")?;
+    let parsed = adapter.call_method1("urlsplit", (base_url,))?;
+    agent_session_headers(&parsed, seed, adapter.getattr("SESSION_HEADERS")?.cast()?)
+}
+
+#[pyfunction]
 fn agent_session_headers<'py>(
     parsed: &Obj<'py>,
     seed: &str,
@@ -234,13 +322,17 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(
         m,
         local_loopback,
+        agent_checked_url,
         agent_check_url,
         agent_upstream,
         agent_resolved,
         agent_host_header,
         agent_raw_host,
         agent_target,
+        upstream_address,
+        agent_public_target,
         agent_pin,
+        provider_session,
         agent_session_headers
     );
     Ok(())

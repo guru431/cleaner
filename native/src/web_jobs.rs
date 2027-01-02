@@ -2,6 +2,8 @@
 use super::{
     Dict, Obj,
     admin::http_error,
+    protocol::locale::ChatDisplay,
+    response::{json, web_page},
     state::{job_batches, job_positions},
 };
 use crate::service::fields;
@@ -42,16 +44,9 @@ fn cancel_job(pools: &Obj<'_>, owner: &str, job: &str) -> PyResult<()> {
     Err(http_error(pools.py(), 404, "Задание не найдено")?)
 }
 
-#[pyfunction]
-fn jobs_snapshot<'py>(
-    request: &Obj<'py>,
-    owner: &str,
-    names: &Dict<'py>,
-    tr: &Obj<'py>,
-    display: &Obj<'py>,
-    progress: &Obj<'py>,
-) -> PyResult<Dict<'py>> {
+fn jobs_snapshot<'py>(request: &Obj<'py>, owner: &str, names: &Dict<'py>) -> PyResult<Dict<'py>> {
     let py = request.py();
+    let display = ChatDisplay::new(request)?;
     let state = request.getattr("app")?.getattr("state")?;
     let repo = state.getattr("repo")?;
     let (batches, active) = job_batches(&repo.call_method1("recent_batches", (owner,))?)?;
@@ -67,16 +62,13 @@ fn jobs_snapshot<'py>(
                 "item",
                 (chat.getattr("id")?, job.as_any().get_item("item_id")?),
             )?;
-            job.set_item(
-                "chat_title",
-                display.call1((request, chat))?.getattr("title")?,
-            )?;
+            job.set_item("chat_title", display.chat(&chat)?.getattr("title")?)?;
             let name = names.call_method1("get", (job.as_any().get_item("kind")?, "Обработка"))?;
-            job.set_item("name", tr.call1((name,))?)?;
+            job.set_item("name", display.tr.call1((name,))?)?;
             if item.is_none() {
                 job.set_item("progress", "")?;
             } else {
-                job.set_item("progress", progress.call1((tr, item.getattr("meta")?))?)?;
+                job.set_item("progress", display.progress(item.getattr("meta")?.cast()?)?)?;
             }
             rows.append(job)?;
         }
@@ -113,13 +105,7 @@ fn job_status<'py>(batches: &Dict<'py>) -> PyResult<Dict<'py>> {
 
 /// Polls expose aggregate counts. Only build a replacement HTML fragment
 /// when the client reports an older version of the list.
-#[pyfunction]
-fn jobs_update<'py>(
-    request: &Obj<'py>,
-    viewer: &Obj<'py>,
-    snapshot: &Dict<'py>,
-    render: &Obj<'py>,
-) -> PyResult<()> {
+fn jobs_update<'py>(request: &Obj<'py>, viewer: &Obj<'py>, snapshot: &Dict<'py>) -> PyResult<()> {
     let owner = viewer.getattr("user")?.getattr("id")?;
     let pools = request
         .getattr("app")?
@@ -137,16 +123,32 @@ fn jobs_update<'py>(
     if since.is_truthy()? && !since.eq(snapshot.as_any().get_item("version")?)? {
         let fields =
             fields!(request.py(),"jobs"=>snapshot.as_any().get_item("jobs")?,"batches"=>batches);
-        let response = render.call((request, "_job_list.html", viewer), Some(&fields))?;
+        let response = web_page(request, "_job_list.html", viewer, 200, Some(&fields))?;
         snapshot.set_item("html", response.getattr("body")?.call_method0("decode")?)?;
     }
     Ok(())
 }
 
+#[pyfunction]
+fn jobs_response<'py>(
+    request: &Obj<'py>,
+    viewer: &Obj<'py>,
+    names: &Dict<'py>,
+    poll: bool,
+) -> PyResult<Obj<'py>> {
+    let owner = viewer.getattr("user")?.getattr("id")?;
+    let snapshot = jobs_snapshot(request, owner.extract()?, names)?;
+    if poll {
+        jobs_update(request, viewer, &snapshot)?;
+        let headers = fields!(request.py(), "Cache-Control" => "no-store");
+        return json(&snapshot, 200, Some(&headers));
+    }
+    web_page(request, "jobs.html", viewer, 200, Some(&snapshot))
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(jobs_update, m)?)?;
+    m.add_function(wrap_pyfunction!(jobs_response, m)?)?;
     m.add_function(wrap_pyfunction!(queued_jobs, m)?)?;
     m.add_function(wrap_pyfunction!(cancel_job, m)?)?;
-    m.add_function(wrap_pyfunction!(jobs_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(job_status, m)?)
 }

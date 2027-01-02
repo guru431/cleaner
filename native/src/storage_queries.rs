@@ -161,8 +161,7 @@ fn lookup_key<'py>(repo: &Obj<'py>, sql: &str, value: &str) -> PyResult<Option<O
     if row.is_none() {
         return Ok(None);
     }
-    let layers = class(repo.py(), "KEY_LAYERS")?;
-    access::api_key(global(repo)?.as_bytes(), &row, layers.cast::<PyDict>()?).map(Some)
+    access::api_key(global(repo)?.as_bytes(), &row, &key_layers(repo.py())?).map(Some)
 }
 
 fn ids(rows: Obj<'_>) -> PyResult<Vec<String>> {
@@ -243,7 +242,7 @@ impl RepositoryQueries {
         let py = slf.py();
         let elapsed = py
             .import("datetime")?
-            .call_method1("timedelta", (class(py, "LEDGER_DAYS")?,))?;
+            .call_method1("timedelta", (LEDGER_DAYS,))?;
         let now = slf.getattr("clock")?.call_method0("now")?;
         stamp(&now.call_method1("__sub__", (elapsed,))?)
     }
@@ -316,6 +315,13 @@ impl RepositoryQueries {
         Ok("busy")
     }
 
+    fn reading(slf: &Bound<'_, Self>) -> snapshots::Reading {
+        snapshots::Reading {
+            repo: slf.as_any().clone().unbind(),
+            active: false,
+        }
+    }
+
     fn _finish_reading(slf: &Bound<'_, Self>) -> PyResult<()> {
         let due = {
             let _lock = lock(slf.as_any())?;
@@ -386,7 +392,7 @@ impl RepositoryQueries {
         let options = fields!(py, "chat_id" => &id, "net_key" => PyBytes::new(py, &*net),
             "label_style" => label, "written" => matches!(kind, "agent" | "client"));
         let state = class(py, "ChatState")?.call((), Some(&options))?;
-        let raw = class(py, "state_to_json")?.call1((state,))?;
+        let raw = crate::codec::encode_state(&state)?;
         let now = match created_at {
             Some(time) => stamp(time)?,
             None => Self::_now(slf)?,
@@ -398,7 +404,7 @@ impl RepositoryQueries {
             &id,
             user_id,
             title,
-            raw.extract()?,
+            &raw,
             (&now, kind),
         )?;
         Ok(id)
@@ -538,12 +544,12 @@ impl RepositoryQueries {
                 updated_items.unwrap_or_else(empty),
                 ledger.unwrap_or_else(empty),
             );
-            let raw = class(py, "state_to_json")?.call1((state,))?;
+            let raw = crate::codec::encode_state(state)?;
             if !super::commit_chat(
                 slf.getattr("conn")?,
                 key,
                 chat_id,
-                raw.extract()?,
+                &raw,
                 version,
                 now,
                 changes,
@@ -611,7 +617,7 @@ impl RepositoryQueries {
         let day = now.call_method0("date")?.call_method0("isoformat")?;
         if slf.getattr("_audit_purged")?.ne(&day)? {
             let py = slf.py();
-            let days = class(py, "AUDIT_DAYS")?.extract::<i64>()?;
+            let days = AUDIT_DAYS;
             let conn = slf.getattr("conn")?;
             database::atomic(&conn, || {
                 let elapsed = py.import("datetime")?.call_method1("timedelta", (days,))?;
@@ -991,7 +997,7 @@ impl RepositoryQueries {
         access::api_keys(
             slf.as_any(),
             global(slf.as_any())?.as_bytes(),
-            class(slf.py(), "KEY_LAYERS")?.cast::<PyDict>()?,
+            &key_layers(slf.py())?,
             user_id,
         )
     }
@@ -1179,7 +1185,7 @@ impl RepositoryQueries {
         let _lock = lock(slf.as_any())?;
         let key = Self::_dek(slf, chat_id)?;
         let value = digest.call_method1("encode", ("ascii",))?;
-        let raw = class(slf.py(), "state_to_json")?.call1((state,))?;
+        let raw = crate::codec::encode_state(state)?;
         chat_rows::save_manual_transfer(
             &slf.getattr("conn")?,
             key.as_bytes(),
@@ -1187,7 +1193,7 @@ impl RepositoryQueries {
             transfer_id,
             value.extract()?,
             count,
-            raw.extract()?,
+            &raw,
         )
     }
 
@@ -1262,7 +1268,7 @@ impl RepositoryQueries {
     ) -> PyResult<String> {
         let py = slf.py();
         let id = uuid(py)?;
-        let defaults = class(py, "KEY_LAYERS")?.cast_into::<PyDict>()?;
+        let defaults = key_layers(py)?;
         let layers = layers
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| defaults.clone());
@@ -1554,7 +1560,7 @@ impl RepositoryQueries {
 
     fn internal_suffixes<'py>(slf: &Bound<'py, Self>) -> PyResult<Obj<'py>> {
         let py = slf.py();
-        let data = slf.call_method1("setting", (class(py, "SUFFIXES_KEY")?,))?;
+        let data = slf.call_method1("setting", (SUFFIXES_KEY,))?;
         if !data.is_truthy()? {
             return Ok(PyTuple::empty(py).into_any());
         }
@@ -1573,8 +1579,7 @@ impl RepositoryQueries {
                 .call_method1("set_extra_suffixes", (&suffixes,))?
                 .is_truthy()?
         {
-            py.import("cleaner.core.cache")?
-                .call_method0("clear_strings")?;
+            crate::pipeline::clear_strings(py)?;
         }
         shared::settings(
             slf.as_any(),
@@ -1732,16 +1737,18 @@ impl RepositoryQueries {
         if row.is_none() {
             return Ok(None);
         }
-        let args = PyTuple::new(
-            slf.py(),
-            [
-                row.get_item(0)?,
-                row.get_item(1)?,
-                row.get_item(2)?,
-                row.get_item(3)?,
-            ],
-        )?;
-        class(slf.py(), "StudioSession")?.call1(args).map(Some)
+        Ok(Some(
+            Bound::new(
+                slf.py(),
+                records::StudioSession {
+                    issuer: row.get_item(0)?.extract()?,
+                    subject: row.get_item(1)?.extract()?,
+                    checked_at: row.get_item(2)?.extract()?,
+                    access_token_enc: row.get_item(3)?.extract()?,
+                },
+            )?
+            .into_any(),
+        ))
     }
     fn studio_session_token<'py>(
         slf: &Bound<'py, Self>,
@@ -2012,15 +2019,14 @@ impl RepositoryQueries {
     }
 
     fn layer_defaults<'py>(slf: &Bound<'py, Self>) -> PyResult<Dict<'py>> {
-        let defaults = class(slf.py(), "DEFAULT_LAYERS")?;
+        let defaults = default_chat_layers(slf.py())?;
         let raw = slf.call_method1("setting", ("layers.default",))?;
-        access::layer_defaults(defaults.cast::<PyDict>()?, &raw)
+        access::layer_defaults(&defaults, &raw)
     }
     fn set_layer_defaults(slf: &Bound<'_, Self>, values: &Obj<'_>) -> PyResult<()> {
         let layers = PyDict::new(slf.py());
-        for name in class(slf.py(), "DEFAULT_LAYERS")?.try_iter()? {
-            let name = name?;
-            layers.set_item(&name, values.get_item(&name)?.is_truthy()?)?;
+        for name in crate::service::LAYERS {
+            layers.set_item(name, values.get_item(name)?.is_truthy()?)?;
         }
         slf.call_method1(
             "set_setting",
@@ -2037,7 +2043,7 @@ impl RepositoryQueries {
         }
     }
     fn set_label_style(slf: &Bound<'_, Self>, style: &str) -> PyResult<()> {
-        if !class(slf.py(), "LABEL_STYLES")?.contains(style)? {
+        if !LABEL_STYLES.contains(&style) {
             return Err(PyValueError::new_err(style.to_owned()));
         }
         slf.call_method1("set_setting", ("labels.style", style))?;

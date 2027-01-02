@@ -7,7 +7,7 @@ from fastapi.responses import RedirectResponse, Response
 
 from cleaner.agent_service import CLIENT, GATEWAY_PROTOCOLS, gateway_access
 from cleaner.native import rust
-from cleaner.web.deps import Viewer, get_form, get_viewer, page, repo_of
+from cleaner.web.deps import Viewer, get_form, get_viewer, repo_of
 from cleaner.web.i18n import for_request
 
 router = APIRouter()
@@ -32,18 +32,13 @@ IssuedKeys = rust.IssuedKeys
 @router.get("/keys")
 def keys(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
     """Пользователь видит свои ключи, администратор — все, с владельцем."""
-    context = rust.web_keys_page(request, viewer, for_request(request), GATEWAY_PROTOCOLS)
-    response = page(request, "keys.html", viewer, **context)
-    response.headers["cache-control"] = "no-store"
-    response.headers["referrer-policy"] = "no-referrer"
-    return response
+    return rust.web_keys_page(request, viewer, for_request(request), GATEWAY_PROTOCOLS)
 
 
 @router.post("/keys")
 def create_key(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
-    ticket = rust.issue_key(request.app.state, viewer, form, set(SUBSCRIPTION_NAMES), CLIENT,
-                            gateway_access, for_request(request))
-    return RedirectResponse(f"/keys?issued={ticket}", status_code=303, headers={"cache-control": "no-store"})
+    return rust.issue_key(request.app.state, viewer, form, set(SUBSCRIPTION_NAMES), CLIENT,
+                          gateway_access, for_request(request))
 
 
 @router.post("/keys/revoke-all")

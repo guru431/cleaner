@@ -39,8 +39,14 @@ pub(super) fn identity(
 }
 
 #[pyfunction]
-fn agent_identity(node: &Obj<'_>, role: &str, kind: &str, key: Option<&str>) -> PyResult<String> {
-    identity(node, role, kind, key)
+fn agent_identity(py: Python<'_>, unit: &walk::AgentUnit) -> PyResult<String> {
+    let key = unit.key(py)?;
+    identity(
+        unit.node.bind(py),
+        &unit.role,
+        &unit.kind,
+        key.as_ref().map(|k| k.extract()).transpose()?,
+    )
 }
 
 fn schema_root(path: &[&str]) -> bool {
@@ -262,15 +268,16 @@ fn fragment_path(path: &[Obj<'_>]) -> PyResult<Vec<String>> {
 }
 
 #[pyfunction]
+#[pyo3(signature=(body, path=Vec::new(), *, schema=false, names=false))]
 fn agent_validate_fragment(
-    node: &Obj<'_>,
+    body: &Obj<'_>,
     path: Vec<Obj<'_>>,
     schema: bool,
     names: bool,
 ) -> PyResult<()> {
     let path = fragment_path(&path)?;
     validate(
-        node,
+        body,
         &path.iter().map(String::as_str).collect::<Vec<_>>(),
         schema,
         names,
@@ -658,6 +665,7 @@ fn raw_fields(out: &Strings<'_>, body: &Dict<'_>, u: &Unit<'_>) -> PyResult<()> 
 }
 
 #[pyfunction]
+#[pyo3(signature=(body, protocol, frozen=Vec::new()))]
 pub(super) fn agent_checked<'py>(
     body: &Dict<'py>,
     protocol: &str,

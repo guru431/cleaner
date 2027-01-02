@@ -20,6 +20,57 @@ impl From<usize> for Step {
 }
 pub(super) type Path = Vec<Step>;
 
+// Public protocol adapters and the journal use the same immutable view.
+// The node remains a reference to the original insertion-ordered JSON tree.
+#[pyclass(frozen, get_all, name = "Unit", module = "cleaner.core.agent.walk")]
+pub(super) struct AgentUnit {
+    pub path: Py<PyTuple>,
+    pub role: String,
+    pub kind: String,
+    pub node: Py<PyAny>,
+}
+
+#[pymethods]
+impl AgentUnit {
+    #[new]
+    pub fn new(path: Py<PyTuple>, role: String, kind: String, node: Py<PyAny>) -> Self {
+        Self {
+            path,
+            role,
+            kind,
+            node,
+        }
+    }
+
+    #[getter]
+    fn keyed(&self, py: Python<'_>) -> PyResult<bool> {
+        Ok(self.key(py)?.is_some())
+    }
+
+    fn __eq__(&self, other: &Self, py: Python<'_>) -> PyResult<bool> {
+        Ok(self.role == other.role
+            && self.kind == other.kind
+            && self.path.bind(py).eq(other.path.bind(py))?
+            && self.node.bind(py).eq(other.node.bind(py))?)
+    }
+
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        (&self.path, &self.role, &self.kind, &self.node)
+            .into_pyobject(py)?
+            .hash()
+    }
+}
+
+impl AgentUnit {
+    pub fn key<'py>(&self, py: Python<'py>) -> PyResult<Option<Obj<'py>>> {
+        if self.kind != "other" {
+            return Ok(None);
+        }
+        let last = self.path.bind(py).as_any().get_item(-1)?;
+        Ok(last.is_instance_of::<PyString>().then_some(last))
+    }
+}
+
 pub(super) fn path<'py>(py: Python<'py>, steps: &[Step]) -> PyResult<Bound<'py, PyTuple>> {
     let parts: Vec<_> = steps
         .iter()
@@ -218,6 +269,16 @@ fn agent_part(node: &Obj<'_>) -> PyResult<&'static str> {
 #[pyfunction]
 fn agent_bare<'py>(node: &Obj<'py>) -> PyResult<Obj<'py>> {
     without(node, &["cache_control"])
+}
+
+#[pyfunction]
+fn agent_text_block<'py>(text: &Obj<'py>) -> PyResult<Obj<'py>> {
+    block("text", text)
+}
+
+#[pyfunction]
+fn agent_is_media(block: &Obj<'_>) -> PyResult<bool> {
+    Ok(agent_part(block)? == "media")
 }
 
 #[pyfunction]
@@ -609,6 +670,7 @@ pub(super) fn agent_rebuild<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<AgentUnit>()?;
     export!(
         m,
         agent_units,
@@ -616,6 +678,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         agent_function_name,
         agent_part,
         agent_bare,
+        agent_text_block,
+        agent_is_media,
         parsed,
         agent_first,
         agent_instruction,

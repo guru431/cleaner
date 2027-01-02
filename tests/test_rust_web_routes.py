@@ -10,6 +10,37 @@ from fastapi import HTTPException
 from cleaner.core.types import EntityType
 from cleaner.native import rust
 from cleaner.storage.repo import DictionaryRow
+from cleaner.web.jobs import Jobs
+
+
+def test_job_setup_failure_returns_reservation_before_executor_submission(clock):
+    def broken_args():
+        yield "synthetic"
+        raise ValueError("invalid input")
+
+    pool = Jobs(now=clock.now)
+    try:
+        reservation = pool.budget.reserve("user", 128)
+        with pytest.raises(ValueError, match="invalid input"):
+            pool.submit_reserved(lambda: None, broken_args(), reservation, user="user")
+        assert pool.budget.usage() == (0, 0) and pool.owned("user") == []
+    finally:
+        pool.shutdown()
+
+
+def test_agent_stream_closes_once_when_consumer_leaves_between_reads():
+    closed = []
+    reply = SimpleNamespace(events=iter([b"first", b"second"]), close=lambda: closed.append(True))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delivery = rust.AgentStreamDelivery(pool, reply)
+        first = delivery.read()
+        with pytest.raises(RuntimeError):
+            delivery.read()
+        assert delivery.received(first.result(timeout=2))
+        delivery.close()  # ASGI response
+        delivery.close()  # generator finalizer
+        assert delivery.read() is None
+    assert closed == [True] and next(reply.events) == b"second"
 
 
 def test_only_one_parallel_request_can_redeem_a_key_ticket(clock):
@@ -19,6 +50,18 @@ def test_only_one_parallel_request_can_redeem_a_key_ticket(clock):
         results = list(readers.map(lambda _: store.take("session", ticket), range(8)))
     assert results.count(("key", "synthetic")) == 1
     assert results.count(None) == 7
+
+
+def test_api_poll_observes_deadline_and_deletion_without_decrypting_pending_items():
+    statuses = iter(("queued", "running", None))
+    repo = SimpleNamespace(item_status=lambda chat, item: next(statuses))
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)))
+    assert rust.api_poll(request, "chat", "item", 3, lambda: 2) is None
+    response = rust.api_poll(request, "chat", "item", 3, lambda: 3)
+    assert response.status_code == 202 and response.body == b'{"item_id":"item","status":"running"}'
+    with pytest.raises(HTTPException) as error:
+        rust.api_poll(request, "chat", "item", 3, lambda: 4)
+    assert error.value.status_code == 404
 
 
 def test_send_keeps_later_exclusions_and_local_consent_separate():

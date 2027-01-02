@@ -362,9 +362,10 @@ pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRe
         py: Python<'_>,
         text: &str,
         ctx: &Bound<'_, PyAny>,
-        mut excluded: Words,
-    ) -> PyResult<Vec<Detected>> {
+    ) -> PyResult<Vec<super::Span>> {
+        let mut excluded = Words::new();
         let domains = if text.contains('@') || text.contains("%40") {
+            excluded.extend(super::vocabulary::URL_LOGINS.iter().cloned());
             excluded.extend(
                 ctx.getattr("builtin")?
                     .getattr("builtin_accounts")?
@@ -374,8 +375,15 @@ pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRe
         } else {
             Words::new()
         };
-        py.detach(|| scan(text, &excluded, &domains))
-            .ok_or_else(invalid)
+        let rows = py
+            .detach(|| scan(text, &excluded, &domains))
+            .ok_or_else(invalid)?;
+        super::Span::from_rows(
+            py,
+            "rules",
+            rows.into_iter()
+                .map(|(a, b, t, validated)| (a, b, t, validated, true)),
+        )
     }
     m.add_function(wrap_pyfunction!(detect_rules, m)?)?;
     Ok(())

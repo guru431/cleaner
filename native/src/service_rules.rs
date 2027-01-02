@@ -10,6 +10,17 @@ use pyo3::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+pub(super) const UNDOABLE: &[(&str, &str)] = &[
+    ("split", "разделение человека по вхождениям"),
+    ("mask", "скрыть значение во всём чате"),
+    ("unmask", "снять замену во всём чате"),
+    ("retype", "сменить тип"),
+    ("merge", "присоединить сущность"),
+    ("restore_value", "значение при восстановлении"),
+];
+const UNDO_STALE: &str = "Отменить последнюю правку нельзя: после неё в чате записано новое — текст, ответ, отправка, очистка заново. Снимок до правки этого не содержит, и отмена потеряла бы новые замены. Измените правило заново";
+const NOTHING_TO_UNDO: &str = "Отменять нечего: последнюю правку уже отменили или правок не было";
+
 fn input<'py>(items: &List<'py>, id: &str) -> PyResult<Option<Obj<'py>>> {
     for row in items {
         if row.getattr("id")?.eq(id)?
@@ -96,9 +107,7 @@ fn change(
     {
         return reject(
             py,
-            py.import("cleaner.service")?
-                .getattr("_WRITTEN")?
-                .extract()?,
+            "в чате агента разные написания — разные замены: объединять и менять значение нельзя",
         );
     }
     match action {
@@ -166,30 +175,31 @@ fn change(
     Ok(())
 }
 
+// A submitted preview binds a chat version to the settings used for it.
+// The web layer and the service accept exactly the same format.
+pub(crate) fn edit_revision(raw: &str) -> Option<(i64, &str)> {
+    let (version, digest) = raw.split_once('.')?;
+    if !(1..=18).contains(&version.len())
+        || !version.bytes().all(|c| c.is_ascii_digit())
+        || digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    Some((version.parse().ok()?, digest))
+}
+
 fn version(value: &Obj<'_>) -> PyResult<(Option<i64>, String)> {
     let py = value.py();
     if !value.is_instance_of::<PyString>() {
         return Ok((value.extract()?, String::new()));
     }
-    let Some((number, digest)) = value.extract::<&str>()?.split_once('.') else {
+    let Some((number, digest)) = edit_revision(value.extract()?) else {
         return changed(py);
     };
-    if !py
-        .import("cleaner.service")?
-        .getattr("EDIT_PREVIEW_VERSION")?
-        .call_method1("fullmatch", (value,))?
-        .is_truthy()?
-    {
-        return changed(py);
-    }
-    Ok((
-        Some(
-            number
-                .parse()
-                .map_err(|_| PyValueError::new_err("invalid version"))?,
-        ),
-        digest.to_owned(),
-    ))
+    Ok((Some(number), digest.to_owned()))
 }
 
 fn fingerprint(settings: &Obj<'_>, on: &Dict<'_>) -> PyResult<String> {
@@ -221,7 +231,6 @@ fn chat_edit<'py>(
     done: &Dict<'py>,
 ) -> PyResult<List<'py>> {
     let py = state.py();
-    let service = py.import("cleaner.service")?;
     if !expected.is_empty() && fingerprint(settings, on)? != expected {
         return changed(py);
     }
@@ -231,8 +240,8 @@ fn chat_edit<'py>(
     for rule in state.getattr("rules")?.try_iter()? {
         before.add(rule?)?;
     }
-    if !dry && service.getattr("UNDOABLE")?.contains(action)? {
-        done.set_item("before", service.getattr("state_to_json")?.call1((state,))?)?;
+    if !dry && UNDOABLE.iter().any(|&(name, _)| name == action) {
+        done.set_item("before", crate::codec::state_to_json(py, state)?)?;
     }
     change(state, items, action, args)?;
     let added = PyDict::new(py);
@@ -290,10 +299,11 @@ fn edit_updates<'py>(
     let py = state.py();
     if let Some(kind) = held {
         let policy = settings.getattr("policies")?.get_item(kind)?;
-        let label = py
-            .import("cleaner.service")?
-            .getattr("_STRICT_POLICIES")?
-            .get_item(policy)?;
+        let label = match policy.extract::<&str>()? {
+            "hide" => "скрывать без восстановления",
+            "block" => "блокировать",
+            _ => return Err(PyKeyError::new_err("unknown restrictive policy")),
+        };
         return reject(
             py,
             &format!(
@@ -371,38 +381,32 @@ fn preview_edit<'py>(
         &state, &items, &settings, on, action, arguments, expected, true, done,
     )?;
     let digest = fingerprint(&settings, on)?;
-    let changes = service
-        .getattr("_changes")?
-        .call1((done.as_any().get_item("pairs")?, items))?;
-    let preview = service.getattr("EditPreview")?.call(
-        (
-            action,
-            format!("{current}.{digest}"),
-            changes,
-            done.as_any().get_item("leaks")?,
-        ),
-        Some(&fields!(py, "snapshots" => fixed)),
-    )?;
+    let changes = super::text_changes(done.as_any().get_item("pairs")?.extract()?, &items)?;
+    let mut preview = super::previews::EditPreview::new(
+        py,
+        action.into(),
+        format!("{current}.{digest}")
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+        changes.unbind(),
+        done.as_any().get_item("leaks")?.extract()?,
+        0,
+        fixed,
+        None,
+    );
     if !previous.is_empty() {
         let after = service
             .getattr("restore_answers")?
             .call1((state, settings))?;
-        let mut changed = 0;
         for (original, old) in previous {
             let text = after.call1((original,))?.getattr("text")?;
             if text.ne(&old)? {
-                changed += 1;
-                if changed <= 3 {
-                    preview
-                        .getattr("examples")?
-                        .cast::<PyList>()?
-                        .append(service.getattr("_example")?.call1((old, text))?)?;
-                }
+                preview.changed_answer(py, old.extract()?, text.extract()?)?;
             }
         }
-        preview.setattr("answers", changed)?;
     }
-    Ok(preview)
+    Ok(Bound::new(py, preview)?.into_any())
 }
 
 #[pyfunction]
@@ -534,15 +538,21 @@ pub(super) fn run_edit<'py>(
     if !summary {
         return Ok(None);
     }
-    let classes = py.import("cleaner.service")?;
-    let changes = classes
-        .getattr("_changes")?
-        .call1((data.get_item("pairs")?, data.get_item("items")?))?;
-    Ok(Some(
-        classes
-            .getattr("EditPreview")?
-            .call1((action, committed, changes, leaks))?,
-    ))
+    let changes = super::text_changes(
+        data.get_item("pairs")?.extract()?,
+        data.get_item("items")?.cast()?,
+    )?;
+    let preview = super::previews::EditPreview::new(
+        py,
+        action.into(),
+        committed.into_pyobject(py)?.into_any().unbind(),
+        changes.unbind(),
+        leaks.extract()?,
+        0,
+        0,
+        None,
+    );
+    Ok(Some(Bound::new(py, preview)?.into_any()))
 }
 
 pub(super) fn undo_edit<'py>(
@@ -553,7 +563,6 @@ pub(super) fn undo_edit<'py>(
     dry: bool,
 ) -> PyResult<Obj<'py>> {
     let py = service.py();
-    let classes = py.import("cleaner.service")?;
     let repo = service.getattr("repo")?;
     let snapshot = repo.call_method1("undo_snapshot", (chat,))?;
     let expected = || self::version(version).map(|pair| pair.0);
@@ -562,19 +571,14 @@ pub(super) fn undo_edit<'py>(
             && repo
                 .call_method1("chat_version", (chat,))?
                 .ne(expected()?)?;
-        let message = if stale {
-            "_UNDO_STALE"
-        } else {
-            "_NOTHING_TO_UNDO"
-        };
-        return reject(py, classes.getattr(message)?.extract()?);
+        return reject(py, if stale { UNDO_STALE } else { NOTHING_TO_UNDO });
     }
     let (before, kind, made, current): (Obj, Obj, Obj, Obj) = snapshot.extract()?;
     if made.ne(current)? {
         if !dry {
             repo.call_method1("clear_undo", (chat, made))?;
         }
-        return reject(py, classes.getattr("_UNDO_STALE")?.extract()?);
+        return reject(py, UNDO_STALE);
     }
     if !version.is_none() && made.ne(expected()?)? {
         return changed(py);

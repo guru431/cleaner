@@ -6,13 +6,10 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import lru_cache
 
-from cleaner.core.detect.base import DetectContext
-from cleaner.core.detect.infra import well_known
-from cleaner.core.types import EntityType, Settings
+from cleaner.core.types import EntityType
 from cleaner.native import rust
 
 @dataclass(frozen=True)
@@ -41,13 +38,7 @@ Predict = Callable[[str], list[Predicted]]
 CLASSES = tuple(rust.eval_classes())
 
 
-@lru_cache(maxsize=1)
-def class_table():
-    return rust.eval_class_table(list(EntityType))
-
-
-def entity_classes(mentions: Iterable[tuple[EntityType, str, str]]) -> tuple[str, ...]:
-    return tuple(rust.eval_entity_classes(list(mentions), class_table()))
+entity_classes = rust.eval_entity_classes
 
 
 @dataclass
@@ -70,28 +61,7 @@ class Report:
     overmasked: int = 0           # из них заменено
 
 
-def covered(start: int, end: int, ranges: Sequence[tuple[int, int]]) -> bool:
-    """Фрагмент [start, end) целиком закрыт объединением найденных."""
-    return rust.eval_covered(start, end, ranges)
-
-
-def _candidates(text: str) -> list[tuple[int, int]]:
-    """Версии, коды ошибок и общеизвестные имена — по тому же правилу, что слой 3 (infra.well_known): ресурс арендатора
-    под общеизвестным доменом («romashka-sql.database.windows.net») кандидатом лишней замены не считается."""
-    return rust.eval_candidates(text, well_known, DetectContext(Settings()))
-
-
-def evaluate(
-    examples: Sequence[Example], predict: Predict, observe: Callable[[tuple[str, ...], bool], None] | None = None,
-    *, strict_predict: Predict | None = None, identifiers=(),
-) -> Report:
-    return rust.eval_rows(examples, class_table(), predict, observe, strict_predict, identifiers)
-
-
-def recall_by_class(report: Report) -> dict[str, float]:
-    return {title: hidden / total for title, (hidden, total) in report.classes.items() if total}
-
-
-def interval(hidden: int, total: int) -> tuple[float, float] | None:
-    """Descriptive 95% Wilson interval; entity dependence limits generalization."""
-    return rust.eval_interval(hidden, total)
+covered = rust.eval_covered
+evaluate = rust.eval_rows
+recall_by_class = rust.eval_recall
+interval = rust.eval_interval

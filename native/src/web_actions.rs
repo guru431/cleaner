@@ -247,7 +247,6 @@ fn chat_answer(state: &Obj<'_>, chat: &str, viewer: &Obj<'_>, form: &Dict<'_>) -
     ))
 }
 
-#[pyfunction]
 fn revise_text<'py>(
     service: &Obj<'py>,
     chat: &str,
@@ -287,6 +286,25 @@ fn revise_text<'py>(
         }
         other => service_result(py, other, 409, MISSING_ITEM).map(|_| None),
     }
+}
+
+#[pyfunction]
+fn revision_response<'py>(
+    request: &Obj<'py>,
+    chat: &str,
+    viewer: &Obj<'py>,
+    item: &str,
+    form: &Dict<'py>,
+) -> PyResult<Obj<'py>> {
+    use super::response::{redirect, state, web_page};
+    let actor = viewer.getattr("user")?.getattr("id")?;
+    let service = state(request)?.getattr("service")?;
+    let Some(choice) = revise_text(&service, chat, actor.extract()?, item, form)? else {
+        return redirect(request.py(), &format!("/chats/{chat}#item-{item}"));
+    };
+    let fields =
+        fields!(request.py(), "choice" => choice, "form" => form, "cid" => chat, "item_id" => item);
+    web_page(request, "confirm_revision.html", viewer, 200, Some(&fields))
 }
 
 #[pyfunction]
@@ -364,7 +382,6 @@ fn item_action(
     Ok(target)
 }
 
-#[pyfunction]
 pub(super) fn gateway_ready(state: &Obj<'_>) -> PyResult<bool> {
     let engines = state.getattr("engines")?;
     Ok(!engines.is_none()
@@ -399,7 +416,6 @@ fn item_progress<'py>(
     chat: &str,
     item: &str,
     tr: &Obj<'py>,
-    progress: &Obj<'py>,
 ) -> PyResult<Dict<'py>> {
     let item = repo.call_method1("item", (chat, item))?;
     if item.is_none() {
@@ -407,7 +423,7 @@ fn item_progress<'py>(
     }
     Ok(
         fields!(repo.py(), "status"=>item.getattr("status")?, "risk"=>item.getattr("risk_status")?,
-        "progress"=>progress.call1((tr,item.getattr("meta")?))?),
+        "progress"=>super::protocol::locale::localized_progress(tr, item.getattr("meta")?.cast()?)?),
     )
 }
 
@@ -420,7 +436,6 @@ fn cancel_copy(repo: &Obj<'_>, chat: &str, form: &Dict<'_>) -> PyResult<String> 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cancel_copy, m)?)?;
     m.add_function(wrap_pyfunction!(chat_layer, m)?)?;
-    m.add_function(wrap_pyfunction!(gateway_ready, m)?)?;
     m.add_function(wrap_pyfunction!(item_progress, m)?)?;
     m.add_function(wrap_pyfunction!(item_action, m)?)?;
     m.add_function(wrap_pyfunction!(chat_title, m)?)?;
@@ -428,6 +443,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(chat_text, m)?)?;
     m.add_function(wrap_pyfunction!(chat_upload, m)?)?;
     m.add_function(wrap_pyfunction!(chat_answer, m)?)?;
-    m.add_function(wrap_pyfunction!(revise_text, m)?)?;
+    m.add_function(wrap_pyfunction!(revision_response, m)?)?;
     m.add_function(wrap_pyfunction!(gold_form, m)?)
 }

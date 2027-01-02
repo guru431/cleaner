@@ -1,6 +1,6 @@
 //! Commands already independent of the Python host.
 use cleaner_core::{models, settings};
-use std::{env, fs, path::PathBuf, process::ExitCode};
+use std::{env, fs, process::ExitCode};
 
 const USAGE: &str = "cleaner [--config FILE] models verify [--only rubert-base-pii-ner|gliner-pii-base-v1.0|docling]";
 
@@ -41,7 +41,7 @@ fn run() -> Result<bool, String> {
     } else {
         String::new()
     };
-    let dir = PathBuf::from(settings::parse(&toml)?.models_dir);
+    let dir = settings::parse(&toml)?.models_dir;
     let mut success = true;
     for spec in specs
         .iter()

@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[path = "entities_labels.rs"]
-mod labels;
+pub(super) mod labels;
 
 fn invalid() -> PyErr {
     PyValueError::new_err("invalid IP address")
@@ -248,6 +248,8 @@ fn retained_marks(
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     super::morphology::register(m)?;
     labels::register(m)?;
+    m.add_class::<snapshot::Resolver>()?;
+    m.add_class::<snapshot::ResolvedSpan>()?;
     m.add_class::<BareLinks>()?;
     m.add_class::<RestoreExtras>()?;
     m.add_class::<LinkHosts>()?;
@@ -280,7 +282,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         person_compatible,
         person_add,
         person_rank,
-        snapshot::resolve_entities,
         snapshot::name_parts,
         snapshot::name_rules,
         super::dotted,

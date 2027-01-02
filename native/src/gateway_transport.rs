@@ -1,4 +1,4 @@
-//! Python owns the HTTP iterator, cancellation and provider exceptions. Rust
+//! Python owns the HTTP iterator and transport. Rust
 //! consumes only byte chunks or decoded event lines and never opens a socket.
 use super::super::stream::{self, Error, Events, Lines};
 use super::*;
@@ -26,7 +26,7 @@ fn filtered<'a>(s: &'a str, py: Python<'_>, secrets: &[Py<PyBytes>]) -> PyResult
 }
 
 #[pyfunction]
-fn agent_passed_headers<'py>(
+pub(super) fn agent_passed_headers<'py>(
     headers: &Obj<'py>,
     names: Vec<String>,
     secrets: Vec<Py<PyBytes>>,
@@ -79,19 +79,26 @@ impl AgentLines {
             if let Some(line) = self.read(py, false)? {
                 return Ok(Some(line));
             }
-            let Some(chunk) = chunks.clone().next().transpose()? else {
+            if !self.pull_chunk(chunks)? {
                 return self.finish(py);
-            };
-            if let Ok(bytes) = chunk.cast::<PyBytes>() {
-                self.push(bytes.as_bytes())?;
-            } else {
-                let bytes = py.get_type::<PyBytes>().call1((chunk,))?;
-                self.push(bytes.cast::<PyBytes>()?.as_bytes())?;
             }
         }
     }
 }
 impl AgentLines {
+    fn pull_chunk(&mut self, chunks: &Bound<'_, PyIterator>) -> PyResult<bool> {
+        let Some(chunk) = chunks.clone().next().transpose()? else {
+            return Ok(false);
+        };
+        if let Ok(bytes) = chunk.cast::<PyBytes>() {
+            self.push(bytes.as_bytes())?;
+        } else {
+            let bytes = chunks.py().get_type::<PyBytes>().call1((chunk,))?;
+            self.push(bytes.cast::<PyBytes>()?.as_bytes())?;
+        }
+        Ok(true)
+    }
+
     fn read<'py>(&mut self, py: Python<'py>, eof: bool) -> PyResult<Option<Bound<'py, PyString>>> {
         self.0
             .line(eof)
@@ -177,7 +184,7 @@ pub(super) fn agent_body<'py>(
 }
 
 #[pyfunction]
-fn agent_check_status(py: Python<'_>, status: u16, sent: bool) -> PyResult<()> {
+pub(super) fn agent_check_status(py: Python<'_>, status: u16, sent: bool) -> PyResult<()> {
     if (300..400).contains(&status) {
         let kwargs = PyDict::new(py);
         kwargs.set_item("status", status)?;
@@ -198,7 +205,7 @@ fn agent_check_status(py: Python<'_>, status: u16, sent: bool) -> PyResult<()> {
 // Keep the exception taxonomy of the active client without forwarding its
 // message or request object, which may contain a subscription credential.
 #[pyfunction]
-fn agent_forward_error<'py>(error: &Obj<'py>, classes: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(super) fn agent_forward_error<'py>(error: &Obj<'py>, classes: &Obj<'py>) -> PyResult<Obj<'py>> {
     let py = error.py();
     let module = py.import("cleaner.egress.forward")?;
     let is = |name| error.is_instance(&classes.getattr(name)?);
@@ -222,7 +229,7 @@ fn agent_forward_error<'py>(error: &Obj<'py>, classes: &Obj<'py>) -> PyResult<Ob
 }
 
 #[pyfunction]
-fn agent_models_response<'py>(
+pub(super) fn agent_models_response<'py>(
     response: &Obj<'py>,
     headers: &Dict<'py>,
     passed: Vec<String>,
@@ -273,23 +280,14 @@ impl AgentEvents {
         done: &Obj<'py>,
         error: &Obj<'py>,
     ) -> PyResult<Option<Obj<'py>>> {
-        let py = lines.py();
         for line in lines.clone() {
-            let Some(payload) = self.feed(py, line?.extract()?)? else {
+            let Some(payload) = self.0.feed(line?.extract()?).map_err(transport_error)? else {
                 continue;
             };
             if payload == "[DONE]" {
                 return Ok(Some(done.clone()));
             }
-            let reason = match py.import("json")?.call_method1("loads", (payload,)) {
-                Ok(event) if event.is_instance_of::<PyDict>() => return Ok(Some(event)),
-                Ok(_) => "неверный формат события потока ответа",
-                Err(err) if err.is_instance_of::<PyValueError>(py) => {
-                    "повреждённое событие потока ответа"
-                }
-                Err(err) => return Err(err),
-            };
-            return Err(PyErr::from_value(error.call1((reason,))?));
+            return parse_event(lines.py(), payload, error).map(Some);
         }
         // SSE discards pending data at EOF. The caller still verifies a
         // protocol-level stop event before marking a response complete.
@@ -297,13 +295,66 @@ impl AgentEvents {
     }
 }
 
+fn parse_event<'py>(py: Python<'py>, payload: &str, error: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let reason = match py.import("json")?.call_method1("loads", (payload,)) {
+        Ok(event) if event.is_instance_of::<PyDict>() => return Ok(event),
+        Ok(_) => "неверный формат события потока ответа",
+        Err(err) if err.is_instance_of::<PyValueError>(py) => "повреждённое событие потока ответа",
+        Err(err) => return Err(err),
+    };
+    Err(PyErr::from_value(error.call1((reason,))?))
+}
+
+// Native HTTP responses feed the SSE parser directly. A line is borrowed
+// from the decompressed byte buffer until consumed by the event parser.
+fn next_event<'py>(
+    source: &Bound<'py, PyIterator>,
+    lines: &mut AgentLines,
+    events: &mut Events,
+    error: &Obj<'py>,
+) -> PyResult<Option<Obj<'py>>> {
+    let py = source.py();
+    let mut eof = false;
+    loop {
+        if let Some(line) = lines.0.line(eof).map_err(transport_error)? {
+            let line = filtered(line, py, &lines.1)?;
+            let Some(payload) = events.feed(&line).map_err(transport_error)? else {
+                continue;
+            };
+            if payload == "[DONE]" {
+                return Ok(Some(py.None().into_bound(py)));
+            }
+            return parse_event(py, payload, error).map(Some);
+        }
+        if eof {
+            return Ok(None);
+        }
+        eof = !lines.pull_chunk(source)?;
+    }
+}
+
 enum Decoder {
     Lines(AgentLines),
+    ProviderLines(AgentLines),
+    Response {
+        lines: AgentLines,
+        events: Events,
+        error: Py<PyAny>,
+        provider: bool,
+    },
     Events {
         parser: AgentEvents,
         marker: Py<PyAny>,
         error: Py<PyAny>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResponseMode {
+    Cloud,
+    Local,
+    Agent,
+    Lines,
 }
 
 // Holding the source only while a read can still succeed lets close(), an
@@ -313,6 +364,9 @@ pub(super) struct AgentReader(Option<(Py<PyIterator>, Decoder)>);
 
 impl AgentReader {
     pub(super) fn upstream(upstream: &Obj<'_>) -> PyResult<Self> {
+        if let Ok(response) = upstream.cast::<upstream::Upstream>() {
+            return response.get().events(upstream.py());
+        }
         let module = upstream.py().import("cleaner.egress.streaming")?;
         Self::events(
             &upstream.call_method0("lines")?,
@@ -330,9 +384,24 @@ impl AgentReader {
         };
         let source = source.bind(py);
         let mut stop = false;
+        let provider = matches!(
+            decoder,
+            Decoder::ProviderLines(_) | Decoder::Response { provider: true, .. }
+        );
         let mut lines = false;
         let result = match decoder {
-            Decoder::Lines(parser) => {
+            Decoder::Response {
+                lines: parser,
+                events,
+                error,
+                ..
+            } => {
+                lines = true;
+                let result = next_event(source, parser, events, error.bind(py));
+                stop = matches!(&result, Ok(Some(event)) if event.is_none());
+                result
+            }
+            Decoder::Lines(parser) | Decoder::ProviderLines(parser) => {
                 lines = true;
                 parser
                     .read_from(source)
@@ -361,6 +430,9 @@ impl AgentReader {
             self.close();
         }
         match result {
+            Err(error) if provider && !error.is_instance_of::<PyUnicodeError>(py) => {
+                Err(upstream::read_error(py, error)?)
+            }
             Err(error) if error.is_instance_of::<PyOverflowError>(py) => Err(PyErr::from_value(
                 py.import("cleaner.egress.streaming")?
                     .call_method0("ResponseLimit")?,
@@ -373,6 +445,51 @@ impl AgentReader {
             ),
             other => other,
         }
+    }
+
+    pub(super) fn response(
+        response: &Obj<'_>,
+        secrets: Vec<Py<PyBytes>>,
+        mode: ResponseMode,
+    ) -> PyResult<Self> {
+        let py = response.py();
+        let provider = matches!(mode, ResponseMode::Agent | ResponseMode::Lines);
+        let module = py.import(if provider {
+            "cleaner.egress.forward"
+        } else {
+            "cleaner.egress.cloud"
+        })?;
+        let event_bytes = module.getattr("EVENT_BYTES")?.extract()?;
+        let reader = AgentLines::new(
+            module.getattr("RESPONSE_BYTES")?.extract()?,
+            event_bytes,
+            if provider {
+                module.getattr("EVENT_LINES")?.extract()?
+            } else {
+                None
+            },
+            secrets,
+        );
+        let decoder = if mode == ResponseMode::Lines {
+            Decoder::ProviderLines(reader)
+        } else {
+            let streaming = py.import("cleaner.egress.streaming")?;
+            let limit = if mode != ResponseMode::Cloud {
+                streaming.getattr("EVENT_BYTES")?.extract()?
+            } else {
+                event_bytes
+            };
+            Decoder::Response {
+                lines: reader,
+                events: Events::new(limit),
+                error: streaming.getattr("ProviderError")?.unbind(),
+                provider,
+            }
+        };
+        Ok(Self(Some((
+            response.call_method0("iter_bytes")?.try_iter()?.unbind(),
+            decoder,
+        ))))
     }
 }
 
@@ -474,7 +591,7 @@ fn provider_reason(reason: &str, status: Option<i64>, kind: &str) -> (String, St
 }
 
 #[pyfunction]
-fn cloud_error<'py>(response: &Obj<'py>, key: &str, limit: usize) -> PyResult<Obj<'py>> {
+pub(super) fn cloud_error<'py>(response: &Obj<'py>, key: &str, limit: usize) -> PyResult<Obj<'py>> {
     let py = response.py();
     let module = py.import("cleaner.egress.cloud")?;
     let status = response.getattr("status_code")?.extract::<u16>()?;
@@ -506,8 +623,44 @@ fn cloud_error<'py>(response: &Obj<'py>, key: &str, limit: usize) -> PyResult<Ob
     {
         body = error;
     }
-    let error = module.call_method1("provider_error", (body, status))?;
-    module.call_method1("_scrub", (error, key))
+    let (kind, detail) = wire::agent_error_details(&body)?;
+    let (kind, detail) = agent_scrub(kind.extract()?, detail.extract()?, key);
+    options.set_item("kind", kind)?;
+    options.set_item("detail", detail)?;
+    module.call_method("ProviderError", (), Some(&options))
+}
+
+#[pyfunction]
+#[pyo3(signature=(error,status=None))]
+pub(super) fn agent_provider_error<'py>(
+    error: &Obj<'py>,
+    status: Option<i64>,
+) -> PyResult<Obj<'py>> {
+    let py = error.py();
+    let (kind, detail) = wire::agent_error_details(error)?;
+    let options = PyDict::new(py);
+    options.set_item("status", status)?;
+    options.set_item("kind", kind)?;
+    options.set_item("detail", detail)?;
+    py.import("cleaner.egress")?
+        .call_method("ProviderError", (), Some(&options))
+}
+
+pub(super) fn scrubbed(error: &Obj<'_>, key: &str) -> PyResult<PyErr> {
+    let py = error.py();
+    let (kind, detail) = agent_scrub(
+        error.getattr("kind")?.extract()?,
+        error.getattr("detail")?.extract()?,
+        key,
+    );
+    let options = PyDict::new(py);
+    options.set_item("status", error.getattr("status")?)?;
+    options.set_item("kind", kind)?;
+    options.set_item("detail", detail)?;
+    Ok(PyErr::from_value(
+        py.import("cleaner.egress")?
+            .call_method("ProviderError", (), Some(&options))?,
+    ))
 }
 
 #[pyfunction]
@@ -525,12 +678,42 @@ fn agent_scrub(kind: &str, detail: &str, key: &str) -> (String, String) {
     (kind.to_string(), detail.chars().take(300).collect())
 }
 
+// FR-8.8: a configured extension cannot replace the approved messages, pull
+// provider-side history or enable external search, files or tools.
+const FORBIDDEN: &[&str] = &[
+    "model",
+    "messages",
+    "system",
+    "stream",
+    "tools",
+    "tool_choice",
+    "functions",
+    "function_call",
+    "input",
+    "instructions",
+    "previous_response_id",
+    "conversation",
+    "attachments",
+    "files",
+    "web_search_options",
+    "mcp_servers",
+    "container",
+    "plugins",
+    "search_parameters",
+    "enable_search",
+    "web_search",
+    "search_options",
+    "documents",
+    "file_ids",
+];
+
 #[pyfunction]
-fn agent_check_extra(extra: &Obj<'_>, openai: bool, forbidden: &Obj<'_>) -> PyResult<()> {
+#[pyo3(signature=(extra,protocol=""))]
+pub(super) fn agent_check_extra(extra: &Obj<'_>, protocol: &str) -> PyResult<()> {
     let values = extra
         .cast::<PyDict>()
         .map_err(|_| invalid("дополнительные параметры — объект JSON"))?;
-    if openai
+    if protocol == "openai"
         && let Some(n) = values.get_item("n")?
         && (!n.is_exact_instance_of::<PyInt>() || !n.eq(1)?)
     {
@@ -540,8 +723,10 @@ fn agent_check_extra(extra: &Obj<'_>, openai: bool, forbidden: &Obj<'_>) -> PyRe
     }
     let mut blocked = vec![];
     for (key, _) in values.iter() {
-        if forbidden.contains(&key)? {
-            blocked.push(key.extract::<String>()?)
+        if let Ok(name) = key.extract::<&str>()
+            && FORBIDDEN.contains(&name)
+        {
+            blocked.push(name.to_owned())
         }
     }
     if !blocked.is_empty() {
@@ -568,7 +753,7 @@ fn agent_raw(text: &str, ends: Vec<String>) -> (usize, Option<Vec<String>>) {
 }
 
 #[pyfunction]
-fn agent_secrets<'py>(
+pub(super) fn agent_secrets<'py>(
     py: Python<'py>,
     values: Vec<Bound<'py, PyString>>,
 ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
@@ -596,6 +781,10 @@ fn agent_redact<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add(
+        "FORBIDDEN_EXTRA",
+        pyo3::types::PyFrozenSet::new(m.py(), FORBIDDEN)?,
+    )?;
     m.add_class::<AgentLines>()?;
     m.add_class::<AgentEvents>()?;
     m.add_class::<AgentReader>()?;
@@ -611,6 +800,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         agent_redact_piece,
         agent_session_id,
         agent_scrub,
+        agent_provider_error,
         cloud_error,
         provider_reason,
         agent_check_extra,

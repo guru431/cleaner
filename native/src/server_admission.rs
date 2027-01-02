@@ -2,7 +2,10 @@
 //! gateway slot covers the entire exchange including a streaming response.
 use super::{AgentSlots, Dict, Obj};
 use crate::service::callback;
-use crate::web::admin::http_error;
+use crate::web::{
+    admin::http_error,
+    response::{agent_busy, queue_response},
+};
 use pyo3::{
     exceptions::PyRuntimeError,
     prelude::*,
@@ -123,6 +126,64 @@ fn begin_body(
     Ok(Some(body))
 }
 
+type Limits = (usize, usize, usize, usize);
+
+fn request_plan(
+    scope: &Dict<'_>,
+    limits: Limits,
+    include_headers: bool,
+) -> PyResult<(usize, bool, bool)> {
+    let py = scope.py();
+    let state = scope.as_any().get_item("app")?.getattr("state")?;
+    let files = py
+        .import("builtins")?
+        .call_method1("getattr", (&state, "max_file_bytes", 0))?
+        .extract::<usize>()?;
+    let (default, agent, login, overhead) = limits;
+    let path = scope.as_any().get_item("path")?;
+    let method = scope.call_method1("get", ("method", ""))?;
+    let headers = if include_headers {
+        scope.call_method1("get", ("headers", PyTuple::empty(py)))?
+    } else {
+        PyTuple::empty(py).into_any()
+    };
+    super::body_admission(
+        method.extract()?,
+        path.extract()?,
+        &headers,
+        (default, agent, login, files.saturating_add(overhead)),
+    )
+}
+
+#[pyfunction]
+fn body_limit(scope: &Dict<'_>, limits: Limits) -> PyResult<usize> {
+    Ok(request_plan(scope, limits, false)?.0)
+}
+
+#[pyfunction]
+fn admit_body<'py>(scope: &Dict<'py>, limits: Limits, per_address: usize) -> PyResult<Obj<'py>> {
+    let py = scope.py();
+    let plan = request_plan(scope, limits, true)?;
+    match begin_body(scope, plan, per_address) {
+        Ok(Some(body)) => Ok(Bound::new(py, body)?.into_any()),
+        Ok(None) => {
+            let slots = scope
+                .as_any()
+                .get_item("app")?
+                .getattr("state")?
+                .getattr("agent_slots")?;
+            agent_busy(scope, slots.getattr("limit")?.extract()?)
+        }
+        Err(error)
+            if error.is_instance(py, &py.import("cleaner.queueing")?.getattr("QueueFull")?) =>
+        {
+            let request = py.import("fastapi")?.call_method1("Request", (scope,))?;
+            queue_response(&request, error.value(py).as_any())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 // Multiple executor threads may finish after an HTTP disconnect. Count
 // callbacks as work too, until they have scheduled any follow-up close.
 #[pyclass(frozen, module = "_cleaner_core")]
@@ -193,6 +254,8 @@ fn follow_up(work: &Bound<'_, PendingWork>, callback: &Obj<'_>, result: &Obj<'_>
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<IncomingBody>()?;
+    m.add_function(wrap_pyfunction!(body_limit, m)?)?;
+    m.add_function(wrap_pyfunction!(admit_body, m)?)?;
     m.add_class::<PendingWork>()?;
     m.add_function(wrap_pyfunction!(begin_body, m)?)
 }

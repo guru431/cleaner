@@ -1,9 +1,6 @@
 //! Evaluate examples one at a time; predictions may be reused across
 //! partitions, but only for the same layer set, strict mode and complete text.
-use super::{
-    Example, Report, Rules,
-    python::{RuleTable, parse_rules, publish},
-};
+use super::{Example, Report, classes::RULES, python::publish};
 use crate::{
     review::Range,
     service::fields,
@@ -77,16 +74,24 @@ fn eval_covered(start: usize, end: usize, mut ranges: Vec<Range>) -> bool {
 
 fn evaluate_rows<'py>(
     examples: &Obj<'py>,
-    rules: &Rules,
-    identifiers: &Obj<'py>,
-    candidates: &Obj<'py>,
+    identifiers: Option<&Obj<'py>>,
     predict: impl Fn(&Obj<'py>, bool) -> PyResult<Obj<'py>>,
     watch: bool,
     mut observe: impl FnMut(Vec<String>, bool) -> PyResult<()>,
 ) -> PyResult<Report> {
     let py = examples.py();
     let mut scores = Report::default();
-    let keyed = identifiers.is_truthy()?;
+    let keyed = identifiers
+        .map(|ids| ids.is_truthy())
+        .transpose()?
+        .unwrap_or(false);
+    let well_known = py
+        .import("cleaner.core.detect.infra")?
+        .getattr("well_known")?;
+    let context = py
+        .import("cleaner.core.detect.base")?
+        .getattr("DetectContext")?;
+    let settings = py.import("cleaner.core.types")?.getattr("Settings")?;
     for (index, row) in examples.try_iter()?.enumerate() {
         let row = row?;
         let text = row.getattr("text")?;
@@ -108,8 +113,11 @@ fn evaluate_rows<'py>(
                 context.extract::<&str>().unwrap_or_default().to_owned(),
             ));
         }
-        let identifier = if keyed && !annotated.is_empty() {
-            identifiers.get_item(index)?.extract()?
+        let identifier = if let Some(ids) = identifiers
+            && keyed
+            && !annotated.is_empty()
+        {
+            ids.get_item(index)?.extract()?
         } else {
             None
         };
@@ -117,7 +125,11 @@ fn evaluate_rows<'py>(
             length: text.len()?,
             predicted: predict(&text, row.getattr("strict_config")?.is_truthy()?)?.extract()?,
             annotated,
-            candidates: candidates.call1((text,))?.extract()?,
+            candidates: eval_candidates(
+                text.extract()?,
+                &well_known,
+                &context.call1((settings.call0()?,))?,
+            )?,
             source: row
                 .getattr("source")?
                 .extract::<Option<String>>()?
@@ -125,7 +137,7 @@ fn evaluate_rows<'py>(
             scenario: row.getattr("scenario")?.extract()?,
             identifier,
         };
-        let observed = py.detach(|| scores.add(rules, example, watch));
+        let observed = py.detach(|| scores.add(&RULES, example, watch));
         for (classes, hidden) in observed {
             observe(classes, hidden)?;
         }
@@ -134,22 +146,19 @@ fn evaluate_rows<'py>(
 }
 
 #[pyfunction]
+#[pyo3(signature=(examples, predict, observe=None, *, strict_predict=None, identifiers=None))]
 fn eval_rows<'py>(
     examples: &Obj<'py>,
-    table: RuleTable,
     predict: &Obj<'py>,
     observe: Option<&Obj<'py>>,
     strict_predict: Option<&Obj<'py>>,
-    identifiers: &Obj<'py>,
+    identifiers: Option<&Obj<'py>>,
 ) -> PyResult<Obj<'py>> {
     let py = examples.py();
     let metrics = py.import("cleaner.eval.metrics")?;
-    let rules = parse_rules(table)?;
     let scores = evaluate_rows(
         examples,
-        &rules,
         identifiers,
-        &metrics.getattr("_candidates")?,
         |text, strict| {
             let predict = if strict {
                 strict_predict.unwrap_or(predict)
@@ -191,7 +200,7 @@ fn record_model(versions: &Dict<'_>, layers: &Obj<'_>) -> PyResult<()> {
     Ok(())
 }
 
-const LAYER_SETS: [&str; 3] = ["1-3", "1-4", "1-5"];
+pub(crate) const LAYER_SETS: [&str; 3] = ["1-3", "1-4", "1-5"];
 
 #[pyfunction]
 fn eval_layers<'py>(name: &str, engines: &Obj<'py>) -> PyResult<Obj<'py>> {
@@ -209,16 +218,17 @@ fn eval_layers<'py>(name: &str, engines: &Obj<'py>) -> PyResult<Obj<'py>> {
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
+#[pyo3(signature=(examples, settings, layer_sets, engines, *, transitions=None, versions=None, negative_controls=None, identifiers=None, prepared_layers=None, predictions=None))]
 fn eval_run<'py>(
     examples: &Obj<'py>,
     settings: &Obj<'py>,
-    requested: &Obj<'py>,
+    layer_sets: &Obj<'py>,
     engines: &Obj<'py>,
     transitions: Option<&Bound<'py, PyList>>,
     versions: Option<&Dict<'py>>,
-    negative: Option<&Dict<'py>>,
-    identifiers: &Obj<'py>,
-    prepared: Option<&Dict<'py>>,
+    negative_controls: Option<&Dict<'py>>,
+    identifiers: Option<&Obj<'py>>,
+    prepared_layers: Option<&Dict<'py>>,
     predictions: Option<&Dict<'py>>,
 ) -> PyResult<Dict<'py>> {
     let py = examples.py();
@@ -229,18 +239,16 @@ fn eval_run<'py>(
     crate::service::managed(suffixes, |_| {
         let runner = py.import("cleaner.eval.runner")?;
         let metrics = py.import("cleaner.eval.metrics")?;
-        let rules = parse_rules(metrics.getattr("class_table")?.call0()?.extract()?)?;
-        let candidates = metrics.getattr("_candidates")?;
         let factory = runner.getattr("predictor")?;
         let results = PyDict::new(py);
         let mut previous = Vec::<bool>::new();
         let mut preceding: Option<String> = None;
         for layer in LAYER_SETS {
-            if !requested.contains(layer)? {
+            if !layer_sets.contains(layer)? {
                 continue;
             }
             let name = layer.to_owned();
-            let active = if let Some(prepared) = prepared
+            let active = if let Some(prepared) = prepared_layers
                 && !prepared.is_empty()
             {
                 prepared.as_any().get_item(&name)?
@@ -275,9 +283,7 @@ fn eval_run<'py>(
             let mut current = vec![];
             let scores = evaluate_rows(
                 examples,
-                &rules,
                 identifiers,
-                &candidates,
                 cached,
                 transitions.is_some(),
                 |classes, hidden| {
@@ -298,7 +304,7 @@ fn eval_run<'py>(
             let report = metrics.getattr("Report")?.call0()?;
             publish(scores, &report, &metrics.getattr("EntityType")?)?;
             results.set_item(&name, report)?;
-            if let Some(negative) = negative {
+            if let Some(negative) = negative_controls {
                 negative.set_item(
                     &name,
                     runner

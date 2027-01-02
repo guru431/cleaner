@@ -160,8 +160,28 @@ fn selected<'py>(
     Ok(items)
 }
 
+// Capture both inputs under the same lock, then do the expensive work
+// without excluding other repository users. Revalidate under the lock
+// immediately before the action that consumes the view.
 #[pyfunction]
-fn validate_chat_view(
+pub(super) fn prepare_chat_view<'py>(
+    service: &Obj<'py>,
+    chat: &str,
+    id: Option<&str>,
+) -> PyResult<(i64, Obj<'py>, Obj<'py>)> {
+    let repo = service.getattr("repo")?;
+    let (version, enabled) = {
+        let _lock = crate::storage::lock(&repo)?;
+        (
+            repo.call_method1("chat_version", (chat,))?.extract()?,
+            service.call_method1("_enabled", (chat,))?,
+        )
+    };
+    Ok((version, enabled, service.call_method1("view", (chat, id))?))
+}
+
+#[pyfunction]
+pub(super) fn validate_chat_view(
     service: &Obj<'_>,
     chat: &str,
     id: Option<&str>,
@@ -217,9 +237,9 @@ impl<'py> ViewInputs<'py> {
         // regular expressions, so it cannot identify cache entries.
         let encode = py.import("pickle")?.getattr("dumps")?;
         let mut inputs = [0; 64];
-        let raw_state = classes.call_method1("state_to_json", (state,))?;
+        let raw_state = crate::codec::encode_state(state)?;
         let raw_settings = encode.call1((settings,))?;
-        inputs[..32].copy_from_slice(&Sha256::digest(raw_state.extract::<&[u8]>()?));
+        inputs[..32].copy_from_slice(&Sha256::digest(raw_state.as_slice()));
         inputs[32..].copy_from_slice(&Sha256::digest(raw_settings.extract::<&[u8]>()?));
         let mut denied = HashSet::new();
         for (kind, policy) in settings.getattr("policies")?.cast::<PyDict>()?.iter() {
@@ -303,7 +323,7 @@ impl<'py> ViewInputs<'py> {
         state: &Obj<'py>,
         settings: &Obj<'py>,
         item: &Obj<'py>,
-    ) -> PyResult<Obj<'py>> {
+    ) -> PyResult<InputView> {
         let py = item.py();
         let classes = py.import("cleaner.service")?;
         let text = item.getattr("sanitized")?;
@@ -331,9 +351,12 @@ impl<'py> ViewInputs<'py> {
             settings,
         )?;
         let stale = self.stale(service, state, settings, item)?;
-        classes
-            .getattr("InputView")?
-            .call1((item, leaks, blocked, stale))
+        Ok(InputView::new(
+            item.clone().unbind(),
+            leaks.unbind(),
+            blocked.unbind(),
+            stale,
+        ))
     }
 }
 
@@ -372,9 +395,12 @@ pub(super) fn chat_view<'py>(owner: &Obj<'py>, chat: &str, id: Option<&str>) -> 
             let entry = if item.getattr("status")?.eq("done")? {
                 inputs.check(owner, state, settings, &item)?
             } else {
-                service
-                    .getattr("InputView")?
-                    .call1((item, PyList::empty(py), PyList::empty(py)))?
+                InputView::new(
+                    item.unbind(),
+                    PyList::empty(py).unbind(),
+                    PyList::empty(py).unbind(),
+                    false,
+                )
             };
             views.append(entry)?;
             continue;
@@ -423,31 +449,122 @@ pub(super) fn chat_view<'py>(owner: &Obj<'py>, chat: &str, id: Option<&str>) -> 
                 .set_item("in_request", in_request)?;
             result
         };
-        views.append(service.getattr("AnswerView")?.call1((item, result))?)?;
+        views.append(AnswerView::new(item.unbind(), result.unbind()))?;
     }
-    service.getattr("ChatView")?.call1((state, settings, views))
+    Ok(Bound::new(
+        py,
+        ChatView::new(
+            state.clone().unbind(),
+            settings.clone().unbind(),
+            views.unbind(),
+        ),
+    )?
+    .into_any())
 }
 
-#[pyfunction]
-fn input_readiness(entry: &Obj<'_>) -> PyResult<(&'static str, bool)> {
-    let item = entry.getattr("item")?;
-    Ok(match item.getattr("status")?.extract::<&str>()? {
-        "running" | "queued" => ("processing", false),
-        "done"
-            if entry.getattr("leaks")?.is_truthy()?
-                || entry.getattr("blocked")?.is_truthy()?
-                || entry.getattr("stale")?.is_truthy()? =>
-        {
-            ("blocked", false)
+#[pyclass(module = "cleaner.service", get_all, set_all)]
+struct InputView {
+    item: Py<PyAny>,
+    leaks: Py<PyList>,
+    blocked: Py<PyList>,
+    stale: bool,
+}
+
+#[pymethods]
+impl InputView {
+    #[new]
+    #[pyo3(signature=(item, leaks, blocked, stale=false))]
+    fn new(item: Py<PyAny>, leaks: Py<PyList>, blocked: Py<PyList>, stale: bool) -> Self {
+        Self {
+            item,
+            leaks,
+            blocked,
+            stale,
         }
-        "done" if item.getattr("reviewed_at")?.is_truthy()? => ("reviewed", true),
-        "done" => ("review", true),
-        _ => ("failed", false),
-    })
+    }
+
+    // Review is advisory. A stale input, a leak or any blocked span always
+    // takes priority, including when a previous revision was reviewed.
+    #[getter]
+    fn readiness(&self, py: Python<'_>) -> PyResult<&'static str> {
+        let item = self.item.bind(py);
+        Ok(match item.getattr("status")?.extract::<&str>()? {
+            "running" | "queued" => "processing",
+            "done"
+                if self.stale
+                    || !self.leaks.bind(py).is_empty()
+                    || !self.blocked.bind(py).is_empty() =>
+            {
+                "blocked"
+            }
+            "done" if item.getattr("reviewed_at")?.is_truthy()? => "reviewed",
+            "done" => "review",
+            _ => "failed",
+        })
+    }
+
+    #[getter]
+    fn deliverable(&self, py: Python<'_>) -> PyResult<bool> {
+        Ok(matches!(self.readiness(py)?, "reviewed" | "review"))
+    }
+
+    fn __eq__(&self, other: &Self, py: Python<'_>) -> PyResult<bool> {
+        Ok(self.stale == other.stale
+            && self.item.bind(py).eq(other.item.bind(py))?
+            && self.leaks.bind(py).eq(other.leaks.bind(py))?
+            && self.blocked.bind(py).eq(other.blocked.bind(py))?)
+    }
+}
+
+#[pyclass(module = "cleaner.service", get_all, set_all)]
+struct AnswerView {
+    item: Py<PyAny>,
+    result: Py<PyAny>,
+}
+
+#[pymethods]
+impl AnswerView {
+    #[new]
+    fn new(item: Py<PyAny>, result: Py<PyAny>) -> Self {
+        Self { item, result }
+    }
+
+    fn __eq__(&self, other: &Self, py: Python<'_>) -> PyResult<bool> {
+        Ok(self.item.bind(py).eq(other.item.bind(py))?
+            && self.result.bind(py).eq(other.result.bind(py))?)
+    }
+}
+
+#[pyclass(module = "cleaner.service", get_all, set_all)]
+struct ChatView {
+    state: Py<PyAny>,
+    settings: Py<PyAny>,
+    items: Py<PyList>,
+}
+
+#[pymethods]
+impl ChatView {
+    #[new]
+    fn new(state: Py<PyAny>, settings: Py<PyAny>, items: Py<PyList>) -> Self {
+        Self {
+            state,
+            settings,
+            items,
+        }
+    }
+
+    fn __eq__(&self, other: &Self, py: Python<'_>) -> PyResult<bool> {
+        Ok(self.state.bind(py).eq(other.state.bind(py))?
+            && self.settings.bind(py).eq(other.settings.bind(py))?
+            && self.items.bind(py).eq(other.items.bind(py))?)
+    }
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(input_readiness, m)?)?;
+    m.add_function(wrap_pyfunction!(prepare_chat_view, m)?)?;
+    m.add_class::<InputView>()?;
+    m.add_class::<AnswerView>()?;
+    m.add_class::<ChatView>()?;
     m.add_class::<ViewCache>()?;
     m.add_function(wrap_pyfunction!(validate_chat_view, m)?)?;
     Ok(())

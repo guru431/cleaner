@@ -136,14 +136,18 @@ pub(super) fn chat<'py>(master: &[u8], row: &Obj<'py>) -> PyResult<Obj<'py>> {
         &row.get_item("title_enc")?,
         &format!("chats.title:{id}"),
     )?;
-    class(row.py(), "Chat")?.call1((
-        id,
-        row.get_item("user_id")?,
-        title,
-        row.get_item("updated_at")?,
-        row.get_item("kind")?,
-        row.get_item("created_at")?,
-    ))
+    Ok(Bound::new(
+        row.py(),
+        records::Chat::new(
+            id,
+            row.get_item("user_id")?.extract()?,
+            title.extract()?,
+            row.get_item("updated_at")?.extract()?,
+            row.get_item("kind")?.extract()?,
+            row.get_item("created_at")?.extract()?,
+        ),
+    )?
+    .into_any())
 }
 
 #[pyfunction]
@@ -247,8 +251,7 @@ fn restore_legacy_holds(conn: &Obj<'_>, id: &str, state: &Obj<'_>) -> PyResult<(
 
 fn state<'py>(key: &[u8], blob: &Obj<'py>, aad: &str) -> PyResult<Obj<'py>> {
     let raw = unseal(key, blob, aad)?;
-    let py = blob.py();
-    class(py, "state_from_json")?.call1((PyBytes::new(py, &raw),))
+    crate::codec::state_from_json(blob.py(), &raw)
 }
 
 #[pyfunction]

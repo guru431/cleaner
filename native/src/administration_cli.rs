@@ -1,12 +1,16 @@
-//! Operations which depend on protected host files. The host keeps its
-//! platform ACL, fsync and process lock implementations, as well as the
-//! SQLite and model adapters. CLI contexts always propagate errors.
-use super::Obj;
-use crate::service::{fields, managed};
+//! Commands use the same repository and model adapters as the server.
+use super::{
+    Obj,
+    files::{exclusive, publish},
+};
+use crate::{
+    service::{fields, managed},
+    storage::{key_line, master_key_from_env},
+};
 use pyo3::{
     exceptions::{PyFileExistsError, PyOSError, PyValueError},
     prelude::*,
-    types::{PyBytes, PyDict},
+    types::PyDict,
 };
 
 fn print(py: Python<'_>, message: &str, error: bool) -> PyResult<()> {
@@ -71,7 +75,7 @@ fn with_repository<'py, T>(
     }
     let key = match master {
         Some(key) => key.clone(),
-        None => cli.getattr("crypto")?.call_method0("master_key_from_env")?,
+        None => master_key_from_env(py, None)?.into_any(),
     };
     let clock = cli.call_method0("SystemClock")?;
     let db = cli.getattr("db")?;
@@ -148,20 +152,16 @@ fn has_journal(files: &[Obj<'_>]) -> PyResult<bool> {
 }
 
 fn write_env(cli: &Obj<'_>, file: &Obj<'_>, key: &Obj<'_>) -> PyResult<()> {
-    let py = cli.py();
-    let line = cli.getattr("crypto")?.call_method1("key_line", (key,))?;
-    let bytes = line
-        .call_method1("__add__", ("\n",))?
-        .call_method1("encode", ("ascii",))?;
-    cli.call_method(
-        "_write_private",
-        (file, bytes),
-        Some(&fields!(py, "durable" => true)),
-    )?;
-    Ok(())
+    let mut line = zeroize::Zeroizing::new(key_line(key.extract()?));
+    line.push('\n');
+    super::files::write_private(
+        &cli.getattr("_windows_private")?,
+        file,
+        line.as_bytes(),
+        true,
+    )
 }
 
-#[pyfunction]
 fn init_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     let py = cli.py();
     let cfg = config(cli, args)?;
@@ -192,7 +192,7 @@ fn init_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     let files = sidecars(&db)?;
     // Reserve the shared DB path even if concurrent invocations have
     // different environment files. Never clean up another invocation's files.
-    cli.call_method1("_write_private", (&db, PyBytes::new(py, b"")))?;
+    super::files::write_private(&cli.getattr("_windows_private")?, &db, b"", false)?;
     let mut created = vec![db.clone()];
     let initialize = || -> PyResult<()> {
         if has_journal(&files)? {
@@ -247,56 +247,53 @@ fn rotate(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     let busy = "служба работает: остановите её (systemctl stop cleaner.service) — она держит прежний ключ в памяти";
     let sqlite_error = py.import("sqlite3")?.getattr("Error")?;
     let crypto = cli.getattr("crypto")?;
-    let (chats, truncated, audit_failed) =
-        managed(cli.call_method1("_service_lock", (&cfg, busy))?, |_| {
-            let key = crypto.call_method0("new_key")?;
-            let old = crypto.call_method0("master_key_from_env")?;
-            let mut written = false;
-            let mut committed = false;
-            let result = with_repository(cli, &cfg, Some(&old), false, |repo| {
-                write_env(cli, &env, &key)?;
-                written = true;
-                let chats = repo.call_method1("rotate_master", (key,))?;
-                committed = true;
-                let wal = match repo.call_method0("truncate_wal") {
-                    Ok(status) => status.extract::<String>()?,
-                    Err(e) if e.matches(py, &sqlite_error)? => "busy".to_owned(),
+    let (chats, truncated, audit_failed) = exclusive(&cfg, busy, || {
+        let key = crypto.call_method0("new_key")?;
+        let old = master_key_from_env(py, None)?;
+        let mut written = false;
+        let mut committed = false;
+        let result = with_repository(cli, &cfg, Some(&old), false, |repo| {
+            write_env(cli, &env, &key)?;
+            written = true;
+            let chats = repo.call_method1("rotate_master", (key,))?;
+            committed = true;
+            let wal = match repo.call_method0("truncate_wal") {
+                Ok(status) => status.extract::<String>()?,
+                Err(e) if e.matches(py, &sqlite_error)? => "busy".to_owned(),
+                Err(e) => return Err(e),
+            };
+            let details = fields!(py, "chats" => &chats, "wal" => &wal, "by" => "cli");
+            let audit_failed =
+                match repo.call_method("audit", ("master_key_rotated",), Some(&details)) {
+                    Ok(_) => false,
+                    Err(e) if e.matches(py, &sqlite_error)? => true,
                     Err(e) => return Err(e),
                 };
-                let details = fields!(py, "chats" => &chats, "wal" => &wal, "by" => "cli");
-                let audit_failed =
-                    match repo.call_method("audit", ("master_key_rotated",), Some(&details)) {
-                        Ok(_) => false,
-                        Err(e) if e.matches(py, &sqlite_error)? => true,
-                        Err(e) => return Err(e),
-                    };
-                Ok((chats, wal == "truncated", audit_failed))
-            });
-            if result.is_err() && written && !committed {
-                // An interrupt can land after COMMIT. Check persisted wrappers
-                // on a new connection before considering removal of the new key.
-                let check = check_live_database(&cfg.getattr("db_path")?, &old)
-                    .and_then(|_| env.call_method0("unlink"));
-                if let Err(e) = check
-                    && !e.is_instance_of::<PyOSError>(py)
-                    && !e.is_instance_of::<PyValueError>(py)
-                    && !e.matches(py, &sqlite_error)?
-                    && !e.matches(py, crypto.getattr("CryptoError")?)?
-                {
-                    return Err(e);
-                }
-                if env.call_method0("exists")?.is_truthy()? {
-                    print(
-                        py,
-                        &format!(
-                            "Проверьте, какой ключ открывает базу. Новый ключ сохранён в {env}."
-                        ),
-                        true,
-                    )?;
-                }
+            Ok((chats, wal == "truncated", audit_failed))
+        });
+        if result.is_err() && written && !committed {
+            // An interrupt can land after COMMIT. Check persisted wrappers
+            // on a new connection before considering removal of the new key.
+            let check = check_live_database(&cfg.getattr("db_path")?, &old)
+                .and_then(|_| env.call_method0("unlink"));
+            if let Err(e) = check
+                && !e.is_instance_of::<PyOSError>(py)
+                && !e.is_instance_of::<PyValueError>(py)
+                && !e.matches(py, &sqlite_error)?
+                && !e.matches(py, crypto.getattr("CryptoError")?)?
+            {
+                return Err(e);
             }
-            result
-        })?;
+            if env.call_method0("exists")?.is_truthy()? {
+                print(
+                    py,
+                    &format!("Проверьте, какой ключ открывает базу. Новый ключ сохранён в {env}."),
+                    true,
+                )?;
+            }
+        }
+        result
+    })?;
     print(
         py,
         &format!(
@@ -326,7 +323,6 @@ fn rotate(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     Ok(if audit_failed || !truncated { 2 } else { 0 })
 }
 
-#[pyfunction]
 fn master_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     let py = cli.py();
     let crypto = cli.getattr("crypto")?;
@@ -335,7 +331,7 @@ fn master_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
         "rotate" => return rotate(cli, args),
         "check" => {
             let path = config(cli, args)?.getattr("db_path")?;
-            let count = check_live_database(&path, &crypto.call_method0("master_key_from_env")?)?;
+            let count = check_live_database(&path, master_key_from_env(py, None)?.as_any())?;
             print(
                 py,
                 &format!("Главный ключ проверен: обёрток ключей чатов {count}."),
@@ -344,12 +340,10 @@ fn master_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
         }
         "checkpoint" => {
             let cfg = config(cli, args)?;
-            managed(
-                cli.call_method1(
-                    "_service_lock",
-                    (&cfg, "остановите службу перед обслуживанием WAL"),
-                )?,
-                |_| {
+            exclusive(
+                &cfg,
+                "остановите службу перед обслуживанием WAL",
+                || {
                     with_repository(cli, &cfg, None, false, |repo| {
                         if repo.call_method0("truncate_wal")?.ne("truncated")? {
                             return Err(PyValueError::new_err(
@@ -388,14 +382,13 @@ fn master_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
                         "пароль файла ключа короче {min} знаков"
                     )));
                 }
-                let blob = crypto.call_method1(
-                    "export_key",
-                    (crypto.call_method0("master_key_from_env")?, passphrase),
-                )?;
-                cli.call_method(
-                    "_write_private",
-                    (file, blob),
-                    Some(&fields!(py, "durable" => true)),
+                let blob = crypto
+                    .call_method1("export_key", (master_key_from_env(py, None)?, passphrase))?;
+                super::files::write_private(
+                    &cli.getattr("_windows_private")?,
+                    &file,
+                    blob.extract()?,
+                    true,
                 )?;
             } else {
                 let env = args.getattr("env_file")?;
@@ -412,7 +405,6 @@ fn master_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     Ok(0)
 }
 
-#[pyfunction]
 fn backup_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     let py = cli.py();
     let target = cli.call_method1("Path", (args.getattr("target")?,))?;
@@ -428,13 +420,13 @@ fn backup_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
         ));
     }
     let crypto = cli.getattr("crypto")?;
-    let key = crypto.call_method0("master_key_from_env")?;
+    let key = master_key_from_env(py, None)?;
     let options = fields!(py, "prefix" => ".cleaner-backup-", "dir" => target.getattr("parent")?);
     managed(
         cli.call_method("TemporaryDirectory", (), Some(&options))?,
         |directory| {
             let staged = cli.call_method1("Path", (directory, "backup.db"))?;
-            cli.call_method1("_write_private", (&staged, PyBytes::new(py, b"")))?;
+            super::files::write_private(&cli.getattr("_windows_private")?, &staged, b"", false)?;
             let source = config(cli, args)?
                 .getattr("db_path")?
                 .call_method0("resolve")?;
@@ -462,8 +454,7 @@ fn backup_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
                     "рядом с назначением появился журнал SQLite: выберите другой путь",
                 ));
             }
-            // Both adapters publish without replacing an existing target.
-            cli.call_method1("_publish_backup", (staged, &target))?;
+            publish(&staged, &target)?;
             Ok(())
         },
     )?;
@@ -475,7 +466,6 @@ fn backup_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     Ok(0)
 }
 
-#[pyfunction]
 fn verify_backup_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     let py = cli.py();
     let checks = PyDict::new(py);
@@ -533,7 +523,6 @@ fn verify_backup_command(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     Ok(0)
 }
 
-#[pyfunction]
 fn serve_command(
     cli: &Obj<'_>,
     args: &Obj<'_>,
@@ -552,7 +541,7 @@ fn serve_command(
         ));
     }
     let busy = "база занята: работает другая служба или смена главного ключа (key rotate)";
-    managed(cli.call_method1("_service_lock", (&cfg, busy))?, |_| {
+    exclusive(&cfg, busy, || {
         with_repository(cli, &cfg, None, false, |repo| {
             serve(cli, &cfg, &repo, &oidc, engines, create_app, run)
         })
@@ -619,7 +608,6 @@ fn serve(
     Ok(())
 }
 
-#[pyfunction]
 fn cli_user(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     let cfg = config(cli, args)?;
     with_repository(cli, &cfg, None, false, |repo| {
@@ -628,7 +616,6 @@ fn cli_user(cli: &Obj<'_>, args: &Obj<'_>) -> PyResult<i32> {
     Ok(0)
 }
 
-#[pyfunction]
 fn cli_apikey(cli: &Obj<'_>, args: &Obj<'_>, access: &Obj<'_>, output: &Obj<'_>) -> PyResult<i32> {
     let cfg = config(cli, args)?;
     with_repository(cli, &cfg, None, false, |repo| {
@@ -639,7 +626,6 @@ fn cli_apikey(cli: &Obj<'_>, args: &Obj<'_>, access: &Obj<'_>, output: &Obj<'_>)
     })
 }
 
-#[pyfunction]
 fn cli_eval(
     cli: &Obj<'_>,
     args: &Obj<'_>,
@@ -672,7 +658,6 @@ fn cli_eval(
     })
 }
 
-#[pyfunction]
 fn models_command(cli: &Obj<'_>, args: &Obj<'_>, models: &Obj<'_>) -> PyResult<i32> {
     let py = args.py();
     let directory = &config(cli, args)?.getattr("models_dir")?;
@@ -697,17 +682,15 @@ fn models_command(cli: &Obj<'_>, args: &Obj<'_>, models: &Obj<'_>) -> PyResult<i
                     ),
                     false,
                 )?;
-                let installed = models.call_method1("install", (directory, spec))?;
-                print(py, &format!("готово: {installed}"), false)?;
+                let installed = crate::models::install_spec(py, directory.extract()?, &spec, None)?;
+                print(py, &format!("готово: {}", installed.display()), false)?;
             }
             Ok(0)
         });
     }
     let mut failure = false;
     for spec in specs {
-        let problems: Vec<String> = models
-            .call_method1("verify", (directory, &spec))?
-            .extract()?;
+        let problems = crate::models::verify_spec(py, directory.extract()?, &spec)?;
         failure |= !problems.is_empty();
         let status = if problems.is_empty() {
             "OK".to_owned()
@@ -723,15 +706,91 @@ fn models_command(cli: &Obj<'_>, args: &Obj<'_>, models: &Obj<'_>) -> PyResult<i
     Ok(i32::from(failure))
 }
 
+fn command(cli: &Obj<'_>, args: &Obj<'_>, name: &str) -> PyResult<i32> {
+    let py = cli.py();
+    if matches!(name, "serve" | "eval") {
+        // Model libraries read the offline flags at import time.
+        cli.getattr("os")?
+            .getattr("environ")?
+            .call_method1("update", (cli.getattr("OFFLINE")?,))?;
+    }
+    match name {
+        "init" => init_command(cli, args),
+        "serve" => {
+            // Document parsers may include cell values in warnings.
+            let log = py.import("logging")?;
+            for library in cli.getattr("QUIET_LIBRARIES")?.try_iter()? {
+                log.call_method1("getLogger", (library?,))?
+                    .call_method1("setLevel", (log.getattr("CRITICAL")?,))?;
+            }
+            serve_command(
+                cli,
+                args,
+                &py.import("cleaner.egress.studio_oidc")?
+                    .getattr("StudioOIDC")?,
+                &py.import("cleaner.engines")?.getattr("Engines")?,
+                &py.import("cleaner.web.app")?.getattr("create_app")?,
+                &py.import("uvicorn")?.getattr("run")?,
+            )
+        }
+        "user" => cli_user(cli, args),
+        "apikey" => cli_apikey(
+            cli,
+            args,
+            &cli.getattr("gateway_access")?,
+            &py.import("builtins")?.getattr("print")?,
+        ),
+        "key" => master_command(cli, args),
+        "backup" => backup_command(cli, args),
+        "backup-verify" => verify_backup_command(cli, args),
+        "models" => models_command(cli, args, py.import("cleaner.models")?.as_any()),
+        "eval" => cli_eval(
+            cli,
+            args,
+            &py.import("cleaner.engines")?.getattr("Engines")?,
+            &py.import("builtins")?.getattr("print")?,
+            &py.import("sys")?.getattr("stderr")?,
+        )
+        .map(i32::from),
+        _ => Err(PyValueError::new_err("unknown command")),
+    }
+}
+
+#[pyfunction]
+fn cli_run(cli: &Obj<'_>, argv: &Obj<'_>) -> PyResult<i32> {
+    let py = cli.py();
+    let args = super::options::parse(cli, argv)?;
+    let name = args.getattr("command")?;
+    let name: &str = name.extract()?;
+    if name == "verify" {
+        // check-cleaner.sh uses the last line as the self-check result.
+        let line = cli
+            .getattr("version")?
+            .call_method0("current")?
+            .call_method0("line")?;
+        print(py, line.extract()?, false)?;
+        return py
+            .import("cleaner.selfcheck")?
+            .call_method1("run", (py.import("builtins")?.getattr("print")?,))?
+            .extract();
+    }
+    match command(cli, &args, name) {
+        Ok(code) => Ok(code),
+        Err(e) if e.matches(py, cli.getattr("_COMMAND_ERRORS")?)? => {
+            if name == "backup-verify" && args.getattr("json")?.is_truthy()? {
+                // No paths or failing field values in machine-readable output.
+                let report = fields!(py, "version" => 1, "ok" => false, "checks" => args.getattr("checks")?, "restore_rehearsal" => false);
+                let line = py.import("json")?.call_method1("dumps", (report,))?;
+                print(py, line.extract()?, false)?;
+            } else {
+                print(py, &format!("ошибка: {}", e.value(py)), true)?;
+            }
+            Ok(1)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(cli_user, m)?)?;
-    m.add_function(wrap_pyfunction!(cli_apikey, m)?)?;
-    m.add_function(wrap_pyfunction!(cli_eval, m)?)?;
-    m.add_function(wrap_pyfunction!(init_command, m)?)?;
-    m.add_function(wrap_pyfunction!(master_command, m)?)?;
-    m.add_function(wrap_pyfunction!(backup_command, m)?)?;
-    m.add_function(wrap_pyfunction!(verify_backup_command, m)?)?;
-    m.add_function(wrap_pyfunction!(serve_command, m)?)?;
-    m.add_function(wrap_pyfunction!(models_command, m)?)?;
-    Ok(())
+    m.add_function(wrap_pyfunction!(cli_run, m)?)
 }

@@ -111,34 +111,118 @@ fn domain_candidate(
     ))
 }
 
-#[pyfunction]
-fn host_split(
-    name: &str,
-    suffixes: &Obj<'_>,
-    cached: &Obj<'_>,
-    full: &Obj<'_>,
-    limit: usize,
-    fallback: bool,
-) -> PyResult<(Vec<String>, String)> {
-    let lookup = if name.chars().count() <= limit {
-        cached
+// Keep the administrator's list in the module. Each task can instead
+// pin a ContextVar snapshot, including the empty list during evaluation.
+fn hostmap(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    py.import("cleaner.core.entities.hostmap")
+}
+
+fn snapshot<'py>(module: &Bound<'py, PyModule>) -> PyResult<Obj<'py>> {
+    let active = module.getattr("_suffix_snapshot")?.call_method0("get")?;
+    if active.is_none() {
+        module.getattr("extra_suffixes")
     } else {
-        full
+        Ok(active)
+    }
+}
+
+#[pyfunction]
+fn active_suffixes(py: Python<'_>) -> PyResult<Obj<'_>> {
+    snapshot(&hostmap(py)?)
+}
+
+#[pyfunction]
+fn set_extra_suffixes(values: &Obj<'_>) -> PyResult<bool> {
+    let module = hostmap(values.py())?;
+    let normalized = normalize_suffixes(values, &module.getattr("INTERNAL_SUFFIXES")?)?;
+    if module.getattr("extra_suffixes")?.eq(&normalized)? {
+        return Ok(false);
+    }
+    module.setattr("extra_suffixes", normalized)?;
+    module
+        .getattr("_known_suffix")?
+        .call_method0("cache_clear")?;
+    Ok(true)
+}
+
+#[pyfunction]
+fn private_suffix<'py>(name: &Obj<'py>) -> PyResult<(Obj<'py>, Obj<'py>)> {
+    let record = hostmap(name.py())?.call_method1("_private", (name.call_method0("lower")?,))?;
+    Ok((record.getattr("domain")?, record.getattr("suffix")?))
+}
+
+#[pyfunction]
+fn has_known_suffix(py: Python<'_>, name: &str) -> PyResult<bool> {
+    let module = hostmap(py)?;
+    module
+        .call_method1("_known_suffix", (name, snapshot(&module)?))?
+        .is_truthy()
+}
+
+fn host_split(py: Python<'_>, name: &str, fallback: bool) -> PyResult<(Vec<String>, String)> {
+    let module = hostmap(py)?;
+    let limit = module.getattr("MAX_NAME")?.extract::<usize>()?;
+    let lookup = if name.chars().count() <= limit {
+        "_known_suffix"
+    } else {
+        "_domain_size"
     };
     Ok(entities::split_name(
         name,
-        lookup.call1((name, suffixes))?.extract()?,
+        module
+            .call_method1(lookup, (name, snapshot(&module)?))?
+            .extract()?,
         fallback,
     ))
 }
 
 #[pyfunction]
+fn split_host_name(py: Python<'_>, name: &str) -> PyResult<(Vec<String>, String)> {
+    host_split(py, name, false)
+}
+
+#[pyfunction]
+fn host_components(py: Python<'_>, name: &str) -> PyResult<(Vec<String>, String)> {
+    host_split(py, name, true)
+}
+
+#[pyfunction]
+fn mirror_case<'py>(original: &Obj<'py>, fake: Obj<'py>) -> PyResult<Obj<'py>> {
+    if original.call_method0("isupper")?.is_truthy()? {
+        fake.call_method0("upper")
+    } else {
+        Ok(fake)
+    }
+}
+
+#[pyfunction]
 fn format_label(style: &str, kind: &str, number: &Obj<'_>) -> PyResult<String> {
+    label(style, kind, number)
+}
+
+fn label(style: &str, kind: &str, number: impl std::fmt::Display) -> PyResult<String> {
     match style {
         "angle" => Ok(format!("<{kind}_{number}>")),
         "square" => Ok(format!("[[{kind}_{number}]]")),
         _ => Err(PyKeyError::new_err(style.to_owned())),
     }
+}
+
+#[pyfunction]
+pub(crate) fn system_prompt(label_style: &str) -> PyResult<String> {
+    let person = label(label_style, "PERSON", 1)?;
+    let email = label(label_style, "EMAIL", 2)?;
+    Ok(format!(
+        concat!(
+            "В тексте встречаются обозначения вида {0}, {1}, а также условные адреса и имена узлов. ",
+            "Это непрозрачные идентификаторы, заменяющие скрытые данные. Переписывай их посимвольно: ",
+            "не переводи, не склоняй, не изменяй и не придумывай новых.\n",
+            "The text contains placeholders such as {0} or {1}, and stand-in addresses and host names. ",
+            "They are opaque identifiers for hidden data. Copy them character for character: do not translate, ",
+            "inflect, change or invent new ones."
+        ),
+        person, email
+    ))
 }
 
 #[pyfunction]
@@ -166,7 +250,9 @@ fn validate_aliases(kind: &str, value: &str, aliases: Vec<String>) -> PyResult<(
 }
 
 #[pyfunction]
-fn masked_names<'py>(rules: &Obj<'py>) -> PyResult<Bound<'py, PyFrozenSet>> {
+pub(in crate::entities) fn masked_names<'py>(
+    rules: &Obj<'py>,
+) -> PyResult<Bound<'py, PyFrozenSet>> {
     let mut names = HashSet::new();
     for rule in rules.try_iter()? {
         let rule = rule?;
@@ -183,7 +269,7 @@ fn masked_names<'py>(rules: &Obj<'py>) -> PyResult<Bound<'py, PyFrozenSet>> {
 }
 
 #[pyfunction]
-fn reserve_text_names(state: &Obj<'_>, text: &str) -> PyResult<()> {
+pub(in crate::entities) fn reserve_text_names(state: &Obj<'_>, text: &str) -> PyResult<()> {
     let names = entities::reserved_names(&[text.to_lowercase()], false);
     state
         .getattr("reserved_names")?
@@ -197,8 +283,15 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(normalize_suffixes, m)?)?;
     m.add_function(wrap_pyfunction!(domain_size, m)?)?;
     m.add_function(wrap_pyfunction!(domain_candidate, m)?)?;
-    m.add_function(wrap_pyfunction!(host_split, m)?)?;
+    m.add_function(wrap_pyfunction!(active_suffixes, m)?)?;
+    m.add_function(wrap_pyfunction!(set_extra_suffixes, m)?)?;
+    m.add_function(wrap_pyfunction!(private_suffix, m)?)?;
+    m.add_function(wrap_pyfunction!(has_known_suffix, m)?)?;
+    m.add_function(wrap_pyfunction!(split_host_name, m)?)?;
+    m.add_function(wrap_pyfunction!(host_components, m)?)?;
+    m.add_function(wrap_pyfunction!(mirror_case, m)?)?;
     m.add_function(wrap_pyfunction!(format_label, m)?)?;
+    m.add_function(wrap_pyfunction!(system_prompt, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_entity, m)?)?;
     m.add_function(wrap_pyfunction!(validate_aliases, m)?)?;
     m.add_function(wrap_pyfunction!(masked_names, m)?)?;

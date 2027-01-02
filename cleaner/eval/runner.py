@@ -16,7 +16,7 @@ from cleaner import models
 from cleaner.core.pipeline import Layers, sanitize
 from cleaner.core.types import Settings
 from cleaner.eval import controls as controls
-from cleaner.eval.metrics import CLASSES, Example, Predict, Report
+from cleaner.eval.metrics import Example, Predict, Report
 from cleaner.native import rust
 
 LAYER_SETS = rust.LAYER_SETS
@@ -34,22 +34,10 @@ UNIT_FILE = "номера сущностей из файла: единица з�
 _CODE = ("core", "data", "eval")     # каталоги пакета, от которых зависит замер
 
 
-def example_from(text: str, spans: Sequence[dict], metadata: dict | None = None) -> Example:
-    return rust.eval_example(text, spans, metadata or {})
-
-
-def valid_annotation(row) -> bool:
-    return rust.valid_annotation(row)
-
-
-def gold_examples(repo, purpose: str = "", *, rows=None) -> list[Example]:
-    return rust.gold_examples(repo.gold() if rows is None else rows, purpose)
-
-
-def jsonl_examples(path: Path, *, data: bytes | None = None) -> list[Example]:
-    return rust.jsonl_examples(path.read_bytes() if data is None else data)
-
-
+example_from = rust.eval_example
+valid_annotation = rust.valid_annotation
+gold_examples = rust.gold_examples
+jsonl_examples = rust.jsonl_examples
 layers_for = rust.eval_layers
 
 
@@ -58,30 +46,13 @@ def predictor(settings: Settings, layers: Layers, *, strict=False) -> Predict:
     return partial(rust.eval_predict, settings, layers, strict, sanitize)
 
 
-def run(
-    examples: Sequence[Example], settings: Settings, layer_sets: Sequence[str], engines: Any,
-    *, transitions: list[dict] | None = None, versions: dict | None = None, negative_controls: dict | None = None,
-    identifiers=(), prepared_layers=None, predictions=None,
-) -> dict[str, Report]:
-    return rust.eval_run(examples, settings, layer_sets, engines, transitions, versions, negative_controls,
-                         identifiers, prepared_layers, predictions)
-
-
-def share(part: int, whole: int) -> str:
-    """Доля с числителем и знаменателем — для отчёта и страницы замера."""
-    return rust.eval_share(part, whole)
-
-
-def confidence(part: int, whole: int) -> str:
-    return rust.eval_confidence(part, whole)
-
-
-def _targets():
-    return [(title, target) for title, _, target in CLASSES]
+run = rust.eval_run
+share = rust.eval_share
+confidence = rust.eval_confidence
 
 
 def format_results(results: dict[str, Report], count: int, *, dataset: str = GOLD, transitions: Sequence[dict] = ()) -> str:
-    return rust.eval_format(results, count, not dataset.startswith(OPEN_PREFIX), _targets(), transitions)
+    return rust.eval_format(results, count, not dataset.startswith(OPEN_PREFIX), transitions)
 
 
 # --- отпечатки: набор, настройки, код, модели -------------------------------------------------
@@ -91,22 +62,10 @@ def fingerprint(examples: Sequence[Example], key: bytes) -> str:
     return rust.eval_fingerprints(examples, key, False)[0]
 
 
-def composition(rows, key: bytes, purpose: str) -> dict:
-    return rust.eval_composition(rows, key, purpose)
-
-
-def composition_changes(previous, current) -> list:
-    return rust.composition_changes(previous, current)
-
-
-def file_label(path: Path, key: bytes) -> str:
-    """Стабильный идентификатор пользовательского набора без сохранения пути в настройках."""
-    return rust.eval_file_label(path, key)
-
-
-def settings_fingerprint(settings: Settings, key: bytes) -> str:
-    """Словарь, шаблоны, политики и дополнения внутренних суффиксов — отпечатком, без значений."""
-    return rust.eval_settings(settings, key)
+composition = rust.eval_composition
+composition_changes = rust.composition_changes
+file_label = rust.eval_file_label
+settings_fingerprint = rust.eval_settings
 
 
 def code_fingerprint() -> str:
@@ -121,9 +80,7 @@ def model_revisions(models_dir: Path | None) -> dict[str, str]:
     return rust.eval_revisions(models_dir, (models.RUBERT_DIR, models.GLINER_DIR), models.MANIFEST)
 
 
-def summary(report: Report) -> dict:
-    """Счётчики замера для паспорта — без текстов."""
-    return rust.eval_summary(report)
+summary = rust.eval_summary
 
 
 # --- базовый замер (QA-6) ----------------------------------------------------------------
@@ -149,14 +106,8 @@ def baselines(repo) -> dict[str, dict[str, dict]]:
     return rust.eval_baselines(repo, BASELINE_KEY)
 
 
-def save_baseline(repo, dataset: str, results: dict[str, Report], fp: str, examples: int,
-                  *, replace: bool = False) -> Comparison:
-    """Сохраняет результаты измеренных слоёв и сохраняет совместимые результаты остальных."""
-    return rust.eval_save(repo, dataset, results, fp, examples, replace)
-
-
-def target_failures(results: dict[str, Report]) -> list[str]:
-    return rust.eval_targets(results, _targets())
+save_baseline = rust.eval_save
+target_failures = rust.eval_targets
 
 
 def compare(results: dict[str, Report], baseline: dict[str, dict], fp: str, examples: int) -> Comparison:
@@ -177,11 +128,7 @@ class Measurement:
     controls: dict = field(default_factory=dict)
 
 
-def json_report(
-    done: Measurement | None, comparison: Comparison, failures: list[str], *, targets: bool, saved: bool,
-) -> dict:
-    """Машиночитаемый результат без имён наборов, источников и конфигурации."""
-    return rust.eval_json(done, comparison, failures, targets, saved)
+json_report = rust.eval_json
 
 
 def passport(repo) -> dict[str, dict]:

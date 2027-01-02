@@ -43,15 +43,23 @@ mod manual;
 pub(crate) mod mutation;
 #[path = "service_operations.rs"]
 mod operations;
+#[path = "service_previews.rs"]
+mod previews;
 pub(crate) use operations::admit;
 #[path = "service_rules.rs"]
 mod rules;
+pub(crate) use rules::edit_revision;
 #[path = "service_view.rs"]
 mod view;
 
 type Obj<'py> = Bound<'py, PyAny>;
 type List<'py> = Bound<'py, PyList>;
 type Dict<'py> = Bound<'py, PyDict>;
+
+pub(crate) const LAYERS: [&str; 2] = ["ner", "llm"];
+const CHANGED: &str =
+    "Чат изменился после предпросмотра: правка не применена — проверьте её последствия ещё раз";
+const LOCAL_PENDING: &str = "Предыдущий ответ локальной модели ещё идёт: дождитесь его";
 
 // Internal context managers release their resources and propagate errors.
 pub(crate) fn managed<'py, T>(
@@ -76,7 +84,10 @@ pub(crate) fn with_current_view<'py, T>(
     item: Option<&str>,
     run: impl FnOnce(Obj<'py>) -> PyResult<T>,
 ) -> PyResult<T> {
-    managed(service.call_method1("current_view", (chat, item))?, run)
+    let (version, enabled, snapshot) = view::prepare_chat_view(service, chat, item)?;
+    let _lock = crate::storage::lock(&service.getattr("repo")?)?;
+    view::validate_chat_view(service, chat, item, version, &enabled, &snapshot)?;
+    run(snapshot)
 }
 
 fn reject<T>(py: Python<'_>, message: &str) -> PyResult<T> {
@@ -88,8 +99,7 @@ fn reject<T>(py: Python<'_>, message: &str) -> PyResult<T> {
 }
 
 fn changed<T>(py: Python<'_>) -> PyResult<T> {
-    let service = py.import("cleaner.service")?;
-    reject(py, service.getattr("_CHANGED")?.extract()?)
+    reject(py, CHANGED)
 }
 
 pub(crate) fn refused<T>(py: Python<'_>, message: &str, code: &str) -> PyResult<T> {
@@ -269,6 +279,7 @@ fn cached_layers<'py>(
     Ok((PyTuple::new(item.py(), cached)?, ran))
 }
 
+#[pyfunction]
 pub(crate) fn cached<'py>(item: &Obj<'py>, on: &Dict<'py>) -> PyResult<(Obj<'py>, Vec<String>)> {
     let py = item.py();
     let service = py.import("cleaner.service")?;
@@ -295,6 +306,21 @@ fn patterns<'py>(settings: &Obj<'py>) -> PyResult<Dict<'py>> {
     Ok(fields)
 }
 
+#[pyfunction]
+pub(crate) fn provider_connection<'py>(provider: &Obj<'py>) -> PyResult<Obj<'py>> {
+    provider.py().import("cleaner.egress.cloud")?.call_method1(
+        "Connection",
+        (
+            provider.getattr("protocol")?,
+            provider.getattr("base_url")?,
+            provider.getattr("auth_style")?,
+            provider.getattr("api_key")?,
+            provider.getattr("max_tokens")?,
+            provider.getattr("extra_body")?,
+        ),
+    )
+}
+
 type Turns<'py> = (
     List<'py>,
     Vec<usize>,
@@ -303,21 +329,25 @@ type Turns<'py> = (
 );
 #[pyfunction]
 fn cloud_turns<'py>(
+    service: &Obj<'py>,
+    chat_id: &str,
     items: &List<'py>,
     exclude: &Obj<'py>,
-    enabled: &Dict<'py>,
-    turn: &Obj<'py>,
-    span: &Obj<'py>,
-    kind: &Obj<'py>,
-    refused: &Obj<'py>,
 ) -> PyResult<Turns<'py>> {
+    let classes = items.py().import("cleaner.service")?;
+    let enabled = service
+        .call_method1("_enabled", (chat_id,))?
+        .cast_into::<PyDict>()?;
+    let turn = classes.getattr("Turn")?;
+    let span = classes.getattr("Span")?;
+    let kind = classes.getattr("EntityType")?;
     let rows = history(items, Some(exclude), None)?;
     let (choices, skipped) = match chat::cloud(&rows) {
         Ok(plan) => plan,
         Err(seq) => {
-            return Err(PyErr::from_value(refused.call1((format!(
-                "Текст {seq} ещё обрабатывается: дождитесь очистки"
-            ),))?));
+            return Err(PyErr::from_value(classes.getattr("SendRefused")?.call1(
+                (format!("Текст {seq} ещё обрабатывается: дождитесь очистки"),),
+            )?));
         }
     };
     let turns = PyList::empty(items.py());
@@ -339,7 +369,7 @@ fn cloud_turns<'py>(
         let candidate = if role == "assistant" {
             turn.call1((role, text, PyTuple::empty(items.py()), false, "", supplied))?
         } else {
-            let (cached, _) = cached_layers(&item, enabled, span, kind)?;
+            let (cached, _) = cached_layers(&item, &enabled, &span, &kind)?;
             turn.call1((
                 role,
                 text,
@@ -677,15 +707,58 @@ fn positions(item: &Obj<'_>) -> PyResult<Vec<text::Replacement>> {
         .collect()
 }
 
+#[pyclass(module = "cleaner.service", get_all, set_all, eq)]
+#[derive(PartialEq)]
+struct TextChange {
+    item_id: String,
+    seq: usize,
+    hidden: usize,
+    opened: usize,
+    relabeled: usize,
+    exposed: usize,
+    sent: bool,
+    uncertain: bool,
+    source: String,
+    before: String,
+    after: String,
+}
+
+#[pymethods]
+impl TextChange {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(item_id, seq, hidden, opened, relabeled, exposed, sent, uncertain=false, source="paste".to_owned(), before=String::new(), after=String::new()))]
+    fn new(
+        item_id: String,
+        seq: usize,
+        hidden: usize,
+        opened: usize,
+        relabeled: usize,
+        exposed: usize,
+        sent: bool,
+        uncertain: bool,
+        source: String,
+        before: String,
+        after: String,
+    ) -> Self {
+        Self {
+            item_id,
+            seq,
+            hidden,
+            opened,
+            relabeled,
+            exposed,
+            sent,
+            uncertain,
+            source,
+            before,
+            after,
+        }
+    }
+}
+
 #[pyfunction]
-fn text_changes<'py>(
-    pairs: Vec<(Obj<'py>, Obj<'py>)>,
-    items: &List<'py>,
-    change: &Obj<'py>,
-    examples: usize,
-    context: usize,
-    width: usize,
-) -> PyResult<List<'py>> {
+fn text_changes<'py>(pairs: Vec<(Obj<'py>, Obj<'py>)>, items: &List<'py>) -> PyResult<List<'py>> {
     let mut sent = HashSet::new();
     let mut uncertain = 0;
     for item in items {
@@ -725,36 +798,49 @@ fn text_changes<'py>(
                 .collect(),
         );
         let shown = sent.contains(&seq);
-        let entry = change.call1((
-            old.getattr("id")?,
+        let (before, after) = if changes.len() < 5 {
+            chat::example(
+                before.extract::<Option<&str>>()?.unwrap_or_default(),
+                after.extract::<Option<&str>>()?.unwrap_or_default(),
+                chat::EXAMPLE_CONTEXT,
+                chat::EXAMPLE_WIDTH,
+            )
+        } else {
+            Default::default()
+        };
+        changes.append(TextChange {
+            item_id: old.getattr("id")?.extract()?,
             seq,
             hidden,
             opened,
             relabeled,
             exposed,
-            shown,
-            !shown && seq < uncertain,
-            old.getattr("source")?,
-        ))?;
-        if changes.len() < examples {
-            let (left, right) = chat::example(
-                before.extract::<Option<&str>>()?.unwrap_or_default(),
-                after.extract::<Option<&str>>()?.unwrap_or_default(),
-                context,
-                width,
-            );
-            entry.setattr("before", left)?;
-            entry.setattr("after", right)?;
-        }
-        changes.append(entry)?;
+            sent: shown,
+            uncertain: !shown && seq < uncertain,
+            source: old.getattr("source")?.extract()?,
+            before,
+            after,
+        })?;
     }
     Ok(changes)
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("LAYERS", PyTuple::new(m.py(), LAYERS)?)?;
+    m.add("LOCAL_PENDING", LOCAL_PENDING)?;
+    m.add("INPUT_SOURCES", PyTuple::new(m.py(), input::INPUT_SOURCES)?)?;
+    m.add(
+        "UNDOABLE",
+        rules::UNDOABLE.iter().copied().collect::<IndexMap<_, _>>(),
+    )?;
     delivery::register(m)?;
     jobs::register(m)?;
     m.add_class::<operations::ChatOperations>()?;
+    m.add_class::<TextChange>()?;
+    m.add_class::<previews::Preview>()?;
+    m.add_class::<previews::EditPreview>()?;
+    m.add_function(wrap_pyfunction!(provider_connection, m)?)?;
+    m.add_function(wrap_pyfunction!(cached, m)?)?;
     view::register(m)?;
     m.add_function(wrap_pyfunction!(request_counts, m)?)?;
     m.add_function(wrap_pyfunction!(last_included, m)?)?;

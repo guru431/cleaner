@@ -1,7 +1,7 @@
 //! The queue owns the metadata. The Python subclass holds executor callbacks
 //! and synchronization primitives so cycles through Future remain GC-visible.
 use super::{Dict, Obj};
-use crate::service::fields;
+use crate::service::{fields, mutation::uuid};
 use crate::storage::lock;
 use pyo3::{
     exceptions::PyException,
@@ -271,6 +271,69 @@ impl JobPool {
         Self
     }
 
+    #[pyo3(signature=(r#fn, *args))]
+    fn submit<'py>(
+        slf: &Bound<'py, Self>,
+        r#fn: &Obj<'py>,
+        args: &Bound<'py, PyTuple>,
+    ) -> PyResult<()> {
+        let reservation = slf.getattr("budget")?.call_method1("reserve", ("",))?;
+        slf.call_method1("submit_reserved", (r#fn, args, reservation))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(r#fn, args, reservation, *, user="", chat="", item="", kind="", cancelled=None))]
+    fn submit_reserved<'py>(
+        slf: &Bound<'py, Self>,
+        r#fn: &Obj<'py>,
+        args: &Obj<'py>,
+        reservation: &Obj<'py>,
+        user: &str,
+        chat: &str,
+        item: &str,
+        kind: &str,
+        cancelled: Option<&Obj<'py>>,
+    ) -> PyResult<()> {
+        let py = slf.py();
+        let prepare = || -> PyResult<_> {
+            let module = jobs(py)?;
+            let threading = module.getattr("threading")?;
+            let created = slf.call_method0("now")?.call_method0("isoformat")?;
+            let now = module.getattr("time")?.call_method0("monotonic")?;
+            let task = module
+                .call_method1(
+                    "Task",
+                    (
+                        uuid(py)?,
+                        (user, chat, item),
+                        kind,
+                        created,
+                        now,
+                        slf.getattr("max_wait")?,
+                    ),
+                )?
+                .cast_into::<Job>()?;
+            task.setattr("fn", r#fn)?;
+            task.setattr("args", py.get_type::<PyTuple>().call1((args,))?)?;
+            task.setattr("reservation", reservation)?;
+            task.setattr("cancelled", cancelled)?;
+            task.setattr("lock", threading.call_method0("RLock")?)?;
+            task.setattr("cancellation_done", threading.call_method0("Event")?)?;
+            task.setattr("future", py.None())?;
+            task.setattr("timer", py.None())?;
+            task.setattr("settled", module.call_method0("Future")?)?;
+            Ok((task, threading.getattr("Timer")?))
+        };
+        match prepare() {
+            Ok((task, timer)) => Self::enqueue(slf, &task, &timer),
+            Err(error) => {
+                reservation.call_method0("release")?;
+                Err(error)
+            }
+        }
+    }
+
     fn enqueue(slf: &Bound<'_, Self>, task: &Bound<'_, Job>, timer: &Obj<'_>) -> PyResult<()> {
         let reservation = task.getattr("reservation")?;
         reservation.setattr("attached", true)?;
@@ -431,8 +494,7 @@ fn job_overview<'py>(tasks: &Dict<'py>, workers: usize, max_wait: f64) -> PyResu
     Ok(out)
 }
 
-#[pyfunction]
-fn interrupt_jobs(repo: &Obj<'_>) -> PyResult<()> {
+pub(super) fn interrupt_jobs(repo: &Obj<'_>) -> PyResult<()> {
     let py = repo.py();
     let constants = jobs(py)?;
     let count = repo.call_method1(
@@ -511,7 +573,6 @@ fn shutdown_jobs(
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Job>()?;
     m.add_class::<JobPool>()?;
-    m.add_function(wrap_pyfunction!(interrupt_jobs, m)?)?;
     m.add_function(wrap_pyfunction!(stop_server, m)?)?;
     m.add_function(wrap_pyfunction!(shutdown_jobs, m)?)
 }

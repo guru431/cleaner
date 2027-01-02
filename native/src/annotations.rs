@@ -8,6 +8,8 @@ use crate::{
 #[cfg(feature = "python")]
 use std::collections::HashMap;
 
+pub const NAME_WORDS: usize = 4;
+
 fn gap(c: char) -> bool {
     matches!(
         c,
@@ -225,7 +227,7 @@ pub fn convert(
 
 #[cfg(feature = "python")]
 #[path = "annotations_snapshots.rs"]
-mod snapshots;
+pub(crate) mod snapshots;
 #[cfg(feature = "python")]
 pub use python::register;
 #[cfg(feature = "python")]
@@ -257,7 +259,52 @@ mod python {
     }
     type Annotated = (String, Vec<Detection>);
 
+    // Components are joined by the same name and address rules as NER.
+    // URL and CVC have no corresponding measurement class.
+    const LABELS: &[(&str, &str)] = &[
+        ("FIRST_NAME", "person"),
+        ("LAST_NAME", "person"),
+        ("MIDDLE_NAME", "person"),
+        ("PERSON", "person"),
+        ("PER", "person"),
+        ("NAME", "person"),
+        ("ORG", "ORG"),
+        ("ORGANIZATION", "ORG"),
+        ("ADDRESS", "street"),
+        ("STREET_ADDRESS", "street"),
+        ("STREET", "street"),
+        ("HOUSE", "street"),
+        ("CITY", "place"),
+        ("COUNTRY", "place"),
+        ("REGION", "place"),
+        ("DISTRICT", "place"),
+        ("GPE", "place"),
+        ("LOC", "place"),
+        ("LOCATION", "place"),
+        ("EMAIL", "EMAIL"),
+        ("PHONE", "PHONE"),
+        ("PHONE_NUMBER", "PHONE"),
+        ("INN", "INN"),
+        ("SNILS", "SNILS"),
+        ("OMS", "OMS"),
+        ("PASSPORT", "PASSPORT"),
+        ("DRIVER_LICENSE", "PASSPORT"),
+        ("MILITARY_ID", "PASSPORT"),
+        ("BIRTH_CERTIFICATE", "PASSPORT"),
+        ("PASSPORT_NUMBER", "PASSPORT"),
+        ("KPP", "KPP"),
+        ("OGRN", "OGRN"),
+        ("OGRNIP", "OGRN"),
+        ("CREDIT_CARD", "CARD"),
+        ("CARD", "CARD"),
+        ("BANK_CARD_NUMBER", "CARD"),
+        ("IP_ADDRESS", "IP"),
+        ("IP", "IP"),
+        ("TOKEN", "SECRET"),
+    ];
+
     #[pyfunction]
+    #[pyo3(signature=(tokens, tags, text=None))]
     fn bio_tokens(
         py: Python<'_>,
         tokens: Vec<String>,
@@ -315,16 +362,15 @@ mod python {
         py: Python<'py>,
         text: &str,
         spans: Vec<Detection>,
-        labels: HashMap<String, String>,
         unmapped: &Bound<'py, PyAny>,
-        limit: usize,
-        gap: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
+        static MAP: std::sync::LazyLock<HashMap<&str, &str>> =
+            std::sync::LazyLock::new(|| LABELS.iter().copied().collect());
         let mut unknown = vec![];
         let mut mapped = vec![];
         for (start, end, label) in spans {
-            if let Some(kind) = labels.get(&label) {
-                mapped.push((start, end, kind.clone()));
+            if let Some(&kind) = MAP.get(label.as_str()) {
+                mapped.push((start, end, kind.to_owned()));
             } else {
                 unknown.push(label);
             }
@@ -332,8 +378,72 @@ mod python {
         unmapped.call_method1("update", (unknown,))?;
         let record = PyDict::new(py);
         record.set_item("text", text)?;
-        record.set_item("spans", convert_dataset(py, text, mapped, limit, gap)?)?;
+        record.set_item(
+            "spans",
+            convert_dataset(
+                py,
+                text,
+                mapped,
+                NAME_WORDS,
+                crate::detectors::ner::ADDRESS_GAP_MAX,
+            )?,
+        )?;
         Ok(record)
+    }
+
+    /// CSV columns of the pinned set contain JSON. The other two sources
+    /// yield ordinary token arrays or explicit character offsets.
+    #[pyfunction]
+    fn dataset_rows<'py>(
+        name: &str,
+        rows: &Bound<'py, PyAny>,
+        unmapped: &Bound<'py, PyAny>,
+    ) -> PyResult<(Bound<'py, PyList>, usize)> {
+        let py = rows.py();
+        let records = PyList::empty(py);
+        let mut skipped = 0;
+        for row in rows.try_iter()? {
+            let row = row?;
+            let parsed = match name {
+                "hivetrace" => {
+                    let mut spans = Vec::new();
+                    for entry in row.get_item("entities")?.try_iter()? {
+                        let entry = entry?;
+                        spans.push((
+                            entry.get_item("start")?.extract()?,
+                            entry.get_item("end")?.extract()?,
+                            entry.get_item("type")?.extract()?,
+                        ));
+                    }
+                    Some((row.get_item("text")?.extract()?, spans))
+                }
+                "pii_benchmark" => {
+                    let column = |key| -> PyResult<Vec<String>> {
+                        let raw = row.get_item(key)?;
+                        serde_json::from_str(raw.extract()?).map_err(|_| invalid())
+                    };
+                    bio_tokens(
+                        py,
+                        column("tokens")?,
+                        column("ner_tags")?,
+                        Some(row.get_item("text")?.extract()?),
+                    )?
+                }
+                "jayguard" => bio_tokens(
+                    py,
+                    row.get_item("tokens")?.extract()?,
+                    row.get_item("ner_tags")?.extract()?,
+                    None,
+                )?,
+                _ => return Err(invalid()),
+            };
+            if let Some((text, spans)) = parsed {
+                records.append(dataset_record(py, &text, spans, unmapped)?)?;
+            } else {
+                skipped += 1;
+            }
+        }
+        Ok((records, skipped))
     }
 
     #[pyfunction]
@@ -373,6 +483,12 @@ mod python {
     }
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         snapshots::register(m)?;
+        m.add("NAME_WORDS", NAME_WORDS)?;
+        m.add(
+            "DATASET_LABELS",
+            LABELS.iter().copied().collect::<HashMap<_, _>>(),
+        )?;
+        m.add_function(wrap_pyfunction!(dataset_rows, m)?)?;
         m.add_function(wrap_pyfunction!(bio_tokens, m)?)?;
         m.add_function(wrap_pyfunction!(dataset_record, m)?)?;
         m.add_function(wrap_pyfunction!(join_names, m)?)?;

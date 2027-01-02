@@ -6,8 +6,7 @@
 from __future__ import annotations
 
 import os
-import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,10 +43,12 @@ def save_local_settings(repo: Repository, settings: LocalSettings) -> None:
     rust.storage.save_local_settings(repo, settings, check_address)
 
 
-class Engines:
+class Engines(rust.ModelEngines):
+    """Адаптеры моделей. Rust проверяет доступ и выбирает шлюз заново для каждой страницы."""
+
     def __init__(
         self, repo: Repository, models_dir: Path, environ: Mapping[str, str] = os.environ, transport: object = None,
-        max_text_chars: int = 500_000, max_file_mb: int = Config.max_file_mb,
+        max_text_chars: int = 500_000, max_file_mb: int = Config().max_file_mb,
     ):
         self.repo = repo
         self.models_dir = models_dir
@@ -55,30 +56,5 @@ class Engines:
         self.max_file_mb = max_file_mb
         self.key = environ.get(GATEWAY_KEY_ENV, "")
         self._transport = transport          # только для тестов: httpx.MockTransport
-        self._client: LocalLLM | None = None
-        self._lock = threading.Lock()
         self._documents = Docling(models_dir / models.DOCLING_DIR)
         self._ner = NerModels(models_dir)
-
-    def status(self) -> dict[str, object]:
-        """Для страницы настроек: задан ли ключ (значение не показывается) и какие модели на диске."""
-        return rust.model_status(self.models_dir, models.SPECS, bool(self.key))
-
-    def client(self, settings: LocalSettings | None = None) -> LocalLLM:
-        return rust.local_client(self, settings)
-
-    def extractor(self) -> Extractor:
-        """Разбор файлов; страницы сканов — через шлюз в ocr-ru или в модель распознавания из настроек (раздел 9)."""
-        return Extractor(self._documents, lambda image, mime: self.client().ocr_page(image, mime), self.max_text_chars,
-                         self.max_file_mb)
-
-    def ner(self):
-        """Слой 4: модели грузятся при первом обращении (несколько секунд), дальше — из памяти."""
-        return self._ner.layer()
-
-    def llm(self) -> LlmLayer:
-        """Слой 5 через шлюз; схема ответа — параметром или текстом запроса, по настройке (проверка E задачи 3)."""
-        return rust.local_layer(self, False)
-
-    def risk(self) -> Callable[[str], list[risk.Guess]]:
-        return rust.local_layer(self, True)

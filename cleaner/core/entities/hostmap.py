@@ -21,14 +21,10 @@ MAX_NAME = 253
 _ESCAPED_DOT = re.compile(r"(?<!\\)\\{1,2}\.")
 
 
-def dotted(value: str) -> str:
-    """Имя или адрес IPv4 через точку: «\\.» и «\\\\.» — точка."""
-    return rust.dotted(value)
-
-
-def separator(value: str) -> str:
-    """Разделитель частей, которым записано имя или адрес: «\\\\.», «\\.» или точка. Подмену пишут им же."""
-    return rust.separator(value)
+dotted = rust.dotted
+separator = rust.separator
+code_like = rust.code_like
+mirror_case = rust.mirror_case
 
 extra_suffixes: tuple[str, ...] = ()
 _suffix_snapshot: ContextVar[tuple[str, ...] | None] = ContextVar("suffix_snapshot", default=None)
@@ -40,9 +36,13 @@ def normalize_suffixes(values: tuple[str, ...]) -> tuple[str, ...]:
     return rust.normalize_suffixes(values, INTERNAL_SUFFIXES)
 
 
-def active_suffixes() -> tuple[str, ...]:
-    snapshot = _suffix_snapshot.get()
-    return extra_suffixes if snapshot is None else snapshot
+active_suffixes = rust.active_suffixes
+set_extra_suffixes = rust.set_extra_suffixes
+private_suffix = rust.private_suffix
+has_known_suffix = rust.has_known_suffix
+# Если суффикс неизвестен, split_name оставляет домен пустым, parts берёт две последние части.
+split_name = rust.split_host_name
+parts = rust.host_components
 
 
 @contextmanager
@@ -61,57 +61,9 @@ def _extract_for(values: tuple[str, ...]) -> tldextract.TLDExtract:
     return tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None, extra_suffixes=INTERNAL_SUFFIXES + values)
 
 
-def set_extra_suffixes(values: tuple[str, ...]) -> bool:
-    """Дополнения администратора к внутренним суффиксам (страница встроенных списков). Список один на службу, как и
-    встроенный; ответы has_known_suffix сбрасываются, остальные строковые кэши — cache.clear_strings. True — список
-    изменился."""
-    global extra_suffixes
-    values = normalize_suffixes(values)
-    if values == extra_suffixes:
-        return False
-    extra_suffixes = values
-    _known_suffix.cache_clear()
-    return True
-
-
-def split_name(name: str) -> tuple[list[str], str]:
-    """Части слева от регистрируемого домена и сам домен. Для неизвестного суффикса домен — ''."""
-    return rust.host_split(name, active_suffixes(), _known_suffix, _domain_size, MAX_NAME, False)
-
-
-def private_suffix(name: str) -> tuple[str, str]:
-    """Суффикс имени по списку публичных суффиксов вместе с частным разделом и часть прямо слева от него ('' — её нет)."""
-    result = _private(name.lower())
-    return result.domain, result.suffix
-
-
-def parts(name: str) -> tuple[list[str], str]:
-    """Части, которые подменяются по отдельности: слева от домена и сам домен. Для неизвестного
-    суффикса домен — две последние части."""
-    return rust.host_split(name, active_suffixes(), _known_suffix, _domain_size, MAX_NAME, True)
-
-
-def has_known_suffix(name: str) -> bool:
-    """Ответ для имени не меняется, а спрашивают его часто: метки с именем в значении проверяются при каждой сборке
-    восстановления (labels.domain_labels), и поток ответа собирает её на каждом куске — tldextract на 20 000 меток
-    стоил 55 мс на сборку."""
-    return bool(_known_suffix(name, active_suffixes()))
-
-
 def _domain_size(name: str, values: tuple[str, ...]) -> int:
     """Число частей регистрируемого домена, 0 для имени с неизвестным суффиксом."""
     return rust.domain_size(name, _extract_for(values))
 
 
 _known_suffix = lru_cache(maxsize=65536)(_domain_size)
-
-
-def code_like(name: str, ambiguous: frozenset[str]) -> bool:
-    """Имя с точками похоже на файл или код, а не на узел (5.4): часть в смешанном регистре (System.Net), все части,
-    кроме последней, — числа (1.2.3.dev), последняя — расширение файла или слово кода (ambiguous — встроенный список:
-    README.md, setup.py). Так судят слой 3 об имени в тексте и labels.domain_labels о значении метки."""
-    return rust.code_like(name, ambiguous)
-
-
-def mirror_case(original: str, fake: str) -> str:
-    return fake.upper() if original.isupper() else fake

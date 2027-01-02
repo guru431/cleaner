@@ -1,37 +1,19 @@
 """Вход и выход."""
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 
 from cleaner.native import rust
-from cleaner.storage.repo import Session, User
+from cleaner.storage.repo import Session
 from cleaner.web import auth
-from cleaner.web.deps import (
-    SESSION_COOKIE, SESSION_COOKIES, SESSION_LIMITS, WORKSPACE_COOKIE, Viewer, get_form, get_viewer, is_workspace,
-    page, repo_of, session_form,
-)
-from cleaner.web.i18n import for_request, requested_language
+from cleaner.web.deps import SESSION_COOKIES, SESSION_LIMITS, Viewer, get_form, get_viewer, page, session_form
 
 router = APIRouter()
-LOGIN_COOKIE = "cleaner_login"      # токен формы входа: сессии ещё нет, проверяем двойной отправкой
-
-
-def _retry_error(request: Request, wait: float) -> str:
-    return rust.retry_error(wait, for_request(request))
-
-
-def _login_page(request: Request, token: str, status_code: int = 200, error: str = "") -> Response:
-    response = page(request, "login.html", None, status_code=status_code, login_csrf=token, error=error,
-                    studio_login=request.app.state.studio_oidc is not None)
-    response.set_cookie(
-        LOGIN_COOKIE, token, httponly=True, samesite="strict", secure=request.app.state.secure_cookies, path="/login"
-    )
-    return response
 
 
 @router.get("/login")
 def login_form(request: Request) -> Response:
-    return _login_page(request, auth.new_token())
+    return rust.login_form(request)
 
 
 async def _login_fields(request: Request) -> dict[str, str]:
@@ -44,42 +26,14 @@ async def _login_fields(request: Request) -> dict[str, str]:
 # в пуле потоков, как у обычных маршрутов: цикл событий не должен ждать их замков.
 @router.post("/login")
 async def login(request: Request, form: dict[str, str] = Depends(_login_fields)) -> Response:
-    expected = request.cookies.get(LOGIN_COOKIE, "")
-    fields = rust.login_fields(form, expected)
-    if fields is None:
-        return _login_page(request, auth.new_token(), 403, "Форма устарела — попробуйте ещё раз")
-    name, raw_name = fields
-    wait, user = await run_in_threadpool(rust.login_account, request.app.state, name, raw_name)
-    if wait:
-        error = _retry_error(request, wait)
-        return _login_page(request, expected, 429, error)
+    attempt = await run_in_threadpool(rust.begin_login, request, form)
+    if not isinstance(attempt, rust.LoginAttempt):
+        return attempt
     try:
-        password_ok = await auth.check_password(user.password_hash if user else None, str(form.get("password", "")))
-    except auth.Busy:                   # пароль не проверялся: это не неудачная попытка
-        await run_in_threadpool(request.app.state.throttle.cancel, name)
-        return _login_page(request, expected, 503, "Сервер занят проверкой других входов — попробуйте позже")
-    return await run_in_threadpool(_logged_in, request, expected, name, user, password_ok)
-
-
-def _logged_in(request: Request, expected: str, name: str, user: User | None, password_ok: bool) -> Response:
-    """Итог проверки: неудача (уже в счёте паузы) идёт в журнал, успех снимает счёт и открывает сессию.
-
-    user — снимок до проверки пароля: пока она шла, пароль могли сменить, а учётную запись — отключить. Сессия
-    открывается, только если проверенный хэш всё ещё действует (create_session); нет — проверенный пароль
-    уже не тот, и это та же неудача."""
-    token = rust.accept_login(request.app.state, name, user, password_ok, SESSION_LIMITS)
-    if token is None:
-        return _login_page(request, expected, 401, "Неверный логин или пароль")
-    response = RedirectResponse("/", status_code=303)
-    _set_session_cookie(request, response, token)
-    return response
-
-
-def _set_session_cookie(request: Request, response: Response, token: str) -> None:
-    response.set_cookie(
-        SESSION_COOKIE, token, httponly=True, samesite="strict", secure=request.app.state.secure_cookies, path="/"
-    )
-    response.delete_cookie(LOGIN_COOKIE, path="/login")
+        verified = await auth.check_password(attempt.password_hash, form.get("password", ""))
+    except auth.Busy:
+        verified = None  # пароль не проверялся, попытка снимается со счёта
+    return await run_in_threadpool(attempt.finish, request, verified, SESSION_LIMITS)
 
 
 async def _logout_session(request: Request) -> Session | None:
@@ -92,31 +46,12 @@ async def _logout_session(request: Request) -> Session | None:
 
 @router.post("/logout")
 def logout(request: Request, session: Session | None = Depends(_logout_session)) -> Response:
-    if session is not None:
-        rust.end_sessions(repo_of(request), session.user_id, session.token_hash)
-    return _signed_out(request)
+    return rust.logout_response(request, session)
 
 
 @router.get("/")
 def home(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
-    language = requested_language(request)
-    return RedirectResponse(f"/chats?lang={language}" if language else "/chats", status_code=303)
-
-
-def _signed_out(request: Request) -> Response:
-    if is_workspace(request):
-        response = RedirectResponse("/chats", status_code=303)
-        auth.set_workspace_cookie(response, WORKSPACE_COOKIE, "", max_age=0)
-        return response
-    response = RedirectResponse("/login", status_code=303)
-    response.delete_cookie(SESSION_COOKIE, path="/")
-    return response
-
-
-def _drop_expired(request: Request) -> None:
-    """Истёкшие сессии всех пользователей — при входе, на странице сессий и перед «Выйти везде»: иначе
-    брошенная сессия, которую браузер больше не пришлёт (get_viewer), жила бы в базе вечно."""
-    rust.drop_expired(request.app.state, SESSION_LIMITS)
+    return rust.home_response(request)
 
 
 # --- своя учётная запись: сессии и пароль ------------------------------------------------
@@ -130,20 +65,12 @@ def sessions(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response
 @router.post("/account/sessions/logout-all")
 def logout_all(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer)) -> Response:
     """Выйти на всех устройствах — и на этом тоже. В событии — число действовавших сессий."""
-    _drop_expired(request)
-    rust.end_sessions(repo_of(request), viewer.user.id, None)
-    return _signed_out(request)
-
-
-def _password_page(request: Request, viewer: Viewer, status_code: int = 200, error: str = "") -> Response:
-    return page(request, "account_password.html", viewer, status_code=status_code, error=error, min_password=auth.MIN_PASSWORD,
-                active_keys=rust.account_keys(repo_of(request), viewer.user.id))
+    return rust.logout_everywhere(request, viewer.user.id, SESSION_LIMITS)
 
 
 @router.get("/account/password")
 def password_form(request: Request, viewer: Viewer = Depends(get_viewer)) -> Response:
-    rust.password_form(viewer.user, None, auth.MIN_PASSWORD, for_request(request))
-    return _password_page(request, viewer)
+    return rust.begin_password_change(request, viewer, None)
 
 
 # async, как вход: текущий пароль проверяется в пуле Argon2, место ждётся в цикле событий (auth.check_password).
@@ -152,26 +79,12 @@ def password_form(request: Request, viewer: Viewer = Depends(get_viewer)) -> Res
 async def change_own_password(
     request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_viewer),
 ) -> Response:
-    # Страница читает базу (число ключей) — в пуле потоков, как и таблица неудач.
-    error = rust.password_form(viewer.user, form, auth.MIN_PASSWORD, for_request(request))
-    if error is not None:
-        return await run_in_threadpool(_password_page, request, viewer, 400, error)
-    login, throttle = viewer.user.login, request.app.state.throttle
-    new = form["password"]
-    wait = await run_in_threadpool(throttle.attempt, login)          # в счёт паузы до проверки, как у входа
-    if wait:
-        error = _retry_error(request, wait)
-        return await run_in_threadpool(_password_page, request, viewer, 429, error)
+    response = await run_in_threadpool(rust.begin_password_change, request, viewer, form)
+    if response is not None:
+        return response
     try:
-        password_ok = await auth.check_password(viewer.user.password_hash, str(form.get("current", "")))
+        verified = await auth.check_password(viewer.user.password_hash, form.get("current", ""))
     except auth.Busy:
-        await run_in_threadpool(throttle.cancel, login)
-        return await run_in_threadpool(_password_page, request, viewer, 503, "Сервер занят проверкой паролей — попробуйте позже")
-    hashed = await auth.new_password_hash(new) if password_ok else ""
-    return await run_in_threadpool(_change_own_password, request, viewer, password_ok, hashed)
-
-
-def _change_own_password(request: Request, viewer: Viewer, password_ok: bool, new: str) -> Response:
-    if not rust.change_own_password(request.app.state, viewer, password_ok, new, SESSION_LIMITS):
-        return _password_page(request, viewer, 400, "Текущий пароль неверен")
-    return _signed_out(request)
+        verified = None
+    hashed = await auth.new_password_hash(form["password"]) if verified else ""
+    return await run_in_threadpool(rust.finish_password_change, request, viewer, verified, hashed, SESSION_LIMITS)

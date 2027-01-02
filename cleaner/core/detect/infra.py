@@ -5,15 +5,10 @@ from functools import lru_cache
 
 from cleaner.core.detect.base import Builtin, DetectContext, load_builtin
 from cleaner.core.entities import hostmap
-from cleaner.core.types import EntityType, Span
+from cleaner.core.types import Span
 from cleaner.native import rust
 
 name = "infra"
-
-# Логин-заглушка в примере пути («/Users/name/», «C:\Users\username\» в описаниях инструментов агентов) — не учётная запись.
-_PROFILE_PLACEHOLDERS = frozenset(
-    {"name", "username", "user", "yourname", "your_name", "you", "login", "имя", "логин", "пользователь"}
-)
 
 
 @lru_cache(maxsize=16)
@@ -46,5 +41,4 @@ def well_known(value: str, ctx: DetectContext) -> bool:
 
 def detect(text: str, ctx: DetectContext) -> list[Span]:
     psl = (hostmap.private_suffix, hostmap.has_known_suffix, hostmap.split_name, _longest(ctx.settings.never))
-    hits = rust.detect_infra(text, ctx, _native_domains(ctx.builtin), psl, _PROFILE_PLACEHOLDERS)
-    return [Span(start, end, EntityType(kind), name, validated=validated) for start, end, kind, validated in hits]
+    return rust.detect_infra(text, ctx, _native_domains(ctx.builtin), psl)

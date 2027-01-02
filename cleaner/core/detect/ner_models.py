@@ -43,7 +43,7 @@ class RubertTagger:
         )
 
     def tag(self, text: str, *, progress=None) -> list[Found]:
-        return rust.tag_rubert(self._pipe, text, _RUN, progress, Found)
+        return rust.tag_rubert(self._pipe, text, _RUN, progress)
 
 
 class GlinerTagger:
@@ -69,7 +69,7 @@ class GlinerTagger:
             self._model.eval()
 
     def tag(self, text: str, *, progress=None) -> list[Found]:
-        return rust.tag_gliner(self._model, text, _RUN, GLINER_LABELS, THRESHOLD, progress, Found)
+        return rust.tag_gliner(self._model, text, _RUN, GLINER_LABELS, THRESHOLD, progress)
 
 
 # Оба адаптера загружаются при первом обращении и публикуются вместе.

@@ -167,13 +167,14 @@ pub(super) fn agent_map<'py>(value: &Obj<'py>, callback: &Obj<'py>) -> PyResult<
 }
 
 #[pyfunction]
+#[pyo3(signature=(value, clean, skip, field=""))]
 fn agent_clean_strings<'py>(
-    node: &Obj<'py>,
-    callback: &Obj<'py>,
+    value: &Obj<'py>,
+    clean: &Obj<'py>,
     skip: HashSet<String>,
     field: &str,
 ) -> PyResult<Obj<'py>> {
-    strings(node, callback, Skip::Custom(&skip), field, 0)
+    strings(value, clean, Skip::Custom(&skip), field, 0)
 }
 
 fn fields(proto: Protocol, kind: &str, node: &Obj<'_>) -> PyResult<&'static [&'static str]> {
@@ -193,14 +194,15 @@ fn fields(proto: Protocol, kind: &str, node: &Obj<'_>) -> PyResult<&'static [&'s
 }
 
 #[pyfunction]
-fn agent_unit_fields<'py>(
-    kind: &str,
-    protocol: &str,
-    node: &Obj<'py>,
-    defaults: &Dict<'py>,
-) -> PyResult<Obj<'py>> {
+fn agent_unit_fields<'py>(kind: &str, protocol: &str, node: &Obj<'py>) -> PyResult<Obj<'py>> {
     if !matches!(kind, "tool_use" | "tool_result") {
-        return defaults.as_any().get_item(kind);
+        let keys: &[&str] = match kind {
+            "text" => fields(Protocol::Anthropic, kind, node)?,
+            "reasoning" => &["type", "id", "status", "text", "summary", "content"],
+            "media" => &["type", "text"],
+            _ => return Err(pyo3::exceptions::PyKeyError::new_err(kind.to_owned())),
+        };
+        return Ok(pyo3::types::PyFrozenSet::new(node.py(), keys)?.into_any());
     }
     let keys = if protocol == "function" && kind == "tool_use" {
         &["name", "arguments"][..]

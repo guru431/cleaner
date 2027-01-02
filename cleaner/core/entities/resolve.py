@@ -2,28 +2,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
 
 from cleaner.core.detect import infra
-from cleaner.core.detect.merge import NAME_WORDS, MergedSpan
-from cleaner.core.entities import hostmap, names, netmap, ops
-from cleaner.core.types import STRICTNESS, ChatState, Entity, EntityType, Settings, Surrogate
+from cleaner.core.entities import hostmap, netmap
+from cleaner.core.types import EntityType
 from cleaner.native import rust
 
-T = EntityType
-
-
-@dataclass(frozen=True)
-class ResolvedSpan:
-    start: int
-    end: int
-    entity_id: str
-    surrogate: str
-    sources: tuple[str, ...]
-    validated: bool = False             # MergedSpan.validated
-    # Типы автоматических находок, скрытых в фрагменте под меткой другого типа (телефон внутри пароля или выделения):
-    # их политика «блокировать» блокирует выдачу и так (pipeline._held, FR-4.2).
-    held: tuple[EntityType, ...] = ()
+Resolver = rust.Resolver
+ResolvedSpan = rust.ResolvedSpan
 
 
 def canonical_key(type_: EntityType, value: str) -> str:
@@ -52,36 +38,3 @@ def name_rules(rules: Iterable[tuple[str, EntityType | None]]) -> frozenset[str]
 
 def entity_key(type_: EntityType, value: str, *, written: bool = False) -> str:
     return rust.entity_key(type_, value, written, netmap.MAPPED_DOTTED)
-
-
-class Resolver:
-    """Один проход по тексту: находит или создаёт сущности и выдаёт им замены."""
-
-    def __init__(self, state: ChatState, settings: Settings, text: str, generic_labels: frozenset[str], *,
-                 reserve_text_labels: bool = True):
-        self.state = state
-        self.settings = settings
-        self.text = text
-        self.generic = generic_labels
-        self.reserve_text_labels = reserve_text_labels
-        self.name_rules = rust.masked_names(state.rules)
-
-    def run(self, text: str, spans: list[MergedSpan], people: dict[str, str] | None = None) -> list[ResolvedSpan]:
-        """Снимок, выдача замен и публикация изменений выполняются за один проход в Rust."""
-        return rust.resolve_entities(
-            self, text, spans, people or {}, (T, Entity, Surrogate, ResolvedSpan),
-            (netmap.MAPPED_DOTTED, NAME_WORDS, hostmap.MAX_NAME, STRICTNESS, hostmap.parts),
-            ops.open_values(self.state, self.settings),
-        )
-
-    # Морфологический словарь и список суффиксов общие с детекторами.
-    @staticmethod
-    def mention(value: str):
-        return names.analyses(names.parse(value))
-
-    def split_name(self, value: str, precedes: bool) -> tuple[list[str], str]:
-        return name_parts(value, precedes, self.name_rules)
-
-    @staticmethod
-    def reserve_names(state: ChatState, text: str) -> None:
-        rust.reserve_text_names(state, text)

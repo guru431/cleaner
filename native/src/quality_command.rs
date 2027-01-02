@@ -4,7 +4,7 @@ use super::{
     Obj, eval_format, eval_json, eval_targets,
     measure::{eval_save, json},
 };
-use crate::service::fields;
+use crate::{annotations::snapshots, quality::examples, service::fields};
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
@@ -73,37 +73,33 @@ fn select<'py>(
         return Ok(Sample {
             dataset,
             unit: runner.getattr("UNIT_GOLD")?.extract()?,
-            examples: runner.call_method1("gold_examples", (repo, partition))?,
+            examples: examples::gold_examples(repo, &partition, None)?.into_any(),
             source: None,
         });
     }
-    let data = py.import("cleaner.eval.datasets")?;
     let path = py.import("pathlib")?.call_method1("Path", (file,))?;
-    let snapshot = data.call_method1("read_snapshot", (&path,))?;
-    let name = snapshot.get_item(0)?;
-    let source = snapshot.get_item(2)?;
+    let (name, data, source) = snapshots::read_snapshot(py, path.extract()?)?;
+    let source = source.into_any();
     if !machine {
         for problem in source.get_item("warnings")?.try_iter()? {
             output.call1((format!("НАБОР: {}", problem?),))?;
         }
     }
-    let label = if name.is_truthy()? {
-        name
+    let label = if name.is_empty() {
+        runner
+            .call_method1("file_label", (&path, repo.getattr("global_key")?))?
+            .extract()?
     } else {
-        runner.call_method1("file_label", (&path, repo.getattr("global_key")?))?
+        name
     };
     let verified = source.get_item("manifest_status")?.eq("match")?
         && source
             .call_method1("get", ("converter",))?
-            .eq(data.getattr("CONVERTER")?)?;
+            .eq(snapshots::CONVERTER)?;
     let unit = runner
         .getattr(if verified { "UNIT_OPEN" } else { "UNIT_FILE" })?
         .extract()?;
-    let examples = runner.call_method(
-        "jsonl_examples",
-        (path,),
-        Some(&fields!(py, "data" => snapshot.get_item(1)?)),
-    )?;
+    let examples = examples::decode_examples(py, data.as_bytes())?.into_any();
     Ok(Sample {
         dataset: format!("open:{label}"),
         unit,
@@ -197,9 +193,8 @@ fn eval_command<'py>(
     )?;
     let results = done.getattr("results")?.cast_into::<PyDict>()?;
     let count = done.getattr("examples")?.extract::<usize>()?;
-    let thresholds = || runner.call_method0("_targets")?.extract::<super::Targets>();
     let failures = if targets {
-        eval_targets(&results, thresholds()?)?
+        eval_targets(&results)?
     } else {
         vec![]
     };
@@ -263,7 +258,6 @@ fn eval_command<'py>(
         &results,
         count,
         !sample.dataset.starts_with("open:"),
-        thresholds()?,
         &done.getattr("transitions")?,
     )?,))?;
     output.call0()?;

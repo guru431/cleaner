@@ -219,9 +219,77 @@ fn styles(package: &Obj<'_>) -> PyResult<HashSet<String>> {
     Ok(scan.borrow().changed())
 }
 
-type Stats<'py> = (usize, usize, usize, Bound<'py, PyTuple>);
+pub(super) type Stats<'py> = (usize, usize, usize, Bound<'py, PyTuple>);
+
+pub(super) fn zip_file<'py>(data: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let py = data.py();
+    let buffer = py.import("io")?.call_method1("BytesIO", (data,))?;
+    py.import("zipfile")?.call_method1("ZipFile", (buffer,))
+}
+
+pub(super) fn has_manifest(package: &Obj<'_>) -> PyResult<bool> {
+    package
+        .getattr("NameToInfo")?
+        .contains("[Content_Types].xml")
+}
+
+// Keep the manifest result from the checked ZIP. Reopening its directory
+// to select the Office reader used to parse all filenames a second time.
+pub(super) fn inspect_package<'py>(
+    data: &Obj<'py>,
+    kind: &str,
+    max_chars: usize,
+) -> PyResult<(Stats<'py>, bool)> {
+    use pyo3::exceptions::{
+        PyEOFError, PyNotImplementedError, PyOSError, PyRuntimeError, PyValueError,
+    };
+    let py = data.py();
+    let api = py.import("cleaner.ingest.extract")?;
+    let mismatch = || -> PyResult<_> {
+        Err(PyErr::from_value(
+            api.call_method1("ExtractError", (super::intake::MISMATCH,))?,
+        ))
+    };
+    let bad_zip = py.import("zipfile")?.getattr("BadZipFile")?;
+    let zip = match zip_file(data) {
+        Err(err) if err.is_instance(py, &bad_zip) => return mismatch(),
+        other => other?,
+    };
+    crate::service::managed(zip, |package| {
+        let limits = (
+            max_chars,
+            api.getattr("_CELL_CHARS")?.extract()?,
+            api.getattr("_SHEET_AREA")?.extract()?,
+        );
+        let sizes = (
+            api.getattr("_UNPACKED")?.extract()?,
+            api.getattr("_MARKUP")?.extract()?,
+        );
+        let path = api.getattr("PurePath")?;
+        let pictures = api.getattr("_PICTURES")?.extract()?;
+        match office_preflight(&package, kind, &path, pictures, sizes, limits) {
+            Ok(stats) => Ok((stats, has_manifest(&package)?)),
+            Err(err)
+                if err.is_instance(py, &bad_zip)
+                    || err.is_instance_of::<PyNotImplementedError>(py)
+                    || err.is_instance_of::<PyRuntimeError>(py)
+                    || err.is_instance_of::<PyOSError>(py)
+                    || err.is_instance_of::<PyEOFError>(py)
+                    || err.is_instance_of::<PyValueError>(py)
+                    || err.is_instance(py, &py.import("zlib")?.getattr("error")?) =>
+            {
+                mismatch()
+            }
+            Err(err) => Err(err),
+        }
+    })
+}
 
 #[pyfunction]
+fn office_stats<'py>(data: &Obj<'py>, kind: &str, max_chars: usize) -> PyResult<Stats<'py>> {
+    inspect_package(data, kind, max_chars).map(|(stats, _)| stats)
+}
+
 fn office_preflight<'py>(
     package: &Obj<'py>,
     kind: &str,
@@ -285,5 +353,5 @@ fn office_preflight<'py>(
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<OfficeReader>()?;
-    m.add_function(wrap_pyfunction!(office_preflight, m)?)
+    m.add_function(wrap_pyfunction!(office_stats, m)?)
 }

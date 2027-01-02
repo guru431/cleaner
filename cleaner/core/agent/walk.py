@@ -4,8 +4,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from collections.abc import Iterator
 
 from cleaner.native import rust
 from cleaner.core.agent import ledger
@@ -16,24 +15,9 @@ OPAQUE = frozenset({"thinking", "redacted_thinking", "server_tool_use", "web_sea
 MEDIA = frozenset({"image", "document", "file"})
 
 
-@dataclass(frozen=True)
-class Unit:
-    path: Path                 # где блок в теле; у строкового содержимого — путь самой строки
-    role: str                  # system | user | assistant | tools | params
-    kind: str                  # text | reasoning | tool_result | tool_use | tool_def | opaque | media | other
-    node: object               # блок без cache_control; строковое содержимое — блок text с этой строкой
-
-    @property
-    def keyed(self) -> bool:
-        return self.kind == "other" and isinstance(self.path[-1], str)
-
-
-def bare(block: object) -> object:
-    return rust.agent_bare(block)
-
-
-def is_media(block: object) -> bool:
-    return rust.agent_part(block) == "media"
+Unit = rust.Unit
+bare = rust.agent_bare
+is_media = rust.agent_is_media
 
 
 # Изображение и файл на любой глубине (8.3, FR-8.8): части медиа всех трёх протоколов, строка data: с base64 и длинная
@@ -50,15 +34,11 @@ def hold_media(node: object, text_type: str = "text") -> tuple[object, bool]:
     return rust.agent_hold_media(node, text_type, ledger.placeholder(ledger.REASONS["media"]))
 
 
-def _kind(block: object) -> str:
-    return rust.agent_part(block)
+_kind = rust.agent_part
+text_block = rust.agent_text_block
 
 
-def text_block(text: str) -> dict:
-    return {"type": "text", "text": text}
-
-
-PROTOCOL = rust.AgentProtocol("anthropic", Unit, rust.AnthropicStream, ledger.REASONS["media"])
+PROTOCOL = rust.AgentProtocol("anthropic", rust.AnthropicStream, ledger.REASONS["media"])
 anthropic_units = PROTOCOL.units
 first_user = PROTOCOL.first_user
 structural = PROTOCOL.structural
@@ -76,13 +56,6 @@ def strings_of(value: object, *, keys: bool = True) -> Iterator[str]:
 
 
 _SCHEMA_TYPES = ("string", "number", "integer", "boolean", "object", "array", "null")
-_UNIT_FIELDS = {
-    "text": frozenset({"type", "text", "cache_control"}),
-    "tool_use": frozenset({"type", "id", "call_id", "status", "name", "input", "function", "arguments", "action"}),
-    "tool_result": frozenset({"type", "id", "call_id", "tool_use_id", "tool_call_id", "status", "role", "content", "output", "is_error"}),
-    "reasoning": frozenset({"type", "id", "status", "text", "summary", "content"}),
-    "media": frozenset({"type", "text"}),     # withheld placeholders have a text envelope
-}
 
 
 def parameter_strings(node: object, path: Path = (), *, data: bool = False) -> Iterator[str]:
@@ -99,14 +72,8 @@ def checked_strings(kind: str, node: object, *, schema: bool = False, names: boo
     return
 
 
-def strings(value: object, clean: Callable[[str], str], skip: frozenset[str], field: str = "") -> object:
-    """Все строки на любой глубине через clean; ключи не трогаются, значения ключей skip — тоже (кроме объектов: свойство
-    схемы по имени «type» — схема, и её описание — текст)."""
-    return rust.agent_clean_strings(value, clean, skip, field)
-
-
-def _fields(kind: str, protocol: str, node: dict) -> set[str] | frozenset[str]:
-    return rust.agent_unit_fields(kind, protocol, node, _UNIT_FIELDS)
+strings = rust.agent_clean_strings
+_fields = rust.agent_unit_fields
 
 
 def extra_paths(unit: Unit, protocol: str = "anthropic") -> list[Path]:

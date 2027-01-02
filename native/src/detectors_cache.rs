@@ -2,6 +2,7 @@
 //! detached automaton build. Cache keys are the original three tuples so
 //! unchanged entries can be compared without copying all spellings to Rust.
 use super::Dictionary;
+use crate::detectors::Span;
 use pyo3::{
     exceptions::PyTimeoutError,
     prelude::*,
@@ -12,8 +13,50 @@ use std::sync::atomic::{AtomicU64, Ordering};
 type Obj<'py> = Bound<'py, PyAny>;
 type Tuple<'py> = Bound<'py, PyTuple>;
 
+type Triple<'py> = (
+    Bound<'py, PyTuple>,
+    Bound<'py, PyTuple>,
+    Bound<'py, PyTuple>,
+);
+
+fn dictionary_key<'py>(ctx: &Obj<'py>, columns: &Bound<'py, PyDict>) -> PyResult<Triple<'py>> {
+    let py = ctx.py();
+    let forms = PyList::empty(py);
+    let modes = PyList::empty(py);
+    let values = PyList::empty(py);
+    let add = |value: &Obj<'py>, kind: &Obj<'py>| -> PyResult<()> {
+        forms.append(value)?;
+        let row = columns.as_any().get_item(kind)?;
+        let row = row.cast::<PyTuple>()?;
+        modes.append(row.get_item(0)?)?;
+        values.append(row.get_item(1)?)
+    };
+    for entry in ctx.getattr("settings")?.getattr("always")?.try_iter()? {
+        let entry = entry?;
+        let kind = entry.getattr("type")?;
+        add(&entry.getattr("value")?, &kind)?;
+        for alias in entry.getattr("aliases")?.try_iter()? {
+            add(&alias?, &kind)?;
+        }
+    }
+    for pair in ctx.getattr("known")?.try_iter()? {
+        let (form, kind) = pair?.extract::<(Obj<'py>, Obj<'py>)>()?;
+        add(&form, &kind)?;
+    }
+    for row in ctx.getattr("manual")?.try_iter()? {
+        let (form, kind, bounds) = row?.extract::<(Obj<'py>, Obj<'py>, Obj<'py>)>()?;
+        forms.append(form)?;
+        modes.append(bounds)?;
+        values.append(columns.as_any().get_item(kind)?.get_item(2)?)?;
+    }
+    Ok((forms.to_tuple(), modes.to_tuple(), values.to_tuple()))
+}
+
 #[pyclass(frozen, module = "_cleaner_core")]
 struct DictionaryCache {
+    columns: Py<PyDict>,
+    digits: Py<PyDict>,
+    kinds: Vec<Py<PyAny>>,
     capacity: usize,
     generation: AtomicU64,
     #[pyo3(get)]
@@ -68,12 +111,40 @@ fn extend<'py>(
 #[pymethods]
 impl DictionaryCache {
     #[new]
-    fn new(py: Python<'_>, capacity: usize) -> Self {
-        Self {
+    fn new(
+        py: Python<'_>,
+        capacity: usize,
+        types: &Obj<'_>,
+        strict: &Obj<'_>,
+        numeric: &Obj<'_>,
+    ) -> PyResult<Self> {
+        let columns = PyDict::new(py);
+        let digits = PyDict::new(py);
+        let mut kinds = vec![];
+        // Even IDs are dictionary entries. Odd IDs are user rules and
+        // cannot be expanded to additional numeric spellings.
+        for kind in types.try_iter()? {
+            let kind = kind?;
+            let index = 2 * kinds.len();
+            let mode = if strict.contains(&kind)? {
+                "strict"
+            } else {
+                "letters"
+            };
+            columns.set_item(&kind, (mode, index, index + 1))?;
+            if numeric.contains(&kind)? {
+                digits.set_item(index, &kind)?;
+            }
+            kinds.push(kind.unbind());
+        }
+        Ok(Self {
+            columns: columns.unbind(),
+            digits: digits.unbind(),
+            kinds,
             capacity,
             generation: AtomicU64::new(0),
             entries: PyList::empty(py).unbind(),
-        }
+        })
     }
 
     fn clear(&self, py: Python<'_>) -> PyResult<()> {
@@ -82,6 +153,22 @@ impl DictionaryCache {
         Ok(())
     }
 
+    fn detect<'py>(
+        &self,
+        text: &Obj<'py>,
+        ctx: &Obj<'py>,
+        timeout: f64,
+        error: &Obj<'py>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let py = text.py();
+        let key = dictionary_key(ctx, self.columns.bind(py))?.into_pyobject(py)?;
+        let table = self.compiled(&key, &ctx.getattr("cache_lease")?, self.digits.bind(py))?;
+        let patterns = ctx.getattr("settings")?.getattr("patterns")?;
+        dictionary_scan(table.get(), text, &patterns, &self.kinds, timeout, error)
+    }
+}
+
+impl DictionaryCache {
     fn compiled<'py>(
         &self,
         forms: &Tuple<'py>,
@@ -116,8 +203,7 @@ impl DictionaryCache {
             )?,
         };
         if generation != self.generation.load(Ordering::SeqCst) || !active(lease)? {
-            py.import("cleaner.core.cache")?
-                .call_method0("clear_strings")?;
+            crate::pipeline::clear_strings(py)?;
         } else {
             entries.append((forms, &table))?;
             if entries.len() > self.capacity {
@@ -128,21 +214,27 @@ impl DictionaryCache {
     }
 }
 
-#[pyfunction]
 fn dictionary_scan<'py>(
     table: &Dictionary,
     text: &Obj<'py>,
     patterns: &Obj<'py>,
-    payloads: &Bound<'py, PyList>,
-    span: &Obj<'py>,
+    kinds: &[Py<PyAny>],
     timeout: f64,
     error: &Obj<'py>,
 ) -> PyResult<Bound<'py, PyList>> {
     let py = text.py();
     let result = PyList::empty(py);
     for (start, end, id) in table.find(py, text.extract()?) {
-        let payload = payloads.get_item(id)?;
-        result.append(span.call1((start, end, payload.get_item(0)?, payload.get_item(1)?))?)?;
+        let source = if id.is_multiple_of(2) {
+            "dict"
+        } else {
+            "manual"
+        };
+        let kind = kinds
+            .get(id / 2)
+            .ok_or_else(crate::detectors::invalid)?
+            .clone_ref(py);
+        result.append(Span::new(start, end, kind, source.into(), 1.0, false, true))?;
     }
     if patterns.is_truthy()? {
         let find = py.import("regex")?.getattr("finditer")?;
@@ -157,7 +249,15 @@ fn dictionary_scan<'py>(
                     let found = found?;
                     let (start, end) = found.call_method0("span")?.extract::<(usize, usize)>()?;
                     if end > start {
-                        result.append(span.call1((start, end, &kind, "dict"))?)?;
+                        result.append(Span::new(
+                            start,
+                            end,
+                            kind.clone().unbind(),
+                            "dict".into(),
+                            1.0,
+                            false,
+                            true,
+                        ))?;
                     }
                 }
             }
@@ -178,6 +278,25 @@ fn dictionary_scan<'py>(
 }
 
 #[pyfunction]
+pub(crate) fn dictionary_entry<'py>(
+    type_: &Obj<'py>,
+    value: &Obj<'py>,
+    aliases: &Tuple<'py>,
+    inflect: bool,
+) -> PyResult<Obj<'py>> {
+    let py = type_.py();
+    let aliases = if inflect {
+        let forms = py
+            .import("cleaner.core.detect.dictionary")?
+            .getattr("inflected")?;
+        dictionary_aliases(type_, value, aliases, &forms)?
+    } else {
+        aliases.clone()
+    };
+    py.import("cleaner.core.types")?
+        .call_method1("DictEntry", (type_, value, aliases))
+}
+
 fn dictionary_aliases<'py>(
     kind: &Obj<'py>,
     value: &Obj<'py>,
@@ -198,6 +317,5 @@ fn dictionary_aliases<'py>(
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<DictionaryCache>()?;
-    m.add_function(wrap_pyfunction!(dictionary_scan, m)?)?;
-    m.add_function(wrap_pyfunction!(dictionary_aliases, m)?)
+    m.add_function(wrap_pyfunction!(dictionary_entry, m)?)
 }

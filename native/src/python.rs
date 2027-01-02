@@ -4,7 +4,7 @@ use crate::ledger;
 use crate::restore;
 use crate::{
     address, config, crypto, identifiers, ingest, leak,
-    matching::{self, Bounds, Hit},
+    matching::{self, Bounds},
     merge, models, numbers, policy, settings, surrogates, text,
 };
 use pyo3::{
@@ -40,35 +40,26 @@ fn ledger_key<'py>(py: Python<'py>, secret: &[u8], conversation: bool) -> Bound<
 }
 
 #[pyfunction]
-fn block_digest<'py>(
-    py: Python<'py>,
-    secret: &[u8],
-    protocol: &str,
-    role: &str,
-    kind: &str,
-    node: &[u8],
-) -> Bound<'py, PyBytes> {
-    let tag = py.detach(|| ledger::block(secret, protocol, role, kind, node));
-    PyBytes::new(py, &tag)
-}
-
-#[pyfunction]
-fn conversation_id<'py>(
-    py: Python<'py>,
-    secret: &[u8],
-    id: &str,
-    first: &[u8],
-    session: &str,
-    epoch: i64,
-) -> Bound<'py, PyBytes> {
-    let tag = py.detach(|| ledger::conversation(secret, id, first, session, epoch));
-    PyBytes::new(py, &tag)
-}
-
-#[pyfunction]
-fn decode_text(py: Python<'_>, data: &[u8], encoding: &str) -> PyResult<ingest::Decoded> {
-    py.detach(|| ingest::decode(data, encoding))
-        .map_err(PyValueError::new_err)
+#[pyo3(signature=(data, *, warnings=None, encoding=""))]
+fn decode_text(
+    py: Python<'_>,
+    data: &[u8],
+    warnings: Option<&Bound<'_, PyAny>>,
+    encoding: &str,
+) -> PyResult<String> {
+    let (text, warning) = match py.detach(|| ingest::decode(data, encoding)) {
+        Ok(decoded) => decoded,
+        Err(message) => {
+            return Err(PyErr::from_value(
+                py.import("cleaner.ingest.textfiles")?
+                    .call_method1("NotText", (message,))?,
+            ));
+        }
+    };
+    if let (Some(warning), Some(warnings)) = (warning, warnings) {
+        warnings.call_method1("add", (warning,))?;
+    }
+    Ok(text)
 }
 
 type FindingRow = (usize, usize, String, String, bool, bool, u8);
@@ -146,27 +137,16 @@ fn hash_model_file(py: Python<'_>, path: std::path::PathBuf) -> PyResult<String>
         .map_err(PyValueError::new_err)
 }
 
-type SettingsRow = (String, i64, String, String, String, String, i64, i64, i64);
-
 #[pyfunction]
-fn load_config(text: &str) -> PyResult<SettingsRow> {
-    let c = settings::parse(text).map_err(PyValueError::new_err)?;
-    Ok((
-        c.host,
-        c.port,
-        c.tls_cert,
-        c.tls_key,
-        c.data_dir,
-        c.models_dir,
-        c.max_text_chars,
-        c.max_file_mb,
-        c.utc_offset_hours,
-    ))
+fn load_config(py: Python<'_>, path: std::path::PathBuf) -> PyResult<settings::Settings> {
+    let text = py.detach(|| std::fs::read_to_string(path))?;
+    settings::parse(&text).map_err(PyValueError::new_err)
 }
 
 #[pyfunction]
-fn check_transport(host: &str, tls: bool) -> PyResult<()> {
-    settings::check_transport(host, tls).map_err(PyValueError::new_err)
+fn check_transport(config: &settings::Settings) -> PyResult<()> {
+    let tls = !config.tls_cert.is_empty() && !config.tls_key.is_empty();
+    settings::check_transport(&config.host, tls).map_err(PyValueError::new_err)
 }
 
 #[pyfunction]
@@ -219,7 +199,11 @@ impl Surrogates {
     }
 
     #[new]
-    fn new(py: Python<'_>, table: &Bound<'_, PyDict>, max_name: usize) -> PyResult<Self> {
+    pub(crate) fn new(
+        py: Python<'_>,
+        table: &Bound<'_, PyDict>,
+        max_name: usize,
+    ) -> PyResult<Self> {
         // Avoid allocating a Python tuple for every replacement in a large chat.
         let mut rows = Vec::with_capacity(table.len());
         for (key, slot) in table.iter() {
@@ -239,6 +223,27 @@ impl Surrogates {
 
     fn find(&self, py: Python<'_>, text: &str, loose: bool) -> Vec<surrogates::Match> {
         py.detach(|| self.0.find(text, loose))
+    }
+}
+
+#[pyclass(frozen, eq, hash, get_all, module = "cleaner.core.leakcheck")]
+#[derive(PartialEq, Eq, Hash)]
+struct Leak {
+    start: usize,
+    end: usize,
+    // A hit from the organization dictionary has no chat owner.
+    entity_id: Option<String>,
+}
+
+#[pymethods]
+impl Leak {
+    #[new]
+    fn new(start: usize, end: usize, entity_id: Option<String>) -> Self {
+        Self {
+            start,
+            end,
+            entity_id,
+        }
     }
 }
 
@@ -286,8 +291,14 @@ impl Leaks {
         })
     }
 
-    fn check(&self, py: Python<'_>, text: &str, table: &Surrogates) -> Vec<leak::Leak> {
-        py.detach(|| self.base.check_with(text, &table.0, self.tail.as_ref()))
+    fn check(&self, py: Python<'_>, text: &str, table: &Surrogates) -> Vec<Leak> {
+        py.detach(|| {
+            self.base
+                .check_with(text, &table.0, self.tail.as_ref())
+                .into_iter()
+                .map(|(start, end, id)| Leak::new(start, end, id))
+                .collect()
+        })
     }
 }
 
@@ -296,25 +307,86 @@ fn map_private(address: u32, fixed: u8, key: &[u8], reverse: bool) -> PyResult<u
     address::map_private(address, fixed, key, reverse).ok_or_else(invalid)
 }
 
-#[pyclass(frozen, module = "_cleaner_core")]
-struct Forms(matching::Forms);
+// The matcher sees only strings and offsets. Arbitrary Python payloads
+// live beside the search index and never enter a detached computation.
+#[pyclass(frozen, module = "cleaner.core.match")]
+struct Forms {
+    index: matching::Forms,
+    entries: Py<pyo3::types::PyTuple>,
+}
+
+type PayloadHit<'py> = (usize, usize, Bound<'py, PyAny>);
+
+impl Forms {
+    fn build<'py>(py: Python<'py>, entries: Vec<Bound<'py, PyAny>>) -> PyResult<Self> {
+        let inputs = entries
+            .iter()
+            .map(|entry| {
+                let value = entry.get_item(0)?.extract::<String>()?;
+                let mode = bounds(entry.get_item(1)?.extract()?)?;
+                if entry.len()? != 3 {
+                    return Err(invalid());
+                }
+                Ok((value, mode))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let index = py
+            .detach(|| {
+                matching::Forms::new(inputs.iter().map(|(value, mode)| (value.as_str(), *mode)))
+            })
+            .map_err(|_| invalid())?;
+        Ok(Self {
+            index,
+            entries: pyo3::types::PyTuple::new(py, entries)?.unbind(),
+        })
+    }
+}
 
 #[pymethods]
 impl Forms {
     #[new]
-    fn new(py: Python<'_>, forms: Vec<(String, String)>) -> PyResult<Self> {
-        let inputs = forms
-            .iter()
-            .map(|(value, mode)| Ok((value.as_str(), bounds(mode)?)))
-            .collect::<PyResult<Vec<_>>>()?;
-        py.detach(|| matching::Forms::new(inputs))
-            .map(Self)
-            .map_err(|_| invalid())
+    fn new(forms: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Self::build(forms.py(), forms.try_iter()?.collect::<PyResult<Vec<_>>>()?)
     }
 
-    fn find(&self, py: Python<'_>, text: &str) -> Vec<Hit> {
-        py.detach(|| self.0.find(text))
+    #[classmethod]
+    fn __class_getitem__<'py>(
+        cls: &Bound<'py, pyo3::types::PyType>,
+        item: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        cls.py()
+            .import("types")?
+            .call_method1("GenericAlias", (cls, item))
     }
+
+    fn extended(&self, forms: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let py = forms.py();
+        let mut entries = self.entries.bind(py).iter().collect::<Vec<_>>();
+        for entry in forms.try_iter()? {
+            entries.push(entry?);
+        }
+        Self::build(py, entries)
+    }
+
+    fn find<'py>(&self, py: Python<'py>, text: &str) -> PyResult<Vec<PayloadHit<'py>>> {
+        let entries = self.entries.bind(py);
+        py.detach(|| self.index.find(text))
+            .into_iter()
+            .map(|(a, b, i)| Ok((a, b, entries.get_item(i)?.get_item(2)?)))
+            .collect()
+    }
+
+    fn __traverse__(
+        &self,
+        visit: pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.entries)
+    }
+}
+
+#[pyfunction]
+fn find_forms<'py>(text: &str, forms: &Bound<'py, PyAny>) -> PyResult<Vec<PayloadHit<'py>>> {
+    Forms::new(forms)?.find(forms.py(), text)
 }
 
 #[pyfunction]
@@ -323,9 +395,24 @@ fn normalize(text: &str) -> String {
 }
 
 #[pyfunction]
-fn detect_config(py: Python<'_>, text: &str) -> PyResult<Vec<config::Secret>> {
-    py.detach(|| config::detect(text))
-        .map_err(PyValueError::new_err)
+fn detect_config(py: Python<'_>, text: &str) -> PyResult<Vec<crate::detectors::Span>> {
+    let rows = match py.detach(|| config::detect(text)) {
+        Ok(rows) => rows,
+        Err(line) => {
+            let error = py
+                .import("cleaner.core.detect.base")?
+                .getattr("DetectorError")?;
+            return Err(PyErr::from_value(error.call1((format!(
+                "Строка {line} не подходит для строгой очистки .env"
+            ),))?));
+        }
+    };
+    crate::detectors::Span::from_rows(
+        py,
+        "secrets",
+        rows.into_iter()
+            .map(|(a, b, searchable)| (a, b, "SECRET", false, searchable)),
+    )
 }
 
 #[pyfunction]
@@ -442,18 +529,20 @@ fn _cleaner_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::web::register(m)?;
     m.add("SOURCE_ID", option_env!("CLEANER_SOURCE_ID").unwrap_or(""))?;
     m.add_class::<Forms>()?;
+    m.add_function(wrap_pyfunction!(find_forms, m)?)?;
+    m.add("DIGIT_TYPES", matching::DIGIT_TYPES)?;
     m.add_function(wrap_pyfunction!(classify_contacts, m)?)?;
     m.add_function(wrap_pyfunction!(ledger_key, m)?)?;
-    m.add_function(wrap_pyfunction!(block_digest, m)?)?;
-    m.add_function(wrap_pyfunction!(conversation_id, m)?)?;
     m.add_function(wrap_pyfunction!(decode_text, m)?)?;
     m.add_function(wrap_pyfunction!(merge_spans, m)?)?;
     m.add_function(wrap_pyfunction!(pasted_types, m)?)?;
     m.add_function(wrap_pyfunction!(hash_model_file, m)?)?;
+    m.add_class::<settings::Settings>()?;
     m.add_function(wrap_pyfunction!(load_config, m)?)?;
     m.add_function(wrap_pyfunction!(check_transport, m)?)?;
     m.add_function(wrap_pyfunction!(valid, m)?)?;
     m.add_function(wrap_pyfunction!(canonical, m)?)?;
+    m.add_class::<Leak>()?;
     m.add_class::<Leaks>()?;
     m.add_class::<Surrogates>()?;
     m.add("TYPES", restore::TYPES)?;

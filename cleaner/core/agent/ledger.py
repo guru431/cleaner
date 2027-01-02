@@ -14,20 +14,11 @@ REASONS = {
 }
 
 
-def canonical(node: object) -> bytes:
-    """Канонический JSON: ключи по порядку, без пробелов. cache_control блока верхнего уровня не входит — агент
-    переносит его с блока на блок от хода к ходу (проверка 18.1d)."""
-    return rust.agent_canonical(node)
-
-
-def block_digest(secret: bytes, protocol: str, role: str, kind: str, node: object) -> str:
-    return rust.block_digest(secret, protocol, role, kind, canonical(node)).hex()
-
-
-def conversation_id(secret: bytes, key_id: str, first: object, *, session: str = "", epoch: int = 0) -> str:
-    """Stable client conversation id plus first user message and key. Without an id, first-message fallback is scoped
-    to the key's persistent reset epoch. Keeping epoch zero's encoding lets existing fallback histories resume."""
-    return rust.conversation_id(secret, key_id, canonical(first), session, epoch).hex()
+# Отпечатки используют ту же канонизацию, что и журнал. cache_control
+# верхнего уровня может перемещаться без изменения отпечатка блока.
+canonical = rust.agent_canonical
+block_digest = rust.block_digest
+conversation_id = rust.conversation_id
 
 
 def chat_secret(dek: bytes) -> bytes:

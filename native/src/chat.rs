@@ -230,6 +230,8 @@ pub fn move_splits(
     Some(result)
 }
 
+pub const EXAMPLE_CONTEXT: usize = 40;
+pub const EXAMPLE_WIDTH: usize = 120;
 pub fn example(before: &str, after: &str, context: usize, width: usize) -> Message {
     let prefix = common(before.chars(), after.chars());
     let left = before.chars().count() - prefix;
@@ -315,7 +317,7 @@ pub fn changes(
 pub use python::register;
 #[cfg(feature = "python")]
 mod python {
-    use super::{Message, digest, example};
+    use super::{EXAMPLE_CONTEXT, EXAMPLE_WIDTH, Message, digest, example};
     use pyo3::prelude::*;
     #[pyfunction]
     fn outgoing_digest(
@@ -323,10 +325,20 @@ mod python {
         provider: &str,
         model: &str,
         system: &str,
-        messages: Vec<Message>,
+        messages: &Bound<'_, PyAny>,
         binding: &str,
-    ) -> String {
-        py.detach(|| digest(provider, model, system, &messages, binding))
+    ) -> PyResult<String> {
+        let messages = messages
+            .try_iter()?
+            .map(|message| {
+                let message = message?;
+                Ok((
+                    message.getattr("role")?.extract()?,
+                    message.getattr("text")?.extract()?,
+                ))
+            })
+            .collect::<PyResult<Vec<Message>>>()?;
+        Ok(py.detach(|| digest(provider, model, system, &messages, binding)))
     }
     #[pyfunction]
     fn move_splits(
@@ -338,6 +350,7 @@ mod python {
         py.detach(|| super::move_splits(splits, old, new))
     }
     #[pyfunction]
+    #[pyo3(signature=(before, after, context=EXAMPLE_CONTEXT, width=EXAMPLE_WIDTH))]
     fn edit_example(
         py: Python<'_>,
         before: &str,

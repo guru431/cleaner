@@ -6,6 +6,22 @@ from cleaner.core.types import Entity, EntityType as T
 from cleaner.native import rust
 
 
+def test_suffix_override_survives_nested_scope_and_default_change():
+    previous = hostmap.extra_suffixes
+    try:
+        hostmap.set_extra_suffixes(("demo-one",))
+        with hostmap.using_suffixes(()):
+            assert not hostmap.has_known_suffix("a.demo-one")
+            with hostmap.using_suffixes(("demo-two",)):
+                assert hostmap.has_known_suffix("a.demo-two")
+                assert hostmap.set_extra_suffixes(("demo-three",))
+            assert not hostmap.has_known_suffix("a.demo-three")
+        assert hostmap.has_known_suffix("a.demo-three")
+        assert not hostmap.set_extra_suffixes(("demo-three",))
+    finally:
+        hostmap.set_extra_suffixes(previous)
+
+
 def test_pruned_ip_keys_and_suffix_snapshot():
     keys = rust.AddressKeys()
     assert keys.forms("010.001.002.003/24", True, 2) == {"10.1.2.3", "10.1.2.3/24"}

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import re
 
-from cleaner.core.agent import walk
 from cleaner.native import rust
 
 _ATTRIBUTION = re.compile(
@@ -13,14 +12,6 @@ _ATTRIBUTION = re.compile(
 _ENVELOPE = frozenset({"model", "system", "messages", "input", "instructions", "tools", "role", "content", "tool_calls"})
 
 
-def identity(unit: walk.Unit) -> str:
-    return rust.agent_identity(unit.node, unit.role, unit.kind, unit.path[-1] if unit.keyed else None)
-
-
-def validate(body: object, path=(), *, schema: bool = False, names: bool = False) -> None:
-    """Cache hints are movable protocol data, never an arbitrary side channel."""
-    rust.agent_validate_fragment(body, path, schema, names)
-
-
-def checked(body: dict, protocol: str, frozen: tuple[str, ...] = ()) -> list[str]:
-    return rust.agent_checked(body, protocol, frozen)
+identity = rust.agent_identity
+validate = rust.agent_validate_fragment
+checked = rust.agent_checked

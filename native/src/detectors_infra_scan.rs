@@ -1,8 +1,9 @@
 //! Collect infrastructure candidates using the same offline PSL and
 //! custom suffix snapshot as the chat resolver.
-use super::{Detected, DomainRules, Input, Words, accounts, candidates, dotted};
+use super::{DomainRules, Input, Words, accounts, candidates, dotted};
 use crate::detectors::capture::Obj;
 use crate::detectors::invalid;
+use crate::detectors::{Span, vocabulary::PROFILE_NAMES};
 use pyo3::prelude::*;
 
 fn known_domains(ctx: &Obj<'_>) -> PyResult<Words> {
@@ -31,8 +32,7 @@ pub(super) fn detect_infra<'py>(
     ctx: &Obj<'py>,
     rules: &DomainRules,
     psl: (Obj<'py>, Obj<'py>, Obj<'py>, usize),
-    placeholders: Words,
-) -> PyResult<Vec<Detected>> {
+) -> PyResult<Vec<Span>> {
     let (private, suffix, split_name, longest) = psl;
     let text = source.extract::<&str>()?;
     let found = source
@@ -75,7 +75,7 @@ pub(super) fn detect_infra<'py>(
         out.extend(
             source
                 .py()
-                .detach(|| accounts(text, &logins, &profiles, known, &builtin, &placeholders))
+                .detach(|| accounts(text, &logins, &profiles, known, &builtin, &PROFILE_NAMES))
                 .ok_or_else(invalid)?,
         );
     }
@@ -85,5 +85,10 @@ pub(super) fn detect_infra<'py>(
         }
     }
     out.extend(found.identifiers);
-    Ok(out)
+    Span::from_rows(
+        source.py(),
+        "infra",
+        out.into_iter()
+            .map(|(a, b, t, validated)| (a, b, t, validated, true)),
+    )
 }

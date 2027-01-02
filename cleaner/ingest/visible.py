@@ -1,14 +1,12 @@
 """Visible Office content, after the extractor's package and size checks."""
 import csv
 import io
-import zipfile
 from contextlib import closing
 
 from cleaner.native import rust
 
 
-def table(rows):
-    return rust.markdown_table([[str(value) for value in row] for row in rows])
+table = rust.markdown_table
 
 
 def csv_table(text):
@@ -70,9 +68,4 @@ def _slides(data, omissions):
     return deck
 
 
-def office(data, kind, convert, max_chars=500_000):
-    from cleaner.ingest.extract import ExtractError
-
-    with zipfile.ZipFile(io.BytesIO(data)) as package:
-        has_manifest = "[Content_Types].xml" in package.NameToInfo
-    return rust.office_content(data, kind, convert, max_chars, has_manifest, (_workbook, _word, _slides), ExtractError)
+office = rust.office_content

@@ -8,7 +8,7 @@ use pyo3::{
 use std::{collections::BTreeMap, path::PathBuf};
 
 #[path = "web_locale.rs"]
-mod locale;
+pub(super) mod locale;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
@@ -83,9 +83,7 @@ fn attributed(message: &str) -> String {
 }
 
 type Reply<'py> = (u16, String, Option<Dict<'py>>);
-#[pyfunction]
-#[pyo3(signature=(path,status,detail,event="",reason="",kind=""))]
-fn http_failure<'py>(
+pub(super) fn http_failure<'py>(
     py: Python<'py>,
     path: &str,
     status: u16,
@@ -167,7 +165,10 @@ fn http_failure<'py>(
 const HSTS: &str = "max-age=31536000";
 
 #[pyfunction]
-fn response_headers(secure: bool, issuer: Option<&str>) -> BTreeMap<&'static str, String> {
+pub(super) fn response_headers(
+    secure: bool,
+    issuer: Option<&str>,
+) -> BTreeMap<&'static str, String> {
     let frame = issuer.unwrap_or("'none'");
     let mut headers = BTreeMap::from([
         (
@@ -244,12 +245,16 @@ fn update_gate(method: &str, path: &str, starting: bool, draining: bool) -> &'st
     }
 }
 
+type UpdateReport<'py> = (Bound<'py, PyBytes>, bool, Option<f64>);
+
 // Installer and HTTP handlers share one ASGI event loop. There is no
 // suspension between checking the gates and recording the active request.
 #[pyclass(module = "_cleaner_core")]
 #[derive(Default)]
 struct UpdateGate {
     requests: usize,
+    #[pyo3(get)]
+    installer: Option<Py<PyAny>>,
 }
 
 #[pymethods]
@@ -260,7 +265,7 @@ impl UpdateGate {
     }
 
     fn enter(
-        &mut self,
+        slf: &Bound<'_, Self>,
         scope: &Dict<'_>,
         startup: Option<PathBuf>,
         draining: bool,
@@ -276,14 +281,18 @@ impl UpdateGate {
                 return Ok("forbidden");
             }
         }
+        let method = scope.as_any().get_item("method")?;
+        let path = scope.as_any().get_item("path")?;
+        let starting = startup.is_some_and(|path| path.exists());
+        let mut state = slf.try_borrow_mut()?;
         let gate = update_gate(
-            scope.as_any().get_item("method")?.extract()?,
-            scope.as_any().get_item("path")?.extract()?,
-            startup.is_some_and(|path| path.exists()),
-            draining,
+            method.extract()?,
+            path.extract()?,
+            starting,
+            draining || state.installer.is_some(),
         );
         if gate == "admit" {
-            self.requests += 1;
+            state.requests += 1;
         }
         Ok(gate)
     }
@@ -296,20 +305,86 @@ impl UpdateGate {
         Ok(())
     }
 
-    fn count(&self, budget: &Obj<'_>, agents: &Obj<'_>) -> PyResult<usize> {
+    // Rejected requests and static assets never join the drain counter.
+    // Only admitted requests must release it after the last ASGI body frame.
+    fn admit<'py>(
+        slf: &Bound<'_, Self>,
+        scope: &Dict<'py>,
+        startup: Option<PathBuf>,
+        secure: bool,
+    ) -> PyResult<(bool, Option<Obj<'py>>)> {
+        let py = scope.py();
+        let response = match Self::enter(slf, scope, startup, false)? {
+            "admit" => return Ok((true, None)),
+            "static" => return Ok((false, None)),
+            "forbidden" => py
+                .import("fastapi.responses")?
+                .call_method1("Response", (py.None(), 403, response_headers(secure, None)))?,
+            _ => {
+                let request = py.import("fastapi")?.call_method1("Request", (scope,))?;
+                let busy =
+                    super::response::failure_response(&request, 503, "", "update", None, "", "")?;
+                super::response::secure_response(&request, &busy, secure)?;
+                busy.getattr("headers")?.set_item("Retry-After", "5")?;
+                busy
+            }
+        };
+        Ok((false, Some(response)))
+    }
+
+    fn count(slf: &Bound<'_, Self>, budget: &Obj<'_>, agents: &Obj<'_>) -> PyResult<usize> {
         let jobs = budget
             .call_method0("usage")?
             .get_item(0)?
             .extract::<usize>()?;
         let detached = agents.call_method0("pending")?.extract::<usize>()?;
-        Ok(self.requests + jobs + detached)
+        Ok(slf.try_borrow()?.requests + jobs + detached)
+    }
+
+    // The first worker that connects owns admission until its socket closes.
+    // A competing updater cannot release that gate, even after a failed write.
+    fn drain_report<'py>(
+        slf: &Bound<'py, Self>,
+        writer: &Obj<'py>,
+        budget: &Obj<'py>,
+        agents: &Obj<'py>,
+    ) -> PyResult<UpdateReport<'py>> {
+        let py = slf.py();
+        {
+            let mut gate = slf.try_borrow_mut()?;
+            if let Some(owner) = &gate.installer {
+                if !owner.bind(py).is(writer) {
+                    return Ok((PyBytes::new(py, b"busy\n"), false, None));
+                }
+            } else {
+                gate.installer = Some(writer.clone().unbind());
+            }
+        }
+        let pending = Self::count(slf, budget, agents)?;
+        // Once idle, keep the gate shut without polling. A request byte or
+        // disconnect from the updater wakes the ASGI reader.
+        let timeout = (pending != 0).then_some(0.25);
+        Ok((
+            PyBytes::new(py, format!("{pending}\n").as_bytes()),
+            true,
+            timeout,
+        ))
+    }
+
+    fn disconnect(&mut self, writer: &Obj<'_>) {
+        if self
+            .installer
+            .as_ref()
+            .is_some_and(|owner| owner.bind(writer.py()).is(writer))
+        {
+            self.installer = None;
+        }
     }
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     locale::register(m)?;
     m.add("HSTS", HSTS)?;
-    m.add_function(wrap_pyfunction!(http_failure, m)?)?;
     m.add_function(wrap_pyfunction!(response_headers, m)?)?;
     m.add_function(wrap_pyfunction!(public_certificates, m)?)?;
     m.add_function(wrap_pyfunction!(certificate_file, m)?)?;

@@ -169,23 +169,25 @@ pub(super) fn chat_preview<'py>(
 ) -> PyResult<Obj<'py>> {
     let py = service.py();
     let classes = py.import("cleaner.service")?;
-    let (turns, seqs, skipped, candidates): (Obj, Obj, List, List) = service
-        .call_method1("_turns", (chat, items, exclude))?
-        .extract()?;
+    let (turns, seqs, mut skipped, candidates) = super::cloud_turns(service, chat, items, exclude)?;
     let mut excluded = BTreeSet::new();
-    for row in &candidates {
-        let seq = row.get_item(0)?.extract::<usize>()?;
+    for &(seq, _, _) in &candidates {
         if exclude.contains(seq)? {
             excluded.insert(seq);
         }
     }
+    let sequence = |index: &Obj<'_>| -> PyResult<usize> {
+        seqs.get(index.extract::<usize>()?)
+            .copied()
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err("invalid turn index"))
+    };
     let excluded: Vec<_> = excluded.into_iter().collect();
     let provider_id = if provider.is_none() {
         String::new()
     } else {
         provider.getattr("id")?.extract()?
     };
-    let preview = classes.getattr("Preview")?;
+    let preview = py.get_type::<super::previews::Preview>();
     let pipeline = py.import("cleaner.core.pipeline")?;
     let outgoing = match pipeline.getattr("build_outgoing")?.call1((
         state,
@@ -202,7 +204,7 @@ pub(super) fn chat_preview<'py>(
             if excluded.is_empty() {
                 return refused(py, &err.value(py).to_string(), CONFLICT);
             }
-            skipped.sort()?;
+            skipped.sort_unstable();
             return preview.call1((
                 py.None(),
                 provider,
@@ -226,15 +228,15 @@ pub(super) fn chat_preview<'py>(
         outgoing.setattr("context", replace(&outgoing.getattr("context")?, &binding)?)?;
     }
     for number in outgoing.getattr("skipped")?.try_iter()? {
-        skipped.append((seqs.get_item(number?)?, "ответ до первого вопроса"))?;
+        skipped.push((sequence(&number?)?, "ответ до первого вопроса"));
     }
-    skipped.sort()?;
+    skipped.sort_unstable();
     // The pipeline numbers the selected turns. Persist only the original
     // item sequence numbers, so reordering or excluding rows stays visible.
     let remap = |name| -> PyResult<Dict<'py>> {
         let result = PyDict::new(py);
         for (number, value) in outgoing.getattr(name)?.cast::<PyDict>()?.iter() {
-            result.set_item(seqs.get_item(number)?, value)?;
+            result.set_item(sequence(&number)?, value)?;
         }
         Ok(result)
     };
@@ -368,15 +370,14 @@ pub(super) fn chat_local_submission<'py>(
     shown: Option<&str>,
 ) -> PyResult<(Obj<'py>, Obj<'py>)> {
     let py = service.py();
-    let classes = py.import("cleaner.service")?;
     if pending_answer(items, Some("local"))? {
-        return refused(py, classes.getattr("LOCAL_PENDING")?.extract()?, CONFLICT);
+        return refused(py, super::LOCAL_PENDING, CONFLICT);
     }
     let messages = service.call_method1("_local_messages", (state, settings, items))?;
     if let Some(digest) = shown
         && local_digest(target, &messages)? != digest
     {
-        return refused(py, classes.getattr("_CHANGED")?.extract()?, CONFLICT);
+        return refused(py, super::CHANGED, CONFLICT);
     }
     Ok((
         answer(py, id, "local", "queued", &PyDict::new(py))?,
@@ -546,10 +547,7 @@ impl LiveAnswers {
     }
 
     fn cancel_all(&self, py: Python<'_>) -> PyResult<()> {
-        let reason: String = py
-            .import("cleaner.service")?
-            .getattr("_SERVICE_STOPPED")?
-            .extract()?;
+        let reason = "Служба остановлена во время ответа: сохранена полученная часть";
         let answers: Vec<_> = self
             .active
             .lock()
@@ -558,7 +556,7 @@ impl LiveAnswers {
             .map(|a| a.clone_ref(py))
             .collect();
         for answer in answers {
-            AnswerBuffer::stop(answer.bind(py), reason.clone())?;
+            AnswerBuffer::stop(answer.bind(py), reason.to_owned())?;
         }
         Ok(())
     }

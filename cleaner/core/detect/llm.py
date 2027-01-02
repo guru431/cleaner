@@ -91,4 +91,4 @@ class LlmLayer:
 
         request = (self.completer, PROMPT, MAX_TOKENS, SCHEMA if self.send_schema else None)
         return rust.second_model(text, sanitized, finder.native, set(TYPES), (CHUNK, OVERLAP, _MAX_VALUE),
-                                 request, (Span, EntityType, CompletionError, DetectorError))
+                                 request, (EntityType, CompletionError, DetectorError))

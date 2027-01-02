@@ -4,14 +4,18 @@ use super::*;
 
 #[pyfunction]
 pub(super) fn user<'py>(row: &Obj<'py>) -> PyResult<Obj<'py>> {
-    class(row.py(), "User")?.call1((
-        row.get_item("id")?,
-        row.get_item("login")?,
-        row.get_item("password_hash")?,
-        row.get_item("role")?,
-        row.get_item("disabled")?.is_truthy()?,
-        row.get_item("auth_source")?,
-    ))
+    Ok(Bound::new(
+        row.py(),
+        records::User {
+            id: row.get_item("id")?.extract()?,
+            login: row.get_item("login")?.extract()?,
+            password_hash: row.get_item("password_hash")?.extract()?,
+            role: row.get_item("role")?.extract()?,
+            disabled: row.get_item("disabled")?.is_truthy()?,
+            auth_source: row.get_item("auth_source")?.extract()?,
+        },
+    )?
+    .into_any())
 }
 
 #[pyfunction]
@@ -42,16 +46,19 @@ pub(super) fn studio_access<'py>(repo: &Obj<'py>, issuer: &str) -> PyResult<Vec<
             issuer,
         ),
     )?;
-    let access = class(repo.py(), "StudioAccess")?;
     rows.try_iter()?
         .map(|row| {
             let row = row?;
-            access.call1((
-                row.get_item(0)?,
-                row.get_item(1)?,
-                row.get_item(2)?,
-                row.get_item(3)?,
-            ))
+            Ok(Bound::new(
+                repo.py(),
+                records::StudioAccess {
+                    subject: row.get_item(0)?.extract()?,
+                    user_id: row.get_item(1)?.extract()?,
+                    enabled: row.get_item(2)?.is_truthy()?,
+                    user_disabled: row.get_item(3)?.is_truthy()?,
+                },
+            )?
+            .into_any())
         })
         .collect()
 }
@@ -163,13 +170,17 @@ pub(super) fn create_session(
 
 #[pyfunction]
 pub(super) fn session<'py>(row: &Obj<'py>) -> PyResult<Obj<'py>> {
-    class(row.py(), "Session")?.call1((
-        row.get_item("token_hash")?,
-        row.get_item("user_id")?,
-        row.get_item("csrf")?,
-        row.get_item("last_seen_at")?,
-        row.get_item("created_at")?,
-    ))
+    Ok(Bound::new(
+        row.py(),
+        records::Session {
+            token_hash: row.get_item("token_hash")?.extract()?,
+            user_id: row.get_item("user_id")?.extract()?,
+            csrf: row.get_item("csrf")?.extract()?,
+            last_seen_at: row.get_item("last_seen_at")?.extract()?,
+            created_at: row.get_item("created_at")?.extract()?,
+        },
+    )?
+    .into_any())
 }
 
 #[pyfunction]

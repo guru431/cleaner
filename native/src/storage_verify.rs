@@ -89,8 +89,7 @@ pub(crate) fn verify_backup(
         checks.set_item("keys", true)?;
         return Ok((version, count, None));
     }
-    py.import("cleaner.storage.db")?
-        .call_method1("verify_structure", (conn, version))?;
+    database::verify_structure(conn, version)?;
     checks.set_item("structure", true)?;
     let keys = PyDict::new(py);
     let (global, count) = wrapped_keys(conn, master, Some(&keys))?;

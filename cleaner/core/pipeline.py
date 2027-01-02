@@ -2,40 +2,24 @@
 Здесь же — сборка исходящего запроса к облачной модели (раздел 10.1)."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field, replace
-from types import ModuleType, SimpleNamespace
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from types import ModuleType
 from typing import Protocol
 
 from cleaner.core import leakcheck, restore, surrogates
 from cleaner.core.detect import dictionary, infra, ner, orgs, rules, secrets
 from cleaner.core.detect import credentials
 from cleaner.core.detect.base import DetectContext, Detector, StrictConfigError
-from cleaner.core.detect.merge import MergedSpan, merge
 from cleaner.core.entities import labels, ops
-from cleaner.core.entities.resolve import ResolvedSpan, Resolver, name_parts, name_rules
+from cleaner.core.entities.resolve import ResolvedSpan
 from cleaner.core.leakcheck import Leak
-from cleaner.core.types import STRICTNESS, ChatState, EntityType, Policy, Settings, Span
+from cleaner.core.types import ChatState, EntityType, Settings, Span
 from cleaner.native import rust
 
 DETECTORS = (rules, secrets, infra, dictionary, orgs, credentials)
 
-# Второй проход ищет написания сущностей, найденных в этом же тексте; третий — страховка.
-_MAX_PASSES = 3
-
-_CHECKED_SEPARATOR = "\n\x00\n"         # между строками одного прохода проверки утечек (checked_leaks)
-
-
-def _native_outside(
-    text: str, spans: list[MergedSpan], ranges: list[tuple[int, int]], ctx: DetectContext,
-    originals: Callable[[str], str],
-) -> list[MergedSpan]:
-    rules = name_rules((value, type_) for value, type_, _ in ctx.manual)
-    return rust.outside_spans(
-        text, spans, ranges, ctx, (STRICTNESS, STRICTNESS[Policy.BLOCK]),
-        (lambda value: infra.well_known(value, ctx), lambda value, precedes: name_parts(value, precedes, rules), originals),
-        (EntityType, MergedSpan, replace),
-    )
+_native_outside = rust.outside_spans
 
 
 class SecondPass(Protocol):
@@ -95,16 +79,7 @@ def sanitize(
 ) -> SanitizeResult:
     """Заменяет чувствительные фрагменты и обновляет state. Исключения слоёв не перехватываются (FR-3.7).
     detectors — слои 1–3; у ответа модели в исходящем запросе — только известные значения (FR-8.11)."""
-    from cleaner.core.cache import lease_of
-
-    api = SimpleNamespace(
-        stable=(secrets, orgs, credentials), rules=rules, limit=_MAX_PASSES, detect_config=secrets.detect_config,
-        span=Span, notice=Notice, kind=EntityType, result=SanitizeResult, strict_error=StrictConfigError,
-        context=DetectContext, lease=lease_of, domains=labels.domain_labels, unmasked=ops.unmasked,
-        visible=ner.visible, originals=restore.originals, finder=surrogates.Finder, merge=merge,
-        outside=_native_outside, resolver=Resolver, opened=ops.open_values, leaks=leakcheck.check,
-    )
-    return rust.sanitize_chat(state, text, settings, layers, detectors, (strict_config, item_id, answer), api)
+    return rust.sanitize_chat(state, text, settings, layers, detectors, (strict_config, item_id, answer))
 
 
 # --- исходящий запрос к облачной модели (раздел 10) ---------------------------------------
@@ -136,8 +111,7 @@ class LocalContext:
     messages: tuple[OutMessage, ...]
 
 
-def local_context(chat_id: str, model: str, messages: list[dict]) -> LocalContext:
-    return LocalContext(chat_id, model, tuple(OutMessage(m["role"], m["content"]) for m in messages))
+local_context = rust.local_context
 
 
 @dataclass(frozen=True)
@@ -156,8 +130,7 @@ class OutgoingContext:
 
     def digest(self) -> str:
         """Отпечаток показанного на экране подтверждения: отправляется только он (FR-8.4)."""
-        return rust.outgoing_digest(self.provider_id, self.model, self.system,
-                                    [(m.role, m.text) for m in self.messages], self.connection_binding)
+        return rust.outgoing_digest(self.provider_id, self.model, self.system, self.messages, self.connection_binding)
 
 
 @dataclass
@@ -178,17 +151,7 @@ class NotSendable(ValueError):
     """Запрос не собрать; текст можно показать пользователю."""
 
 
-def system_prompt(label_style: str) -> str:
-    """Служебная инструкция раздела 10.2. Восстановление на её соблюдение не полагается."""
-    person, email = (labels.format_label(label_style, type_, number) for type_, number in ((EntityType.PERSON, 1), (EntityType.EMAIL, 2)))
-    return (
-        f"В тексте встречаются обозначения вида {person}, {email}, а также условные адреса и имена узлов. "
-        "Это непрозрачные идентификаторы, заменяющие скрытые данные. Переписывай их посимвольно: "
-        "не переводи, не склоняй, не изменяй и не придумывай новых.\n"
-        f"The text contains placeholders such as {person} or {email}, and stand-in addresses and host names. "
-        "They are opaque identifiers for hidden data. Copy them character for character: do not translate, "
-        "inflect, change or invent new ones."
-    )
+system_prompt = rust.system_prompt
 
 
 def build_outgoing(
@@ -200,11 +163,7 @@ def build_outgoing(
     в ответах модели заменяются известные значения (FR-8.11). Соседние ходы одной роли склеиваются:
     Anthropic требует чередования. Ответы до первого вопроса пропускаются — первым идёт вопрос.
     """
-    result = rust.outgoing_turns(turns, system_prompt(state.label_style), state, settings,
-                                 (sanitize, dictionary, Layers, OutMessage, leakcheck.check))
-    if result is None:
-        raise NotSendable("Последним в чате должен быть вопрос: вставьте текст и дождитесь очистки")
-    system, messages, leaks, blocked, skipped, elements, counts = result
+    system, messages, leaks, blocked, skipped, elements, counts = rust.outgoing_turns(turns, state, settings)
     context = OutgoingContext(state.chat_id, provider_id, model, system, messages)
     return Outgoing(context, leaks, blocked, skipped, elements, counts)
 
@@ -226,12 +185,7 @@ class AgentOutgoing:
     frozen: tuple[str, ...] = ()
 
 
-def checked_leaks(checked: list[str] | tuple[str, ...], state: ChatState, settings: Settings) -> list[Leak]:
-    """Утечки в строках одним проходом: таблица чата собирается один раз, а не на каждую строку. Разделитель — знак NUL
-    между переводами строк: пробельные знаки нормализация сводит в один пробел, и через пустую строку написание из двух
-    слов тянулось бы («Анна» в конце одной строки и «Смирнова» в начале следующей); NUL не пробел и не буква, поэтому
-    находки на стыке строк не бывает."""
-    return leakcheck.check(_CHECKED_SEPARATOR.join(checked), state, settings) if checked else []
+checked_leaks = rust.checked_leaks
 
 
 def build_agent_outgoing(

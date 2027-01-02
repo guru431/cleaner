@@ -2,6 +2,7 @@
 //! exact same regex objects used to parse a complete Markdown/HTML answer.
 use crate::{
     gateway::stream::safe_cut,
+    restore_lookup::ChatAnswers,
     text::{space, word},
 };
 use pyo3::{
@@ -330,9 +331,15 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// A chat preview shows the entire safe prefix, unlike an agent delta. Keep
 /// the source until finish: a later base tag may affect an earlier relative URL.
-#[pyclass(module = "_cleaner_core")]
-#[derive(Default)]
+#[pyclass(subclass, module = "_cleaner_core")]
 struct AnswerStream {
+    #[pyo3(get)]
+    state: Py<PyAny>,
+    #[pyo3(get)]
+    settings: Py<PyAny>,
+    answers: ChatAnswers,
+    spans: Py<PyAny>,
+    tail: Py<PyAny>,
     text: String,
     cut: usize,
     shown: String,
@@ -341,8 +348,20 @@ struct AnswerStream {
 #[pymethods]
 impl AnswerStream {
     #[new]
-    fn new() -> Self {
-        Self::default()
+    fn new(state: Obj<'_>, settings: Obj<'_>) -> PyResult<Self> {
+        let py = state.py();
+        let api = py.import("cleaner.core.restore")?;
+        let answers = ChatAnswers::new(state.clone().unbind(), settings.clone().unbind(), false);
+        Ok(Self {
+            state: state.unbind(),
+            settings: settings.unbind(),
+            answers,
+            spans: api.getattr("link_spans")?.unbind(),
+            tail: api.getattr("_GRAMMAR")?.getattr("tail")?.unbind(),
+            text: String::new(),
+            cut: 0,
+            shown: String::new(),
+        })
     }
 
     #[getter]
@@ -350,22 +369,25 @@ impl AnswerStream {
         &self.text
     }
 
-    fn feed(
-        &mut self,
-        chunk: &str,
-        links: &Obj<'_>,
-        tail: &Obj<'_>,
-        render: &Obj<'_>,
-    ) -> PyResult<String> {
+    fn feed(&mut self, py: Python<'_>, chunk: &str) -> PyResult<String> {
         self.text.push_str(chunk);
-        let py = links.py();
         let source = PyString::new(py, &self.text);
-        let (cut, end) = stream_prefix(source.as_any(), self.cut, 256, links, tail)?;
+        let (cut, end) = stream_prefix(
+            source.as_any(),
+            self.cut,
+            256,
+            self.spans.bind(py),
+            self.tail.bind(py),
+        )?;
         let take = |start: usize, stop: usize| {
             source.get_item(PySlice::new(py, start as isize, stop as isize, 1))
         };
         if cut != self.cut {
-            self.shown = render.call1((take(0, cut)?,))?.extract()?;
+            self.shown = self
+                .answers
+                .__call__(&take(0, cut)?, true)?
+                .getattr("text")?
+                .extract()?;
             self.cut = cut;
         }
         let mut output = self.shown.clone();
@@ -373,5 +395,9 @@ impl AnswerStream {
             output.push_str(take(cut, end)?.extract::<&str>()?);
         }
         Ok(output)
+    }
+
+    fn finish<'py>(&mut self, py: Python<'py>) -> PyResult<Obj<'py>> {
+        self.answers.__call__(&PyString::new(py, &self.text), false)
     }
 }

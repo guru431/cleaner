@@ -37,19 +37,17 @@ pub(super) fn agent_prune(service: &Obj<'_>) -> PyResult<()> {
     let module = service_module(py)?;
     let now = service.call_method0("_now")?;
     let interval = module.getattr("PRUNE_EVERY")?;
-    let lock = service.getattr("_guard")?;
-    let due = under(lock.clone(), || {
-        let previous = service.getattr("_pruned")?;
-        if service.getattr("_pruning")?.is_truthy()?
-            || !previous.is_none() && now.sub(previous)?.lt(&interval)?
-        {
-            return Ok(false);
+    {
+        let mut state = service::guard(service)?;
+        if state.pruning {
+            return Ok(());
         }
-        service.setattr("_pruning", true)?;
-        Ok(true)
-    })?;
-    if !due {
-        return Ok(());
+        if let Some(previous) = &state.pruned
+            && now.sub(previous.bind(py))?.lt(&interval)?
+        {
+            return Ok(());
+        }
+        state.pruning = true;
     }
 
     let prune = || -> PyResult<_> {
@@ -71,10 +69,10 @@ pub(super) fn agent_prune(service: &Obj<'_>) -> PyResult<()> {
         }
     };
     let result = prune();
-    under(lock, || {
-        service.setattr("_pruning", false)?;
-        service.setattr("_pruned", result?)
-    })
+    let mut state = service::guard(service)?;
+    state.pruning = false;
+    state.pruned = Some(result?.unbind());
+    Ok(())
 }
 
 pub(super) fn models<'py>(
@@ -109,7 +107,6 @@ fn with_client<'py, T>(
     run: impl FnOnce(Obj<'py>, &str) -> PyResult<T>,
 ) -> PyResult<T> {
     let py = service.py();
-    let module = service_module(py)?;
     let url = access.getattr("connection")?.getattr("base_url")?;
     let refused = || {
         reject(
@@ -121,10 +118,7 @@ fn with_client<'py, T>(
             "адрес провайдера должен быть публичным https-адресом",
         )
     };
-    if let Err(err) = module
-        .getattr("pinned")?
-        .call_method1("upstream_address", (&url,))
-    {
+    if let Err(err) = endpoints::upstream_address(py, url.extract()?) {
         if err.is_instance_of::<PyValueError>(py) {
             return refused();
         }
@@ -146,12 +140,7 @@ fn with_client<'py, T>(
             Err(err) if err.is_instance_of::<PyValueError>(py) => return refused(),
             Err(err) => return Err(err),
         };
-        let fields = PyDict::new(py);
-        fields.set_item("target", target)?;
-        run(
-            module.call_method("replace", (access,), Some(&fields))?,
-            &chat,
-        )
+        run(access::pinned(access, target)?, &chat)
     })
 }
 
@@ -176,7 +165,10 @@ pub(super) fn agent_client_models<'py>(service: &Obj<'py>, call: &Obj<'py>) -> P
             &module.getattr("MODELS_BYTES")?,
         );
         match response {
-            Ok(row) => module.getattr("AgentReply")?.call1(row.cast::<PyTuple>()?),
+            Ok(row) => {
+                let (status, headers, body) = row.extract()?;
+                service::reply(status, headers, body)
+            }
             Err(err) if err.is_instance(py, &egress.getattr("ProviderTimeout")?) => error(
                 py,
                 504,

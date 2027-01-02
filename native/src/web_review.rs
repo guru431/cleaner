@@ -47,6 +47,24 @@ pub(super) fn notice(range: Range, class: &str, title: &str) -> Mark {
 }
 
 #[pyfunction]
+fn item_marks(
+    item: &Obj<'_>,
+    state: &Obj<'_>,
+    blocked: HashSet<Range>,
+    leaks: Option<&Obj<'_>>,
+    titles: &Dict<'_>,
+    tr: &Obj<'_>,
+) -> PyResult<Vec<Mark>> {
+    review_marks(
+        item,
+        state.getattr("entities")?.cast()?,
+        blocked,
+        leaks.map(leak_ranges).transpose()?,
+        titles,
+        tr,
+    )
+}
+
 pub(super) fn review_marks(
     item: &Obj<'_>,
     entities: &Dict<'_>,
@@ -478,9 +496,23 @@ pub(super) fn entity_filter<'py>(
     Err(super::admin::http_error(py, 422, "Неверный фильтр поиска")?)
 }
 
+#[pyfunction]
+pub(super) fn review_destination(chat_id: &str, form: &Dict<'_>) -> PyResult<String> {
+    let members = form
+        .py()
+        .import("cleaner.core.types")?
+        .getattr("EntityType")?
+        .getattr("__members__")?;
+    review_return(
+        chat_id,
+        &super::admin::field(form, "item_id")?,
+        &super::admin::field(form, "back")?,
+        &members,
+    )
+}
+
 /// Only accept an item id, the manual view, or known entity-list filters.
 /// The returned redirect never uses a supplied scheme, path or fragment.
-#[pyfunction]
 pub(super) fn review_return(
     chat: &str,
     item: &str,
@@ -525,12 +557,11 @@ pub(super) fn review_return(
 }
 
 #[pyfunction]
-pub(super) fn edit_version<'py>(raw: &str, pattern: &Obj<'py>) -> PyResult<Option<Obj<'py>>> {
-    let py = pattern.py();
+pub(super) fn edit_version<'py>(py: Python<'py>, raw: &str) -> PyResult<Option<Obj<'py>>> {
     if raw.is_empty() {
         return Ok(None);
     }
-    if pattern.call_method1("fullmatch", (raw,))?.is_truthy()? {
+    if crate::service::edit_revision(raw).is_some() {
         return Ok(Some(raw.into_pyobject(py)?.into_any()));
     }
     if raw.len() > 18 || !raw.bytes().all(|b| b.is_ascii_digit()) {
@@ -899,6 +930,7 @@ pub(super) fn review_clues(item: &Obj<'_>, risk: &Obj<'_>) -> PyResult<Clues> {
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(review_destination, m)?)?;
     m.add_function(wrap_pyfunction!(review_content, m)?)?;
     m.add_function(wrap_pyfunction!(review_clues, m)?)?;
     m.add_function(wrap_pyfunction!(extraction_summary, m)?)?;
@@ -907,11 +939,10 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(entities_query, m)?)?;
     m.add_function(wrap_pyfunction!(entity_search, m)?)?;
     m.add_function(wrap_pyfunction!(entity_filter, m)?)?;
-    m.add_function(wrap_pyfunction!(review_return, m)?)?;
     m.add_function(wrap_pyfunction!(edit_version, m)?)?;
     m.add_function(wrap_pyfunction!(edit_details, m)?)?;
     m.add_function(wrap_pyfunction!(surrogate_names, m)?)?;
-    m.add_function(wrap_pyfunction!(review_marks, m)?)?;
+    m.add_function(wrap_pyfunction!(item_marks, m)?)?;
     m.add_function(wrap_pyfunction!(restored_marks, m)?)?;
     m.add_function(wrap_pyfunction!(review_summary, m)?)?;
     m.add_function(wrap_pyfunction!(review_fragments, m)?)?;

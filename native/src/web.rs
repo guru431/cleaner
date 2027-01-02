@@ -33,6 +33,8 @@ mod dictionary;
 mod edits;
 #[path = "web_entities.rs"]
 mod entities;
+#[path = "web_errors.rs"]
+mod errors;
 #[path = "web_extraction.rs"]
 mod extraction;
 #[path = "web_history.rs"]
@@ -55,6 +57,8 @@ mod protocol;
 mod quality;
 #[path = "web_requests.rs"]
 mod requests;
+#[path = "web_response.rs"]
+mod response;
 #[path = "web_review.rs"]
 mod review;
 #[path = "web_send.rs"]
@@ -65,6 +69,8 @@ mod settings;
 mod state;
 #[path = "web_timeline.rs"]
 mod timeline;
+
+pub(crate) use http::receipt_counts;
 
 type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
@@ -122,6 +128,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     dictionary::register(m)?;
     edits::register(m)?;
     entities::register(m)?;
+    errors::register(m)?;
     extraction::register(m)?;
     history::register(m)?;
     http::register(m)?;
@@ -133,6 +140,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     protocol::register(m)?;
     quality::register(m)?;
     requests::register(m)?;
+    response::register(m)?;
     review::register(m)?;
     send::register(m)?;
     settings::register(m)?;

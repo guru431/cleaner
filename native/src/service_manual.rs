@@ -65,10 +65,7 @@ pub(super) fn manual_request<'py>(
     let py = service.py();
     let repo = service.getattr("repo")?;
     let state = repo.call_method1("load_state", (chat,))?.get_item(0)?;
-    let encode = py
-        .import("cleaner.storage.codec")?
-        .getattr("state_to_json")?;
-    let before = encode.call1((&state,))?;
+    let before = crate::codec::encode_state(&state)?;
     let items = repo.call_method1("items", (chat,))?.cast_into::<PyList>()?;
     let preview = service.call_method1(
         "_build",
@@ -83,7 +80,7 @@ pub(super) fn manual_request<'py>(
         ),
     )?;
     // Viewing a manual request must not commit new labels or invalidate undo.
-    let stale = encode.call1((state,))?.ne(before)?;
+    let stale = crate::codec::encode_state(&state)? != before;
     preview.setattr("stale", stale)?;
     let outgoing = preview.getattr("outgoing")?;
     if !stale && !outgoing.is_none() && outgoing.getattr("sendable")?.is_truthy()? {

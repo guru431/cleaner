@@ -329,12 +329,12 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         kinds: Words,
         limits: (usize, usize, usize),
         request: (Obj<'py>, Obj<'py>, usize, Obj<'py>),
-        classes: (Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>),
+        classes: (Obj<'py>, Obj<'py>, Obj<'py>),
     ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
         let (client, prompt, tokens, schema) = request;
         let py = client.py();
         let ask = Completion::new(client, prompt, tokens, schema)?;
-        let (span, entity, unavailable, invalid) = classes;
+        let (entity, unavailable, invalid) = classes;
         let result = second_pass(
             text,
             sanitized,
@@ -367,7 +367,15 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         };
         let rows = pyo3::types::PyList::empty(py);
         for (start, end, kind) in hits {
-            rows.append(span.call1((start, end, entity.call1((kind,))?, "llm"))?)?;
+            rows.append(super::Span::new(
+                start,
+                end,
+                entity.call1((kind,))?.unbind(),
+                "llm".into(),
+                1.0,
+                false,
+                true,
+            ))?;
         }
         Ok(rows)
     }

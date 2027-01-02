@@ -10,6 +10,7 @@ use crate::{
     web::{
         actions::{MISSING_CHAT, MISSING_ITEM, service_result},
         admin::http_error,
+        protocol::locale::ChatDisplay,
     },
 };
 use pyo3::{
@@ -35,13 +36,9 @@ fn manual_owner<'py>(repo: &Obj<'py>, chat: &str, user: &str, history: bool) -> 
 }
 
 #[pyfunction]
-fn manual_chats<'py>(
-    request: &Obj<'py>,
-    user: &str,
-    history: bool,
-    display: &Obj<'py>,
-) -> PyResult<Dict<'py>> {
+fn manual_chats<'py>(request: &Obj<'py>, user: &str, history: bool) -> PyResult<Dict<'py>> {
     let py = request.py();
+    let display = ChatDisplay::new(request)?;
     let repo = request.getattr("app")?.getattr("state")?.getattr("repo")?;
     let options = PyDict::new(py);
     let states = if history {
@@ -61,7 +58,7 @@ fn manual_chats<'py>(
     {
         let chat = chat?;
         let id = chat.getattr("id")?;
-        let title = display.call1((request, &chat))?.getattr("title")?;
+        let title = display.chat(&chat)?.getattr("title")?;
         let item = fields!(py, "id" => &id, "title" => title);
         if let Some(states) = &states {
             let entries = states
@@ -121,7 +118,6 @@ fn manual_dialogue<'py>(
     history_owner: Option<&str>,
     render: &Obj<'py>,
     tr: &Obj<'py>,
-    display: &Obj<'py>,
 ) -> PyResult<Dict<'py>> {
     let state = request.getattr("app")?.getattr("state")?;
     let repo = state.getattr("repo")?;
@@ -134,10 +130,10 @@ fn manual_dialogue<'py>(
     let result = with_current_view(&state.getattr("service")?, chat, None, |dialogue| {
         if let Some(record) = history {
             let entries = manual_entries(&dialogue, render, tr)?;
-            let title = display.call1((request, record))?.getattr("title")?;
+            let title = ChatDisplay::new(request)?.chat(&record)?.getattr("title")?;
             Ok(fields!(request.py(),"title"=>title,"items"=>entries))
         } else {
-            manual_workspace(request, chat, &dialogue, render, tr, display)
+            manual_workspace(request, chat, &dialogue, render, tr)
         }
     });
     service_result(request.py(), result, 409, MISSING_CHAT)
@@ -152,7 +148,6 @@ fn manual_workspace<'py>(
     dialogue: &Obj<'py>,
     render: &Obj<'py>,
     tr: &Obj<'py>,
-    display: &Obj<'py>,
 ) -> PyResult<Dict<'py>> {
     let py = request.py();
     let state = request.getattr("app")?.getattr("state")?;
@@ -165,8 +160,8 @@ fn manual_workspace<'py>(
     let shown = preview(&state, chat, last_included(&items)?.as_ref(), render)?;
     let transfer = manual_view(&repo, chat, &shown, &active)?;
     let entries = manual_entries(dialogue, render, tr)?;
-    let title = display
-        .call1((request, repo.call_method1("chat", (chat,))?))?
+    let title = ChatDisplay::new(request)?
+        .chat(&repo.call_method1("chat", (chat,))?)?
         .getattr("title")?;
     Ok(fields!(py,"title"=>title,"items"=>entries,"preview"=>shown,"transfer"=>transfer))
 }

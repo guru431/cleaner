@@ -55,6 +55,43 @@ impl AgentStateCache {
     }
 }
 
+fn conversation_digest(
+    py: Python<'_>,
+    secret: &[u8],
+    key_id: &str,
+    canonical: &[u8],
+    session: &str,
+    epoch: i64,
+) -> String {
+    let compute = || ledger::conversation(secret, key_id, canonical, session, epoch);
+    let bytes = if canonical.len() > 4096 {
+        py.detach(compute)
+    } else {
+        compute()
+    };
+    ledger::hex(bytes)
+}
+
+#[pyfunction]
+#[pyo3(signature=(secret,key_id,first,*,session="",epoch=0))]
+fn conversation_id(
+    secret: &[u8],
+    key_id: &str,
+    first: &Obj<'_>,
+    session: &str,
+    epoch: i64,
+) -> PyResult<String> {
+    let canonical = Format::Ledger.encode(first)?;
+    Ok(conversation_digest(
+        first.py(),
+        secret,
+        key_id,
+        &canonical,
+        session,
+        epoch,
+    ))
+}
+
 #[pyfunction]
 pub(super) fn agent_conversation(
     service: &Obj<'_>,
@@ -95,23 +132,15 @@ pub(super) fn agent_conversation(
         (id, legacy, first, epoch)
     };
     let canonical = Format::Ledger.encode(&first)?;
-    let digest = |id: &str, epoch| -> PyResult<String> {
-        let compute = || ledger::conversation(&secret, &key_id, &canonical, id, epoch);
-        let bytes = if canonical.len() > 4096 {
-            py.detach(compute)
-        } else {
-            compute()
-        };
-        PyBytes::new(py, &bytes).call_method0("hex")?.extract()
-    };
-    let mut conv = digest(&identity, epoch)?;
+    let digest = |id: &str, epoch| conversation_digest(py, &secret, &key_id, &canonical, id, epoch);
+    let mut conv = digest(&identity, epoch);
     if client_chat.is_some() || identity.is_empty() {
         return Ok((conv, String::new()));
     }
     // Older rows hashed only the first message. Adopt one only if the stored
     // client id matches. Explicit Cleaner ids and subagents never inherit it.
     if legacy_safe && repo.call_method1("conversation", (&conv,))?.is_none() {
-        let prior = digest("", 0)?;
+        let prior = digest("", 0);
         let legacy = repo.call_method1("conversation", (&prior,))?;
         if !legacy.is_none() {
             let session = legacy.getattr("session")?;
@@ -225,6 +254,12 @@ pub(super) fn agent_chat<'py>(
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AgentStateCache>()?;
-    export!(m, agent_conversation, agent_chat, agent_require_client);
+    export!(
+        m,
+        conversation_id,
+        agent_conversation,
+        agent_chat,
+        agent_require_client
+    );
     Ok(())
 }

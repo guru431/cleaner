@@ -10,6 +10,69 @@ from cleaner.core.detect.base import DetectContext
 from cleaner.core.types import Entity, EntityType as T
 
 
+def test_native_spans_keep_type_identity_and_layer_flags(settings):
+    from copy import deepcopy
+
+    from cleaner.core.detect import credentials, dictionary, infra, orgs, rules
+    from cleaner.core.types import Span
+
+    ctx = DetectContext(settings)
+    sample = '🍃 ООО «Пример» example@example.org 10.1.2.3 login=person42'
+    for detector in (orgs, rules, infra, credentials):
+        hits = detector.detect(sample, ctx)
+        assert hits
+        for hit in hits:
+            assert isinstance(hit, Span) and hit.type is T(hit.type.value)
+            assert hit.source == detector.name and hit.score == 1
+            assert {deepcopy(hit), hit} == {hit}
+    known = DetectContext(settings, known=(("example", T.TERM),), manual=(("sample", T.ORG, "none"),))
+    assert set(dictionary.detect("example sample", known)) == {
+        Span(0, 7, type=T.TERM, source="dict"), Span(8, 14, T.ORG, "manual"),
+    }
+    spans = secrets.detect_config("TOKEN=abc # note")
+    assert spans == [Span(6, 9, T.SECRET, "secrets", searchable=False),
+                     Span(11, 16, T.SECRET, "secrets", searchable=False)]
+
+
+def test_stream_and_edit_preserve_unicode_marks_and_link_guard(state, settings):
+    from cleaner.core import restore
+    from cleaner.core.pipeline import sanitize
+
+    email = "sample@example.org"
+    label = sanitize(state, email, settings).sanitized
+    link = rf'background: u\72 l("https://outside.test/{label}")'
+    answer = f"🍃 {email} {link}"
+    stream = restore.StreamRestorer(state, settings)
+    for chunk in (f"🍃 {label} background: u\\72 ", f'l("https://outside.test/{label}', '")'):
+        stream.feed(chunk)
+    result = stream.finish()
+    assert result.text == answer
+    assert result.counters["foreign_links"] == 1
+    marks = restore.retained_segments(answer, "Новый " + answer, result.segments)
+    assert marks[0] == restore.Segment(8, 8 + len(email), "restored", type=None)
+    assert marks[1].kind == "foreign_link"
+
+
+def test_nested_policy_survives_native_merge_and_cached_replay(state, settings):
+    from dataclasses import replace
+
+    from cleaner.core.detect import dictionary
+    from cleaner.core.entities import ops
+    from cleaner.core.pipeline import Layers, sanitize
+    from cleaner.core.types import Policy, Span
+
+    text = "🍃 один два"
+    ops.mask(state, "один два", T.TERM)
+    settings = replace(settings, policies={**settings.policies, T.PERSON: Policy.BLOCK})
+    cached = (Span(2, 6, T.PERSON, "ner", .8),)
+    result = sanitize(state, text, settings, Layers(cached=cached), detectors=(dictionary,))
+    [hit] = result.spans
+    assert not result.deliverable and result.blocked == [hit]
+    assert hit.held == (T.PERSON,) and hit.held[0] is T.PERSON
+    assert state.surrogate_held[hit.surrogate] == hit.held
+    assert not sanitize(state, hit.surrogate, settings).deliverable
+
+
 def test_plugin_positions_survive_whitespace_compression_and_repeat_limit(settings, monkeypatch):
     pattern = re.compile(r'="synthetic[A-Z]+"')
     monkeypatch.setattr(secrets, "_library_rules", lambda: ((pattern, False),))

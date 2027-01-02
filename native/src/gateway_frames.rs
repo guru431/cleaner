@@ -345,6 +345,61 @@ impl AgentFrames {
     }
 }
 
+// A consumer can close the generator between any two frames. Complete the
+// receipt exactly once, before emitting the synthetic error or [DONE] tail.
+#[pyclass(module = "_cleaner_core")]
+struct AgentResponse {
+    frames: AgentFrames,
+    active: Option<(Py<PyAny>, Py<PyAny>)>,
+    tail: Option<Py<PyIterator>>,
+}
+
+#[pymethods]
+impl AgentResponse {
+    #[new]
+    fn new(
+        py: Python<'_>,
+        protocol: &str,
+        upstream: Py<PyAny>,
+        stream: Py<PyAny>,
+        end: Py<PyAny>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            frames: AgentFrames::new(py, protocol, stream)?,
+            active: Some((upstream, end)),
+            tail: None,
+        })
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Obj<'py>>> {
+        if let Some((upstream, _)) = &self.active {
+            let frame = self.frames.response(upstream.bind(py));
+            if matches!(frame, Ok(Some(_))) {
+                return frame;
+            }
+            self.close(py)?;
+            frame?;
+            self.tail = Some(self.frames.tail(py)?.try_iter()?.unbind());
+        }
+        match &self.tail {
+            Some(tail) => tail.bind(py).clone().next().transpose(),
+            None => Ok(None),
+        }
+    }
+
+    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.tail = None;
+        if let Some((_upstream, end)) = self.active.take() {
+            end.call1(py, (self.frames.success(), self.frames.usage.bind(py)))?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(
         m,
@@ -353,5 +408,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         agent_error_event,
         all_choices
     );
+    m.add_class::<AgentResponse>()?;
     m.add_class::<AgentFrames>()
 }

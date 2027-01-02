@@ -4,6 +4,7 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
+use pyo3::exceptions::{PyKeyError, PyOSError, PyTypeError};
 use sha2::{Digest, Sha256};
 
 #[pyfunction]
@@ -191,6 +192,89 @@ fn oidc(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
 }
 
 #[pyfunction]
+fn oidc_authorize(
+    client: &Obj<'_>,
+    state: &str,
+    nonce: &str,
+    verifier: &Obj<'_>,
+) -> PyResult<String> {
+    let py = client.py();
+    let module = oidc(py)?;
+    let params = oidc_authorization(
+        py,
+        module.getattr("CLIENT_ID")?.extract()?,
+        client.getattr("redirect_uri")?.extract()?,
+        state,
+        nonce,
+        verifier.call_method1("encode", ("ascii",))?.extract()?,
+    )?;
+    let query = module.call_method1("urlencode", (params,))?;
+    Ok(format!(
+        "{}/oidc/authorize?{query}",
+        client.getattr("issuer")?
+    ))
+}
+
+// Give the workspace endpoint its own budget. No waiting for a slot and no
+// network operation if the issuer is already at its limit.
+#[pyfunction]
+fn oidc_request<'py>(
+    client: &Obj<'py>,
+    method: &str,
+    path: &str,
+    options: &Dict<'py>,
+) -> PyResult<Obj<'py>> {
+    let py = client.py();
+    let module = oidc(py)?;
+    let slots = module.getattr(if path == "/oidc/workspace-token" {
+        "_WORKSPACE_SLOTS"
+    } else {
+        "_REMOTE_SLOTS"
+    })?;
+    let unavailable =
+        || -> PyResult<_> { Err(PyErr::from_value(module.call_method0("Unavailable")?)) };
+    if !slots.call_method1("acquire", (false,))?.is_truthy()? {
+        return unavailable();
+    }
+    let send = || {
+        let started = client.call_method0("monotonic")?;
+        let url = format!("{}{path}", client.getattr("issuer")?);
+        client.call_method1("_http", (method, url, options, started))
+    };
+    let result = send();
+    slots.call_method0("release")?;
+    match result {
+        Err(error)
+            if error.is_instance_of::<PyOSError>(py)
+                || error.is_instance_of::<PyValueError>(py)
+                || error.is_instance(py, &module.getattr("httpx")?.getattr("HTTPError")?) =>
+        {
+            unavailable()
+        }
+        result => result,
+    }
+}
+
+// PyJWT verifies the signature, audience and issuer. oidc_claims checks the
+// time claims against the injected session clock and rejects nbf entirely.
+#[pyfunction]
+fn oidc_verification<'py>(client: &Obj<'py>, key_bits: usize) -> PyResult<Obj<'py>> {
+    let py = client.py();
+    let module = oidc(py)?;
+    if !matches!(key_bits, 2048 | 3072 | 4096) {
+        return Err(PyErr::from_value(module.call_method0("Refused")?));
+    }
+    let options = record!(py,
+        "require" => vec!["exp", "iat", "sub", "nonce", "at_hash"],
+        "strict_aud" => true, "verify_exp" => false, "verify_iat" => false, "verify_nbf" => false,
+    );
+    Ok(
+        record!(py, "algorithms" => vec!["RS256"], "audience" => module.getattr("CLIENT_ID")?,
+               "issuer" => client.getattr("issuer")?, "options" => options),
+    )
+}
+
+#[pyfunction]
 fn oidc_config<'py>(env: &Obj<'py>) -> PyResult<Option<Obj<'py>>> {
     let py = env.py();
     let module = oidc(py)?;
@@ -273,6 +357,39 @@ fn post<'py>(client: &Obj<'py>, path: &str, body: &Obj<'py>, field: &str) -> PyR
 #[pyfunction]
 fn oidc_exchange<'py>(
     client: &Obj<'py>,
+    code: &Obj<'py>,
+    verifier: &Obj<'py>,
+    nonce: &Obj<'py>,
+    now: f64,
+) -> PyResult<Obj<'py>> {
+    let py = client.py();
+    let module = oidc(py)?;
+    // Keep conversion inside the refusal boundary, including malformed
+    // Unicode in an untrusted callback.
+    let request = || {
+        exchange(
+            client,
+            code.extract()?,
+            verifier.extract()?,
+            nonce.extract()?,
+            now,
+        )
+    };
+    match request() {
+        Err(error)
+            if error.is_instance_of::<PyValueError>(py)
+                || error.is_instance_of::<PyTypeError>(py)
+                || error.is_instance_of::<PyKeyError>(py)
+                || error.is_instance(py, &module.getattr("jwt")?.getattr("PyJWTError")?) =>
+        {
+            Err(PyErr::from_value(module.call_method0("Refused")?))
+        }
+        result => result,
+    }
+}
+
+fn exchange<'py>(
+    client: &Obj<'py>,
     code: &str,
     verifier: &str,
     nonce: &str,
@@ -323,7 +440,18 @@ fn oidc_check(client: &Obj<'_>, subject: &str, token: &str) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn oidc_redeem<'py>(client: &Obj<'py>, bearer: &str, workspace: bool) -> PyResult<Obj<'py>> {
+fn oidc_redeem<'py>(client: &Obj<'py>, bearer: &Obj<'py>, workspace: bool) -> PyResult<Obj<'py>> {
+    let py = client.py();
+    let request = || redeem(client, bearer.extract()?, workspace);
+    match request() {
+        Err(error) if error.is_instance_of::<PyValueError>(py) => {
+            Err(PyErr::from_value(oidc(py)?.call_method0("Refused")?))
+        }
+        result => result,
+    }
+}
+
+fn redeem<'py>(client: &Obj<'py>, bearer: &str, workspace: bool) -> PyResult<Obj<'py>> {
     let py = client.py();
     let module = oidc(py)?;
     let subject = module.getattr("SUBJECT")?;
@@ -365,6 +493,9 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     export!(
         m,
         oidc_authorization,
+        oidc_authorize,
+        oidc_request,
+        oidc_verification,
         oidc_https,
         oidc_tokens,
         oidc_kid,

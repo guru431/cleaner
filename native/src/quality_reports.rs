@@ -1,6 +1,6 @@
 //! QA-3 and QA-6 reporting. A baseline can be compared only with the
 //! original sample and denominators. A gain in one class never offsets a loss.
-use super::{Counts, compare_outcomes};
+use super::{Counts, classes::targets, compare_outcomes};
 use crate::service::fields;
 use pyo3::{
     prelude::*,
@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
-type Targets = Vec<(String, Option<f64>)>;
 
 #[path = "quality_command.rs"]
 mod command;
@@ -136,18 +135,28 @@ fn eval_summary<'py>(report: &Obj<'py>) -> PyResult<Dict<'py>> {
 }
 
 #[pyfunction]
-fn eval_targets(results: &Dict<'_>, targets: Targets) -> PyResult<Vec<String>> {
+fn eval_recall(report: &Obj<'_>) -> PyResult<indexmap::IndexMap<String, f64>> {
+    let classes: Counts = report.getattr("classes")?.extract()?;
+    Ok(classes
+        .into_iter()
+        .filter(|(_, row)| row[1] > 0)
+        .map(|(title, [hidden, total])| (title, hidden as f64 / total as f64))
+        .collect())
+}
+
+#[pyfunction]
+fn eval_targets(results: &Dict<'_>) -> PyResult<Vec<String>> {
     let mut failures = vec![];
     for (name, report) in results.iter() {
         let classes: Counts = report.getattr("classes")?.extract()?;
-        for (title, target) in &targets {
+        for (title, target) in targets() {
             let Some(target) = target else { continue };
             let [hidden, total] = classes.get(title).copied().unwrap_or_default();
             if total == 0 {
                 failures.push(format!("слои {name}, «{title}»: нет размеченных сущностей"));
             } else {
                 let recall = hidden as f64 / total as f64;
-                if recall < *target {
+                if recall < target {
                     failures.push(format!("слои {name}, «{title}»: {recall:.3} < {target:.2}"));
                 }
             }
@@ -161,7 +170,6 @@ fn eval_format(
     results: &Dict<'_>,
     count: usize,
     own: bool,
-    targets: Targets,
     transitions: &Obj<'_>,
 ) -> PyResult<String> {
     let mut lines = vec![
@@ -191,7 +199,7 @@ fn eval_format(
             }
             .into(),
         );
-        for (title, target) in &targets {
+        for (title, target) in targets() {
             let Some(&[hidden, total]) = classes.get(title) else {
                 continue;
             };
@@ -201,7 +209,7 @@ fn eval_format(
             let mut line = format!("{title} | {}", eval_confidence(hidden, total));
             if own {
                 let verdict = if let Some(target) = target {
-                    let passed = hidden as f64 / total as f64 >= *target;
+                    let passed = hidden as f64 / total as f64 >= target;
                     format!(
                         "{target:.2} — {}",
                         if passed {
@@ -436,6 +444,7 @@ fn eval_update_baseline<'py>(
 }
 
 #[pyfunction]
+#[pyo3(signature=(done, comparison, failures, *, targets, saved))]
 fn eval_json<'py>(
     done: Option<&Obj<'py>>,
     comparison: &Obj<'py>,
@@ -582,6 +591,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(eval_interval, m)?)?;
     m.add_function(wrap_pyfunction!(eval_confidence, m)?)?;
     m.add_function(wrap_pyfunction!(eval_summary, m)?)?;
+    m.add_function(wrap_pyfunction!(eval_recall, m)?)?;
     m.add_function(wrap_pyfunction!(eval_targets, m)?)?;
     m.add_function(wrap_pyfunction!(eval_format, m)?)?;
     m.add_function(wrap_pyfunction!(eval_compare, m)?)?;

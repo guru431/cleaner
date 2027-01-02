@@ -12,6 +12,10 @@ use pyo3::{
     types::{PyDict, PyList},
 };
 
+const STOPPED: &str = "Остановлено";
+const SEND_INTERNAL: &str = "Внутренняя ошибка отправки";
+const LOCAL_ANSWER_TOKENS: usize = 4096;
+
 #[pyfunction]
 fn require_idle(service: &Obj<'_>, chat: &str) -> PyResult<()> {
     service.call_method1("require_no_transfer", (chat,))?;
@@ -84,9 +88,7 @@ pub(super) fn send_chat<'py>(
         attempt.new.append(&item)?;
         Ok((item, preview, sent, validate))
     })?;
-    let connection = py
-        .import("cleaner.service")?
-        .call_method1("link", (provider,))?;
+    let connection = super::provider_connection(&provider)?;
     service.call_method1(
         "_submit",
         (
@@ -197,7 +199,7 @@ pub(super) fn run_local(
             .call_method(
                 "answer",
                 (messages,),
-                Some(&fields!(py, "max_tokens" => classes.getattr("LOCAL_ANSWER_TOKENS")?)),
+                Some(&fields!(py, "max_tokens" => LOCAL_ANSWER_TOKENS)),
             )?
             .extract()?;
         delivery::finish_local(&repo, chat, id, &text, &truncated)
@@ -214,7 +216,7 @@ pub(super) fn run_local(
     {
         err.value(py).str()?.into_any()
     } else {
-        classes.getattr("_SEND_INTERNAL")?
+        pyo3::types::PyString::new(py, SEND_INTERNAL).into_any()
     };
     log_error(py, "ответ локальной модели", &err)?;
     match repo.call_method1(
@@ -296,7 +298,7 @@ fn send_error(
     }
     log_error(py, "отправка", &err)?;
     audit_error(repo, chat, user, "send", &err)?;
-    Ok((classes.getattr("_SEND_INTERNAL")?.extract()?, false))
+    Ok((SEND_INTERNAL.to_owned(), false))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -341,7 +343,7 @@ pub(super) fn run_send<'py>(
                 delivery::chat_before_send(&repo, chat, user, &live, sent, None, Some(get_client))?
                     .expect("local client requested")
             };
-            options.set_item("max_tokens", classes.getattr("LOCAL_ANSWER_TOKENS")?)?;
+            options.set_item("max_tokens", LOCAL_ANSWER_TOKENS)?;
             options.set_item("on_open", live.getattr("on_open")?)?;
             client.call_method("answer_stream", (messages,), Some(&options))?
         } else {
@@ -394,7 +396,7 @@ pub(super) fn run_send<'py>(
         .is_truthy()?
     {
         let reason = live.getattr("reason")?;
-        if !reason.is_truthy()? || reason.eq(classes.getattr("_STOPPED")?)? {
+        if !reason.is_truthy()? || reason.eq(STOPPED)? {
             repo.call_method(
                 "audit",
                 ("job_cancelled", user, chat),
@@ -433,13 +435,7 @@ pub(super) fn stop_answer(service: &Obj<'_>, chat: &str, id: &str) -> PyResult<(
             return Ok(());
         }
     }
-    live.call_method1(
-        "stop",
-        (service
-            .py()
-            .import("cleaner.service")?
-            .getattr("_STOPPED")?,),
-    )?;
+    live.call_method1("stop", (STOPPED,))?;
     Ok(())
 }
 

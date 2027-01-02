@@ -9,13 +9,11 @@ from __future__ import annotations
 import logging
 import threading
 import time
-import uuid
-from collections.abc import Callable
 from concurrent.futures import Executor, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 
 from cleaner.native import rust
-from cleaner.queueing import Budget, Reservation
+from cleaner.queueing import Budget
 
 log = logging.getLogger("cleaner.jobs")
 
@@ -33,18 +31,7 @@ EXPIRED = "Время ожидания истекло: запустите обр
 
 
 class Task(rust.Job):
-    def __new__(cls, fn, args, reservation, user, chat, item, kind, cancelled, now, max_wait):
-        return super().__new__(cls, uuid.uuid4().hex, (user, chat, item), kind, now().isoformat(),
-                               time.monotonic(), max_wait)
-
-    def __init__(self, fn, args, reservation, user, chat, item, kind, cancelled, now, max_wait):
-        self.fn, self.args, self.reservation = fn, tuple(args), reservation
-        self.cancelled = cancelled
-        self.lock = threading.RLock()
-        self.future: Future | None = None
-        self.cancellation_done = threading.Event()
-        self.timer: threading.Timer | None = None
-        self.settled = Future()
+    """Ссылки на Future и аргументы задания видны сборщику циклических ссылок Python."""
 
 
 class Jobs(rust.JobPool):
@@ -58,15 +45,6 @@ class Jobs(rust.JobPool):
         self._tasks: dict[str, Task] = {}
         self.lock = threading.RLock()
         self._pending: set[Future] = set()
-
-    def submit(self, fn: Callable[..., None], *args: object) -> None:
-        reservation = self.budget.reserve("")
-        self.submit_reserved(fn, args, reservation)
-
-    def submit_reserved(self, fn, args, reservation: Reservation, *, user="", chat="", item="", kind="",
-                        cancelled=None) -> None:
-        task = Task(fn, args, reservation, user, chat, item, kind, cancelled, self.now, self.max_wait)
-        self.enqueue(task, threading.Timer)
 
     def shutdown(self) -> int:
         return shutdown(self)

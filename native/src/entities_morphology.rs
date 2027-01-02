@@ -18,8 +18,46 @@ fn cyrillic(text: &str) -> bool {
     text.chars().any(|c| matches!(c, 'А'..='я' | 'Ё' | 'ё'))
 }
 
+#[pyclass(
+    frozen,
+    eq,
+    hash,
+    module = "cleaner.core.entities.names",
+    name = "Word"
+)]
+#[derive(PartialEq, Eq, Hash)]
+struct NameWord(Word);
+
+#[pymethods]
+impl NameWord {
+    #[new]
+    #[pyo3(signature=(options=Vec::new(), initial="", nominative=true))]
+    fn new(options: Parts, initial: &str, nominative: bool) -> Self {
+        Self((options, initial.into(), nominative))
+    }
+
+    #[getter]
+    fn options<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.0.0.iter().map(|(role, word)| (role, word)))
+    }
+
+    #[getter]
+    fn initial(&self) -> &str {
+        &self.0.1
+    }
+
+    #[getter]
+    fn nominative(&self) -> bool {
+        self.0.2
+    }
+}
+
 #[pyfunction]
-fn name_word(token: &str, morph: &Obj<'_>) -> PyResult<Word> {
+fn name_word(token: &str, morph: &Obj<'_>) -> PyResult<NameWord> {
+    analyze(token, morph).map(NameWord)
+}
+
+fn analyze(token: &str, morph: &Obj<'_>) -> PyResult<Word> {
     if token.ends_with('.') {
         return Ok((
             vec![],
@@ -79,17 +117,21 @@ fn name_parse<'py>(value: &str, word: &Obj<'py>) -> PyResult<Bound<'py, PyTuple>
 }
 
 #[pyfunction]
-fn name_analyses<'py>(mention: &Obj<'py>) -> PyResult<Bound<'py, PyList>> {
-    let rows = PyList::empty(mention.py());
-    for word in mention.try_iter()? {
-        let word = word?;
-        rows.append((
-            word.getattr("options")?,
-            word.getattr("initial")?,
-            word.getattr("nominative")?,
-        ))?;
-    }
-    Ok(rows)
+fn name_analyses(mention: &Obj<'_>) -> PyResult<Mention> {
+    mention
+        .try_iter()?
+        .map(|word| Ok(word?.cast::<NameWord>()?.get().0.clone()))
+        .collect()
+}
+
+// Keep the cached token objects in the Python LRU (purged on deletion),
+// while the resolver consumes native analyses without rebuilding tuples.
+pub(super) fn parse_person(py: Python<'_>, value: &str) -> PyResult<Mention> {
+    let word = py.import("cleaner.core.entities.names")?.getattr("_word")?;
+    people::tokens(value)
+        .into_iter()
+        .map(|token| Ok(word.call1((token,))?.cast::<NameWord>()?.get().0.clone()))
+        .collect()
 }
 
 #[pyfunction]
@@ -131,7 +173,7 @@ fn stored_person(entity: &Obj<'_>, parse: &Obj<'_>) -> PyResult<Person> {
     let mut person = Person { parts, words };
     if person.parts.is_empty() && person.words.is_empty() {
         for form in entity.getattr("forms")?.try_iter()? {
-            let mention = name_analyses(&parse.call1((form?,))?)?.extract::<Mention>()?;
+            let mention = name_analyses(&parse.call1((form?,))?)?;
             person.add(&mention);
         }
         write_person(entity, &person)?;
@@ -146,10 +188,10 @@ fn compatible_person(mention: &Obj<'_>, entity: &Obj<'_>, parse: &Obj<'_>) -> Py
     for form in entity.getattr("forms")?.try_iter()? {
         let form = form?;
         if form.contains(".")? {
-            earlier.push(name_analyses(&parse.call1((form,))?)?.extract::<Mention>()?);
+            earlier.push(name_analyses(&parse.call1((form,))?)?);
         }
     }
-    Ok(person.compatible(&name_analyses(mention)?.extract::<Mention>()?, &earlier))
+    Ok(person.compatible(&name_analyses(mention)?, &earlier))
 }
 
 #[pyfunction]
@@ -161,7 +203,7 @@ fn absorb_person(
     fixed_rank: usize,
 ) -> PyResult<()> {
     let mut person = stored_person(entity, parse)?;
-    let mention = name_analyses(mention)?.extract::<Mention>()?;
+    let mention = name_analyses(mention)?;
     person.add(&mention);
     write_person(entity, &person)?;
     let rank = people::rank(&mention);
@@ -228,13 +270,24 @@ fn animate_noun(word: &str, morph: &Obj<'_>) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn person_keys(parts: Parts, words: Vec<String>) -> HashSet<String> {
-    Person { parts, words }.keys()
+fn person_keys(entity: &Obj<'_>) -> PyResult<HashSet<String>> {
+    let parts = entity
+        .getattr("parts")?
+        .cast::<PyDict>()?
+        .items()
+        .extract()?;
+    let words = entity.getattr("words")?.extract()?;
+    Ok(Person { parts, words }.keys())
 }
 
 #[pyfunction]
-fn person_word_keys(word: Word) -> HashSet<String> {
-    super::people::word_keys(&word)
+fn person_word_keys(word: &NameWord) -> HashSet<String> {
+    super::people::word_keys(&word.0)
+}
+
+#[pyfunction]
+fn mention_rank(mention: &Obj<'_>) -> PyResult<usize> {
+    Ok(people::rank(&name_analyses(mention)?))
 }
 
 // Keep the superlative, gender and number of the original adjective.
@@ -282,7 +335,22 @@ fn forms(parsed: &Obj<'_>, original: &str) -> PyResult<Vec<Option<String>>> {
     Ok(forms)
 }
 
+const INFLECTED_TYPES: [&str; 4] = ["PERSON", "ORG", "ADDRESS", "TERM"];
+
+/// Never initialize the morphological dictionary for an ineligible type.
 #[pyfunction]
+fn dictionary_forms<'py>(type_: &Obj<'py>, value: &str) -> PyResult<Bound<'py, PyTuple>> {
+    let py = type_.py();
+    let kind = type_.extract::<&str>()?;
+    if !INFLECTED_TYPES.contains(&kind) {
+        return Ok(PyTuple::empty(py));
+    }
+    let morph = py
+        .import("cleaner.core.entities.names")?
+        .getattr("_morph")?;
+    PyTuple::new(py, dictionary_variants(value, kind == "PERSON", &morph)?)
+}
+
 fn dictionary_variants(value: &str, person: bool, morph: &Obj<'_>) -> PyResult<Vec<String>> {
     // Keep quoted names intact. Outside quotes only words (including
     // compound names) are inflected. Preserve every separator verbatim.
@@ -336,6 +404,8 @@ fn dictionary_variants(value: &str, person: bool, morph: &Obj<'_>) -> PyResult<V
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<NameWord>()?;
+    m.add_function(wrap_pyfunction!(mention_rank, m)?)?;
     m.add_function(wrap_pyfunction!(name_parse, m)?)?;
     m.add_function(wrap_pyfunction!(name_analyses, m)?)?;
     m.add_function(wrap_pyfunction!(part_of_speech, m)?)?;
@@ -347,6 +417,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(animate_noun, m)?)?;
     m.add_function(wrap_pyfunction!(person_keys, m)?)?;
     m.add_function(wrap_pyfunction!(person_word_keys, m)?)?;
-    m.add_function(wrap_pyfunction!(dictionary_variants, m)?)?;
+    m.add("INFLECTED_TYPES", PyTuple::new(m.py(), INFLECTED_TYPES)?)?;
+    m.add_function(wrap_pyfunction!(dictionary_forms, m)?)?;
     Ok(())
 }

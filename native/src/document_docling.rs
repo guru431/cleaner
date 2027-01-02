@@ -93,26 +93,40 @@ fn docling_pages<'py>(
 // External readers only open in-memory objects. Always use the original
 // package when there is nothing to hide, avoiding an extra conversion.
 #[pyfunction]
+#[pyo3(signature=(data, kind, convert, max_chars=500_000))]
 fn office_content<'py>(
     data: &Obj<'py>,
     kind: &str,
     convert: &Obj<'py>,
     max_chars: usize,
+) -> PyResult<(Obj<'py>, Dict<'py>)> {
+    let manifest = crate::service::managed(super::xml::zip_file(data)?, |package| {
+        super::xml::has_manifest(&package)
+    })?;
+    checked_content(data, kind, convert, max_chars, manifest)
+}
+
+pub(super) fn checked_content<'py>(
+    data: &Obj<'py>,
+    kind: &str,
+    convert: &Obj<'py>,
+    max_chars: usize,
     has_manifest: bool,
-    readers: (Obj<'py>, Obj<'py>, Obj<'py>),
-    error: &Obj<'py>,
 ) -> PyResult<(Obj<'py>, Dict<'py>)> {
     let py = data.py();
     let omissions = PyDict::new(py);
     if !has_manifest {
         return Ok((convert.call1((data, kind))?, omissions));
     }
+    let readers = py.import("cleaner.ingest.visible")?;
+    let error = py
+        .import("cleaner.ingest.extract")?
+        .getattr("ExtractError")?;
     let prepare = || {
-        let (sheet, word, slides) = readers;
         let doc = match kind {
-            "xlsx" => return sheet.call1((data, &omissions, max_chars)),
-            "docx" => word.call1((data, &omissions))?,
-            _ => slides.call1((data, &omissions))?,
+            "xlsx" => return readers.call_method1("_workbook", (data, &omissions, max_chars)),
+            "docx" => readers.call_method1("_word", (data, &omissions))?,
+            _ => readers.call_method1("_slides", (data, &omissions))?,
         };
         if omissions.is_empty() {
             return Ok(data.clone());
@@ -122,7 +136,7 @@ fn office_content<'py>(
         stream.call_method0("getvalue")
     };
     let source = match prepare() {
-        Err(err) if err.is_instance_of::<PyException>(py) && !err.is_instance(py, error) => {
+        Err(err) if err.is_instance_of::<PyException>(py) && !err.is_instance(py, &error) => {
             return Err(PyErr::from_value(error.call1((INVALID,))?));
         }
         result => result?,

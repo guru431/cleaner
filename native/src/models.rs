@@ -16,6 +16,8 @@ const DAMAGED: &str = "нет манифеста или он повреждён"
 #[cfg(feature = "python")]
 #[path = "models_install.rs"]
 mod install;
+#[cfg(feature = "python")]
+pub(crate) use install::{install_spec, model_status, verify_spec};
 
 #[derive(Deserialize)]
 pub struct Spec {

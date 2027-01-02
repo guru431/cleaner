@@ -52,29 +52,38 @@ pub(super) fn gold_rows<'py>(
     rows: &Bound<'py, PyList>,
     overview: bool,
 ) -> PyResult<Vec<Obj<'py>>> {
-    let factory = class(rows.py(), "GoldRow")?;
     rows.iter()
         .map(|row| {
             let id: String = row.get_item("id")?.extract()?;
             let meta = metadata(key, &row, &id)?;
-            if overview {
+            let (user_id, text, spans, created_at) = if overview {
                 let spans = open_json(
                     key,
                     &row.get_item("spans_enc")?,
                     &format!("gold.spans:{id}"),
                 )?;
-                factory.call1((id, "", "", spans, "", meta))
+                (Some(String::new()), String::new(), spans, String::new())
             } else {
                 let (text, spans) = gold_annotation(key, &id, &row)?;
-                factory.call1((
-                    id,
-                    row.get_item("user_id")?,
-                    text,
+                (
+                    row.get_item("user_id")?.extract()?,
+                    text.extract()?,
                     spans,
-                    row.get_item("created_at")?,
-                    meta,
-                ))
-            }
+                    row.get_item("created_at")?.extract()?,
+                )
+            };
+            Ok(Bound::new(
+                rows.py(),
+                records::GoldRow {
+                    id,
+                    user_id,
+                    text,
+                    spans: spans.cast_into::<PyList>()?.unbind(),
+                    created_at,
+                    metadata: meta.unbind(),
+                },
+            )?
+            .into_any())
         })
         .collect()
 }

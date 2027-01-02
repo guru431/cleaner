@@ -1,6 +1,7 @@
 //! Apply numbered SQL scripts and check restored snapshots without
 //! returning decoded plaintext or names of individual records.
 use super::*;
+use crate::service::fields;
 use indexmap::IndexMap;
 use std::collections::BTreeSet;
 
@@ -161,7 +162,6 @@ fn schema_error(py: Python<'_>, message: String) -> PyResult<PyErr> {
     Ok(PyErr::from_value(error.call1((message,))?))
 }
 
-#[pyfunction]
 fn configure(conn: &Obj<'_>, read_only: bool) -> PyResult<()> {
     conn.setattr("row_factory", conn.py().import("sqlite3")?.getattr("Row")?)?;
     conn.call_method1("execute", ("PRAGMA foreign_keys = ON",))?;
@@ -171,6 +171,42 @@ fn configure(conn: &Obj<'_>, read_only: bool) -> PyResult<()> {
         conn.call_method1("execute", ("PRAGMA journal_mode = WAL",))?;
     }
     Ok(())
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, *, read_only=false))]
+fn connect<'py>(path: &Obj<'py>, read_only: bool) -> PyResult<Obj<'py>> {
+    let py = path.py();
+    let target = if read_only {
+        let uri = py
+            .import("pathlib")?
+            .call_method1("Path", (path,))?
+            .call_method0("absolute")?
+            .call_method0("as_uri")?;
+        format!("{uri}?mode=ro").into_pyobject(py)?.into_any()
+    } else {
+        path.str()?.into_any()
+    };
+    let options = fields!(py, "uri" => read_only, "isolation_level" => py.None(), "check_same_thread" => false);
+    let conn = py
+        .import("sqlite3")?
+        .call_method("connect", (target,), Some(&options))?;
+    if let Err(error) = configure(&conn, read_only) {
+        conn.call_method0("close")?;
+        return Err(error);
+    }
+    Ok(conn)
+}
+
+#[pyfunction]
+fn backup(source: &Obj<'_>, target: &Obj<'_>) -> PyResult<()> {
+    let copy = source
+        .py()
+        .import("sqlite3")?
+        .call_method1("connect", (target,))?;
+    let result = source.call_method1("backup", (&copy,));
+    copy.call_method0("close")?;
+    result.map(|_| ())
 }
 
 #[pyfunction]
@@ -237,7 +273,12 @@ fn migrations<'py>(paths: &Obj<'py>) -> PyResult<Vec<(usize, Obj<'py>)>> {
 
 #[pyfunction]
 fn apply_migration(conn: &Obj<'_>, script: &str, version: i64) -> PyResult<()> {
-    transaction(conn)?;
+    // Recheck the version after BEGIN IMMEDIATE. Another process may have
+    // applied this script since the last read.
+    atomic(conn, || apply_sql(conn, script, version))
+}
+
+fn apply_sql(conn: &Obj<'_>, script: &str, version: i64) -> PyResult<()> {
     let actual = one(conn, "PRAGMA user_version", ())?
         .get_item(0)?
         .extract::<i64>()?;
@@ -263,7 +304,26 @@ fn apply_migration(conn: &Obj<'_>, script: &str, version: i64) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn verify_structure(expected: &Obj<'_>, actual: &Obj<'_>) -> PyResult<()> {
+pub(super) fn verify_structure(conn: &Obj<'_>, version: i64) -> PyResult<()> {
+    let py = conn.py();
+    let db = py.import("cleaner.storage.db")?;
+    let expected = py.import("sqlite3")?.call_method(
+        "connect",
+        (":memory:",),
+        Some(&fields!(py, "isolation_level" => py.None())),
+    )?;
+    let result = db
+        .call_method(
+            "migrate",
+            (&expected,),
+            Some(&fields!(py, "target" => version)),
+        )
+        .and_then(|_| compare_columns(&expected, conn));
+    expected.call_method0("close")?;
+    result
+}
+
+fn compare_columns(expected: &Obj<'_>, actual: &Obj<'_>) -> PyResult<()> {
     fn columns(conn: &Obj<'_>) -> PyResult<BTreeSet<(String, String)>> {
         let rows = query(
             conn,
@@ -522,7 +582,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Transaction>()?;
     export!(
         m,
-        configure,
+        connect,
+        backup,
         schema_version,
         pending_migrations,
         migrations,

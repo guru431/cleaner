@@ -1,11 +1,13 @@
 //! Build ordered candidates, apply offline morphology checks and then
 //! collect nonoverlapping provider token matches from detect-secrets.
 use super::{
-    Input, Line, Range, TRAILING, Words, candidates, detect, library, password_like, russian, space,
+    Input, Line, Range, TRAILING, candidates, detect, library, password_like, russian, space,
 };
 use crate::detectors::{
+    Span,
     capture::{Obj, matches},
     invalid, keys,
+    vocabulary::{BLOCKED, PROSE, SECRET_OBJECTS},
 };
 use indexmap::IndexMap;
 use pyo3::{
@@ -105,8 +107,6 @@ fn plugin_rows(
 #[pyfunction]
 pub(super) fn detect_secrets<'py>(
     source: &Obj<'py>,
-    lists: (Words, Words, Words),
-    span: &Obj<'py>,
     part: &Obj<'py>,
     plugins: Library<'py>,
 ) -> PyResult<Bound<'py, PyList>> {
@@ -125,17 +125,31 @@ pub(super) fn detect_secrets<'py>(
             }
         }
     }
-    let (blocked, prose, objects) = lists;
     let (mut own, found) = py.detach(|| {
         (
             keys::detect(text),
-            detect(text, &captures, &blocked, &prose, &objects),
+            detect(text, &captures, &BLOCKED, &PROSE, &SECRET_OBJECTS),
         )
     });
     let found = found.ok_or_else(invalid)?;
     let result = PyList::empty(py);
+    let kind = py
+        .import("cleaner.core.types")?
+        .getattr("EntityType")?
+        .getattr("SECRET")?;
+    let span = |a, b, searchable, validated| {
+        Span::new(
+            a,
+            b,
+            kind.clone().unbind(),
+            "secrets".into(),
+            1.0,
+            validated,
+            searchable,
+        )
+    };
     for &(a, b) in &own {
-        result.append(span.call1((a, b, true, true))?)?;
+        result.append(span(a, b, true, true))?;
     }
     // Multiple rules may report the same match. Keep their order, but
     // reuse the immutable Python record and the result of morphological analysis.
@@ -160,7 +174,7 @@ pub(super) fn detect_secrets<'py>(
                 e.insert(if skip {
                     None
                 } else {
-                    Some(span.call1((a, b, searchable, false))?)
+                    Some(Bound::new(py, span(a, b, searchable, false))?.into_any())
                 })
             }
         };
@@ -176,7 +190,7 @@ pub(super) fn detect_secrets<'py>(
             .detach(|| library(text, &own, &rows, repeats))
             .ok_or_else(invalid)?;
         for (a, b) in hits {
-            result.append(span.call1((a, b, true, true))?)?;
+            result.append(span(a, b, true, true))?;
         }
     }
     Ok(result)

@@ -68,8 +68,30 @@ use pyo3::prelude::*;
 #[cfg(feature = "python")]
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[pyfunction]
-    fn detect_orgs(py: Python<'_>, text: &str) -> Vec<Range> {
-        py.detach(|| detect(text))
+    fn detect_orgs(
+        py: Python<'_>,
+        text: &str,
+        ctx: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<super::Span>> {
+        let _ = ctx;
+        let rows = py.detach(|| detect(text));
+        super::Span::from_rows(
+            py,
+            "rules",
+            rows.into_iter().map(|(a, b)| (a, b, "ORG", false, true)),
+        )
+    }
+
+    #[pyfunction]
+    fn legal_forms_differ(forms: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let mut first = None;
+        for value in forms.try_iter()? {
+            let form = legal_form(value?.extract()?);
+            if !form.is_empty() && first.get_or_insert_with(|| form.clone()) != &form {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     #[pyfunction]
@@ -79,5 +101,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(detect_orgs, m)?)?;
     m.add_function(wrap_pyfunction!(org_legal_form, m)?)?;
+    m.add_function(wrap_pyfunction!(legal_forms_differ, m)?)?;
     Ok(())
 }

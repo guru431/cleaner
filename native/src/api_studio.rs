@@ -12,7 +12,26 @@ use pyo3::{
 use sha2::{Digest, Sha256};
 
 const INVALID: &str = "Предпросмотр недействителен";
+const RECEIPT_SECONDS: u32 = 600;
 const CHANGED: &str = "Подключение или слои изменились: проверьте запрос ещё раз";
+
+#[pyfunction]
+fn studio_receipt(secret: &[u8], chat_id: &str, payload: &Dict<'_>) -> PyResult<String> {
+    let raw = zeroize::Zeroizing::new(crate::gateway::encode_json(payload)?);
+    payload
+        .py()
+        .detach(|| crypto::seal_receipt(secret, &raw, &format!("request:{chat_id}")))
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err(INVALID))
+}
+
+fn local_client<'py>(service: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let engines = service.getattr("engines")?;
+    if engines.is_none() {
+        return refused(service.py(), "Локальная модель не подключена", "conflict");
+    }
+    // Revalidate the local destination on every preview and dispatch.
+    engines.call_method0("client")
+}
 
 #[pyfunction]
 fn studio_local_binding(client: &Obj<'_>) -> PyResult<String> {
@@ -92,6 +111,7 @@ fn studio_build<'py>(
 }
 
 #[pyfunction]
+#[pyo3(signature=(repo, key, model=None))]
 pub(crate) fn studio_provider<'py>(
     repo: &Obj<'py>,
     key: &Obj<'py>,
@@ -242,7 +262,6 @@ fn studio_issue<'py>(
     limit: Option<usize>,
 ) -> PyResult<Dict<'py>> {
     let py = service.py();
-    let api = py.import("cleaner.integration")?;
     let repo = service.getattr("repo")?;
     let payload = PyDict::new(py);
     payload.set_item("key", key.getattr("id")?)?;
@@ -252,16 +271,12 @@ fn studio_issue<'py>(
         .call_method1("chat_version", (chat,))?
         .extract::<i64>()?;
     payload.set_item("version", version + 1)?;
-    payload.set_item(
-        "expires",
-        timestamp(&repo)? + api.getattr("RECEIPT_SECONDS")?.extract::<f64>()?,
-    )?;
+    payload.set_item("expires", timestamp(&repo)? + f64::from(RECEIPT_SECONDS))?;
     payload.set_item("messages", messages)?;
     if let Some(result) = prepared {
         let snapshot = PyDict::new(py);
-        for layer in api.getattr("LAYERS")?.try_iter()? {
-            let layer = layer?;
-            snapshot.set_item(&layer, ran.contains(&layer)?)?;
+        for layer in crate::service::LAYERS {
+            snapshot.set_item(layer, ran.contains(layer)?)?;
         }
         let outgoing = result.get_item(0)?;
         payload.set_item("provider", recipient.call_method0("binding")?)?;
@@ -278,9 +293,9 @@ fn studio_issue<'py>(
         payload.set_item("local", studio_local_binding(recipient)?)?;
     }
     let secret = repo.call_method1("chat_secret", (chat,))?;
-    let receipt = api.getattr("_receipt")?.call1((secret, chat, &payload))?;
+    let receipt = studio_receipt(secret.extract()?, chat, &payload)?;
     if let Some(max) = limit
-        && receipt.len()? > max
+        && receipt.len() > max
     {
         let message = if prepared.is_none() {
             "Локальная квитанция превышает предел отправки: сократите историю запроса"
@@ -289,12 +304,22 @@ fn studio_issue<'py>(
         };
         return too_long(py, message);
     }
-    let expires = api.getattr("_expires_at")?.call1((&payload,))?;
+    let dt = py.import("datetime")?;
+    let expires = dt
+        .getattr("datetime")?
+        .call_method1(
+            "fromtimestamp",
+            (
+                required(&payload, "expires")?,
+                dt.getattr("timezone")?.getattr("utc")?,
+            ),
+        )?
+        .call_method0("isoformat")?;
     if let Some(result) = prepared {
         return studio_preview(
             &result.get_item(0)?,
             result.get_item(2)?.cast::<PyList>()?,
-            receipt.extract()?,
+            &receipt,
             expires.extract()?,
         );
     }
@@ -467,7 +492,7 @@ fn studio_local_client<'py>(
     if queued {
         service.call_method1("_require_active_key", (required(payload, "key")?, user))?;
     }
-    let client = match service.call_method0("_local_client") {
+    let client = match local_client(service) {
         Err(err)
             if queued
                 && err
@@ -608,7 +633,7 @@ fn prepare_request<'py>(
         (provider, layers, ran)
     } else {
         (
-            service.call_method0("_local_client")?,
+            local_client(service)?,
             py.None().into_bound(py),
             PyTuple::empty(py).into_any(),
         )
@@ -766,9 +791,7 @@ fn studio_dispatch<'py>(
             })?;
         let sent = fields!(py, "provider" => provider.getattr("id")?, "model" => model, "messages" => context.getattr("messages")?.len()?);
         let validate = callback!(py, before_dispatch, service, chat, payload, guard);
-        let connection = py
-            .import("cleaner.service")?
-            .call_method1("link", (provider,))?;
+        let connection = crate::service::provider_connection(&provider)?;
         service.call_method1(
             "_submit",
             (
@@ -834,6 +857,8 @@ fn studio_dispatch<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("RECEIPT_SECONDS", RECEIPT_SECONDS)?;
+    m.add_function(wrap_pyfunction!(studio_receipt, m)?)?;
     m.add_function(wrap_pyfunction!(studio_local_binding, m)?)?;
     m.add_function(wrap_pyfunction!(studio_provider, m)?)?;
     m.add_function(wrap_pyfunction!(studio_build, m)?)?;

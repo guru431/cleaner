@@ -85,6 +85,8 @@ impl State {
 
 #[cfg(feature = "python")]
 pub use python::register;
+#[cfg(feature = "python")]
+pub(crate) use python::{encode_state, state_from_json, state_to_json};
 
 #[cfg(feature = "python")]
 mod python {
@@ -102,10 +104,17 @@ mod python {
     }
 
     #[pyfunction]
-    fn state_to_json<'py>(
+    pub(crate) fn state_to_json<'py>(
         py: Python<'py>,
         state: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
+        Ok(PyBytes::new(py, &encode_state(state)?))
+    }
+
+    // Internal callers can seal, hash or compare the serialized state in
+    // place. Only the public Python API and undo snapshots need PyBytes.
+    pub(crate) fn encode_state(state: &Bound<'_, PyAny>) -> PyResult<zeroize::Zeroizing<Vec<u8>>> {
+        let py = state.py();
         let entities = state
             .getattr("entities")?
             .cast_into::<PyDict>()?
@@ -138,23 +147,39 @@ mod python {
             surrogate_held: Some(state.getattr("surrogate_held")?.extract()?),
             person_splits: state.getattr("person_splits")?.extract()?,
         };
-        let mut bytes = py.detach(|| data.encode()).map_err(|_| invalid())?;
+        let bytes = py.detach(|| data.encode());
         data.net_key.zeroize();
-        let raw = PyBytes::new(py, &bytes);
-        bytes.zeroize();
-        Ok(raw)
+        bytes.map(zeroize::Zeroizing::new).map_err(|_| invalid())
     }
 
     #[pyfunction]
-    fn state_from_json<'py>(
+    pub(crate) fn state_from_json<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<Bound<'py, PyAny>> {
+        use pyo3::exceptions::{PyAttributeError, PyIndexError, PyKeyError, PyTypeError};
+        let types = py.import("cleaner.core.types")?;
+        build_state(py, raw, &types).map_err(|error| {
+            if error.is_instance_of::<PyValueError>(py)
+                || error.is_instance_of::<PyKeyError>(py)
+                || error.is_instance_of::<PyTypeError>(py)
+                || error.is_instance_of::<PyAttributeError>(py)
+                || error.is_instance_of::<PyIndexError>(py)
+            {
+                PyValueError::new_err("Повреждено состояние чата: неверный формат данных")
+            } else {
+                error
+            }
+        })
+    }
+
+    fn build_state<'py>(
         py: Python<'py>,
         raw: &[u8],
-        kind: &Bound<'py, PyAny>,
-        entity: &Bound<'py, PyAny>,
-        surrogate: &Bound<'py, PyAny>,
-        rule: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyDict>> {
+        types: &Bound<'py, PyModule>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let mut data = py.detach(|| State::decode(raw)).ok_or_else(invalid)?;
+        let kind = types.getattr("EntityType")?;
+        let entity = types.getattr("Entity")?;
+        let surrogate = types.getattr("Surrogate")?;
+        let rule = types.getattr("ChatRule")?;
         let result = PyDict::new(py);
         result.set_item("chat_id", data.chat_id)?;
         let net_key =
@@ -214,7 +239,7 @@ mod python {
         }
         result.set_item("surrogate_held", held)?;
         result.set_item("person_splits", data.person_splits)?;
-        Ok(result)
+        types.call_method("ChatState", (), Some(&result))
     }
 
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

@@ -10,6 +10,15 @@ use std::collections::{HashMap, HashSet};
 type Range = (usize, usize);
 pub type Source = (Owner, String, Vec<String>);
 pub type Detection = (String, usize, usize, bool);
+pub(crate) const STRICT_TYPES: [&str; 5] = ["IP", "MAC", "HOST", "DOMAIN", "SID"];
+
+pub fn rank(policy: &str) -> u8 {
+    match policy {
+        "block" => 2,
+        "hide" => 1,
+        _ => 0,
+    }
+}
 
 fn in_addresses(addresses: &HashSet<String>, key: &str) -> bool {
     addresses.contains(key)
@@ -32,7 +41,7 @@ pub fn index(
         if disabled.contains(&kind) {
             continue;
         }
-        let strict = matches!(kind.as_str(), "IP" | "MAC" | "HOST" | "DOMAIN" | "SID");
+        let strict = STRICT_TYPES.contains(&kind.as_str());
         for value in values {
             if !open.is_empty() && open.contains(&value.to_lowercase()) {
                 continue;

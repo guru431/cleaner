@@ -2,6 +2,7 @@
 use super::{
     Input, Range, Words,
     secrets::{self, Raw, TRAILING, net_password, password_like},
+    vocabulary::{BLOCKED, EXCLUDED, LOGIN_OBJECTS, PROSE, SERVICE_ACCOUNTS, URL_LOGINS},
 };
 use crate::text::{letter, word};
 
@@ -11,13 +12,7 @@ pub type Command = (Range, Raw, bool); // login, password, net user
 pub type Account = (usize, usize, &'static str, bool); // searchable
 
 pub struct Logins {
-    pub excluded: Words,
-    pub accounts: Words,
     pub builtin: Words,
-    pub objects: Words,
-    pub service: Words,
-    pub blocked: Words,
-    pub prose: Words,
 }
 
 fn login_form(s: &str) -> bool {
@@ -37,15 +32,15 @@ impl Logins {
             return false;
         }
         let lower = value.to_ascii_lowercase();
-        if self.excluded.contains(&lower)
-            || self.accounts.contains(&lower)
+        if EXCLUDED.contains(&lower)
+            || SERVICE_ACCOUNTS.contains(&lower)
             || self.builtin.contains(&lower)
         {
             return false;
         }
         !lower.contains('.')
-            || !(self.objects.contains(lower.split('.').next().unwrap())
-                || self.excluded.contains(lower.rsplit('.').next().unwrap()))
+            || !(LOGIN_OBJECTS.contains(lower.split('.').next().unwrap())
+                || EXCLUDED.contains(lower.rsplit('.').next().unwrap()))
     }
 }
 
@@ -313,11 +308,11 @@ fn classify(input: &Input<'_>, c: &Candidates, rules: &Logins) -> Option<Vec<Acc
         let login = input.slice(range)?;
         let password = input.slice((a, b))?;
         let valid = if net {
-            net_password(password, bare, &rules.blocked, &rules.prose)
+            net_password(password, bare, &BLOCKED, &PROSE)
         } else {
-            secrets::usable(password, bare, 2, &rules.blocked).is_some()
+            secrets::usable(password, bare, 2, &BLOCKED).is_some()
         };
-        if valid && !rules.service.contains(&login.to_lowercase()) && rules.accepts(login, false) {
+        if valid && !URL_LOGINS.contains(&login.to_lowercase()) && rules.accepts(login, false) {
             out.push(account(range.0, login));
         }
     }
@@ -334,21 +329,26 @@ pub fn scan(text: &str, rules: &Logins) -> Option<Vec<Account>> {
 #[cfg(feature = "python")]
 pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
     use pyo3::prelude::*;
-    type Lists = (Words, Words, Words, Words, Words, Words, Words);
 
     #[pyfunction]
-    fn detect_credentials(py: Python<'_>, text: &str, lists: Lists) -> PyResult<Vec<Account>> {
-        let (excluded, accounts, builtin, objects, service, blocked, prose) = lists;
-        let rules = Logins {
-            excluded,
-            accounts,
-            builtin,
-            objects,
-            service,
-            blocked,
-            prose,
-        };
-        py.detach(|| scan(text, &rules)).ok_or_else(super::invalid)
+    fn detect_credentials(
+        py: Python<'_>,
+        text: &str,
+        ctx: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<super::Span>> {
+        let builtin = ctx
+            .getattr("builtin")?
+            .getattr("builtin_accounts")?
+            .extract()?;
+        let rows = py
+            .detach(|| scan(text, &Logins { builtin }))
+            .ok_or_else(super::invalid)?;
+        super::Span::from_rows(
+            py,
+            "secrets",
+            rows.into_iter()
+                .map(|(a, b, t, searchable)| (a, b, t, false, searchable)),
+        )
     }
     m.add_function(wrap_pyfunction!(detect_credentials, m)?)?;
     Ok(())

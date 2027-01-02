@@ -2,7 +2,12 @@
 use super::{Dict, IndexMap, Obj, PyDict, PyList, PyTuple, key_options};
 use crate::{
     storage,
-    web::{admin::http_error, message},
+    web::{
+        access::{api_key_name, new_api_key, token_hash},
+        admin::http_error,
+        message,
+        response::{redirect, web_page},
+    },
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -56,24 +61,20 @@ fn audit(repo: &Obj<'_>, event: &str, user: &Obj<'_>, name: &str, value: &Obj<'_
 
 // The caller wraps creation, audit and ticket reservation in one transaction.
 // The only value returned to the redirect is the opaque receipt identifier.
-#[pyfunction]
 fn web_key_issue<'py>(
     repo: &Obj<'py>,
     viewer: &Obj<'py>,
     name: &str,
     options: Options<'py>,
     issued: &Obj<'py>,
-    auth: &Obj<'py>,
+    prefix: &str,
 ) -> PyResult<Obj<'py>> {
     let user = viewer.getattr("user")?.getattr("id")?;
     let session = viewer.getattr("session")?.getattr("token_hash")?;
     let (upstream, models, layers, hold) = options;
-    let key = auth.call_method0("new_api_key")?;
-    let hash = auth.call_method1("token_hash", (&key,))?;
-    let value = key.extract::<&str>()?;
-    let tail = value
-        .get(value.len().saturating_sub(4)..)
-        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("invalid key"))?;
+    let key = new_api_key(prefix)?;
+    let hash = token_hash(&key, false);
+    let tail = &key[key.len() - 4..]; // fixed-length URL-safe base64 token
     let id = repo.call_method1(
         "add_api_key",
         (&user, name, hash, tail, upstream, models, layers, hold),
@@ -175,7 +176,7 @@ fn web_keys_page<'py>(
     viewer: &Obj<'py>,
     translate: &Obj<'py>,
     allowed: &Obj<'py>,
-) -> PyResult<Dict<'py>> {
+) -> PyResult<Obj<'py>> {
     let py = request.py();
     let state = request.getattr("app")?.getattr("state")?;
     let repo = state.getattr("repo")?;
@@ -357,7 +358,11 @@ fn web_keys_page<'py>(
         data.set_item("client_name", "")?;
         data.set_item("subscriptions", PyDict::new(py))?;
     }
-    Ok(data)
+    let response = web_page(request, "keys.html", viewer, 200, Some(&data))?;
+    let headers = response.getattr("headers")?;
+    headers.set_item("cache-control", "no-store")?;
+    headers.set_item("referrer-policy", "no-referrer")?;
+    Ok(response)
 }
 
 #[pyfunction]
@@ -373,14 +378,14 @@ fn issue_key<'py>(
     let py = state.py();
     let repo = state.getattr("repo")?;
     let auth = py.import("cleaner.web.auth")?;
-    let name = match auth.call_method1(
-        "api_key_name",
-        (form.get("name").map(String::as_str).unwrap_or_default(),),
+    let name = match api_key_name(
+        form.get("name").map(String::as_str).unwrap_or_default(),
+        auth.getattr("API_KEY_NAME")?.extract()?,
     ) {
         Err(err) if err.is_instance_of::<PyValueError>(py) => {
             return Err(http_error(py, 400, &err.value(py).to_string())?);
         }
-        result => result?,
+        result => result?.to_owned(),
     };
     let admin = viewer.getattr("is_admin")?.is_truthy()?;
     let options = match web_key_form(&repo, form, admin, subscriptions, client, access) {
@@ -399,16 +404,23 @@ fn issue_key<'py>(
         }
         Err(err) => return Err(err),
     };
-    storage::write(&repo, || {
+    let ticket = storage::write(&repo, || {
         web_key_issue(
             &repo,
             viewer,
-            name.extract()?,
+            &name,
             options,
             &state.getattr("issued_keys")?,
-            auth.as_any(),
+            auth.getattr("API_KEY_PREFIX")?.extract()?,
         )
-    })
+    })?;
+    // The secret never enters the redirect. Its one-use ticket is bound
+    // to the current session when the transaction creates the key.
+    let response = redirect(py, &format!("/keys?issued={ticket}"))?;
+    response
+        .getattr("headers")?
+        .set_item("cache-control", "no-store")?;
+    Ok(response)
 }
 
 #[pyfunction]
@@ -430,7 +442,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(revoke_keys, m)?)?;
     m.add_function(wrap_pyfunction!(web_keys_page, m)?)?;
     m.add_function(wrap_pyfunction!(web_key_form, m)?)?;
-    m.add_function(wrap_pyfunction!(web_key_issue, m)?)?;
     m.add_function(wrap_pyfunction!(web_key_revoke_all, m)?)?;
     m.add_function(wrap_pyfunction!(web_key_action, m)?)?;
     Ok(())

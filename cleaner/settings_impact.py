@@ -16,32 +16,13 @@ _UNDO = "settings.impact.undo"
 MIN_OWNERS = 3
 
 
-def snapshot(repo):
-    """Политики и словарь в виде JSON: типы строками, варианты списками."""
-    return rust.impact_snapshot(repo)
-
-
-def listed(before, config):
-    """Тексты изменений получает только страница оценки администратора."""
-    return rust.impact_listed(before, config)
-
-
-def settings_for(settings, config):
-    return rust.impact_defaults(settings, config)
+snapshot = rust.impact_snapshot
+listed = rust.impact_listed
+settings_for = rust.impact_defaults
+conflict_changes = rust.impact_conflicts
+preview = rust.impact_preview
+apply = rust.impact_confirm
 
 
 def changed(repo, operation, before):
     return rust.impact_changed(repo, operation, before)[0]
-
-
-def conflict_changes(before, after):
-    return rust.impact_conflicts(before, after)
-
-
-def preview(repo, user_id, operation):
-    """Снимок чтения освобождается до записи события аудита и выдачи квитанции."""
-    return rust.impact_preview(repo, user_id, operation)
-
-
-def apply(repo, user_id, receipt):
-    return rust.impact_confirm(repo, user_id, receipt)

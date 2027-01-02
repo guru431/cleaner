@@ -1,6 +1,15 @@
 from cleaner.core.match import Forms, find_forms, normalize
 
 
+def test_extended_index_accepts_iterators_and_preserves_payload_identity():
+    payload = {"synthetic": True}
+    table = Forms[dict](iter([("ёжик", "letters", payload)]))
+    extended = table.extended(iter([("заяц", "letters", {})]))
+    assert table.find("ЗАЯЦ") == []
+    assert extended.find("🌿 Ежик")[0][2] is payload
+    assert extended.find("🌿 Ежик")[0][:2] == (2, 6)
+
+
 def hits(text: str, *forms) -> list[tuple[str, object]]:
     return sorted((text[start:end], payload) for start, end, payload in find_forms(text, forms))
 

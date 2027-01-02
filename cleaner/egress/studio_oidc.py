@@ -76,51 +76,29 @@ class StudioOIDC:
         return cls(issuer, redirect, secret, tls)
 
     def authorize(self, state: str, nonce: str, verifier: str) -> str:
-        params = rust.oidc_authorization(CLIENT_ID, self.redirect_uri, state, nonce, verifier.encode("ascii"))
-        return self.issuer + "/oidc/authorize?" + urlencode(params)
+        return rust.oidc_authorize(self, state, nonce, verifier)
 
     def _request(self, method: str, path: str, **options: object) -> dict:
-        slots = _WORKSPACE_SLOTS if path == "/oidc/workspace-token" else _REMOTE_SLOTS
-        if not slots.acquire(blocking=False):
-            raise Unavailable()
-        try:
-            started = self.monotonic()
-            with httpx.Client(verify=self.tls, timeout=3.0, trust_env=False, follow_redirects=False) as client:
-                with client.stream(method, self.issuer + path, **options) as response:
-                    return rust.oidc_response(response, started, self.monotonic)
-        except (httpx.HTTPError, OSError, ValueError):
-            raise Unavailable() from None
-        finally:
-            slots.release()
+        return rust.oidc_request(self, method, path, options)
+
+    def _http(self, method: str, url: str, options: dict, started: float) -> dict:
+        with httpx.Client(verify=self.tls, timeout=3.0, trust_env=False, follow_redirects=False) as client:
+            with client.stream(method, url, **options) as response:
+                return rust.oidc_response(response, started, self.monotonic)
 
     def _verify_id_token(self, token: str, jwk: dict) -> dict:
         key = jwt.PyJWK.from_dict(jwk, algorithm="RS256").key
-        if key.key_size not in {2048, 3072, 4096}:
-            raise Refused()
-        # Срок действия сверяет Rust с теми же часами, что и сеансы Cleaner.
-        return jwt.decode(token, key, algorithms=["RS256"], audience=CLIENT_ID, issuer=self.issuer, options={
-            "require": ["exp", "iat", "sub", "nonce", "at_hash"], "strict_aud": True,
-            "verify_exp": False, "verify_iat": False, "verify_nbf": False,
-        })
+        return jwt.decode(token, key, **rust.oidc_verification(self, key.key_size))
 
     def exchange(self, code: str, verifier: str, nonce: str, now: datetime) -> Identity:
-        try:
-            return rust.oidc_exchange(self, code, verifier, nonce, now.timestamp())
-        except (jwt.PyJWTError, ValueError, TypeError, KeyError):
-            raise Refused() from None
+        return rust.oidc_exchange(self, code, verifier, nonce, now.timestamp())
 
     def check(self, subject: str, token: str) -> None:
         rust.oidc_check(self, subject, token)
 
     def workspace_identity(self, grant: str) -> Identity:
-        try:
-            return rust.oidc_redeem(self, grant, True)
-        except ValueError:
-            raise Refused() from None
+        return rust.oidc_redeem(self, grant, True)
 
     def manual_identity(self, bearer: str) -> tuple[str, str]:
         """Redeem a one-time token on the registered issuer, after checking its server proof."""
-        try:
-            return rust.oidc_redeem(self, bearer, False)
-        except ValueError:
-            raise Refused() from None
+        return rust.oidc_redeem(self, bearer, False)

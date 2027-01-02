@@ -53,7 +53,7 @@ Blocked = frozenset[tuple[int, int]]       # места в оригинале ф
 
 def original_marks(item: Item, state: ChatState, blocked: Blocked = frozenset(), *, tr=identity) -> list[Mark]:
     """Заменённые фрагменты оригинала: цвет по типу, id сущности для парной подсветки (FR-6.1)."""
-    return rust.review_marks(item, state.entities, set(blocked), None, TYPE_NAMES, tr)
+    return rust.item_marks(item, state, blocked, None, TYPE_NAMES, tr)
 
 
 def sanitized_marks(
@@ -61,7 +61,7 @@ def sanitized_marks(
 ) -> list[Mark]:
     """Те же фрагменты в очищенном тексте (со сдвигом на разницу длин), вставленные замены заблокированных сущностей и
     оригиналы, найденные проверкой утечек."""
-    return rust.review_marks(item, state.entities, set(blocked), [(s.start, s.end) for s in leaks], TYPE_NAMES, tr)
+    return rust.item_marks(item, state, blocked, leaks, TYPE_NAMES, tr)
 
 
 OPENED = "Открыто по решению пользователя"

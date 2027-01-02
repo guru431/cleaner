@@ -4,6 +4,34 @@ use super::*;
 use crate::text::space;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pyo3::exceptions::PyOverflowError;
+use std::sync::Mutex;
+
+const OCR_BYTES: usize = 20 * 1024 * 1024;
+const OCR_ATTEMPTS: usize = 10;
+const OCR_TOKENS: usize = 16_384;
+const OCR_TOO_LARGE: &str =
+    "изображение страницы больше пределов распознавания (20 МБ, 12 000 точек по стороне)";
+const OCR_EMPTY: &str = "на странице не распознано ни одного знака";
+// HunyuanOCR expects an empty system prompt and the image before the text.
+// Keep the wording from translate/prompts/ocr_extract_hunyuan_v1.txt.
+const OCR_PROMPT: &str = concat!(
+    "Extract all information from the document image and represent it as Markdown.\n",
+    "Tables must be expressed in HTML with <table>/<tr>/<td>; use colspan/rowspan for merged cells.\n",
+    "Formulas must use LaTeX inline (e.g. $E=mc^2$).\n",
+    "Preserve the original languages — do NOT translate.\n",
+    "Follow the natural reading order (top-to-bottom, left-to-right; for multi-column layouts complete one column ",
+    "before moving to the next).\n",
+    "For text visible under stamps or seals, transcribe it normally.\n",
+    "Output only the Markdown body — no preamble, no commentary.",
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Ocr,
+    Vision,
+    Complete,
+    Chat,
+}
 
 #[pyfunction]
 fn local_request<'py>(
@@ -87,7 +115,7 @@ fn local_status(status: u16, errors: &Obj<'_>) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn local_stream_status(status: u16, errors: &Obj<'_>) -> PyResult<()> {
+pub(super) fn local_stream_status(status: u16, errors: &Obj<'_>) -> PyResult<()> {
     local_status(status, errors)?;
     if (300..400).contains(&status) {
         return Err(error(
@@ -173,30 +201,29 @@ fn retry_after(value: &Obj<'_>) -> PyResult<f64> {
     seconds.extract()
 }
 
-#[pyfunction]
 fn local_result<'py>(
     status: u16,
     raw: &Obj<'py>,
-    mode: &str,
+    mode: Mode,
     retry: &Obj<'py>,
-    messages: &Obj<'py>,
     errors: &Obj<'py>,
 ) -> PyResult<Obj<'py>> {
     let py = raw.py();
-    let ocr_error = |code: &str| -> PyResult<Obj<'py>> {
-        Err(error(errors, code, messages.get_item(code)?.extract()?))
-    };
-    if mode == "ocr" {
-        match status {
-            413 => return ocr_error("ocr_too_large"),
-            400 => return ocr_error("ocr_bad_image"),
-            422 => return ocr_error("ocr_empty"),
-            _ => {}
+    match (mode, status) {
+        (Mode::Ocr | Mode::Vision, 413) => {
+            return Err(error(errors, "ocr_too_large", OCR_TOO_LARGE));
         }
-    } else if mode == "vision" && status == 413 {
-        return ocr_error("ocr_too_large");
+        (Mode::Ocr, 400) => {
+            return Err(error(
+                errors,
+                "ocr_bad_image",
+                "распознавание не приняло изображение",
+            ));
+        }
+        (Mode::Ocr, 422) => return Err(error(errors, "ocr_empty", OCR_EMPTY)),
+        _ => {}
     }
-    let busy = mode == "ocr" && status == 503;
+    let busy = mode == Mode::Ocr && status == 503;
     if !busy {
         local_status(status, errors)?
     }
@@ -211,7 +238,7 @@ fn local_result<'py>(
         }
         local_status(status, errors)?;
     }
-    if mode == "ocr" {
+    if mode == Mode::Ocr {
         let value = field(&body, "markdown")?;
         if !value.is_instance_of::<PyString>() {
             return Err(error(
@@ -221,7 +248,7 @@ fn local_result<'py>(
             ));
         }
         if label(&value)?.trim_matches(space).is_empty() {
-            return ocr_error("ocr_empty");
+            return Err(error(errors, "ocr_empty", OCR_EMPTY));
         }
         return Ok(value);
     }
@@ -236,7 +263,7 @@ fn local_result<'py>(
     let end = field(&choice, "finish_reason")?;
     let reason = label(&end)?;
     let empty = value.trim_matches(space).is_empty();
-    if mode == "vision" {
+    if mode == Mode::Vision {
         if reason == "length" {
             return Err(error(
                 errors,
@@ -252,11 +279,11 @@ fn local_result<'py>(
             ));
         }
         if empty || layout_only(py, value)? {
-            return ocr_error("ocr_empty");
+            return Err(error(errors, "ocr_empty", OCR_EMPTY));
         }
         return Ok(content);
     }
-    if empty || mode == "complete" {
+    if empty || mode == Mode::Complete {
         if reason == "content_filter" {
             return Err(error(
                 errors,
@@ -295,7 +322,7 @@ fn post<'py>(
     url: &str,
     body: &Obj<'py>,
     timeout: &Obj<'py>,
-    mode: &str,
+    mode: Mode,
 ) -> PyResult<Obj<'py>> {
     let (status, data, retry): (u16, Obj<'_>, Obj<'_>) = client
         .call_method1("_post", (url, body, timeout))?
@@ -306,7 +333,6 @@ fn post<'py>(
         &data,
         mode,
         &retry,
-        &module.getattr("_OCR_MESSAGES")?,
         &module.getattr("LocalLLMError")?,
     )
 }
@@ -335,7 +361,7 @@ fn local_chat<'py>(
         &url,
         &body,
         &config.getattr("timeout")?,
-        if strict { "complete" } else { "chat" },
+        if strict { Mode::Complete } else { Mode::Chat },
     )?;
     if strict {
         result.get_item(0)
@@ -362,31 +388,19 @@ fn local_ocr<'py>(client: &Obj<'py>, image: &[u8], mime: &str) -> PyResult<Obj<'
             "распознаются только изображения PNG и JPEG",
         ));
     }
-    if image.len() > module.getattr("_OCR_MAX_BYTES")?.extract::<usize>()? {
-        let detail = module.getattr("_OCR_MESSAGES")?.get_item("ocr_too_large")?;
-        return Err(error(&errors, "ocr_too_large", detail.extract()?));
+    if image.len() > OCR_BYTES {
+        return Err(error(&errors, "ocr_too_large", OCR_TOO_LARGE));
     }
     let vision = client.getattr("config")?.getattr("ocr_model")?;
     let (model, mode, prompt) = if vision.is_truthy()? {
-        (vision, "vision", module.getattr("_OCR_PROMPT")?)
+        (vision, Mode::Vision, Some(OCR_PROMPT))
     } else {
-        (
-            module.getattr("OCR_MODEL")?,
-            "ocr",
-            py.None().into_bound(py),
-        )
+        (module.getattr("OCR_MODEL")?, Mode::Ocr, None)
     };
-    let body = local_ocr_request(
-        py,
-        model.extract()?,
-        image,
-        mime,
-        module.getattr("_OCR_MAX_TOKENS")?.extract()?,
-        prompt.extract()?,
-    )?;
+    let body = local_ocr_request(py, model.extract()?, image, mime, OCR_TOKENS, prompt)?;
     let url = client.getattr("ocr_url")?;
     let timeout = module.getattr("OCR_TIMEOUT")?;
-    for _ in 0..module.getattr("_OCR_ATTEMPTS")?.extract::<usize>()? {
+    for _ in 0..OCR_ATTEMPTS {
         let result = post(client, url.extract()?, &body, &timeout, mode)?;
         if result.is_instance_of::<PyString>() {
             return Ok(result);
@@ -405,7 +419,10 @@ fn local_client<'py>(engines: &Obj<'py>, settings: &Obj<'py>) -> PyResult<Obj<'p
     let py = engines.py();
     let module = py.import("cleaner.engines")?;
     let settings = if settings.is_none() {
-        module.call_method1("local_settings", (engines.getattr("repo")?,))?
+        crate::storage::local_settings(
+            &engines.getattr("repo")?,
+            &module.getattr("LocalSettings")?,
+        )?
     } else {
         settings.clone()
     };
@@ -440,22 +457,25 @@ fn local_client<'py>(engines: &Obj<'py>, settings: &Obj<'py>) -> PyResult<Obj<'p
         (url, settings.getattr("model")?, key),
         Some(&options),
     )?;
-    request::under(engines.getattr("_lock")?, || {
-        let current = engines.getattr("_client")?;
-        if !current.is_none() && current.getattr("config")?.eq(&config)? {
-            return Ok(current);
-        }
-        let client = module.call_method1("LocalLLM", (config, engines.getattr("_transport")?))?;
-        engines.setattr("_client", &client)?;
-        Ok(client)
-    })
+    let mut cached = locked(py, &engines.cast::<ModelEngines>()?.get().client)?;
+    if let Some(current) = cached.as_ref()
+        && current.bind(py).getattr("config")?.eq(&config)?
+    {
+        return Ok(current.bind(py).clone());
+    }
+    let client = module.call_method1("LocalLLM", (config, engines.getattr("_transport")?))?;
+    *cached = Some(client.clone().unbind());
+    Ok(client)
 }
 
 #[pyfunction]
 fn local_layer<'py>(engines: &Obj<'py>, risk: bool) -> PyResult<Obj<'py>> {
     let py = engines.py();
     let module = py.import("cleaner.engines")?;
-    let settings = module.call_method1("local_settings", (engines.getattr("repo")?,))?;
+    let settings = crate::storage::local_settings(
+        &engines.getattr("repo")?,
+        &module.getattr("LocalSettings")?,
+    )?;
     let client = engines.call_method1("client", (&settings,))?;
     let options = PyDict::new(py);
     options.set_item("send_schema", settings.getattr("schema")?)?;
@@ -468,7 +488,126 @@ fn local_layer<'py>(engines: &Obj<'py>, risk: bool) -> PyResult<Obj<'py>> {
     }
 }
 
+// The Python subclasses keep HTTP, clock and third-party model adapters in
+// their instance dictionaries. A fresh client lookup per page rechecks trust.
+#[pyclass(frozen, subclass, module = "_cleaner_core")]
+struct ModelEngines {
+    client: Mutex<Option<Py<PyAny>>>,
+}
+
+#[pymethods]
+impl ModelEngines {
+    #[new]
+    #[pyo3(signature=(*_args, **_kwargs))]
+    fn new(_args: &Bound<'_, PyTuple>, _kwargs: Option<&Dict<'_>>) -> Self {
+        Self {
+            client: Mutex::new(None),
+        }
+    }
+
+    fn status<'py>(slf: &Bound<'py, Self>) -> PyResult<Dict<'py>> {
+        let py = slf.py();
+        crate::models::model_status(
+            py,
+            slf.getattr("models_dir")?.extract()?,
+            &py.import("cleaner.models")?.getattr("SPECS")?,
+            slf.getattr("key")?.is_truthy()?,
+        )
+    }
+
+    #[pyo3(signature=(settings=None))]
+    fn client<'py>(slf: &Bound<'py, Self>, settings: Option<Obj<'py>>) -> PyResult<Obj<'py>> {
+        let py = slf.py();
+        local_client(slf, &settings.unwrap_or_else(|| py.None().into_bound(py)))
+    }
+
+    fn _page<'py>(slf: &Bound<'py, Self>, image: &Obj<'py>, mime: &str) -> PyResult<Obj<'py>> {
+        slf.call_method0("client")?
+            .call_method1("ocr_page", (image, mime))
+    }
+
+    fn extractor<'py>(slf: &Bound<'py, Self>) -> PyResult<Obj<'py>> {
+        slf.py().import("cleaner.engines")?.call_method1(
+            "Extractor",
+            (
+                slf.getattr("_documents")?,
+                slf.getattr("_page")?,
+                slf.getattr("max_text_chars")?,
+                slf.getattr("max_file_mb")?,
+            ),
+        )
+    }
+
+    fn ner<'py>(slf: &Bound<'py, Self>) -> PyResult<Obj<'py>> {
+        slf.getattr("_ner")?.call_method0("layer")
+    }
+
+    fn llm<'py>(slf: &Bound<'py, Self>) -> PyResult<Obj<'py>> {
+        local_layer(slf, false)
+    }
+
+    fn risk<'py>(slf: &Bound<'py, Self>) -> PyResult<Obj<'py>> {
+        local_layer(slf, true)
+    }
+}
+
+#[pyclass(subclass, module = "_cleaner_core")]
+struct LocalGateway;
+
+#[pymethods]
+impl LocalGateway {
+    #[new]
+    #[pyo3(signature=(*_args, **_kwargs))]
+    fn new(_args: &Bound<'_, PyTuple>, _kwargs: Option<&Dict<'_>>) -> Self {
+        Self
+    }
+
+    #[getter]
+    fn _base(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let url = slf.getattr("config")?.getattr("base_url")?;
+        Ok(url.extract::<&str>()?.trim_end_matches('/').to_owned())
+    }
+
+    #[getter]
+    fn ocr_url(slf: &Bound<'_, Self>) -> PyResult<String> {
+        Ok(local_ocr_url(&Self::_base(slf)?))
+    }
+
+    #[pyo3(signature=(messages,*,max_tokens,json_schema=None))]
+    fn complete<'py>(
+        slf: &Bound<'py, Self>,
+        messages: &Obj<'py>,
+        max_tokens: &Obj<'py>,
+        json_schema: Option<Obj<'py>>,
+    ) -> PyResult<Obj<'py>> {
+        let py = slf.py();
+        local_chat(
+            slf,
+            messages,
+            max_tokens,
+            &json_schema.unwrap_or_else(|| py.None().into_bound(py)),
+            true,
+        )
+    }
+
+    #[pyo3(signature=(messages,*,max_tokens))]
+    fn answer<'py>(
+        slf: &Bound<'py, Self>,
+        messages: &Obj<'py>,
+        max_tokens: &Obj<'py>,
+    ) -> PyResult<Obj<'py>> {
+        let py = slf.py();
+        local_chat(slf, messages, max_tokens, &py.None().into_bound(py), false)
+    }
+
+    fn ocr_page<'py>(slf: &Bound<'py, Self>, image: &[u8], mime: &str) -> PyResult<Obj<'py>> {
+        local_ocr(slf, image, mime)
+    }
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<ModelEngines>()?;
+    m.add_class::<LocalGateway>()?;
     export!(
         m,
         local_request,
@@ -476,7 +615,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         local_status,
         local_stream_status,
         local_reply,
-        local_result,
         local_chat,
         local_ocr,
         local_ocr_url,

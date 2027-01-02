@@ -1,30 +1,47 @@
 //! Count independent control sources without returning a source identifier.
 use super::{
     Entity, Rules,
-    python::{RuleTable, parse_rules},
+    classes::{RULES, targets},
 };
 use crate::service::fields;
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
-use std::collections::{BTreeSet, HashMap};
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyDict, PyList, PyTuple},
+};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 type Obj<'py> = Bound<'py, PyAny>;
 
+const SCENARIOS: &[(&str, &str)] = &[
+    ("log", "Журнал"),
+    ("config", "Конфигурация"),
+    ("correspondence", "Переписка"),
+    ("document", "Документ"),
+    ("agent", "Диалог агента"),
+];
+const CHECKS: &[(&str, &str)] = &[
+    ("word_forms", "Формы слов проверены"),
+    ("repeated", "Все повторные упоминания проверены"),
+    ("false_positives", "Ложные срабатывания проверены"),
+    ("extraction", "Полнота извлечения проверена"),
+];
+
 #[pyfunction]
+#[pyo3(signature=(scenario="", checks=Vec::new(), purpose="", source=""))]
 fn eval_metadata<'py>(
     py: Python<'py>,
     scenario: &str,
     checks: Vec<String>,
     purpose: &str,
     source: &str,
-    scenarios: &Bound<'py, PyDict>,
-    allowed: &Bound<'py, PyDict>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    if !scenario.is_empty() && !scenarios.contains(scenario)? {
+    if !scenario.is_empty() && !SCENARIOS.iter().any(|&(code, _)| code == scenario) {
         return Err(PyValueError::new_err("Неизвестный сценарий эталона"));
     }
     let mut selected = BTreeSet::new();
     for check in checks {
-        if !allowed.contains(&check)? {
+        if !CHECKS.iter().any(|&(code, _)| code == check) {
             return Err(PyValueError::new_err(
                 "Неизвестная отметка проверки эталона",
             ));
@@ -49,16 +66,64 @@ fn eval_metadata<'py>(
 }
 
 #[pyfunction]
-fn eval_entity_classes(
-    mentions: Vec<(String, String, String)>,
-    table: RuleTable,
-) -> PyResult<Vec<String>> {
-    let rules = parse_rules(table)?;
+fn eval_entity_classes<'py>(mentions: &Obj<'py>) -> PyResult<Bound<'py, PyTuple>> {
     let mut entity = Entity::default();
-    for (kind, origin, context) in mentions {
-        rules.record(&mut entity, &kind, &origin, &context, false);
+    for row in mentions.try_iter()? {
+        let row = row?;
+        let (kind, origin, context) = row.extract::<(&str, &str, &str)>()?;
+        RULES.record(&mut entity, kind, origin, context, false);
     }
-    Ok(rules.titles(&entity).cloned().collect())
+    PyTuple::new(mentions.py(), RULES.titles(&entity).collect::<Vec<_>>())
+}
+
+#[pyfunction]
+fn coverage_matrix<'py>(examples: &Obj<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let py = examples.py();
+    let mut cells = vec![vec![0; SCENARIOS.len() + 1]; RULES.titles.len()];
+    let mut checked = [0usize; CHECKS.len()];
+    let mut repeated = 0;
+    for row in examples.try_iter()? {
+        let row = row?;
+        let meta = row.getattr("metadata")?;
+        let scenario = meta.call_method1("get", ("scenario",))?;
+        let scenario = scenario.extract::<&str>().unwrap_or_default();
+        let col = SCENARIOS
+            .iter()
+            .position(|&(code, _)| code == scenario)
+            .unwrap_or(SCENARIOS.len());
+        if let Some(done) = meta.cast::<PyDict>()?.get_item("checks")? {
+            for (n, &(key, _)) in CHECKS.iter().enumerate() {
+                checked[n] += usize::from(done.contains(key)?);
+            }
+        }
+        // A document contributes once to a class, however many annotated
+        // entities it contains. Repeated mentions are counted by entity.
+        let mut present = HashSet::new();
+        for entity in grouped(&row, &RULES)?.into_values() {
+            repeated += usize::from(entity.mentions > 1);
+            for i in entity.classes {
+                if !entity.dictionary || !RULES.excluded.contains(&i) {
+                    present.insert(i);
+                }
+            }
+        }
+        for i in present {
+            cells[i][col] += 1;
+        }
+    }
+    let rows = PyList::empty(py);
+    for (title, row) in RULES.titles.iter().zip(cells) {
+        rows.append(fields!(py, "title" => title, "cells" => row))?;
+    }
+    let checks = PyList::new(
+        py,
+        CHECKS.iter().zip(checked).map(|((_, label), n)| (label, n)),
+    )?;
+    let mut scenarios = SCENARIOS.to_vec();
+    scenarios.push(("", "Не указан"));
+    Ok(
+        fields!(py, "scenarios" => PyTuple::new(py, scenarios)?, "rows" => rows, "checks" => checks, "repeated" => repeated),
+    )
 }
 
 pub(super) fn grouped(row: &Obj<'_>, rules: &Rules) -> PyResult<HashMap<String, Entity>> {
@@ -96,13 +161,7 @@ struct Sources {
 type Distribution = (String, usize, usize, usize, String);
 
 #[pyfunction]
-fn eval_independence(
-    rows: &Obj<'_>,
-    table: RuleTable,
-    targets: Vec<String>,
-    scenarios: Vec<(String, String)>,
-) -> PyResult<Vec<Distribution>> {
-    let rules = parse_rules(table)?;
+fn eval_independence(rows: &Obj<'_>) -> PyResult<Vec<Distribution>> {
     let mut sources = HashMap::<String, Sources>::new();
     for row in rows.try_iter()? {
         let row = row?;
@@ -117,8 +176,8 @@ fn eval_independence(
         let source = meta
             .call_method1("get", ("source",))?
             .extract::<Option<String>>()?;
-        for entity in grouped(&row, &rules)?.into_values() {
-            for title in rules.titles(&entity) {
+        for entity in grouped(&row, &RULES)?.into_values() {
+            for title in RULES.titles(&entity) {
                 let counts = sources.entry(title.clone()).or_default();
                 *counts.scenarios.entry(scenario.clone()).or_default() += 1;
                 *counts.documents.entry(source.clone()).or_default() += 1;
@@ -126,8 +185,11 @@ fn eval_independence(
         }
     }
     let mut result = vec![];
-    for title in targets {
-        let counts = sources.remove(&title).unwrap_or_default();
+    for (title, target) in targets() {
+        if target.is_none() {
+            continue;
+        }
+        let counts = sources.remove(title).unwrap_or_default();
         let total = counts.documents.values().sum::<usize>();
         let maximum = counts.documents.values().max().copied().unwrap_or_default();
         let documents = counts
@@ -141,16 +203,25 @@ fn eval_independence(
         } else {
             0
         };
-        let least = scenarios
+        let least = SCENARIOS
             .iter()
-            .min_by_key(|(id, _)| counts.scenarios.get(id).copied().unwrap_or_default())
-            .ok_or_else(|| PyValueError::new_err("empty scenarios"))?;
-        result.push((title, documents, total, percent, least.1.clone()));
+            .min_by_key(|(id, _)| counts.scenarios.get(*id).copied().unwrap_or_default())
+            .expect("QA scenarios");
+        result.push((
+            title.to_owned(),
+            documents,
+            total,
+            percent,
+            least.1.to_owned(),
+        ));
     }
     Ok(result)
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("GOLD_SCENARIOS", PyTuple::new(m.py(), SCENARIOS)?)?;
+    m.add("GOLD_CHECKS", PyTuple::new(m.py(), CHECKS)?)?;
+    m.add_function(wrap_pyfunction!(coverage_matrix, m)?)?;
     m.add_function(wrap_pyfunction!(eval_metadata, m)?)?;
     m.add_function(wrap_pyfunction!(eval_entity_classes, m)?)?;
     m.add_function(wrap_pyfunction!(eval_independence, m)?)?;

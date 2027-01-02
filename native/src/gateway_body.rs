@@ -36,7 +36,7 @@ fn agent_body_limit(py: Python<'_>, limit: usize) -> PyResult<Obj<'_>> {
 // Build a detached request for the gateway executor. The client /models
 // request has no query or body and always uses the Chat Completions protocol.
 #[pyfunction]
-fn agent_call<'py>(
+pub(crate) fn agent_call<'py>(
     request: &Obj<'py>,
     caller: &Obj<'py>,
     protocol: &str,

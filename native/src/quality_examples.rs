@@ -15,12 +15,14 @@ type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
 
 #[pyfunction]
+#[pyo3(signature=(text, spans, metadata=None))]
 fn eval_example<'py>(
     text: &Obj<'py>,
     spans: &Obj<'py>,
-    metadata: &Dict<'py>,
+    metadata: Option<&Dict<'py>>,
 ) -> PyResult<Obj<'py>> {
     let py = text.py();
+    let metadata = metadata.cloned().unwrap_or_else(|| PyDict::new(py));
     let metrics = py.import("cleaner.eval.metrics")?;
     let kind = metrics.getattr("EntityType")?;
     let span = metrics.getattr("GoldSpan")?;
@@ -105,8 +107,17 @@ fn valid_annotation(row: &Obj<'_>) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn gold_examples<'py>(rows: &Obj<'py>, purpose: &str) -> PyResult<Bound<'py, PyList>> {
-    let py = rows.py();
+#[pyo3(signature=(repo, purpose="", *, rows=None))]
+pub(super) fn gold_examples<'py>(
+    repo: &Obj<'py>,
+    purpose: &str,
+    rows: Option<Obj<'py>>,
+) -> PyResult<Bound<'py, PyList>> {
+    let py = repo.py();
+    let rows = match rows {
+        Some(rows) => rows,
+        None => repo.call_method0("gold")?,
+    };
     let mut assignments = HashMap::<String, String>::new();
     let mut selected = vec![];
     for row in rows.try_iter()? {
@@ -138,7 +149,7 @@ fn gold_examples<'py>(rows: &Obj<'py>, purpose: &str) -> PyResult<Bound<'py, PyL
         examples.append(eval_example(
             &row.getattr("text")?,
             &row.getattr("spans")?,
-            row.getattr("metadata")?.cast::<PyDict>()?,
+            Some(row.getattr("metadata")?.cast::<PyDict>()?),
         )?)?;
     }
     Ok(examples)
@@ -170,11 +181,23 @@ fn json_line<'py>(decode: &Obj<'py>, line: &[u8], reason: &mut &'static str) -> 
     if !valid_types(&spans)? || (!mode.is_none() && !mode.is_instance_of::<PyBool>()) {
         return Err(invalid());
     }
-    eval_example(&text, &spans, &fields!(py, "strict_config" => mode))
+    eval_example(&text, &spans, Some(&fields!(py, "strict_config" => mode)))
 }
 
 #[pyfunction]
-fn jsonl_examples<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyList>> {
+#[pyo3(signature=(path, *, data=None))]
+fn jsonl_examples<'py>(
+    py: Python<'py>,
+    path: std::path::PathBuf,
+    data: Option<&[u8]>,
+) -> PyResult<Bound<'py, PyList>> {
+    match data {
+        Some(raw) => decode_examples(py, raw),
+        None => decode_examples(py, &py.detach(|| std::fs::read(path))?),
+    }
+}
+
+pub(super) fn decode_examples<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyList>> {
     let decode = py.import("json")?.getattr("loads")?;
     let examples = PyList::empty(py);
     for (i, line) in data.split(|&b| b == b'\n').enumerate() {
@@ -295,7 +318,7 @@ pub(super) fn eval_composition<'py>(
             continue;
         }
         let id = eval_keyed(key, format!("gold-row:{}", row.getattr("id")?).as_bytes());
-        let example = eval_example(&row.getattr("text")?, &row.getattr("spans")?, &meta)?;
+        let example = eval_example(&row.getattr("text")?, &row.getattr("spans")?, Some(&meta))?;
         let digest = eval_keyed(key, example_hash(&example)?.as_bytes());
         entries.set_item(
             id,

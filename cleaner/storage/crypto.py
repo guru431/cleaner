@@ -1,12 +1,9 @@
 """Шифрование содержимого: AES-256-GCM. У каждого чата свой ключ, его оборачивает главный ключ."""
 from __future__ import annotations
 
-import os
-from collections.abc import Mapping
-
 from cleaner.native import rust
 
-MASTER_KEY_ENV = "CLEANER_MASTER_KEY"
+MASTER_KEY_ENV = rust.storage.MASTER_KEY_ENV
 _TOKEN_MAGIC = rust.TOKEN_MAGIC
 
 
@@ -25,11 +22,5 @@ seal_receipt = rust.seal_receipt
 open_receipt = rust.open_receipt
 export_key = rust.export_key
 import_key = rust.import_key
-
-
-def key_line(key: bytes) -> str:
-    return f"{MASTER_KEY_ENV}={encode_key(key)}"
-
-
-def master_key_from_env(environ: Mapping[str, str] = os.environ) -> bytes:
-    return rust.storage.master_key(MASTER_KEY_ENV, environ.get(MASTER_KEY_ENV, ""))
+key_line = rust.storage.key_line
+master_key_from_env = rust.storage.master_key_from_env

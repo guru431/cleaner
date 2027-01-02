@@ -6,9 +6,7 @@
 (SEC-11, FR-11.2): туда — идентификаторы, числа и коды."""
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import Any
@@ -20,7 +18,7 @@ from cleaner.core.agent.protocol import PROTOCOLS, GatewayProtocol, ProtocolStre
 from cleaner.core.detect import dictionary
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.restore import RestoreLimit, SecretGuard
-from cleaner.core.types import ChatState, Policy, Settings
+from cleaner.core.types import Policy
 from cleaner.egress import ProviderError, cloud, forward as egress, pinned, watch
 from cleaner.egress.streaming import ResponseLimit
 from cleaner.native import rust
@@ -36,10 +34,7 @@ _BODY_BYTES = 32 * 1024 * 1024  # ответ без потока и ошибка
 _RETRY = {"retry-after": "10"}
 # Доступ по подписке (9.4): протокол и адрес закреплены в коде — ключ Cleaner, попавший к постороннему, не направит
 # чужой токен на произвольный адрес. Настройки, переменной окружения и поля базы для них нет.
-SUBSCRIPTIONS = {
-    "claude-subscription": ("anthropic", "https://api.anthropic.com"),
-    "chatgpt-subscription": ("responses", "https://chatgpt.com/backend-api/codex"),
-}
+SUBSCRIPTIONS = rust.SUBSCRIPTIONS
 # Доступ Studio (план 2026-11-22): адрес провайдера и его ключ присылает клиент в каждом запросе. На /api/v1 ключу открыты
 # только создание и удаление контекстов (чатов вида client); выпускает его только администратор.
 CLIENT = "client"
@@ -58,26 +53,8 @@ class AgentCall:
     body: dict = field(repr=False)
 
 
-@dataclass(frozen=True)
-class _Access:
-    """Куда и с чем уходит запрос: подключение Cleaner или подписка агента."""
-
-    id: str                             # id подключения или вид подписки
-    connection: cloud.Connection
-    headers: frozenset[str]             # заголовки агента к провайдеру
-    target: pinned.Target | None = None             # ключ client: проверенный адрес провайдера из X-Cleaner-Upstream
-    hold: frozenset[str] = frozenset()              # ключ client: X-Cleaner-Hold-Tools
-
-
-@dataclass
-class AgentReply:
-    status: int
-    headers: dict[str, str]
-    body: bytes | None = None
-    events: Iterator[bytes] | None = None       # готовые строки SSE «event: …\ndata: …\n\n»
-    stop: Callable[[], None] | None = None      # агент ушёл: оборвать ожидание провайдера (из другого потока)
-    # Закрыть поток, начат он или нет: ответ провайдера, журнал out, agent_send — один раз. Не во время чужого next.
-    close: Callable[[], None] | None = None
+_Access = rust.AgentAccess
+AgentReply = rust.AgentReply
 
 
 class AgentRefused(Exception):
@@ -98,30 +75,8 @@ class _LayerDown(Exception):
 _Checked = rust.CheckedLayer
 
 
-@dataclass
-class _Prepared:
-    """Итог работы под замком чата: что уходит провайдеру и что записать после."""
-
-    secret: bytes
-    settings: Settings
-    state: ChatState                   # снимок: поток ответа и egress читают его вне замка
-    repeated: dict[str, list[str]]      # направление → отпечатки повторённых блоков
-    out: pipeline.AgentOutgoing | None = None
-    new: int = 0
-    withheld: Counter = field(default_factory=Counter)
-    replaced: Counter = field(default_factory=Counter)
-    blocks: list[dict] = field(default_factory=list)
-    guard: SecretGuard | None = None    # секреты в адресах чужих узлов в аргументах ответа (настройка ключа)
-    trusted: str = ""                   # очищенный текст пользователя и оператора — известные узлы SecretGuard
-    unfamiliar: list[str] = field(default_factory=list)     # формы незнакомых полей и блоков: пути и type, без данных
-    model_blocks: int = 0               # блоков модели в истории запроса
-    model_fresh: int = 0                # из них не найдено в журнале out
-    sent: dict | None = None            # ключ client: «что ушло» — роли и номера блоков квитанции
-    delivery: str = "not_sent"
-    pending: list[LedgerEntry] = field(default_factory=list)
-    journal_error: bool = False
-    request_journal_error: bool = False
-    usage: dict = field(default_factory=dict)
+# Итог обработки под замком чата с отдельным снимком для ответа и журнала.
+_Prepared = rust.AgentPrepared
 
 
 # Роли, текст которых дали пользователь и оператор агента (сообщения и системные инструкции): узлы в нём известны
@@ -132,9 +87,7 @@ def _trusted_text(proto: GatewayProtocol, body: dict) -> str:
     return rust.agent_trusted_text(proto.name, body)
 
 
-def _snapshot(state: ChatState) -> ChatState:
-    """Копирует таблицу перед очисткой новых блоков, пока ответы читают прежнюю версию чата."""
-    return rust.agent_snapshot(state, replace)
+_snapshot = rust.agent_snapshot
 
 
 def _json(node: object) -> str:
@@ -144,13 +97,7 @@ def _json(node: object) -> str:
 GATEWAY_PROTOCOLS = frozenset(proto.provider_protocol for proto in PROTOCOLS.values())   # протоколы подключений шлюза
 
 
-def gateway_access(
-    repo: Repository, access: str, models: tuple[str, ...], *, admin: bool,
-) -> tuple[str, tuple[str, ...]]:
-    """Доступ ключа шлюза: включённое подключение с протоколом, на котором говорит шлюз, и модели из его списка, или
-    подписка — только у администратора (SEC-20), модели любые (пусто — все), или client — только у администратора, без
-    моделей: их выбирает клиент у провайдера из запроса. ValueError с причиной."""
-    return rust.agent_key_access(repo, access, models, admin)
+gateway_access = rust.agent_key_access
 
 
 class AgentService(rust.AgentService):
@@ -170,7 +117,7 @@ class AgentService(rust.AgentService):
         self.client_target = client_target      # ключ client: проверка X-Cleaner-Upstream (тесты — свой резолвер)
         self.get = get                  # ключ client: /models и самопроверка по проверенному адресу
         # Только для тестов: заглушка вместо закреплённых адресов подписок.
-        self.subscription_urls = {access: url for access, (_, url) in SUBSCRIPTIONS.items()} | dict(subscription_urls or {})
+        self.subscription_urls = rust.subscription_urls(subscription_urls)
         repo.on_chat_deleted(self.forget_chat)
 
     def forget_chat(self, chat_id: str) -> None:
@@ -178,28 +125,10 @@ class AgentService(rust.AgentService):
         self._remember(chat_id, 0, None)
 
     @staticmethod
-    def _client_scope(upstream: str) -> AbstractContextManager[None]:
-        """Сторож пускает имя из X-Cleaner-Upstream и адреса из ответа DNS только в этом контексте и этом потоке: проверка
-        адреса (client_target) и соединение с ним (forward, get) — внутри одного контекста."""
-        return watch.request_scope(pinned.host_name(upstream))
-
-    def _target(self, url: str) -> pinned.Target:
-        """client_target внутри _client_scope; проверенный адрес — сторожу (watch.pin): соединение пускается только с
-        ним и только на порт 443, и для IP в адресе, у которого нет DNS-запроса."""
-        target = self.client_target(url)
-        watch.pin(target.host, target.address)
-        return target
-
-    @staticmethod
     def _events(
         proto: GatewayProtocol, upstream: egress.Upstream, stream: ProtocolStream, end: Callable[[bool, dict], None],
     ) -> Iterator[bytes]:
         """События агенту по мере прихода; обрыв — уже восстановленная часть и событие error (раздел 12). usage —
         последние числа провайдера по каждому имени: у Anthropic message_delta несёт нарастающий итог."""
-        frames = rust.AgentFrames(proto.name, stream)
-        try:
-            while (frame := frames.response(upstream)) is not None:
-                yield frame
-        finally:
-            end(frames.success, frames.usage)
-        yield from frames.tail()
+        # Закрытие генератора, в том числе при сборке мусора, вызывает close у итератора Rust.
+        yield from rust.AgentResponse(proto.name, upstream, stream, end)

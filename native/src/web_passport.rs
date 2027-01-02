@@ -217,7 +217,7 @@ fn tables<'py>(
 }
 
 #[pyfunction]
-fn passport_page<'py>(
+pub(super) fn passport_page<'py>(
     dataset: &str,
     entry: &Obj<'py>,
     current: Option<&str>,

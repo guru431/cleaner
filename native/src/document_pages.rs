@@ -6,11 +6,18 @@ use pyo3::types::PySlice;
 use std::collections::BTreeSet;
 
 type Rect = (f64, f64, f64, f64);
+type PageKind = (&'static str, bool, usize);
+const OCR_SIDE: usize = 12_000;
+const PDF_FORM_DEPTH: usize = 8;
+// Large scans can contain a digital header. Count only characters over
+// the image itself. A full A4 page needs about 335 such characters.
+const IMAGE_SHARE: f64 = 0.3;
+const LAYER_AREA: f64 = 1500.0;
 
 #[pyfunction]
-fn pdf_scale(width: f64, height: f64, dpi: f64, side: f64) -> f64 {
+fn pdf_scale(width: f64, height: f64, dpi: f64) -> f64 {
     (dpi / 72.0)
-        .min(side / width.max(height).max(1.0))
+        .min(OCR_SIDE as f64 / width.max(height).max(1.0))
         .min((36_000_000.0 / (width * height).max(1.0)).sqrt())
 }
 
@@ -47,7 +54,7 @@ fn pdf_kinds(
     error: &Obj<'_>,
     depth: usize,
     limits: (f64, f64, f64),
-) -> PyResult<Vec<(&'static str, bool, usize)>> {
+) -> PyResult<Vec<PageKind>> {
     let py = pdf.py();
     let form_type = binding.getattr("FPDF_PAGEOBJ_FORM")?.extract::<i32>()?;
     let image_type = binding.getattr("FPDF_PAGEOBJ_IMAGE")?.extract::<i32>()?;
@@ -212,10 +219,49 @@ impl PdfEstimate {
     }
 }
 
+pub(super) fn scan(pdf: &Obj<'_>) -> PyResult<Vec<PageKind>> {
+    let py = pdf.py();
+    // Same lock as Docling's PDFium backend. Never hold it while waiting
+    // for the converter or a recognition response.
+    let lock = py
+        .import("docling.utils.locks")?
+        .getattr("pypdfium2_lock")?;
+    let binding = py.import("pypdfium2.raw")?;
+    let failure = py.import("pypdfium2")?.getattr("PdfiumError")?;
+    let error = py
+        .import("cleaner.ingest.extract")?
+        .getattr("ExtractError")?;
+    crate::service::managed(lock, |_| {
+        pdf_kinds(
+            pdf,
+            &binding,
+            &failure,
+            &error,
+            PDF_FORM_DEPTH,
+            (OCR_SIDE as f64, IMAGE_SHARE, LAYER_AREA),
+        )
+    })
+}
+
 #[pyfunction]
-fn pdf_estimate(found: Vec<(String, bool, usize)>, all: bool) -> PdfEstimate {
-    let (_, ocr, chars) = plan(&found, all);
-    PdfEstimate::new(found.len(), ocr.len(), chars)
+#[pyo3(signature=(data, pdf=None))]
+fn page_kinds(data: &Obj<'_>, pdf: Option<&Obj<'_>>) -> PyResult<Vec<PageKind>> {
+    if let Some(pdf) = pdf {
+        return scan(pdf);
+    }
+    let opened = data
+        .py()
+        .import("cleaner.ingest.extract")?
+        .call_method1("_open_pdf", (data,))?;
+    crate::service::managed(opened, |doc| scan(&doc))
+}
+
+#[pyfunction]
+#[pyo3(signature=(data, ocr_all=false))]
+fn estimate_pdf(data: &Obj<'_>, ocr_all: bool) -> PyResult<PdfEstimate> {
+    let found = page_kinds(data, None)?;
+    let (_, ocr, chars) = plan(&found, ocr_all);
+    Ok(PdfEstimate::new(found.len(), ocr.len(), chars))
 }
 
 struct Continuation<'py> {
@@ -316,7 +362,8 @@ pub(super) fn export_pages<'py>(
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PdfEstimate>()?;
     m.add_function(wrap_pyfunction!(pdf_kinds, m)?)?;
-    m.add_function(wrap_pyfunction!(pdf_estimate, m)?)?;
+    m.add_function(wrap_pyfunction!(page_kinds, m)?)?;
+    m.add_function(wrap_pyfunction!(estimate_pdf, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_scale, m)?)?;
     m.add_function(wrap_pyfunction!(pdf_export, m)?)?;
     Ok(())

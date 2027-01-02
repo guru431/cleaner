@@ -2,8 +2,11 @@
 //! owner's ordinary and agent chats. Studio contexts have a separate page.
 use super::{
     Dict, Obj,
+    access::workspace_request,
     chats::{chat_index, chat_route},
     message,
+    protocol::locale::ChatDisplay,
+    response::{preference, redirect, web_page},
     timeline::chat_timeline,
 };
 use crate::service::{fields, last_included, local_pending};
@@ -14,12 +17,10 @@ use pyo3::{
 };
 use std::collections::HashMap;
 
+const KIND: (&str, &str) = ("cleaner-chat-kind", "__Host-cleaner-workspace-chat-kind");
+
 fn chat_filter(request: &Obj<'_>, workspace: bool) -> PyResult<String> {
-    let cookie = if workspace {
-        "__Host-cleaner-workspace-chat-kind"
-    } else {
-        "cleaner-chat-kind"
-    };
+    let cookie = if workspace { KIND.1 } else { KIND.0 };
     let stored = request
         .getattr("cookies")?
         .call_method1("get", (cookie, "all"))?;
@@ -34,16 +35,64 @@ fn chat_filter(request: &Obj<'_>, workspace: bool) -> PyResult<String> {
     Ok(selected.to_owned())
 }
 
+// Never echo a search term in a redirect, including old GET bookmarks.
+// Query text is accepted only from a POST form after the router checks CSRF.
 #[pyfunction]
+fn chats_page<'py>(
+    request: &Obj<'py>,
+    viewer: &Obj<'py>,
+    form: Option<&Dict<'py>>,
+    limit: usize,
+    client: &str,
+) -> PyResult<Obj<'py>> {
+    let py = request.py();
+    let params = request.getattr("query_params")?;
+    let query = if let Some(fields) = form {
+        super::admin::field(fields, "q")?
+            .chars()
+            .take(limit)
+            .collect::<String>()
+    } else if params.contains("q")? {
+        let url = request
+            .getattr("url")?
+            .call_method1("remove_query_params", ("q",))?;
+        let mut path = url.getattr("path")?.extract::<String>()?;
+        let rest = url.getattr("query")?;
+        if rest.is_truthy()? {
+            path.push('?');
+            path.push_str(rest.extract()?);
+        }
+        return redirect(py, &path);
+    } else {
+        String::new()
+    };
+    let query = query.trim_matches(crate::text::space);
+    let workspace = workspace_request(request)?;
+    let user = viewer.getattr("user")?.getattr("id")?;
+    let display = ChatDisplay::new(request)?;
+    let chats = chat_sidebar(request, user.extract()?, query, workspace, client, &display)?;
+    let fields = fields!(py, "chats" => chats, "q" => query);
+    let response = web_page(request, "chats.html", viewer, 200, Some(&fields))?;
+    if params.contains("kind")? {
+        let kind = request.getattr("state")?.getattr("chat_kind")?;
+        preference(request, &response, workspace, KIND, kind.extract()?)?;
+    }
+    if form.is_some() {
+        response
+            .getattr("headers")?
+            .set_item("Cache-Control", "no-store")?;
+    }
+    Ok(response)
+}
+
 fn chat_sidebar<'py>(
     request: &Obj<'py>,
     owner: &str,
     query: &str,
     workspace: bool,
     client: &str,
-    display: &Obj<'py>,
-    listed: &Obj<'py>,
-) -> PyResult<Vec<Obj<'py>>> {
+    display: &ChatDisplay<'py>,
+) -> PyResult<Vec<Dict<'py>>> {
     let py = request.py();
     let selected = chat_filter(request, workspace)?;
     let state = request.getattr("app")?.getattr("state")?;
@@ -64,7 +113,7 @@ fn chat_sidebar<'py>(
         .call_method("chats", (owner,), Some(&fields!(py,"skip_kind"=>client)))?
         .try_iter()?
     {
-        let shown = display.call1((request, chat?))?;
+        let shown = display.chat(&chat?)?;
         let kind = shown.getattr("kind")?.extract::<String>()?;
         agents |= kind == "agent";
         chats.push((
@@ -116,14 +165,12 @@ fn chat_sidebar<'py>(
             1 => "Вчера",
             _ => "Раньше",
         };
-        let row = chat.getattr("__dict__")?.cast::<PyDict>()?.copy()?;
-        row.set_item("agent_key", names)?;
-        row.set_item("last_request", last)?;
-        row.set_item("state", badge)?;
-        row.set_item("messages", total)?;
-        row.set_item("duplicate", duplicate)?;
-        row.set_item("group", group)?;
-        result.push(listed.call((), Some(&row))?);
+        result.push(
+            fields!(py, "id" => chat.getattr("id")?, "title" => chat.getattr("title")?,
+            "updated_at" => chat.getattr("updated_at")?, "kind" => chat.getattr("kind")?,
+            "agent_key" => names, "last_request" => last, "state" => badge,
+            "messages" => total, "duplicate" => duplicate, "group" => group),
+        );
     }
     Ok(result)
 }
@@ -335,7 +382,6 @@ type Screen<'py> = (&'static str, Dict<'py>);
 // The router has checked ownership. Studio contexts have a counts-only
 // projection even for their owner. Never request the conversation view or
 // ledger for those contexts.
-#[pyfunction]
 fn chat_screen<'py>(
     request: &Obj<'py>,
     chat: &Obj<'py>,
@@ -422,9 +468,33 @@ fn chat_screen<'py>(
     super::actions::service_result(py, screen(), 409, super::actions::MISSING_CHAT)
 }
 
+#[pyfunction]
+fn chat_response<'py>(
+    request: &Obj<'py>,
+    chat: &Obj<'py>,
+    viewer: &Obj<'py>,
+    client: &str,
+    advanced: bool,
+) -> PyResult<Obj<'py>> {
+    let display = ChatDisplay::new(request)?;
+    let (name, context) = chat_screen(request, chat, &display.tr, client, advanced)?;
+    let owner = viewer.getattr("user")?.getattr("id")?;
+    let chats = chat_sidebar(
+        request,
+        owner.extract()?,
+        "",
+        workspace_request(request)?,
+        client,
+        &display,
+    )?;
+    context.set_item("chat", chat)?;
+    context.set_item("chats", chats)?;
+    web_page(request, name, viewer, 200, Some(&context))
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(chat_screen, m)?)?;
-    m.add_function(wrap_pyfunction!(chat_sidebar, m)?)?;
+    m.add_function(wrap_pyfunction!(chat_response, m)?)?;
+    m.add_function(wrap_pyfunction!(chats_page, m)?)?;
     m.add_function(wrap_pyfunction!(provider_unavailable, m)?)?;
     m.add_function(wrap_pyfunction!(conversation_page, m)?)
 }

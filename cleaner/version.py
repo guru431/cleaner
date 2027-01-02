@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import functools
-from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 
 from cleaner.native import rust
@@ -13,23 +11,12 @@ from cleaner.native import rust
 PACKAGE = Path(__file__).resolve().parent
 
 
-@dataclass(frozen=True)
-class Build:
-    digest: str            # sha256 исходников, переводы строк приведены к LF
-    date: str              # ГГГГ-ММ-ДД самого нового файла, UTC
-
-    @property
-    def short(self) -> str:
-        return self.digest[:12]
-
-    def line(self) -> str:
-        return f"Код: {self.short} от {self.date} (sha256 исходников {self.digest})"
+Build = rust.Build
 
 
 def fingerprint(root: Path = PACKAGE) -> Build:
     """Отпечаток исходников и версии ядра не зависит от платформы сборки."""
-    digest, newest = rust.source_fingerprint(root, (), rust.SOURCE_ID if root == PACKAGE else None)
-    return Build(digest, datetime.fromtimestamp(newest, timezone.utc).date().isoformat())
+    return rust.installed_build(root, rust.SOURCE_ID if root == PACKAGE else None)
 
 
 @functools.cache

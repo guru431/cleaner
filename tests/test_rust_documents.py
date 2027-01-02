@@ -37,6 +37,31 @@ def test_office_xml_stream_closes_on_skip_limit_and_invalid_coordinates():
     assert invalid.closed
 
 
+def test_office_intake_reuses_preflight_directory_and_closes_before_conversion(monkeypatch):
+    import io
+    import zipfile
+
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        archive.writestr("word/document.xml", b"<w:document/>")
+        archive.writestr("word/media/example.PNG", b"sample")
+    opened = []
+    original = zipfile.ZipFile
+
+    def tracking(stream):
+        opened.append(original(stream))
+        return opened[-1]
+
+    def convert(source, kind):
+        assert source == data.getvalue() and kind == "docx"
+        assert len(opened) == 1 and opened[0].fp is None
+        return "sample"
+
+    monkeypatch.setattr(zipfile, "ZipFile", tracking)
+    extracted = Extractor(SimpleNamespace(convert=convert), None).extract("file.DOCX", data.getvalue())
+    assert (extracted.text, extracted.images) == ("sample", 1)
+
+
 def test_pdf_export_splits_only_spans_touching_recognition():
     class Text:
         text = "Первый 🌿 второй"

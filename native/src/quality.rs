@@ -227,6 +227,8 @@ pub(crate) mod reports;
 #[cfg(feature = "python")]
 #[path = "quality_run.rs"]
 mod run;
+#[cfg(feature = "python")]
+pub(crate) use run::LAYER_SETS;
 
 #[cfg(feature = "python")]
 pub use python::register;
@@ -235,21 +237,8 @@ pub use python::register;
 mod python {
     use super::*;
 
-    use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
+    use pyo3::{exceptions::PyValueError, prelude::*};
     type Obj<'py> = Bound<'py, PyAny>;
-    pub(super) type RuleTable = (Vec<String>, Classes, HashSet<usize>);
-
-    pub(super) fn parse_rules((titles, classes, excluded): RuleTable) -> PyResult<Rules> {
-        if classes.values().flatten().any(|&i| i >= titles.len()) {
-            return Err(PyValueError::new_err("invalid quality class"));
-        }
-        Ok(Rules {
-            titles,
-            classes,
-            excluded,
-        })
-    }
-
     pub(super) fn publish(scores: Report, report: &Obj<'_>, kind: &Obj<'_>) -> PyResult<()> {
         for (name, counts) in scores.gold {
             let ty = kind.call1((name,))?;
@@ -278,49 +267,6 @@ mod python {
         Ok(())
     }
 
-    type Matrix = (Vec<Vec<usize>>, Vec<usize>, usize);
-    #[pyfunction]
-    fn coverage_matrix(
-        rows: &Obj<'_>,
-        table: RuleTable,
-        scenarios: Vec<String>,
-        checks: Vec<String>,
-    ) -> PyResult<Matrix> {
-        let rules = parse_rules(table)?;
-        let mut cells = vec![vec![0; scenarios.len() + 1]; rules.titles.len()];
-        let mut checked = vec![0; checks.len()];
-        let mut repeated = 0;
-        for row in rows.try_iter()? {
-            let row = row?;
-            let meta = row.getattr("metadata")?;
-            let scenario = meta.call_method1("get", ("scenario",))?;
-            let scenario = scenario.extract::<&str>().unwrap_or_default();
-            let col = scenarios
-                .iter()
-                .position(|s| s == scenario)
-                .unwrap_or(scenarios.len());
-            if let Some(done) = meta.cast::<PyDict>()?.get_item("checks")? {
-                for (n, key) in checks.iter().enumerate() {
-                    checked[n] += usize::from(done.contains(key)?);
-                }
-            }
-            let entities = coverage::grouped(&row, &rules)?;
-            let mut present = HashSet::new();
-            for entity in entities.into_values() {
-                repeated += usize::from(entity.mentions > 1);
-                for i in entity.classes {
-                    if !entity.dictionary || !rules.excluded.contains(&i) {
-                        present.insert(i);
-                    }
-                }
-            }
-            for i in present {
-                cells[i][col] += 1;
-            }
-        }
-        Ok((cells, checked, repeated))
-    }
-
     #[pyfunction]
     fn composition_changes(previous: Composition, current: Composition) -> PyResult<Vec<Change>> {
         composition(&previous, &current).ok_or_else(|| PyValueError::new_err("invalid composition"))
@@ -341,7 +287,6 @@ mod python {
         examples::register(m)?;
         reports::register(m)?;
         run::register(m)?;
-        m.add_function(wrap_pyfunction!(coverage_matrix, m)?)?;
         m.add_function(wrap_pyfunction!(composition_changes, m)?)?;
         m.add_function(wrap_pyfunction!(outcome_changes, m)?)?;
         Ok(())

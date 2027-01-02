@@ -16,7 +16,6 @@ fn bearer(value: &str) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then_some(token)
 }
 
-#[pyfunction]
 fn bearer_token(values: Vec<String>) -> String {
     match values.as_slice() {
         [value] => bearer(value).unwrap_or_default().to_owned(),
@@ -24,7 +23,6 @@ fn bearer_token(values: Vec<String>) -> String {
     }
 }
 
-#[pyfunction]
 fn presented_key(
     prefix: &str,
     authorization: &str,
@@ -41,6 +39,67 @@ fn presented_key(
         .or_else(|| keys.next())
         .unwrap_or_default()
         .to_owned()
+}
+
+#[pyfunction]
+pub(super) fn request_bearer(request: &Obj<'_>) -> PyResult<String> {
+    let values = request
+        .getattr("headers")?
+        .call_method1("getlist", ("authorization",))?;
+    Ok(bearer_token(values.extract()?))
+}
+
+// Subscription clients use Authorization for the provider. Prefer the
+// Cleaner credential among all supported headers, even when it comes last.
+#[pyfunction]
+pub(super) fn request_key(request: &Obj<'_>, prefix: &str) -> PyResult<String> {
+    let headers = request.getattr("headers")?;
+    Ok(presented_key(
+        prefix,
+        headers
+            .call_method1("get", ("authorization", ""))?
+            .extract()?,
+        headers.call_method1("get", ("x-cleaner-key",))?.extract()?,
+        headers.call_method1("get", ("x-api-key",))?.extract()?,
+    ))
+}
+
+// Keep the bytes object from BytesIO without copying sensitive contents.
+// The filename is inspected for its extension only and is never persisted.
+#[pyclass(module = "cleaner.web.deps", frozen, get_all)]
+struct Upload {
+    filename: String,
+    data: Py<PyBytes>,
+    ocr_all: bool,
+    reservation: Option<Py<PyAny>>,
+    strict_config: bool,
+    encoding: String,
+    csv_raw: bool,
+}
+
+#[pymethods]
+impl Upload {
+    #[new]
+    #[pyo3(signature=(filename, data, ocr_all=false, reservation=None, strict_config=false, encoding=String::new(), csv_raw=false))]
+    fn new(
+        filename: String,
+        data: Py<PyBytes>,
+        ocr_all: bool,
+        reservation: Option<Py<PyAny>>,
+        strict_config: bool,
+        encoding: String,
+        csv_raw: bool,
+    ) -> Self {
+        Self {
+            filename,
+            data,
+            ocr_all,
+            reservation,
+            strict_config,
+            encoding,
+            csv_raw,
+        }
+    }
 }
 
 #[pyclass(module = "_cleaner_core")]
@@ -178,6 +237,7 @@ impl UploadBudget {
 struct IncomingUpload {
     plan: UploadBudget,
     ticket: Py<PyAny>,
+    overhead: u64,
     received: u64,
     too_large: String,
     over_budget: String,
@@ -242,6 +302,7 @@ impl IncomingUpload {
         Ok(Self {
             plan,
             ticket,
+            overhead,
             received: 0,
             too_large,
             over_budget,
@@ -256,6 +317,46 @@ impl IncomingUpload {
         Ok(())
     }
 
+    fn parser<'py>(
+        slf: PyRef<'py, Self>,
+        headers: &Obj<'py>,
+        stream: &Obj<'py>,
+        parser: &Obj<'py>,
+        count: u32,
+    ) -> PyResult<Obj<'py>> {
+        let py = headers.py();
+        let content = headers.call_method1("get", ("content-type", ""))?;
+        if !content
+            .extract::<&str>()?
+            .to_ascii_lowercase()
+            .starts_with("multipart/form-data")
+        {
+            return Err(http_error(py, 400, "Выберите файл")?);
+        }
+        let options = fields!(py, "max_files" => count, "max_fields" => 4 + 3 * u64::from(count), "max_part_size" => slf.overhead);
+        let multipart = parser.call((headers, stream), Some(&options))?;
+        multipart.setattr("incoming", slf)?;
+        Ok(multipart)
+    }
+
+    // Starlette invokes this before any file bytes are received. A file
+    // cannot reach its spool or memory buffer before the reservation grows.
+    fn start_part(&self, parser: &Obj<'_>, memory: &Obj<'_>) -> PyResult<()> {
+        let upload = parser.getattr("_current_part")?.getattr("file")?;
+        if upload.is_none() {
+            return Ok(());
+        }
+        self.grow(parser.py(), parser.getattr("_current_files")?.extract()?)?;
+        let spool = upload.getattr("file")?;
+        spool.call_method0("close")?;
+        let buffer = memory.call0()?;
+        upload.setattr("file", &buffer)?;
+        let cleanup = parser.getattr("_files_to_close_on_error")?;
+        cleanup.call_method1("remove", (spool,))?;
+        cleanup.call_method1("append", (buffer,))?;
+        Ok(())
+    }
+
     fn receive(&mut self, chunk: &Obj<'_>) -> PyResult<()> {
         let py = chunk.py();
         self.received = self.received.saturating_add(chunk.len()? as u64);
@@ -266,7 +367,6 @@ impl IncomingUpload {
         &self,
         form: &Obj<'py>,
         csrf: Option<&str>,
-        upload: &Obj<'py>,
         memory: &Obj<'py>,
     ) -> PyResult<Vec<Obj<'py>>> {
         self.plan.unpack(
@@ -274,15 +374,37 @@ impl IncomingUpload {
             csrf,
             self.ticket.bind(form.py()),
             &self.too_large,
-            upload,
+            form.py().get_type::<Upload>().as_any(),
             memory,
         )
     }
 
-    fn close(&self, py: Python<'_>) -> PyResult<()> {
+    #[pyo3(signature=(parser=None))]
+    fn close(&self, py: Python<'_>, parser: Option<&Obj<'_>>) -> PyResult<()> {
+        // The ASGI reader calls this on cancellation and disconnect as well
+        // as multipart errors. Always release the parent reservation.
+        let close = || {
+            if let Some(parser) = parser {
+                for file in parser.getattr("_files_to_close_on_error")?.try_iter()? {
+                    file?.call_method0("close")?;
+                }
+            }
+            Ok(())
+        };
+        let result = close();
         self.ticket.call_method0(py, "release")?;
-        Ok(())
+        result
     }
+}
+
+#[pyfunction]
+fn release_uploads(uploads: &Obj<'_>) -> PyResult<()> {
+    for upload in uploads.try_iter()? {
+        upload?
+            .getattr("reservation")?
+            .call_method0("release_unused")?;
+    }
+    Ok(())
 }
 
 #[pyfunction]
@@ -427,10 +549,12 @@ pub(super) fn provider_fields(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Upload>()?;
+    m.add_function(wrap_pyfunction!(request_bearer, m)?)?;
+    m.add_function(wrap_pyfunction!(request_key, m)?)?;
     m.add_function(wrap_pyfunction!(form_strings, m)?)?;
-    m.add_function(wrap_pyfunction!(bearer_token, m)?)?;
-    m.add_function(wrap_pyfunction!(presented_key, m)?)?;
     m.add_function(wrap_pyfunction!(upload_options, m)?)?;
+    m.add_function(wrap_pyfunction!(release_uploads, m)?)?;
     m.add_function(wrap_pyfunction!(provider_fields, m)?)?;
     m.add_function(wrap_pyfunction!(studio_flow, m)?)?;
     m.add_class::<UploadBudget>()?;

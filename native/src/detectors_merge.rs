@@ -97,21 +97,131 @@ fn keep_name<E>(
         .then(|| name.kind.clone()))
 }
 
-#[derive(Default)]
-struct Span {
-    start: usize,
-    end: usize,
-    kind: String,
-    sources: IndexSet<String>,
-    searchable: bool,
-    forms: IndexSet<String>,
-    ruled: Vec<(usize, usize, String)>,
-    mail: bool,
-    parted: bool,
-    validated: bool,
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(frozen, eq, hash, module = "cleaner.core.detect.merge")
+)]
+#[derive(Default, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct MergedSpan {
+    pub start: usize,
+    pub end: usize,
+    pub kind: String,
+    pub sources: Vec<String>,
+    pub searchable: bool,
+    // Intersecting hits can form a chain longer than any searchable
+    // spelling. Preserve the individual spellings when this happens.
+    pub forms: Vec<String>,
+    pub ruled: Vec<(usize, usize, String)>,
+    pub mail: bool,
+    pub parted: bool,
+    pub follows: bool,
+    pub precedes: bool,
+    pub value: Option<String>,
+    pub validated: bool,
 }
 
-impl Span {
+#[cfg(feature = "python")]
+use pyo3::{prelude::*, types::PyTuple};
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl MergedSpan {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(start, end, r#type, sources, searchable=true, forms=None, ruled=None, mail=false, parted=false, follows=false, precedes=false, value=None, validated=false))]
+    fn new(
+        start: usize,
+        end: usize,
+        r#type: String,
+        sources: Vec<String>,
+        searchable: bool,
+        forms: Option<Vec<String>>,
+        ruled: Option<Vec<(usize, usize, String)>>,
+        mail: bool,
+        parted: bool,
+        follows: bool,
+        precedes: bool,
+        value: Option<String>,
+        validated: bool,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            kind: r#type,
+            sources,
+            searchable,
+            forms: forms.unwrap_or_default(),
+            ruled: ruled.unwrap_or_default(),
+            mail,
+            parted,
+            follows,
+            precedes,
+            value,
+            validated,
+        }
+    }
+    #[getter]
+    fn start(&self) -> usize {
+        self.start
+    }
+    #[getter]
+    fn end(&self) -> usize {
+        self.end
+    }
+    #[getter]
+    fn r#type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        py.import("cleaner.core.types")?
+            .call_method1("EntityType", (&self.kind,))
+    }
+    #[getter]
+    fn sources<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.sources)
+    }
+    #[getter]
+    fn forms<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.forms)
+    }
+    #[getter]
+    fn ruled<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let entity = py.import("cleaner.core.types")?.getattr("EntityType")?;
+        let rows = self
+            .ruled
+            .iter()
+            .map(|(a, b, t)| Ok((*a, *b, entity.call1((t,))?)))
+            .collect::<PyResult<Vec<_>>>()?;
+        PyTuple::new(py, rows)
+    }
+    #[getter]
+    fn searchable(&self) -> bool {
+        self.searchable
+    }
+    #[getter]
+    fn mail(&self) -> bool {
+        self.mail
+    }
+    #[getter]
+    fn parted(&self) -> bool {
+        self.parted
+    }
+    #[getter]
+    fn follows(&self) -> bool {
+        self.follows
+    }
+    #[getter]
+    fn precedes(&self) -> bool {
+        self.precedes
+    }
+    #[getter]
+    fn value(&self) -> Option<&str> {
+        self.value.as_deref()
+    }
+    #[getter]
+    fn validated(&self) -> bool {
+        self.validated
+    }
+}
+
+impl MergedSpan {
     fn merged(input: &Input<'_>, rows: &[Finding], m: Merged) -> Option<Self> {
         let mut forms = IndexSet::new();
         for index in m.forms {
@@ -126,9 +236,11 @@ impl Span {
                 .sources
                 .into_iter()
                 .map(|i| rows[i].source.clone())
+                .collect::<IndexSet<_>>()
+                .into_iter()
                 .collect(),
             searchable: m.searchable,
-            forms,
+            forms: forms.into_iter().collect(),
             ruled: m
                 .ruled
                 .into_iter()
@@ -137,10 +249,11 @@ impl Span {
             mail: m.mail,
             parted: m.parted,
             validated: m.validated,
+            ..Self::default()
         })
     }
 
-    fn join(input: &Input<'_>, spans: &[Span]) -> Option<Self> {
+    fn join(input: &Input<'_>, spans: &[MergedSpan]) -> Option<Self> {
         let mut out = Self {
             start: spans.first()?.start,
             end: spans.last()?.end,
@@ -148,17 +261,20 @@ impl Span {
             searchable: spans.iter().all(|s| s.searchable),
             ..Self::default()
         };
+        let mut sources = IndexSet::new();
+        let mut forms = IndexSet::new();
         for span in spans {
-            out.sources.extend(span.sources.iter().cloned());
+            sources.extend(span.sources.iter().cloned());
             if !out.searchable {
                 if span.searchable {
-                    out.forms
-                        .insert(input.slice((span.start, span.end))?.to_owned());
+                    forms.insert(input.slice((span.start, span.end))?.to_owned());
                 } else {
-                    out.forms.extend(span.forms.iter().cloned());
+                    forms.extend(span.forms.iter().cloned());
                 }
             }
         }
+        out.sources = sources.into_iter().collect();
+        out.forms = forms.into_iter().collect();
         Some(out)
     }
 }
@@ -170,7 +286,7 @@ fn combine<E>(
     limit: usize,
     names: impl Fn(&str) -> Result<NameParts, E>,
     invalid: impl Fn() -> E,
-) -> Result<Vec<Span>, E> {
+) -> Result<Vec<MergedSpan>, E> {
     if rows.is_empty() {
         return Ok(vec![]);
     }
@@ -188,7 +304,7 @@ fn combine<E>(
     )?;
     let mut spans = merged
         .into_iter()
-        .map(|m| Span::merged(&input, rows, m))
+        .map(|m| MergedSpan::merged(&input, rows, m))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(&invalid)?;
     if !spans.iter().any(|s| s.kind == "PERSON") {
@@ -208,106 +324,71 @@ fn combine<E>(
         out.push(if first + 1 == end {
             std::mem::take(&mut spans[first])
         } else {
-            Span::join(&input, &spans[first..end]).ok_or_else(&invalid)?
+            MergedSpan::join(&input, &spans[first..end]).ok_or_else(&invalid)?
         });
     }
     Ok(out)
 }
 
 #[cfg(feature = "python")]
-pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
-    use super::invalid;
-    use pyo3::{
-        prelude::*,
-        types::{PyDict, PyList, PyTuple},
+pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<MergedSpan>()?;
+    m.add_function(wrap_pyfunction!(merge_findings, m)?)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+pub(crate) fn merge_findings(
+    text: &str,
+    spans: &Bound<'_, PyAny>,
+    ctx: &Bound<'_, PyAny>,
+) -> PyResult<Vec<MergedSpan>> {
+    let py = spans.py();
+    let mapped = py
+        .import("cleaner.core.entities.netmap")?
+        .getattr("MAPPED_DOTTED")?
+        .extract()?;
+    let settings = ctx.getattr("settings")?;
+    let mut opened = settings.getattr("never")?.extract::<Words>()?;
+    opened.extend(ctx.getattr("unmask")?.extract::<Words>()?);
+    let open = Open {
+        values: &opened,
+        addresses: None,
+        mapped,
     };
-    use std::collections::HashMap;
-    type Obj<'py> = Bound<'py, PyAny>;
-    #[pyfunction]
-    fn merge_findings<'py>(
-        text: &str,
-        spans: &Obj<'py>,
-        ctx: &Obj<'py>,
-        names: &Obj<'py>,
-        limits: (usize, bool, HashMap<String, u8>),
-        classes: (Obj<'py>, Obj<'py>),
-    ) -> PyResult<Bound<'py, PyList>> {
-        let py = spans.py();
-        let (limit, mapped, strict) = limits;
-        let (entity_type, merged) = classes;
-        let settings = ctx.getattr("settings")?;
-        let mut opened = settings.getattr("never")?.extract::<Words>()?;
-        opened.extend(ctx.getattr("unmask")?.extract::<Words>()?);
-        let open = Open {
-            values: &opened,
-            addresses: None,
-            mapped,
-        };
-        let policies = settings.getattr("policies")?;
-        let mut rows = vec![];
-        for item in spans.try_iter()? {
-            let hit = item?;
-            let start = hit.getattr("start")?.extract::<isize>()?;
-            let end = hit.getattr("end")?.extract::<isize>()?;
-            if end <= start {
-                continue;
-            }
-            let ty = hit.getattr("type")?;
-            let policy = policies.call_method1("get", (&ty, "mask"))?;
-            if policy.eq("off")? {
-                continue;
-            }
-            let strictness = strict
-                .get(policy.extract::<&str>()?)
-                .copied()
-                .unwrap_or_default();
-            rows.push(Finding {
-                start: usize::try_from(start).map_err(|_| invalid())?,
-                end: usize::try_from(end).map_err(|_| invalid())?,
-                kind: ty.extract()?,
-                source: hit.getattr("source")?.extract()?,
-                validated: hit.getattr("validated")?.is_truthy()?,
-                searchable: hit.getattr("searchable")?.is_truthy()?,
-                strictness,
-            });
+    let policies = settings.getattr("policies")?;
+    let mut rows = vec![];
+    for item in spans.try_iter()? {
+        let item = item?;
+        let hit = item.cast::<super::Span>()?.get();
+        if hit.end <= hit.start {
+            continue;
         }
-        let output = combine(
-            text,
-            &rows,
-            open,
-            limit,
-            |name| names.call1((name,))?.extract(),
-            invalid,
-        )?;
-        let result = PyList::empty(py);
-        for span in output {
-            let mut ruled = vec![];
-            for (a, b, kind) in span.ruled {
-                ruled.push((a, b, entity_type.call1((kind,))?));
-            }
-            let kwargs = PyDict::new(py);
-            if span.validated {
-                kwargs.set_item("validated", true)?;
-            }
-            result.append(merged.call(
-                (
-                    span.start,
-                    span.end,
-                    entity_type.call1((span.kind,))?,
-                    PyTuple::new(py, span.sources)?,
-                    span.searchable,
-                    PyTuple::new(py, span.forms)?,
-                    PyTuple::new(py, ruled)?,
-                    span.mail,
-                    span.parted,
-                ),
-                Some(&kwargs),
-            )?)?;
+        let ty = hit.r#type.bind(py);
+        let policy = policies.call_method1("get", (ty, "mask"))?;
+        if policy.eq("off")? {
+            continue;
         }
-        Ok(result)
+        let strictness = crate::policy::rank(policy.extract()?);
+        rows.push(Finding {
+            start: hit.start,
+            end: hit.end,
+            kind: ty.extract()?,
+            source: hit.source.clone(),
+            validated: hit.validated,
+            searchable: hit.searchable,
+            strictness,
+        });
     }
-    m.add_function(wrap_pyfunction!(merge_findings, m)?)?;
-    Ok(())
+    let names = entities::NameParts::from_context(ctx)?;
+    combine(
+        text,
+        &rows,
+        open,
+        annotations::NAME_WORDS,
+        |name| names.split(name, false),
+        super::invalid,
+    )
 }
 
 #[cfg(test)]

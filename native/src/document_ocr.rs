@@ -119,15 +119,24 @@ pub(super) enum Recognition {
     Down(String),
 }
 
+// ocr-ru accepts up to 20 MiB per image.
+const IMAGE_LIMIT: usize = 20 * 1024 * 1024;
+
+pub(super) fn errors<'py>(module: &Bound<'py, PyModule>) -> PyResult<(Obj<'py>, Obj<'py>)> {
+    Ok((
+        module.getattr("DetectorError")?,
+        module.getattr("CompletionError")?,
+    ))
+}
+
 pub(super) fn recognize(
     ocr: &Obj<'_>,
     data: &Obj<'_>,
     mime: &str,
-    limit: usize,
     errors: &(Obj<'_>, Obj<'_>),
 ) -> PyResult<Recognition> {
     let py = ocr.py();
-    if data.len()? > limit {
+    if data.len()? > IMAGE_LIMIT {
         return Ok(Recognition::Refused(
             "Изображение больше 20 МБ: распознавание его не примет".to_owned(),
         ));
@@ -158,27 +167,27 @@ pub(super) fn recognize(
     }
 }
 
-#[pyfunction]
-fn image_page<'py>(
+pub(super) fn image_page<'py>(
     ocr: &Obj<'py>,
     data: &Obj<'py>,
     mime: &str,
     number: usize,
-    limit: usize,
-    errors: (Obj<'py>, Obj<'py>),
-    refused: (Obj<'py>, Obj<'py>),
+    module: &Bound<'py, PyModule>,
 ) -> PyResult<(String, Bound<'py, PyTuple>)> {
     let py = data.py();
-    match recognize(ocr, data, mime, limit, &errors)? {
+    match recognize(ocr, data, mime, &errors(module)?)? {
         Recognition::Text(s) => Ok((s, PyTuple::empty(py))),
         Recognition::Empty => Ok((String::new(), PyTuple::new(py, [number])?)),
-        Recognition::Refused(reason) => Err(PyErr::from_value(refused.0.call1((reason,))?)),
-        Recognition::Down(reason) => Err(PyErr::from_value(refused.1.call1((reason,))?)),
+        Recognition::Refused(reason) => Err(PyErr::from_value(
+            module.call_method1("_PageRefused", (reason,))?,
+        )),
+        Recognition::Down(reason) => Err(PyErr::from_value(
+            module.call_method1("ExtractError", (reason,))?,
+        )),
     }
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pdf_reconcile, m)?)?;
-    m.add_function(wrap_pyfunction!(image_page, m)?)?;
     Ok(())
 }

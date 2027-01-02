@@ -307,6 +307,35 @@ def test_studio_key_requires_an_enabled_studio_grant(tls_browser, studio, repo):
     assert b.client.get("/api/v1/chats", headers=headers).status_code == 200
 
 
+def test_workspace_preferences_and_logout_do_not_touch_standalone_session(tls_browser, repo):
+    b = tls_browser()
+    b.user("standalone")
+    assert b.login("standalone").status_code == 303
+    token = auth.new_token()
+    digest = session_hash(token, workspace=True)
+    repo.create_studio_session(OIDC.issuer, SUBJECT, "studio-user", digest, "csrf", ACCESS)
+    b.client.cookies.set(WORKSPACE_COOKIE, token, domain="cleaner.example", path="/")
+
+    frame = {"Sec-Fetch-Dest": "iframe"}
+    response = b.client.get("/chats?kind=agent&lang=en", headers=frame)
+    assert response.status_code == 200 and response.headers["content-language"] == "en"
+    preferences = response.headers.get_list("set-cookie")
+    assert {value.split("=", 1)[0] for value in preferences} == {
+        "__Host-cleaner_workspace_language", "__Host-cleaner-workspace-chat-kind",
+    }
+    for value in preferences:
+        assert {"httponly", "samesite=none", "secure", "partitioned", "path=/"} <= set(value.lower().split("; "))
+
+    headers = {"Sec-Fetch-Dest": "empty", "Sec-Fetch-Site": "same-origin", "X-Cleaner-Workspace": "1"}
+    logout = b.client.post("/logout", headers=headers, data={"csrf": "csrf"})
+    assert logout.status_code == 303 and logout.headers["location"] == "/chats"
+    assert "Partitioned" in logout.headers["set-cookie"] and "Max-Age=0" in logout.headers["set-cookie"]
+    assert repo.session(digest) is None
+    assert b.client.get("/chats", headers=frame).status_code == 401
+    ordinary = b.get("/chats")
+    assert ordinary.status_code == 200 and ordinary.headers["content-language"] == "ru"
+
+
 def test_workspace_download_uses_the_partitioned_session(tls_browser, studio, repo, app):
     b = tls_browser()
     b.user("standalone")

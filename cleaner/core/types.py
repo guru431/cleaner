@@ -9,30 +9,8 @@ from typing import NamedTuple
 from cleaner.native import rust
 
 
-class EntityType(str, Enum):
-    PERSON = "PERSON"
-    ORG = "ORG"
-    ADDRESS = "ADDRESS"
-    EMAIL = "EMAIL"
-    PHONE = "PHONE"
-    BIRTHDATE = "BIRTHDATE"
-    PASSPORT = "PASSPORT"
-    INN = "INN"
-    SNILS = "SNILS"
-    OGRN = "OGRN"
-    KPP = "KPP"
-    OMS = "OMS"
-    CARD = "CARD"
-    BANK_ACCOUNT = "BANK_ACCOUNT"
-    SECRET = "SECRET"
-    ACCOUNT = "ACCOUNT"
-    IP = "IP"
-    MAC = "MAC"
-    HOST = "HOST"
-    DOMAIN = "DOMAIN"
-    SID = "SID"
-    DN = "DN"
-    TERM = "TERM"
+# Один порядок типов для подмен, восстановления, справочника и метрик QA-3.
+EntityType = Enum("EntityType", [(name, name) for name in rust.TYPES.split("|")], type=str, module=__name__)
 
 
 class Policy(str, Enum):
@@ -42,33 +20,14 @@ class Policy(str, Enum):
     OFF = "off"        # не искать
 
 
-# Строгость политики: политика части имени узла или адреса e-mail держит целое, если она строже (5.7, 5.10).
-STRICTNESS = {Policy.BLOCK: 2, Policy.HIDE: 1}         # прочие политики — 0
+STRICT_TYPES, STRICTNESS, _DEFAULT_POLICIES = rust.policy_catalog(EntityType, Policy)
 
 
 def default_policies() -> dict[EntityType, Policy]:
-    policies = {type_: Policy.MASK for type_ in EntityType}
-    policies[EntityType.SECRET] = Policy.HIDE
-    return policies
+    return _DEFAULT_POLICIES.copy()
 
 
-# Типы, которым выдаётся подмена того же формата; их написания ищутся со строгими границами.
-STRICT_TYPES = frozenset(
-    {EntityType.IP, EntityType.MAC, EntityType.HOST, EntityType.DOMAIN, EntityType.SID}
-)
-
-
-@dataclass(frozen=True)
-class Span:
-    """Фрагмент оригинала, найденный одним слоем."""
-
-    start: int
-    end: int
-    type: EntityType
-    source: str                # rules | secrets | infra | dict | manual
-    score: float = 1.0
-    validated: bool = False    # подтверждён контрольной суммой или строгим форматом
-    searchable: bool = True    # значение становится искомым написанием чата (5.4); нет — слово после «Пароль —» (5.3)
+Span = rust.Span
 
 
 @dataclass

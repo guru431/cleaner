@@ -1,8 +1,60 @@
 //! Payloads of confirmed, text-only provider requests. URLs, authentication,
 //! transport and the final permission to send belong to the Python adapters.
+use super::transport::{AgentReader, ResponseMode};
 use super::*;
 use pyo3::types::PyIterator;
 use std::collections::HashMap;
+
+// Keep the credential as the original immutable Python string. Native
+// request preparation borrows it and repr never formats it.
+#[pyclass(frozen, get_all, module = "_cleaner_core")]
+pub(super) struct Connection {
+    pub(super) protocol: String,
+    pub(super) base_url: String,
+    pub(super) auth_style: String,
+    pub(super) api_key: Py<PyString>,
+    pub(super) max_tokens: Py<PyAny>,
+    pub(super) extra_body: Py<PyAny>,
+}
+
+#[pymethods]
+impl Connection {
+    #[new]
+    #[pyo3(signature=(protocol, base_url, auth_style, api_key, max_tokens, extra_body=None))]
+    fn new(
+        py: Python<'_>,
+        protocol: String,
+        base_url: String,
+        auth_style: String,
+        api_key: Py<PyString>,
+        max_tokens: Py<PyAny>,
+        extra_body: Option<Py<PyAny>>,
+    ) -> Self {
+        Self {
+            protocol,
+            base_url,
+            auth_style,
+            api_key,
+            max_tokens,
+            extra_body: extra_body.unwrap_or_else(|| PyDict::new(py).into_any().unbind()),
+        }
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let protocol = PyString::new(py, &self.protocol).repr()?;
+        let url = PyString::new(py, &self.base_url).repr()?;
+        Ok(format!("Connection(protocol={protocol}, base_url={url})"))
+    }
+
+    fn __eq__(&self, py: Python<'_>, other: &Self) -> PyResult<bool> {
+        Ok(self.protocol == other.protocol
+            && self.base_url == other.base_url
+            && self.auth_style == other.auth_style
+            && self.api_key.bind(py).as_any().eq(other.api_key.bind(py))?
+            && self.max_tokens.bind(py).eq(other.max_tokens.bind(py))?
+            && self.extra_body.bind(py).eq(other.extra_body.bind(py))?)
+    }
+}
 
 #[pyfunction]
 pub(super) fn agent_request<'py>(
@@ -85,10 +137,9 @@ fn choice<'py>(event: &Dict<'py>) -> PyResult<Dict<'py>> {
 }
 
 fn provider_error<T>(event: &Obj<'_>) -> PyResult<T> {
-    let adapter = event.py().import("cleaner.egress.protocols")?;
-    Err(PyErr::from_value(
-        adapter.call_method1("provider_error", (event,))?,
-    ))
+    Err(PyErr::from_value(transport::agent_provider_error(
+        event, None,
+    )?))
 }
 
 fn malformed<T>(py: Python<'_>, error: PyErr, responses: bool) -> PyResult<T> {
@@ -112,6 +163,68 @@ fn malformed<T>(py: Python<'_>, error: PyErr, responses: bool) -> PyResult<T> {
 #[pyfunction]
 fn agent_choice<'py>(event: &Dict<'py>) -> PyResult<Dict<'py>> {
     choice(event).or_else(|err| malformed(event.py(), err, false))
+}
+
+// Stateless protocol adapters use the same request builder and stop rules
+// as a confirmed cloud send. Responses additionally needs a per-stream ledger.
+#[pyclass(frozen, module = "_cleaner_core")]
+struct ProviderProtocol(Protocol);
+
+#[pymethods]
+impl ProviderProtocol {
+    #[getter]
+    fn version(&self) -> &'static str {
+        if self.0 == Protocol::Anthropic {
+            "2023-06-01"
+        } else {
+            ""
+        }
+    }
+
+    fn request<'py>(
+        &self,
+        ctx: &Obj<'py>,
+        connection: &Connection,
+    ) -> PyResult<(String, Dict<'py>, Dict<'py>)> {
+        let protocol = match self.0 {
+            Protocol::Chat => "chat",
+            Protocol::Anthropic => "anthropic",
+            Protocol::Responses => "responses",
+        };
+        let extra = PyDict::new(ctx.py());
+        extra.call_method1("update", (connection.extra_body.bind(ctx.py()),))?;
+        wire::agent_endpoint(
+            protocol,
+            ctx,
+            &connection.base_url,
+            connection.max_tokens.bind(ctx.py()),
+            &extra,
+            self.version(),
+        )
+    }
+
+    fn text<'py>(&self, event: &Dict<'py>) -> PyResult<Option<Obj<'py>>> {
+        agent_provider_text(event, self.0 == Protocol::Chat)
+    }
+
+    fn finish_reason<'py>(&self, event: &Dict<'py>) -> PyResult<Obj<'py>> {
+        field(agent_choice(event)?.as_any(), "finish_reason")
+    }
+
+    fn finished(&self, event: &Dict<'_>) -> PyResult<bool> {
+        match self.0 {
+            Protocol::Chat => self.finish_reason(event)?.is_truthy(),
+            Protocol::Anthropic => match label(&tag(event)?)? {
+                "message_stop" => Ok(true),
+                "message_delta" => field(&field(event, "delta")?, "stop_reason")?.is_truthy(),
+                _ => Ok(false),
+            },
+            Protocol::Responses => Ok(matches!(
+                label(&tag(event)?)?,
+                "response.completed" | "response.incomplete"
+            )),
+        }
+    }
 }
 
 #[pyfunction]
@@ -297,6 +410,14 @@ impl AgentProviderStream {
     }
 }
 
+struct AnswerSource {
+    events: AgentReader,
+    outcome: Py<PyAny>,
+    key: Py<PyString>,
+    cancel: Py<PyAny>,
+    local_error: Option<Py<PyAny>>,
+}
+
 /// Content-only answers from confirmed sends and local consultations.
 /// A Chat finish reason may precede a usage event. Responses instead requires
 /// an explicit terminal response item even if the transport saw [DONE].
@@ -309,6 +430,7 @@ struct ModelAnswer {
     #[pyo3(get)]
     pending: String,
     stopped: bool,
+    source: Option<AnswerSource>,
 }
 
 #[pymethods]
@@ -325,7 +447,102 @@ impl ModelAnswer {
             ended: false,
             pending: String::new(),
             stopped: false,
+            source: None,
         })
+    }
+
+    #[staticmethod]
+    fn from_response(
+        response: &Obj<'_>,
+        protocol: &str,
+        cancel: Py<PyAny>,
+        outcome: Py<PyAny>,
+        key: Py<PyString>,
+    ) -> PyResult<Self> {
+        let py = response.py();
+        let status = response.getattr("status_code")?.extract::<u16>()?;
+        let local_error = if protocol == "local" {
+            let errors = py.import("cleaner.local_llm")?.getattr("LocalLLMError")?;
+            local::local_stream_status(status, &errors)?;
+            Some(errors.unbind())
+        } else if status >= 300 {
+            let limit = py
+                .import("cleaner.egress.cloud")?
+                .getattr("_ERROR_BYTES")?
+                .extract()?;
+            return Err(PyErr::from_value(transport::cloud_error(
+                response,
+                key.bind(py).to_str()?,
+                limit,
+            )?));
+        } else {
+            None
+        };
+        let mode = if local_error.is_some() {
+            ResponseMode::Local
+        } else {
+            ResponseMode::Cloud
+        };
+        let mut answer = Self::new(protocol)?;
+        answer.source = Some(AnswerSource {
+            events: AgentReader::response(response, Vec::new(), mode)?,
+            outcome,
+            key,
+            cancel,
+            local_error,
+        });
+        Ok(answer)
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<String>> {
+        let Some(mut source) = self.source.take() else {
+            return Ok(None);
+        };
+        let result = self.read_with(
+            py,
+            || source.events.read(py, true),
+            source.outcome.bind(py),
+            source.key.bind(py).to_str()?,
+            source.cancel.bind(py),
+        );
+        match result {
+            Ok(Some(piece)) => {
+                self.source = Some(source);
+                Ok(Some(piece))
+            }
+            Ok(None) if self.ended => Ok(None),
+            Ok(None) => {
+                let error = match source.local_error {
+                    Some(errors) => errors
+                        .bind(py)
+                        .call1(("unavailable", "поток локальной модели оборвался"))?,
+                    None => py
+                        .import("cleaner.egress")?
+                        .call_method1("ProviderError", ("поток ответа оборвался до конца",))?,
+                };
+                Err(PyErr::from_value(error))
+            }
+            Err(error) => {
+                if let Some(errors) = source.local_error
+                    && error
+                        .is_instance(py, &py.import("cleaner.egress")?.getattr("ProviderError")?)
+                {
+                    return Err(PyErr::from_value(errors.bind(py).call1((
+                        "bad_response",
+                        "локальная модель отказала или превысила предел ответа",
+                    ))?));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        self.source = None;
     }
 
     fn read_from(
@@ -337,46 +554,21 @@ impl ModelAnswer {
         cancel: &Obj<'_>,
     ) -> PyResult<Option<String>> {
         let py = events.py();
-        while !self.stopped {
-            let Some(event) = events.clone().next().transpose()? else {
-                self.stopped = true;
-                break;
-            };
-            if !cancel.is_none() && cancel.call_method0("is_set")?.is_truthy()? {
-                self.ended = true;
-                self.stopped = true;
-                self.pending.clear();
-                return Ok(None);
-            }
-            let event = if event.is(done) {
-                py.None().into_bound(py)
-            } else {
-                event
-            };
-            let (piece, stop) = match self.advance(&event, outcome, key) {
-                Ok(result) => result,
-                Err(err) if err.is_instance_of::<PyValueError>(py) => {
-                    return malformed(py, err, false);
-                }
-                Err(err)
-                    if err.is_instance(
-                        py,
-                        &py.import("cleaner.egress")?.getattr("ProviderError")?,
-                    ) =>
-                {
-                    return Err(PyErr::from_value(
-                        py.import("cleaner.egress.cloud")?
-                            .call_method1("_scrub", (err.value(py), key))?,
-                    ));
-                }
-                Err(err) => return Err(err),
-            };
-            self.stopped = stop;
-            if !piece.is_empty() {
-                return Ok(Some(piece));
-            }
-        }
-        Ok((self.ended && !self.pending.is_empty()).then(|| std::mem::take(&mut self.pending)))
+        self.read_with(
+            py,
+            || {
+                Ok(events.clone().next().transpose()?.map(|event| {
+                    if event.is(done) {
+                        py.None().into_bound(py)
+                    } else {
+                        event
+                    }
+                }))
+            },
+            outcome,
+            key,
+            cancel,
+        )
     }
 
     fn advance(
@@ -463,7 +655,55 @@ impl ModelAnswer {
     }
 }
 
+impl ModelAnswer {
+    fn read_with<'py>(
+        &mut self,
+        py: Python<'py>,
+        mut next: impl FnMut() -> PyResult<Option<Obj<'py>>>,
+        outcome: &Obj<'py>,
+        key: &str,
+        cancel: &Obj<'py>,
+    ) -> PyResult<Option<String>> {
+        while !self.stopped {
+            let Some(event) = next()? else {
+                self.stopped = true;
+                break;
+            };
+            if !cancel.is_none() && cancel.call_method0("is_set")?.is_truthy()? {
+                self.ended = true;
+                self.stopped = true;
+                self.pending.clear();
+                return Ok(None);
+            }
+            let (piece, stop) = match self.advance(&event, outcome, key) {
+                Ok(result) => result,
+                Err(err) if err.is_instance_of::<PyValueError>(py) => {
+                    return malformed(py, err, false);
+                }
+                Err(err)
+                    if err.is_instance(
+                        py,
+                        &py.import("cleaner.egress")?.getattr("ProviderError")?,
+                    ) =>
+                {
+                    return Err(transport::scrubbed(err.value(py), key)?);
+                }
+                Err(err) => return Err(err),
+            };
+            self.stopped = stop;
+            if !piece.is_empty() {
+                return Ok(Some(piece));
+            }
+        }
+        Ok((self.ended && !self.pending.is_empty()).then(|| std::mem::take(&mut self.pending)))
+    }
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Connection>()?;
+    m.add("openai_provider", ProviderProtocol(Protocol::Chat))?;
+    m.add("anthropic_provider", ProviderProtocol(Protocol::Anthropic))?;
+    m.add("responses_provider", ProviderProtocol(Protocol::Responses))?;
     m.add_class::<AgentProviderStream>()?;
     m.add_class::<ModelAnswer>()?;
     export!(m, agent_choice, agent_provider_text, agent_request);

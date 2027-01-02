@@ -2,9 +2,12 @@
 //! relative to each message, with -1 reserved for the system instructions.
 use super::{Dict, Obj, chats::request_choices, html, manual::heading, review::notice};
 use super::{
+    access::api::{authorized_chat, browser_chat},
     actions::{MISSING_CHAT, service_result},
     admin::{field, http_error},
     chats::request_selection,
+    protocol::locale::translator,
+    response::{redirect, state, web_page},
 };
 use crate::{review::Mark, service::fields};
 use pyo3::prelude::*;
@@ -26,9 +29,7 @@ fn request_page<'py>(
         "change_example",
         py.import("cleaner.service")?.getattr("_example")?,
     )?;
-    let refused = py
-        .import("cleaner.web.i18n")?
-        .call_method1("error_text", (tr, preview.getattr("refused")?))?;
+    let refused = super::errors::localized_error(tr, &preview.getattr("refused")?)?;
     page.set_item("refused", refused.extract::<&str>()?.trim_end_matches('.'))?;
     let mut skipped = vec![];
     for pair in preview.getattr("skipped")?.try_iter()? {
@@ -137,20 +138,21 @@ fn request_page<'py>(
 
 #[pyfunction]
 fn transfer_page<'py>(
-    state: &Obj<'py>,
+    request: &Obj<'py>,
     chat: &str,
+    viewer: &Obj<'py>,
     roles: &Dict<'py>,
-    tr: &Obj<'py>,
     max_pages: usize,
     manual: bool,
-) -> PyResult<Dict<'py>> {
+) -> PyResult<Obj<'py>> {
+    let shown = browser_chat(request, chat, viewer, false, true)?;
+    let state = state(request)?;
     let py = state.py();
     let service = state.getattr("service")?;
     let repo = state.getattr("repo")?;
     let excluded = repo.call_method1("excluded_seqs", (chat,))?;
-    let request =
-        service.call_method1(if manual { "manual" } else { "outgoing" }, (chat, excluded));
-    let preview = match request {
+    let result = service.call_method1(if manual { "manual" } else { "outgoing" }, (chat, excluded));
+    let preview = match result {
         Err(err)
             if manual
                 && err.is_instance(py, &py.import("cleaner.service")?.getattr("EditRefused")?) =>
@@ -164,7 +166,15 @@ fn transfer_page<'py>(
         other => service_result(py, other, 409, MISSING_CHAT)?,
     };
     let items = repo.call_method1("items", (chat,))?;
-    let page = request_page(&preview, &items, roles, tr, max_pages, manual)?;
+    let page = request_page(
+        &preview,
+        &items,
+        roles,
+        &translator(request)?,
+        max_pages,
+        manual,
+    )?;
+    page.set_item("chat", shown)?;
     page.set_item("back", if manual { "manual" } else { "send" })?;
     page.set_item(
         "request_changes",
@@ -176,10 +186,10 @@ fn transfer_page<'py>(
     } else {
         page.set_item("provider", preview.getattr("provider")?)?;
     }
-    Ok(page)
+    let name = if manual { "manual.html" } else { "send.html" };
+    web_page(request, name, viewer, 200, Some(&page))
 }
 
-#[pyfunction]
 fn choose_provider(service: &Obj<'_>, chat: &str, form: &Dict<'_>) -> PyResult<()> {
     let choice = field(form, "choice")?;
     let (provider, model) = choice.split_once('|').unwrap_or((&choice, ""));
@@ -191,7 +201,6 @@ fn choose_provider(service: &Obj<'_>, chat: &str, form: &Dict<'_>) -> PyResult<(
     Ok(())
 }
 
-#[pyfunction]
 fn remember_copy(state: &Obj<'_>, session: &str, chat: &str, form: &Dict<'_>) -> PyResult<()> {
     let service = state.getattr("service")?;
     let card = field(form, "card")?;
@@ -219,7 +228,6 @@ fn remember_copy(state: &Obj<'_>, session: &str, chat: &str, form: &Dict<'_>) ->
     Ok(())
 }
 
-#[pyfunction]
 fn select_items(
     repo: &Obj<'_>,
     chat: &str,
@@ -279,19 +287,58 @@ fn send_message(
     Ok(format!("/chats/{chat}/advanced#item-{item}"))
 }
 
-#[pyfunction]
 fn stop_message(service: &Obj<'_>, chat: &str, item: &str) -> PyResult<String> {
     let result = service.call_method1("stop", (chat, item));
     service_result(service.py(), result, 409, "Ответ уже получен или не найден")?;
     Ok(format!("/chats/{chat}/advanced#item-{item}"))
 }
 
+// Only the registered POST endpoint chooses the action. Form data cannot
+// switch a local confirmation to a cloud send or authorize another chat.
+#[pyfunction]
+#[pyo3(signature=(request, chat, viewer, form, action, item=None))]
+fn transfer_action<'py>(
+    request: &Obj<'py>,
+    chat: &str,
+    viewer: &Obj<'py>,
+    form: &Dict<'py>,
+    action: &str,
+    item: Option<&str>,
+) -> PyResult<Obj<'py>> {
+    let py = request.py();
+    let state = state(request)?;
+    let repo = state.getattr("repo")?;
+    authorized_chat(&repo, chat, viewer, true, false, action != "stop")?;
+    let target = match (action, item) {
+        ("provider", None) => {
+            choose_provider(&state.getattr("service")?, chat, form)?;
+            format!("/chats/{chat}/advanced")
+        }
+        ("copied", None) => {
+            let session = viewer.getattr("session")?.getattr("token_hash")?;
+            remember_copy(&state, session.extract()?, chat, form)?;
+            return py
+                .import("fastapi.responses")?
+                .call_method1("Response", (py.None(), 204));
+        }
+        ("request", _) => select_items(&repo, chat, form, item)?,
+        ("stop", Some(id)) => stop_message(&state.getattr("service")?, chat, id)?,
+        ("send" | "ask-local", None) => {
+            let user = viewer.getattr("user")?.getattr("id")?;
+            send_message(&state, chat, user.extract()?, form, action == "ask-local")?
+        }
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Invalid transfer action",
+            ));
+        }
+    };
+    redirect(py, &target)
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(transfer_page, m)?)?;
-    m.add_function(wrap_pyfunction!(choose_provider, m)?)?;
-    m.add_function(wrap_pyfunction!(remember_copy, m)?)?;
-    m.add_function(wrap_pyfunction!(select_items, m)?)?;
+    m.add_function(wrap_pyfunction!(transfer_action, m)?)?;
     m.add_function(wrap_pyfunction!(send_message, m)?)?;
-    m.add_function(wrap_pyfunction!(stop_message, m)?)?;
     m.add_function(wrap_pyfunction!(request_page, m)?)
 }

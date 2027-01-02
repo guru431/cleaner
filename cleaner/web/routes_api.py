@@ -15,7 +15,7 @@ from cleaner.integration import IntegrationService
 from cleaner.core.restore import StreamRestorer, restore as restore_text
 from cleaner.web.answers import answer_stream
 from cleaner.web.deps import (
-    MAX_BODY_BYTES, ApiCaller, Upload, api_chat, api_writable_chat, bearer_token, get_api_caller, get_api_upload,
+    MAX_BODY_BYTES, ApiCaller, Upload, api_chat, api_writable_chat, get_api_caller, get_api_upload,
     repo_of, service_of,
 )
 from cleaner.web.jobs import MAX_WAIT
@@ -30,7 +30,6 @@ def _client_scope(request: Request, caller: ApiCaller = Depends(get_api_caller))
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(_client_scope)])
 deletion_router = APIRouter(prefix="/api/v1")
 _TITLE = 200
-_WORKING = ("queued", "running")
 _POLL = 0.2                 # как часто маршрут texts смотрит, готов ли текст, пока ждёт wait секунд
 _RECEIPT_LIMIT = MAX_BODY_BYTES - len(b'{"receipt": ""}')  # ASCII base64 + стандартная JSON-обёртка
 
@@ -42,12 +41,7 @@ class Body(BaseModel):
     @field_validator("*")
     @classmethod
     def _utf_8(cls, value: object) -> object:
-        if isinstance(value, str):
-            try:
-                value.encode("utf-8")
-            except UnicodeEncodeError:
-                raise ValueError("строка не в UTF-8") from None
-        return value
+        return rust.api_field(value)
 
 
 class ChatIn(Body):
@@ -161,9 +155,7 @@ def replacements(item, state: ChatState) -> list[dict]:
     return rust.api_replacements(item.spans, state.entities)
 
 
-def _status(request: Request, chat_id: str, item_id: str) -> str | None:
-    """Статус элемента; None — его нет (чат удалили, пока текст ждал)."""
-    return repo_of(request).item_status(chat_id, item_id)
+_status = rust.api_item_status
 
 
 @router.post("/chats")
@@ -180,7 +172,7 @@ def chats(request: Request, caller: ApiCaller = Depends(get_api_caller)) -> Resp
 @deletion_router.delete("/chats/{chat_id}")
 def delete_chat(request: Request, chat_id: str) -> Response:
     """FR-1.4 без подтверждения: вызов и есть подтверждение."""
-    rust.api_delete(request, chat_id, bearer_token(request), get_api_caller)
+    rust.api_delete(request, chat_id)
     return Response(status_code=204)
 
 
@@ -190,13 +182,11 @@ async def add_text(request: Request, chat_id: str, body: TextIn, caller: ApiCall
     занимая поток пула; не дождался — 202 и опрос GET …/items/{item_id}."""
     item_id = await run_in_threadpool(rust.api_input, request.app.state, chat_id, caller, body, False)
     deadline = time.monotonic() + body.wait
-    while (status := await run_in_threadpool(_status, request, chat_id, item_id)) in _WORKING:
-        if time.monotonic() >= deadline:
-            return JSONResponse({"item_id": item_id, "status": status}, status_code=202)
+    while True:
+        response = await run_in_threadpool(rust.api_poll, request, chat_id, item_id, deadline, time.monotonic)
+        if response is not None:
+            return response
         await asyncio.sleep(_POLL)
-    if status is None:
-        raise HTTPException(404, "Чат не найден")
-    return JSONResponse(await run_in_threadpool(rust.api_item, service_of(request), chat_id, item_id))
 
 
 @router.post("/chats/{chat_id}/files")

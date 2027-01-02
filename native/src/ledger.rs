@@ -2,6 +2,15 @@
 //! canonical UTF-8 JSON, without top-level cache_control.
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use std::fmt::Write;
+
+pub fn hex(bytes: [u8; 32]) -> String {
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
 
 fn tag(secret: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key size");

@@ -1,11 +1,171 @@
 //! Model output handling. Only taggers and the Russian morphology
 //! dictionary need to live on the Python side.
-use super::{Input, Range, Words, digit, space};
+use super::{Input, Range, digit, space};
 use crate::text::{decimal, letter, word};
-use std::collections::HashMap;
+use std::{collections::HashSet, sync::LazyLock};
 use unicode_general_category::{GeneralCategory, get_general_category};
 
-pub type Tagged = (i64, i64, String, f64);
+pub const THRESHOLD: f64 = 0.25;
+pub const ADDRESS_GAP_MAX: usize = 40;
+
+// The two taggers have different inventories. Documents without their own
+// category go to PASSPORT. Rules 1–3 handle phones, IDs and e-mail.
+fn category(label: &str) -> Option<&'static str> {
+    Some(match label {
+        "FIRST_NAME" | "LAST_NAME" | "MIDDLE_NAME" | "name" => "person",
+        "organization" => "org",
+        "location address" => "address",
+        "STREET" | "HOUSE" => "street",
+        "COUNTRY" | "REGION" | "DISTRICT" | "CITY" => "place",
+        "DRIVER_LICENSE" | "MILITARY_ID" | "BIRTH_CERTIFICATE" => "document",
+        _ => return None,
+    })
+}
+
+// Exclude only whole GLiNER hits, never a legal form followed by a name
+// or a government agency. Keep the vocabulary native across documents.
+static NOT_ORGANIZATIONS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from([
+        "снилс",
+        "инн",
+        "кпп",
+        "огрн",
+        "огрнип",
+        "бик",
+        "окпо",
+        "оквэд",
+        "октмо",
+        "окато",
+        "егрюл",
+        "егрип",
+        "егрн",
+        "птс",
+        "стс",
+        "ву",
+        "эцп",
+        "кэп",
+        "укэп",
+        "фио",
+        "паспорт",
+        "тс",
+        "пдн",
+        "омс",
+        "дмс",
+        "осаго",
+        "каско",
+        "полис омс",
+        "полис дмс",
+        "полис осаго",
+        "полис каско",
+        "инн юрлица",
+        "инн физлица",
+        "инн организации",
+        "огрн организации",
+        "юрлицо",
+        "юрлица",
+        "физлицо",
+        "физлица",
+        "ндс",
+        "ндфл",
+        "усн",
+        "енвд",
+        "псн",
+        "осно",
+        "есхн",
+        "нпд",
+        "енс",
+        "енп",
+        "аусн",
+        "жкх",
+        "жку",
+        "егэ",
+        "огэ",
+        "гиа",
+        "дтп",
+        "орз",
+        "орви",
+        "узи",
+        "мрт",
+        "пцр",
+        "бцж",
+        "ии",
+        "ai",
+        "it",
+        "ит",
+        "hr",
+        "pr",
+        "smm",
+        "crm",
+        "llm",
+        "jwt",
+        "смс",
+        "sms",
+        "тз",
+        "пк",
+        "сша",
+        "рф",
+        "оаэ",
+        "вов",
+        "сво",
+        "банк",
+        "bank",
+        "сервер",
+        "компания",
+        "организация",
+        "фирма",
+        "офис",
+        "филиал",
+        "отдел",
+        "бухгалтерия",
+        "администрация",
+        "магазин",
+        "налоговая",
+        "ооо",
+        "оао",
+        "зао",
+        "пао",
+        "нао",
+        "ао",
+        "ип",
+        "фгуп",
+        "фгбу",
+        "фгбоу",
+        "гуп",
+        "муп",
+        "гбу",
+        "мбу",
+        "ано",
+        "нко",
+        "тоо",
+        "тсж",
+        "снт",
+        "общество с ограниченной ответственностью",
+        "акционерное общество",
+        "публичное акционерное общество",
+        "непубличное акционерное общество",
+        "закрытое акционерное общество",
+        "открытое акционерное общество",
+        "llc",
+        "ltd",
+        "inc",
+        "gmbh",
+        "jsc",
+        "plc",
+    ])
+});
+
+#[cfg_attr(
+    feature = "python",
+    pyclass(frozen, eq, get_all, module = "cleaner.core.detect.ner")
+)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub start: i64,
+    pub end: i64,
+    pub label: String,
+    pub score: f64,
+}
+
 pub type Prediction = (usize, usize, &'static str, f64);
 
 pub fn chunks(count: usize, size: usize, overlap: usize) -> Option<Vec<Range>> {
@@ -74,29 +234,27 @@ struct Hit<'a> {
     score: f64,
 }
 
-pub struct Rules {
-    pub categories: HashMap<String, String>,
-    pub threshold: f64,
-    pub not_org: Words,
-    pub headers: Words,
-    pub months: Words,
-    pub gap: usize,
-}
-
-fn joined<'a>(input: &Input<'_>, tags: &'a [Tagged], rules: &'a Rules) -> Vec<Hit<'a>> {
+fn joined<'a>(input: &Input<'_>, tags: &'a [Found]) -> Vec<Hit<'a>> {
     let mut hits = tags
         .iter()
-        .filter_map(|(a, b, label, score)| {
-            let category = rules.categories.get(label)?;
-            let (start, end) = (usize::try_from(*a).ok()?, usize::try_from(*b).ok()?);
-            (*score >= rules.threshold && start < end && input.byte(end).is_some()).then_some(Hit {
-                start,
-                end,
-                label,
-                category,
-                score: *score,
-            })
-        })
+        .filter_map(
+            |Found {
+                 start,
+                 end,
+                 label,
+                 score,
+             }| {
+                let category = category(label)?;
+                let (start, end) = (usize::try_from(*start).ok()?, usize::try_from(*end).ok()?);
+                (*score >= THRESHOLD && start < end && input.byte(end).is_some()).then_some(Hit {
+                    start,
+                    end,
+                    label,
+                    category,
+                    score: *score,
+                })
+            },
+        )
         .collect::<Vec<_>>();
     hits.sort_by_key(|h| (h.start, h.end));
     let mut out: Vec<Hit<'_>> = vec![];
@@ -136,7 +294,6 @@ fn table<E>(
     input: &Input<'_>,
     hit: &Hit<'_>,
     s: &str,
-    rules: &Rules,
     noun: &impl Fn(&str, bool) -> Result<bool, E>,
 ) -> Result<bool, E> {
     if !matches!(hit.label, "name" | "organization") || !table_case(s) {
@@ -160,7 +317,10 @@ fn table<E>(
     if let Some(end) = after(4096).find('\n')
         && separator.is_match(&input.after(hit.end).unwrap()[end + 1..])
     {
-        return Ok(rules.headers.contains(&s.to_lowercase()));
+        return Ok(matches!(
+            s.to_lowercase().as_str(),
+            "месяц" | "продажи" | "товар" | "цена" | "количество" | "стоимость" | "сумма"
+        ));
     }
     let mut lines = before(4096).rsplit('\n');
     let column = lines.next().unwrap().matches('|').count();
@@ -170,7 +330,21 @@ fn table<E>(
                 break;
             };
             return Ok(match label.trim_matches(space).to_lowercase().as_str() {
-                "месяц" => rules.months.contains(&s.to_lowercase()),
+                "месяц" => matches!(
+                    s.to_lowercase().as_str(),
+                    "январь"
+                        | "февраль"
+                        | "март"
+                        | "апрель"
+                        | "май"
+                        | "июнь"
+                        | "июль"
+                        | "август"
+                        | "сентябрь"
+                        | "октябрь"
+                        | "ноябрь"
+                        | "декабрь"
+                ),
                 "товар" => hit.label == "organization" && noun(s, true)?,
                 _ => false,
             });
@@ -299,22 +473,21 @@ fn addresses(input: &Input<'_>, mut parts: Vec<Hit<'_>>, gap: usize, out: &mut V
 
 pub fn detect<E>(
     text: &str,
-    models: &[Vec<Tagged>],
-    rules: &Rules,
+    models: &[Vec<Found>],
     noun: impl Fn(&str, bool) -> Result<bool, E>,
 ) -> Result<Vec<Prediction>, E> {
     let input = Input::new(text);
     let mut russian = vec![false; text.len()];
     let mut hits = vec![];
     for results in models {
-        for hit in joined(&input, results, rules) {
+        for hit in joined(&input, results) {
             let s = input.slice((hit.start, hit.end)).unwrap();
             let value = s.trim_matches(|c| " \t\r\n.,;:!?\"'«»„“”()".contains(c));
-            if table(&input, &hit, value, rules, &noun)? || technical(&input, &hit, value) {
+            if table(&input, &hit, value, &noun)? || technical(&input, &hit, value) {
                 continue;
             }
             if hit.category == "org"
-                && (rules.not_org.contains(&value.to_lowercase())
+                && (NOT_ORGANIZATIONS.contains(value.to_lowercase().as_str())
                     || (s == s.to_lowercase() && !s.chars().any(digit) && noun(s, false)?))
             {
                 continue;
@@ -348,12 +521,161 @@ pub fn detect<E>(
         };
         out.push((hit.start, hit.end, kind, hit.score));
     }
-    addresses(&input, places, rules.gap, &mut out);
+    addresses(&input, places, ADDRESS_GAP_MAX, &mut out);
     Ok(out)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_labels_filter_documents_and_merge_predictions() {
+        let found = |start, end, label: &str| Found {
+            start,
+            end,
+            label: label.into(),
+            score: THRESHOLD,
+        };
+        let values = vec![
+            found(0, 3, "organization"),
+            found(4, 6, "FIRST_NAME"),
+            found(6, 8, "FIRST_NAME"),
+            found(9, 10, "EMAIL"),
+            found(11, 12, "MILITARY_ID"),
+        ];
+        let result = detect("ООО Иван X У", &[values], |_, _| Ok::<_, ()>(false)).unwrap();
+        assert_eq!(
+            result,
+            [(4, 8, "PERSON", THRESHOLD), (11, 12, "PASSPORT", THRESHOLD)]
+        );
+    }
+}
+
 #[cfg(feature = "python")]
-use pyo3::prelude::*;
+use pyo3::{
+    prelude::*,
+    types::{PyList, PyTuple},
+};
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl Found {
+    #[new]
+    fn new(start: i64, end: i64, label: String, score: f64) -> Self {
+        Self {
+            start,
+            end,
+            label,
+            score,
+        }
+    }
+
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        (self.start, self.end, &self.label, self.score)
+            .into_pyobject(py)?
+            .hash()
+    }
+}
+
+#[cfg(feature = "python")]
+#[pyclass(module = "cleaner.core.detect.ner")]
+struct NerLayer {
+    #[pyo3(get)]
+    taggers: Py<PyTuple>,
+    #[pyo3(get, set)]
+    progress: Option<Py<PyAny>>,
+}
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl NerLayer {
+    #[new]
+    #[pyo3(signature=(taggers, progress=None))]
+    fn new(taggers: &Bound<'_, PyAny>, progress: Option<Py<PyAny>>) -> PyResult<Self> {
+        let taggers = taggers
+            .py()
+            .get_type::<PyTuple>()
+            .call1((taggers,))?
+            .cast_into()?
+            .unbind();
+        Ok(Self { taggers, progress })
+    }
+
+    #[classattr]
+    fn name() -> &'static str {
+        "ner"
+    }
+
+    #[pyo3(signature=(text, ctx=None))]
+    fn detect<'py>(
+        &self,
+        py: Python<'py>,
+        text: &str,
+        ctx: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let _ = ctx;
+        let api = py.import("cleaner.core.detect.ner")?;
+        let options = pyo3::types::PyDict::new(py);
+        if let Some(progress) = &self.progress
+            && progress.bind(py).is_truthy()?
+        {
+            options.set_item("progress", progress)?;
+        }
+        let mut tagged = vec![];
+        for tagger in self.taggers.bind(py) {
+            let mut rows = vec![];
+            let model = tagger.call_method("tag", (text,), Some(&options))?;
+            for item in model.try_iter()? {
+                let item = item?;
+                rows.push(if let Ok(found) = item.cast::<Found>() {
+                    found.get().clone()
+                } else {
+                    Found {
+                        start: item.getattr("start")?.extract()?,
+                        end: item.getattr("end")?.extract()?,
+                        label: item.getattr("label")?.extract()?,
+                        score: item.getattr("score")?.extract()?,
+                    }
+                });
+            }
+            tagged.push(rows);
+        }
+        let hits = detect(text, &tagged, |s, inanimate| -> PyResult<bool> {
+            Ok(api.call_method1("common_nouns", (s,))?.is_truthy()?
+                && (!inanimate
+                    || !api
+                        .call_method1("animate", (s.to_lowercase(),))?
+                        .is_truthy()?))
+        })?;
+        let out = PyList::empty(py);
+        let entity = api.getattr("EntityType")?;
+        for (start, end, kind, score) in hits {
+            out.append(super::Span::new(
+                start,
+                end,
+                entity.getattr(kind)?.unbind(),
+                "ner".into(),
+                score,
+                false,
+                true,
+            ))?;
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(feature = "python")]
+pub(crate) fn split_tokens(text: &str, splitter: &Bound<'_, PyAny>) -> PyResult<Vec<Range>> {
+    splitter
+        .call1((text,))?
+        .try_iter()?
+        .map(|token| {
+            let token = token?;
+            Ok((token.get_item(1)?.extract()?, token.get_item(2)?.extract()?))
+        })
+        .collect()
+}
 
 #[cfg(feature = "python")]
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -363,20 +685,30 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
 
     #[pyfunction]
+    #[pyo3(signature=(text,size=200,overlap=40,*,splitter=None))]
     fn model_windows(
         py: Python<'_>,
         text: &str,
         size: usize,
         overlap: usize,
-        tokens: Option<Vec<Range>>,
+        splitter: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<Range>> {
+        let tokens = splitter.map(|s| split_tokens(text, s)).transpose()?;
         py.detach(|| windows(text, size, overlap, tokens))
             .ok_or_else(super::invalid)
     }
 
     #[pyfunction]
-    fn model_passwords(py: Python<'_>, text: &str, ranges: Vec<Range>) -> PyResult<Vec<bool>> {
-        py.detach(|| passwords(text, &ranges))
+    fn model_identifier(py: Python<'_>, text: &str, span: &Bound<'_, PyAny>) -> PyResult<bool> {
+        if !matches!(span.getattr("type")?.extract::<&str>()?, "PERSON" | "ORG") {
+            return Ok(false);
+        }
+        let range = (
+            span.getattr("start")?.extract()?,
+            span.getattr("end")?.extract()?,
+        );
+        py.detach(|| passwords(text, &[range]))
+            .map(|flags| flags[0])
             .ok_or_else(super::invalid)
     }
 
@@ -414,60 +746,13 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         Ok(filtered)
     }
 
-    #[pyfunction]
-    fn detect_ner<'py>(
-        text: &str,
-        models: (Bound<'py, PyAny>, Bound<'py, PyAny>),
-        categories: HashMap<String, String>,
-        threshold: f64,
-        lists: (Words, Words, Words),
-        gap: usize,
-        adapters: (Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>),
-    ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
-        let (taggers, progress) = models;
-        let (noun, span, entity) = adapters;
-        let py = taggers.py();
-        let options = pyo3::types::PyDict::new(py);
-        if progress.is_truthy()? {
-            options.set_item("progress", progress)?;
-        }
-        let (not_org, headers, months) = lists;
-        let rules = Rules {
-            categories,
-            threshold,
-            not_org,
-            headers,
-            months,
-            gap,
-        };
-        let mut tagged = vec![];
-        for tagger in taggers.try_iter()? {
-            let mut rows = vec![];
-            let model = tagger?.call_method("tag", (text,), Some(&options))?;
-            for item in model.try_iter()? {
-                let item = item?;
-                rows.push((
-                    item.getattr("start")?.extract()?,
-                    item.getattr("end")?.extract()?,
-                    item.getattr("label")?.extract()?,
-                    item.getattr("score")?.extract()?,
-                ));
-            }
-            tagged.push(rows);
-        }
-        let hits = detect(text, &tagged, &rules, |s, inanimate| {
-            noun.call1((s, inanimate))?.extract()
-        })?;
-        let out = pyo3::types::PyList::empty(py);
-        for (start, end, kind, score) in hits {
-            out.append(span.call1((start, end, entity.call1((kind,))?, "ner", score))?)?;
-        }
-        Ok(out)
-    }
+    m.add_class::<Found>()?;
+    m.add_class::<NerLayer>()?;
+    m.add("NER_THRESHOLD", THRESHOLD)?;
+    m.add("ADDRESS_GAP_MAX", ADDRESS_GAP_MAX)?;
     m.add_function(wrap_pyfunction!(model_chunks, m)?)?;
     m.add_function(wrap_pyfunction!(model_windows, m)?)?;
-    m.add_function(wrap_pyfunction!(model_passwords, m)?)?;
+    m.add_function(wrap_pyfunction!(model_identifier, m)?)?;
     m.add_function(wrap_pyfunction!(visible_model_hits, m)?)?;
-    m.add_function(wrap_pyfunction!(detect_ner, m)?)?;
     Ok(())
 }

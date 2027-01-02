@@ -12,6 +12,7 @@ type Parts = Vec<(Option<String>, String)>;
 
 #[path = "restore_engine.rs"]
 mod engine;
+pub(crate) use engine::ChatAnswers;
 
 pub struct Lookup<'py> {
     table: Dict<'py>,
@@ -140,12 +141,33 @@ impl<'py> Lookup<'py> {
 // The same boundaries index both the restored answer and its raw spelling.
 type Marked<'py> = (String, Bound<'py, PyList>, Bound<'py, PyList>);
 
-#[pyfunction]
+#[pyclass(frozen, eq, hash, get_all, module = "cleaner.core.restore")]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Segment {
+    start: usize,
+    end: usize,
+    kind: String,
+    r#type: Option<String>,
+}
+
+#[pymethods]
+impl Segment {
+    #[new]
+    #[pyo3(signature=(start, end, kind, r#type=None))]
+    fn new(start: usize, end: usize, kind: String, r#type: Option<String>) -> Self {
+        Self {
+            start,
+            end,
+            kind,
+            r#type,
+        }
+    }
+}
+
 fn restored_text<'py>(
     pieces: Vec<crate::restore::Piece>,
     answer: &Obj<'py>,
     state: &Obj<'py>,
-    segment: &Obj<'py>,
     raw: bool,
 ) -> PyResult<Marked<'py>> {
     let py = state.py();
@@ -162,32 +184,37 @@ fn restored_text<'py>(
             if let Some(token) = table.get_item(original)?
                 && let Some(entity) = entities.get_item(token.getattr("entity_id")?)?
             {
-                ty = Some(entity.getattr("type")?.getattr("value")?);
+                ty = Some(entity.getattr("type")?.getattr("value")?.extract()?);
             }
-            sources.append(segment.call1((source, original_end, &kind, &ty))?)?;
+            sources.append(Segment::new(source, original_end, kind.clone(), ty.clone()))?;
         }
-        segments.append(segment.call1((offset, end, kind, ty))?)?;
+        segments.append(Segment::new(offset, end, kind, ty))?;
     }
     Ok((result, segments, sources))
 }
 
 #[pyfunction]
-fn join_restored(pieces: &Bound<'_, PyList>, max_bytes: Option<usize>) -> PyResult<Option<String>> {
+fn join_restored(pieces: &Bound<'_, PyList>, max_bytes: Option<usize>) -> PyResult<String> {
     let mut out = String::new();
     for piece in pieces {
         let text = piece.get_item(0)?;
         let text = text.extract::<&str>()?;
         if max_bytes.is_some_and(|budget| out.len().saturating_add(text.len()) > budget) {
-            return Ok(None);
+            return Err(PyErr::from_value(
+                pieces
+                    .py()
+                    .import("cleaner.core.restore")?
+                    .call_method1("RestoreLimit", ("response_expansion_limit",))?,
+            ));
         }
         out.push_str(text);
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     engine::register(m)?;
-    m.add_function(wrap_pyfunction!(restored_text, m)?)?;
+    m.add_class::<Segment>()?;
     m.add_function(wrap_pyfunction!(join_restored, m)?)?;
     Ok(())
 }

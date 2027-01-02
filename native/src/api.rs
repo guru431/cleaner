@@ -173,9 +173,16 @@ fn receipt_references(
     blocks: Vec<Dict<'_>>,
     messages: Vec<Dict<'_>>,
 ) -> PyResult<(Vec<String>, Vec<String>)> {
+    receipt_indices(&blocks, &messages)
+}
+
+pub(crate) fn receipt_indices(
+    blocks: &[Dict<'_>],
+    messages: &[Dict<'_>],
+) -> PyResult<(Vec<String>, Vec<String>)> {
     let mut incoming = vec![];
     let mut outgoing = vec![];
-    for block in &blocks {
+    for block in blocks {
         if required(block, "direction")?.eq("in")? {
             incoming.push(required(block, "digest")?.extract()?);
         }
@@ -237,6 +244,14 @@ fn receipt_messages<'py>(
     messages: Vec<Dict<'py>>,
     wire: &Obj<'py>,
 ) -> PyResult<Bound<'py, PyList>> {
+    assemble_receipt(py, messages, |index| wire.call1((index,)))
+}
+
+pub(crate) fn assemble_receipt<'py>(
+    py: Python<'py>,
+    messages: Vec<Dict<'py>>,
+    wire: impl Fn(Obj<'py>) -> PyResult<Obj<'py>>,
+) -> PyResult<Bound<'py, PyList>> {
     let shown = PyList::empty(py);
     for message in messages {
         let row = PyDict::new(py);
@@ -247,7 +262,7 @@ fn receipt_messages<'py>(
         } else {
             let mut text = String::new();
             for (i, index) in required(&message, "blocks")?.try_iter()?.enumerate() {
-                let node = wire.call1((index?,))?;
+                let node = wire(index?)?;
                 append_node(&mut text, &node)?;
                 if i == 0
                     && role.eq("tool")?
@@ -268,12 +283,12 @@ fn receipt_messages<'py>(
             {
                 let tools = PyList::empty(py);
                 for i in calls.try_iter()? {
-                    tools.append(wire.call1((i?,))?)?;
+                    tools.append(wire(i?)?)?;
                 }
                 row.set_item("tool_calls", tools)?;
             }
             if let Some(i) = message.get_item("reasoning")? {
-                row.set_item("reasoning_content", wire.call1((i,))?)?;
+                row.set_item("reasoning_content", wire(i)?)?;
             }
         }
         shown.append(row)?;

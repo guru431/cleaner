@@ -240,3 +240,17 @@ def test_long_frozen_content_keeps_all_fields_in_the_identity():
     assert digest({"content": payload + "!", "id": "test"}) != original
     assert digest({"content": payload, "id": "other"}) != original
     assert digest({"output": payload, "id": "test"}) != original
+
+
+def test_frozen_unknown_fields_are_bound_to_their_protocol_key():
+    from cleaner.core.agent.coverage import identity
+
+    def field(name):
+        return walk.Unit(("messages", 0, name), "user", "other", {"value": "sample"})
+
+    left = field("extra")
+    right = field("alternate")
+    assert left.keyed and right.keyed and left != right
+    assert identity(left) == identity(field("extra"))
+    assert identity(left) != identity(right)
+    assert not field(1).keyed

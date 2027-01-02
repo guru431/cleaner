@@ -5,6 +5,7 @@ use super::{
     Dict, Obj,
     admin::{field, http_error},
     casefold, index,
+    response::{redirect, state, web_page},
     settings::{dictionary_csv, dictionary_page},
 };
 use crate::{
@@ -124,6 +125,39 @@ fn dictionary_view<'py>(
         "q"=>search.trim_matches(space),"first"=>(number-1)*size+1,
         "number"=>number,"pages"=>pages,"query"=>callback!(py,dictionary_query,group,code),"focus"=>focus),
     )
+}
+
+#[pyfunction]
+fn dictionary_response<'py>(
+    request: &Obj<'py>,
+    viewer: &Obj<'py>,
+    form: Option<&Dict<'py>>,
+) -> PyResult<Obj<'py>> {
+    let (params, search) = if let Some(fields) = form {
+        if let Some(target) = dictionary_search_target(fields)? {
+            return redirect(request.py(), &target);
+        }
+        (fields.as_any().clone(), field(fields, "q")?)
+    } else {
+        // Never allow a URL to carry a query with private dictionary values.
+        (request.getattr("query_params")?, String::new())
+    };
+    let filters = (
+        params.call_method1("get", ("list", ""))?,
+        params.call_method1("get", ("type", ""))?,
+        params.call_method1("get", ("page", "1"))?,
+    );
+    let fields = dictionary_view(
+        &state(request)?.getattr("repo")?,
+        (
+            filters.0.extract()?,
+            filters.1.extract()?,
+            filters.2.extract()?,
+            &search,
+            "",
+        ),
+    )?;
+    web_page(request, "dictionary.html", viewer, 200, Some(&fields))
 }
 
 fn return_to<'py>(form: &Dict<'py>, id: &str) -> PyResult<Option<Dict<'py>>> {
@@ -427,7 +461,6 @@ fn dictionary_import<'py>(
 // A global dictionary write can succeed before reprocessing this chat
 // fails. Offer to retry only the refresh, without replaying the write or
 // reflecting the submitted dictionary contents in the recovery form.
-#[pyfunction]
 fn review_dictionary<'py>(
     state: &Obj<'py>,
     chat: &str,
@@ -442,9 +475,7 @@ fn review_dictionary<'py>(
         .call_method1("refresh", (chat, actor));
     match result {
         Err(err) if err.is_instance(py, &py.import("cleaner.service")?.getattr("EditRefused")?) => {
-            let detail = py
-                .import("cleaner.web.i18n")?
-                .call_method1("error_text", (tr, err.value(py).str()?))?;
+            let detail = super::errors::localized_error(tr, err.value(py).str()?.as_any())?;
             let message = super::message(
                 tr,
                 "Запись добавлена в общий словарь. Чат не обновлён. {detail}",
@@ -456,16 +487,7 @@ fn review_dictionary<'py>(
                     retry.set_item(key, value)?;
                 }
             }
-            let members = py
-                .import("cleaner.core.types")?
-                .getattr("EntityType")?
-                .getattr("__members__")?;
-            let back = super::review::review_return(
-                chat,
-                &field(form, "item_id")?,
-                &field(form, "back")?,
-                &members,
-            )?;
+            let back = super::review::review_destination(chat, form)?;
             Ok(Some(
                 fields!(py,"code"=>409,"message"=>message,"back"=>(back,"К чату"),
                 "action"=>format!("/chats/{chat}/refresh"),"action_title"=>"Повторить обновление чата","action_fields"=>retry),
@@ -476,6 +498,24 @@ fn review_dictionary<'py>(
         }
         Err(err) => Err(err),
         Ok(_) => Ok(None),
+    }
+}
+
+#[pyfunction]
+fn review_dictionary_response<'py>(
+    request: &Obj<'py>,
+    chat: &str,
+    viewer: &Obj<'py>,
+    form: &Dict<'py>,
+    tr: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let user = viewer.getattr("user")?.getattr("id")?;
+    match review_dictionary(&state(request)?, chat, user.extract()?, form, tr)? {
+        Some(failure) => web_page(request, "error.html", viewer, 409, Some(&failure)),
+        None => redirect(
+            request.py(),
+            &super::review::review_destination(chat, form)?,
+        ),
     }
 }
 
@@ -552,7 +592,6 @@ fn impact_page<'py>(
 
 // Keep the receipt and all dictionary rows in the POST response. Redirects
 // contain only fixed paths, never the entered value or the search term.
-#[pyfunction]
 fn settings_action<'py>(
     repo: &Obj<'py>,
     actor: &str,
@@ -648,9 +687,27 @@ fn settings_action<'py>(
     }
 }
 
+#[pyfunction]
+#[pyo3(signature=(request, viewer, form, action, entry_id=""))]
+fn settings_response<'py>(
+    request: &Obj<'py>,
+    viewer: &Obj<'py>,
+    form: &Dict<'py>,
+    action: &str,
+    entry_id: &str,
+) -> PyResult<Obj<'py>> {
+    let repo = state(request)?.getattr("repo")?;
+    let actor = viewer.getattr("user")?.getattr("id")?;
+    match settings_action(&repo, actor.extract()?, form, action, entry_id)? {
+        (name, Some(fields)) => web_page(request, name, viewer, 200, Some(&fields)),
+        (target, None) => redirect(request.py(), target),
+    }
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(settings_action, m)?)?;
-    m.add_function(wrap_pyfunction!(review_dictionary, m)?)?;
+    m.add_function(wrap_pyfunction!(settings_response, m)?)?;
+    m.add_function(wrap_pyfunction!(dictionary_response, m)?)?;
+    m.add_function(wrap_pyfunction!(review_dictionary_response, m)?)?;
     m.add_function(wrap_pyfunction!(dictionary_view, m)?)?;
     m.add_function(wrap_pyfunction!(dictionary_search_target, m)?)?;
     m.add_function(wrap_pyfunction!(dictionary_change, m)?)?;

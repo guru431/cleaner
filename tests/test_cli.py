@@ -69,6 +69,46 @@ def test_secret_ignores_utf8_signature_and_reads_only_the_first_line(tmp_path):
     assert cli._secret(str(password), "") == " пароль с пробелами "
 
 
+def test_native_lock_interoperates_with_the_previous_service(home, monkeypatch, clock):
+    """An update must not rotate a master key still in use by the old service."""
+    monkeypatch.setattr(cli, "SystemClock", lambda: clock)
+    monkeypatch.setenv(crypto.MASTER_KEY_ENV, init(home))
+    target = home / "other.env"
+    with (home / "data" / "cleaner.db.lock").open("a+b") as lock:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            assert main(["key", "rotate", "--env-file", str(target)]) == 1
+            assert not target.exists()
+        finally:
+            if os.name == "nt":
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+    assert main(["key", "checkpoint"]) == 0
+
+
+def test_private_write_only_cleans_up_its_own_file(tmp_path, monkeypatch):
+    target = tmp_path / "synthetic.env"
+
+    def fail(_fd):
+        raise OSError("flush failed")
+
+    monkeypatch.setattr(os, "fsync", fail)
+    with pytest.raises(OSError, match="flush failed"):
+        cli._write_private(target, b"example", durable=True)
+    assert not target.exists()
+    target.write_bytes(b"other")
+    with pytest.raises(FileExistsError):
+        cli._write_private(target, b"example", durable=True)
+    assert target.read_bytes() == b"other"
+
+
 def test_init_creates_the_database_the_key_and_the_admin(home, clock):
     key = init(home)
     repo = open_repo(home / "data" / "cleaner.db", key, clock)

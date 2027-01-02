@@ -34,12 +34,6 @@ class UpdateDrain:
         self.agents = agents
         self.path = Path(socket_path) if socket_path else None
         self.gate = rust.UpdateGate()
-        self.client: asyncio.StreamWriter | None = None
-
-    def count(self) -> int:
-        # Запрос может держать задания, а поток агента — потоки пула. Это сумма операций,
-        # которые надо дождаться, включая уже отсоединившихся HTTP-клиентов.
-        return self.gate.count(self.budget, self.agents)
 
     @asynccontextmanager
     async def listen(self):
@@ -54,38 +48,28 @@ class UpdateDrain:
             yield
         finally:
             server.close()
-            if self.client is not None:
-                self.client.close()
+            if self.gate.installer is not None:
+                self.gate.installer.close()
             await server.wait_closed()
             self.path.unlink(missing_ok=True)
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
-            if self.client is not None:
-                writer.write(b"busy\n")
-                await writer.drain()
-                return
-            self.client = writer
             while True:
-                pending = self.count()
-                writer.write(f"{pending}\n".encode("ascii"))
+                report, accepted, timeout = self.gate.drain_report(writer, self.budget, self.agents)
+                writer.write(report)
                 await writer.drain()
-                if not pending:
-                    # До остановки приём закрыт. При выходе установщика сокет
-                    # закрывается и допуск возобновляется без действий оператора.
-                    if not await reader.read(1):
-                        return
-                    continue
+                if not accepted:
+                    return
                 try:
-                    if not await asyncio.wait_for(reader.read(1), timeout=0.25):
+                    if not await asyncio.wait_for(reader.read(1), timeout=timeout):
                         return
                 except TimeoutError:
                     continue
         except OSError:
             pass
         finally:
-            if self.client is writer:
-                self.client = None
+            self.gate.disconnect(writer)
             writer.close()
             try:
                 await writer.wait_closed()

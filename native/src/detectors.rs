@@ -83,9 +83,16 @@ impl<'a> Input<'a> {
 #[cfg(feature = "python")]
 #[path = "detectors_capture.rs"]
 mod capture;
+#[cfg(feature = "python")]
+#[path = "detectors_span.rs"]
+mod span;
+#[cfg(feature = "python")]
+pub(crate) use span::Span;
 #[cfg(any(feature = "python", test))]
 #[path = "detectors_merge.rs"]
 mod combine;
+#[cfg(feature = "python")]
+pub(crate) use combine::{MergedSpan, merge_findings};
 #[path = "detectors_commands.rs"]
 mod commands;
 #[path = "detectors_composed.rs"]
@@ -112,6 +119,8 @@ pub mod orgs;
 pub mod rules;
 #[path = "detectors_secrets.rs"]
 pub mod secrets;
+#[path = "detectors_vocabulary.rs"]
+mod vocabulary;
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
@@ -172,6 +181,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         pyo3::types::PyTuple::new(plugins.py(), rules)
     }
     m.add_function(wrap_pyfunction!(builtin_lists, m)?)?;
+    m.add_class::<Span>()?;
+    m.add_function(wrap_pyfunction!(span::policy_catalog, m)?)?;
     m.add_function(wrap_pyfunction!(secret_plugins, m)?)?;
     secrets::register(m)?;
     combine::register(m)?;

@@ -4,14 +4,14 @@ use super::{
     Dict, Obj,
     admin::http_error,
     http::audit_links,
-    settings::{LABEL_COUNTERS, label_report},
+    settings::{LABEL_COUNTERS, audit_chunk, label_report},
 };
 use crate::service::fields;
 use indexmap::IndexMap;
 use pyo3::{
     exceptions::{PyOverflowError, PyValueError},
     prelude::*,
-    types::{PyDict, PyList, PyTuple},
+    types::{PyDict, PyIterator, PyList, PyTuple},
 };
 
 fn day_start(zone: &Obj<'_>, value: &str, following: bool) -> PyResult<Option<String>> {
@@ -116,7 +116,6 @@ fn audit_page<'py>(
     )
 }
 
-#[pyfunction]
 fn audit_snapshot<'py>(
     state: &Obj<'py>,
     actor: &str,
@@ -130,6 +129,50 @@ fn audit_snapshot<'py>(
     let details = fields!(state.py(),"rows"=>snapshot.get_item(0)?,"filter"=>parameters(filters));
     repo.call_method("audit", ("audit_export", actor), Some(&details))?;
     Ok((snapshot.get_item(1)?, users))
+}
+
+// Yield the header exactly once, including empty selections, then one
+// snapshot batch at a time. The ASGI response owns the snapshot lifetime.
+#[pyclass(module = "_cleaner_core")]
+struct AuditCsv {
+    header: bool,
+    batches: Py<PyIterator>,
+    logins: Py<PyDict>,
+}
+
+#[pymethods]
+impl AuditCsv {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<String>> {
+        if self.header {
+            self.header = false;
+            return Ok(Some(
+                "\u{feff}time_utc,login,user_id,chat_id,event,details\r\n".into(),
+            ));
+        }
+        let Some(rows) = self.batches.bind(py).clone().next() else {
+            return Ok(None);
+        };
+        audit_chunk(&rows?, self.logins.bind(py)).map(Some)
+    }
+}
+
+#[pyfunction]
+fn audit_stream<'py>(
+    state: &Obj<'py>,
+    actor: &str,
+    filters: Filters<'_>,
+    resources: &Obj<'py>,
+) -> PyResult<AuditCsv> {
+    let (batches, logins) = audit_snapshot(state, actor, filters, resources)?;
+    Ok(AuditCsv {
+        header: true,
+        batches: batches.try_iter()?.unbind(),
+        logins: logins.unbind(),
+    })
 }
 
 #[pyfunction]
@@ -255,8 +298,8 @@ fn label_page<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(audit_stream, m)?)?;
     m.add_function(wrap_pyfunction!(audit_page, m)?)?;
-    m.add_function(wrap_pyfunction!(audit_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(label_totals, m)?)?;
     m.add_function(wrap_pyfunction!(label_page, m)?)
 }

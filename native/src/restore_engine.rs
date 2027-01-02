@@ -23,6 +23,7 @@ mod links;
 mod markup;
 #[path = "restore_session.rs"]
 mod session;
+pub(crate) use session::ChatAnswers;
 
 type Set = HashSet<String>;
 
@@ -30,7 +31,8 @@ type Set = HashSet<String>;
 struct Grammar<'py> {
     link: Obj<'py>,
     nested: Obj<'py>,
-    arguments: Obj<'py>,
+    shape: Obj<'py>,
+    tolerant: Obj<'py>,
     address: Obj<'py>,
     readers: Bound<'py, LinkReaders>,
     bare: Bound<'py, BareLinks>,

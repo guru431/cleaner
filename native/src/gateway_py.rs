@@ -9,6 +9,18 @@ use pyo3::{
 type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
 
+// Other threads can be inside Python callbacks. Release the GIL while
+// waiting for a shared service, DNS, client or response lock.
+fn locked<'a, T>(
+    py: Python<'_>,
+    mutex: &'a std::sync::Mutex<T>,
+) -> PyResult<std::sync::MutexGuard<'a, T>> {
+    use pyo3::sync::MutexExt;
+    mutex
+        .lock_py_attached(py)
+        .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("недоступно состояние шлюза"))
+}
+
 fn invalid(reason: &'static str) -> PyErr {
     PyValueError::new_err(reason)
 }
@@ -203,9 +215,13 @@ fn agent_canonical<'py>(node: &Obj<'py>) -> PyResult<Bound<'py, PyBytes>> {
     Ok(PyBytes::new(node.py(), &Format::Ledger.encode(node)?))
 }
 
+pub(crate) fn encode_json(node: &Obj<'_>) -> PyResult<Vec<u8>> {
+    Format::Sse.encode(node)
+}
+
 #[pyfunction]
 fn agent_json<'py>(node: &Obj<'py>) -> PyResult<Bound<'py, PyBytes>> {
-    Ok(PyBytes::new(node.py(), &Format::Sse.encode(node)?))
+    Ok(PyBytes::new(node.py(), &encode_json(node)?))
 }
 
 fn event_name(event: &Obj<'_>) -> PyResult<String> {
@@ -308,12 +324,16 @@ mod session;
 mod tools;
 #[path = "gateway_transport.rs"]
 mod transport;
+#[path = "gateway_upstream.rs"]
+mod upstream;
 #[path = "gateway_walk.rs"]
 mod walk;
 #[path = "gateway_watch.rs"]
 mod watch;
 #[path = "gateway_wire.rs"]
 mod wire;
+
+pub(crate) use {access::agent_model_names, body::agent_call, receipts::agent_sent};
 
 type Envelope<'py> = (
     String,
@@ -366,6 +386,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     delta::register(m)?;
     clean::register(m)?;
     transport::register(m)?;
+    upstream::register(m)?;
     egress::register(m)?;
     frames::register(m)?;
     history::register(m)?;

@@ -60,9 +60,48 @@ const GROUPS: &[(&str, Match, Option<f64>)] = &[
     ("DN", Types(&["DN"]), None),
 ];
 
+// The same immutable classification is used for control coverage, the
+// CLI and all layers. No Python dictionaries cross this boundary.
+pub(super) static RULES: std::sync::LazyLock<super::Rules> = std::sync::LazyLock::new(|| {
+    let titles = GROUPS
+        .iter()
+        .map(|(title, _, _)| title.to_string())
+        .collect();
+    let excluded = GROUPS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, rule, _))| matches!(rule, OutsideDictionary(_)).then_some(i))
+        .collect();
+    let mut table = super::Classes::new();
+    for kind in crate::restore::TYPES.split('|') {
+        for dictionary in [false, true] {
+            for context in ["", "free", "format_key"] {
+                let classes = GROUPS
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, (_, rule, _))| {
+                        rule.accepts(kind, dictionary, context).then_some(i)
+                    })
+                    .collect();
+                table.insert((kind.to_owned(), dictionary, context.to_owned()), classes);
+            }
+        }
+    }
+
+    super::Rules {
+        titles,
+        classes: table,
+        excluded,
+    }
+});
+
+#[cfg(feature = "python")]
+pub(super) fn targets() -> impl Iterator<Item = (&'static str, Option<f64>)> {
+    GROUPS.iter().map(|(title, _, target)| (*title, *target))
+}
+
 #[cfg(feature = "python")]
 pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
-    use super::python::RuleTable;
     use pyo3::prelude::*;
 
     #[pyclass(frozen, module = "_cleaner_core")]
@@ -83,36 +122,7 @@ pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRe
             .collect()
     }
 
-    #[pyfunction]
-    fn eval_class_table(kinds: Vec<String>) -> RuleTable {
-        let titles = GROUPS
-            .iter()
-            .map(|(title, _, _)| title.to_string())
-            .collect();
-        let excluded = GROUPS
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (_, rule, _))| matches!(rule, OutsideDictionary(_)).then_some(i))
-            .collect();
-        let mut table = super::Classes::new();
-        for kind in kinds {
-            for dictionary in [false, true] {
-                for context in ["", "free", "format_key"] {
-                    let classes = GROUPS
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, (_, rule, _))| {
-                            rule.accepts(&kind, dictionary, context).then_some(i)
-                        })
-                        .collect();
-                    table.insert((kind.clone(), dictionary, context.to_owned()), classes);
-                }
-            }
-        }
-        (titles, table, excluded)
-    }
-    m.add_function(wrap_pyfunction!(eval_classes, m)?)?;
-    m.add_function(wrap_pyfunction!(eval_class_table, m)?)
+    m.add_function(wrap_pyfunction!(eval_classes, m)?)
 }
 
 #[cfg(test)]
@@ -120,6 +130,7 @@ mod tests {
     use super::*;
     #[test]
     fn independent_dictionary_and_secret_classes() {
+        assert_eq!(RULES.titles.len(), GROUPS.len());
         let targets = |kind, origin, ctx| {
             GROUPS
                 .iter()

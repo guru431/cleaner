@@ -6,7 +6,6 @@ use std::collections::HashSet;
 #[pyfunction]
 pub(super) fn dictionary<'py>(key: &[u8], rows: &Bound<'py, PyList>) -> PyResult<Vec<Obj<'py>>> {
     let py = rows.py();
-    let factory = class(py, "DictionaryRow")?;
     let entity = class(py, "EntityType")?;
     rows.iter()
         .map(|row| {
@@ -32,16 +31,20 @@ pub(super) fn dictionary<'py>(key: &[u8], rows: &Bound<'py, PyList>) -> PyResult
                 &row.get_item("comment_enc")?,
                 &format!("dictionary.comment:{id}"),
             )?;
-            factory.call1((
-                id,
-                row.get_item("list")?,
-                kind,
-                value,
-                aliases.cast::<PyList>()?.to_tuple(),
-                comment,
-                row.get_item("inflect")?.is_truthy()?,
-                row.get_item("created_at")?,
-            ))
+            Ok(Bound::new(
+                py,
+                records::DictionaryRow {
+                    id,
+                    list: row.get_item("list")?.extract()?,
+                    r#type: kind.map(Bound::unbind),
+                    value: value.extract()?,
+                    aliases: aliases.cast::<PyList>()?.to_tuple().unbind(),
+                    comment: comment.extract()?,
+                    inflect: row.get_item("inflect")?.is_truthy()?,
+                    created_at: row.get_item("created_at")?.extract()?,
+                },
+            )?
+            .into_any())
         })
         .collect()
 }
@@ -212,7 +215,6 @@ pub(super) fn add_pattern(
 
 #[pyfunction]
 pub(super) fn patterns<'py>(key: &[u8], rows: &Bound<'py, PyList>) -> PyResult<Vec<Obj<'py>>> {
-    let factory = class(rows.py(), "PatternRow")?;
     let kind = class(rows.py(), "EntityType")?;
     let mut result = Vec::with_capacity(rows.len());
     for row in rows.iter() {
@@ -227,17 +229,19 @@ pub(super) fn patterns<'py>(key: &[u8], rows: &Bound<'py, PyList>) -> PyResult<V
             &row.get_item("regex_enc")?,
             &format!("patterns.regex:{id}"),
         )?;
-        let item = factory.call1((
+        result.push(records::PatternRow {
             id,
-            &name,
-            regex,
-            kind.call1((row.get_item("type")?,))?,
-            row.get_item("enabled")?.is_truthy()?,
-        ))?;
-        result.push((name.extract::<String>()?, item));
+            name: name.extract()?,
+            regex: regex.extract()?,
+            r#type: kind.call1((row.get_item("type")?,))?.unbind(),
+            enabled: row.get_item("enabled")?.is_truthy()?,
+        });
     }
-    result.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(result.into_iter().map(|(_, item)| item).collect())
+    result.sort_by(|a, b| a.name.cmp(&b.name));
+    result
+        .into_iter()
+        .map(|row| Ok(Bound::new(rows.py(), row)?.into_any()))
+        .collect()
 }
 
 #[pyfunction]
@@ -259,7 +263,6 @@ pub(super) fn policies<'py>(rows: &Bound<'py, PyList>) -> PyResult<Obj<'py>> {
 // DictionaryRow objects. Both paths must agree on inflection and exclusions.
 pub(crate) fn dictionary_fields<'py>(rows: &Bound<'py, PyList>) -> PyResult<Dict<'py>> {
     let py = rows.py();
-    let entry = class(py, "dictionary")?.getattr("entry")?;
     let kind = class(py, "EntityType")?;
     let mut always = vec![];
     let mut never = vec![];
@@ -287,7 +290,12 @@ pub(crate) fn dictionary_fields<'py>(rows: &Bound<'py, PyList>) -> PyResult<Dict
             } else {
                 get("inflect")?
             };
-            always.push(entry.call1((ty, get("value")?, aliases, inflect))?);
+            always.push(crate::detectors::dictionary::dictionary_entry(
+                &ty,
+                &get("value")?,
+                &aliases,
+                inflect.is_truthy()?,
+            )?);
         } else if list.eq("never")? {
             for form in std::iter::once(get("value")?).chain(aliases.iter()) {
                 let stripped = form.call_method0("strip")?;

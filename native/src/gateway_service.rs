@@ -2,26 +2,85 @@
 //! provider may release the GIL, so take no Rust borrow across those calls.
 //! The short service lock protects the live snapshots and the per-chat locks.
 use super::access::service_module;
-use super::request::under;
 use super::session::AgentStateCache;
 use super::*;
 use pyo3::exceptions::PyException;
-use pyo3::types::PySet;
+use std::collections::HashSet;
+use std::sync::{Mutex, MutexGuard};
 
-#[pyclass(subclass, module = "_cleaner_core")]
+pub(super) type Receipt = (String, String, String);
+
+// Unlike a dataclass repr, the native reply does not print the body, which
+// may contain restored text or tool arguments. Streaming replies also own
+// the stop and one-shot close callbacks.
+#[pyclass(get_all, set_all, module = "_cleaner_core")]
+struct AgentReply {
+    status: u16,
+    headers: Py<PyDict>,
+    body: Option<Py<PyBytes>>,
+    events: Option<Py<PyAny>>,
+    stop: Option<Py<PyAny>>,
+    close: Option<Py<PyAny>>,
+}
+
+#[pymethods]
+impl AgentReply {
+    #[new]
+    #[pyo3(signature=(status, headers, body=None, events=None, stop=None, close=None))]
+    fn new(
+        status: u16,
+        headers: Py<PyDict>,
+        body: Option<Py<PyBytes>>,
+        events: Option<Py<PyAny>>,
+        stop: Option<Py<PyAny>>,
+        close: Option<Py<PyAny>>,
+    ) -> Self {
+        Self {
+            status,
+            headers,
+            body,
+            events,
+            stop,
+            close,
+        }
+    }
+}
+
+pub(super) fn reply<'py>(
+    status: u16,
+    headers: Dict<'py>,
+    body: Bound<'py, PyBytes>,
+) -> PyResult<Obj<'py>> {
+    let py = headers.py();
+    let reply = AgentReply::new(
+        status,
+        headers.unbind(),
+        Some(body.unbind()),
+        None,
+        None,
+        None,
+    );
+    Ok(Bound::new(py, reply)?.into_any())
+}
+
+#[derive(Default)]
+pub(super) struct ServiceState {
+    pub(super) active: HashSet<Receipt>,
+    pub(super) pruned: Option<Py<PyAny>>,
+    pub(super) pruning: bool,
+}
+
+pub(super) fn guard<'a>(service: &'a Obj<'_>) -> PyResult<MutexGuard<'a, ServiceState>> {
+    locked(service.py(), &service.cast::<AgentService>()?.get().guard)
+}
+
+#[pyclass(frozen, subclass, module = "_cleaner_core")]
 struct AgentService {
-    #[pyo3(get)]
-    _guard: Py<PyAny>,
+    guard: Mutex<ServiceState>,
     #[pyo3(get)]
     _locks: Py<PyAny>,
     #[pyo3(get)]
     _states: Py<AgentStateCache>,
-    #[pyo3(get)]
-    _active_receipts: Py<PySet>,
-    #[pyo3(get, set)]
-    _pruned: Option<Py<PyAny>>,
-    #[pyo3(get, set)]
-    _pruning: bool,
 }
 
 #[pymethods]
@@ -34,45 +93,62 @@ impl AgentService {
         _kwargs: Option<&Dict<'_>>,
     ) -> PyResult<Self> {
         Ok(Self {
-            _guard: py.import("threading")?.call_method0("Lock")?.unbind(),
+            guard: Mutex::default(),
             _locks: py
                 .import("weakref")?
                 .call_method0("WeakValueDictionary")?
                 .unbind(),
             _states: Py::new(py, AgentStateCache::default())?,
-            _active_receipts: PySet::empty(py)?.unbind(),
-            _pruned: None,
-            _pruning: false,
         })
     }
 
     fn _lock<'py>(slf: &Bound<'py, Self>, name: &str) -> PyResult<Obj<'py>> {
-        under(slf.getattr("_guard")?, || {
-            let locks = slf.getattr("_locks")?;
-            let active = locks.call_method1("get", (name,))?;
-            if !active.is_none() {
-                return Ok(active);
-            }
-            let lock = slf.py().import("threading")?.call_method0("Lock")?;
-            locks.set_item(name, &lock)?;
-            Ok(lock)
-        })
+        let _guard = guard(slf)?;
+        let locks = slf.get()._locks.bind(slf.py());
+        let active = locks.call_method1("get", (name,))?;
+        if !active.is_none() {
+            return Ok(active);
+        }
+        let lock = slf.py().import("threading")?.call_method0("Lock")?;
+        locks.set_item(name, &lock)?;
+        Ok(lock)
+    }
+
+    #[getter]
+    fn _active_receipts(slf: &Bound<'_, Self>) -> PyResult<HashSet<Receipt>> {
+        Ok(guard(slf)?.active.clone())
     }
 
     fn receipt_pending(
         slf: &Bound<'_, Self>,
-        chat_id: &str,
-        request_id: &str,
-        key_id: &str,
+        chat_id: String,
+        request_id: String,
+        key_id: String,
     ) -> PyResult<bool> {
-        under(slf.getattr("_guard")?, || {
-            slf.getattr("_active_receipts")?
-                .contains((chat_id, request_id, key_id))
-        })
+        Ok(guard(slf)?.active.contains(&(chat_id, request_id, key_id)))
     }
 
     fn _now<'py>(slf: &Bound<'py, Self>) -> PyResult<Obj<'py>> {
         slf.getattr("clock")?.call_method0("now")
+    }
+
+    #[staticmethod]
+    fn _client_scope<'py>(upstream: &Obj<'py>) -> PyResult<Obj<'py>> {
+        let module = service_module(upstream.py())?;
+        let host = module
+            .getattr("pinned")?
+            .call_method1("host_name", (upstream,))?;
+        module
+            .getattr("watch")?
+            .call_method1("request_scope", (host,))
+    }
+
+    fn _target<'py>(slf: &Bound<'py, Self>, url: &Obj<'py>) -> PyResult<Obj<'py>> {
+        let target = slf.call_method1("client_target", (url,))?;
+        service_module(slf.py())?
+            .getattr("watch")?
+            .call_method1("pin", (target.getattr("host")?, target.getattr("address")?))?;
+        Ok(target)
     }
 
     fn _prune(slf: &Bound<'_, Self>) -> PyResult<()> {
@@ -85,13 +161,13 @@ impl AgentService {
         let version = repo
             .call_method1("chat_version", (chat_id,))?
             .extract::<i64>()?;
-        let cached = under(slf.getattr("_guard")?, || {
-            Ok(slf
-                .try_borrow()?
+        let cached = {
+            let _guard = guard(slf)?;
+            slf.get()
                 ._states
                 .try_borrow_mut(py)?
-                .lookup(py, chat_id, version))
-        })?;
+                .lookup(py, chat_id, version)
+        };
         match cached {
             Some(state) => Ok((state, version).into_pyobject(py)?.into_any()),
             None => repo.call_method1("load_state", (chat_id,)),
@@ -106,12 +182,11 @@ impl AgentService {
     ) -> PyResult<()> {
         let py = slf.py();
         let limit = service_module(py)?.getattr("STATE_CACHE")?.extract()?;
-        under(slf.getattr("_guard")?, || {
-            slf.try_borrow()?
-                ._states
-                .try_borrow_mut(py)?
-                .remember(chat_id, version, state, limit)
-        })
+        let _guard = guard(slf)?;
+        slf.get()
+            ._states
+            .try_borrow_mut(py)?
+            .remember(chat_id, version, state, limit)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -250,11 +325,15 @@ impl AgentService {
                 end: end.clone().unbind(),
             },
         )?;
-        let options = PyDict::new(py);
-        options.set_item("events", events)?;
-        options.set_item("stop", upstream.getattr("abort")?)?;
-        options.set_item("close", close)?;
-        service_module(py)?.call_method("AgentReply", (200, headers), Some(&options))
+        let reply = AgentReply::new(
+            200,
+            headers.clone().unbind(),
+            None,
+            Some(events.unbind()),
+            Some(upstream.getattr("abort")?.unbind()),
+            Some(close.into_any().unbind()),
+        );
+        Ok(Bound::new(py, reply)?.into_any())
     }
 }
 
@@ -311,6 +390,7 @@ impl CheckedLayer {
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<AgentReply>()?;
     m.add_class::<AgentService>()?;
     m.add_class::<CheckedLayer>()
 }

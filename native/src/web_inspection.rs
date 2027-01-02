@@ -168,11 +168,13 @@ fn review_page<'py>(
     let pending = !item.getattr("status")?.eq("done")?;
     let page = fields!(py,"item"=>&item,"pending"=>pending,"retry"=>can_retry(&item)?);
     if pending {
-        let i18n = py.import("cleaner.web.i18n")?;
-        page.set_item("progress", i18n.call_method1("progress_text", (tr, &meta))?)?;
+        page.set_item(
+            "progress",
+            super::protocol::locale::localized_progress(tr, &meta)?,
+        )?;
         page.set_item(
             "error",
-            i18n.call_method1("error_text", (tr, meta.call_method1("get", ("error", ""))?))?,
+            super::errors::localized_error(tr, &meta.call_method1("get", ("error", ""))?)?,
         )?;
         return Ok(page);
     }

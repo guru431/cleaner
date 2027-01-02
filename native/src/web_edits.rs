@@ -6,7 +6,8 @@ use super::{
     admin::{field, http_error},
     dictionary::entity,
     message,
-    review::{edit_details, edit_version, surrogate_names},
+    response::{redirect, state, web_page},
+    review::{edit_details, edit_version, review_destination, surrogate_names},
 };
 use crate::{service::fields, text::space};
 use pyo3::{
@@ -24,7 +25,6 @@ fn labels(state: &Obj<'_>, id: &str, tr: &Obj<'_>) -> PyResult<String> {
     tr.call1(("сущность",))?.extract()
 }
 
-#[pyfunction]
 fn review_edit<'py>(
     app: &Obj<'py>,
     chat: &str,
@@ -36,6 +36,40 @@ fn review_edit<'py>(
 ) -> PyResult<Option<Dict<'py>>> {
     let result = edit(app, chat, actor, form, action, tr, names);
     super::actions::service_result(app.py(), result, 400, "Сущность не найдена")
+}
+
+#[pyfunction]
+fn edit_response<'py>(
+    request: &Obj<'py>,
+    chat: &Obj<'py>,
+    viewer: &Obj<'py>,
+    form: &Dict<'py>,
+    action: &str,
+    entity_id: &str,
+) -> PyResult<Obj<'py>> {
+    let py = request.py();
+    let id = chat.getattr("id")?;
+    let id = id.extract::<&str>()?;
+    let user = viewer.getattr("user")?.getattr("id")?;
+    let path = request.getattr("url")?.getattr("path")?;
+    let tr = super::protocol::locale::translator(request)?;
+    let names = py.import("cleaner.web.render")?.getattr("TYPE_NAMES")?;
+    let details = review_edit(
+        &state(request)?,
+        id,
+        user.extract()?,
+        form,
+        (action, entity_id, path.extract()?),
+        &tr,
+        names.cast()?,
+    )?;
+    let back = review_destination(id, form)?;
+    let Some(fields) = details else {
+        return redirect(py, &back);
+    };
+    fields.set_item("chat", chat)?;
+    fields.set_item("back", back)?;
+    web_page(request, "edit_preview.html", viewer, 200, Some(&fields))
 }
 
 fn edit<'py>(
@@ -54,10 +88,7 @@ fn edit<'py>(
     let meta = py.import("cleaner.service")?;
     let (operation, id, path) = action;
     let target = path.strip_suffix("/preview");
-    let version = edit_version(
-        &field(form, "version")?,
-        &meta.getattr("EDIT_PREVIEW_VERSION")?,
-    )?;
+    let version = edit_version(py, &field(form, "version")?)?;
     let args = fields!(py, "version"=>version,"dry"=>target.is_some());
     let item = field(form, "item_id")?;
     let value = field(form, "value")?;
@@ -223,5 +254,6 @@ fn edit<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(review_edit, m)?)
+    m.add_function(wrap_pyfunction!(edit_response, m)?)?;
+    Ok(())
 }

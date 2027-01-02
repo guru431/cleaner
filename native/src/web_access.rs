@@ -2,23 +2,80 @@
 //! An overdue Studio session may be used only after an online recheck.
 use super::{Dict, Obj};
 use crate::{service::fields, text::space};
-use pyo3::{prelude::*, types::PyDict};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 use sha2::{Digest, Sha256};
 
 #[path = "web_api.rs"]
-mod api;
+pub(super) mod api;
 #[path = "web_sessions.rs"]
 pub(super) mod sessions;
+#[path = "web_signin.rs"]
+mod signin;
 
 #[pyfunction]
 #[pyo3(signature=(token, workspace=false))]
-fn token_hash(token: &str, workspace: bool) -> String {
+pub(super) fn token_hash(token: &str, workspace: bool) -> String {
     let mut sha = Sha256::new();
     if workspace {
         sha.update(b"workspace:");
     }
     sha.update(token.as_bytes());
     format!("{:x}", sha.finalize())
+}
+
+#[pyfunction]
+pub(super) fn api_key_name(value: &str, limit: usize) -> PyResult<&str> {
+    crate::admission::name(value, limit, false).map_err(|error| {
+        if error == "length" {
+            PyValueError::new_err(format!("Имя ключа — от 1 до {limit} знаков"))
+        } else {
+            PyValueError::new_err(error)
+        }
+    })
+}
+
+#[pyfunction]
+pub(super) fn new_api_key(prefix: &str) -> PyResult<String> {
+    Ok(format!("{prefix}{}", sessions::new_token()?))
+}
+
+#[pyfunction]
+fn password_job<'py>(password: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let auth = password.py().import("cleaner.web.auth")?;
+    let minimum: usize = auth.getattr("MIN_PASSWORD")?.extract()?;
+    if password.len()? < minimum {
+        return Err(PyValueError::new_err(format!(
+            "пароль короче {minimum} знаков"
+        )));
+    }
+    let hash = auth.getattr("_hasher")?.getattr("hash")?;
+    auth.getattr("_hashing")?
+        .call_method1("submit", (hash, password))
+}
+
+// Runs in the dedicated Argon2 executor. Unknown accounts must still run
+// the same expensive operation to keep the login timing independent of existence.
+#[pyfunction]
+fn verify_password(password_hash: &Obj<'_>, password: &Obj<'_>) -> PyResult<bool> {
+    let py = password.py();
+    let hasher = py.import("cleaner.web.auth")?.getattr("_hasher")?;
+    if !password_hash.is_truthy()? {
+        hasher.call_method1("hash", (password,))?;
+        return Ok(false);
+    }
+    match hasher.call_method1("verify", (password_hash, password)) {
+        Ok(value) => value.extract(),
+        Err(error) => {
+            let errors = py.import("argon2.exceptions")?;
+            if error.is_instance(py, &errors.getattr("VerificationError")?)
+                || error.is_instance(py, &errors.getattr("InvalidHashError")?)
+            {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 #[pyfunction]
@@ -55,6 +112,57 @@ pub(super) fn workspace_request(request: &Obj<'_>) -> PyResult<bool> {
 
 type Login<'py> = (Obj<'py>, Obj<'py>);
 
+#[pyclass(module = "cleaner.web.deps", frozen, get_all)]
+pub(super) struct Viewer {
+    user: Py<PyAny>,
+    session: Py<PyAny>,
+}
+
+#[pymethods]
+impl Viewer {
+    #[new]
+    fn new(user: Py<PyAny>, session: Py<PyAny>) -> Self {
+        Self { user, session }
+    }
+
+    #[getter]
+    fn is_admin(&self, py: Python<'_>) -> PyResult<bool> {
+        self.user.bind(py).getattr("role")?.eq("admin")
+    }
+
+    fn require_admin(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        if !slf.is_admin(slf.py())? {
+            return Err(super::admin::http_error(
+                slf.py(),
+                403,
+                "Раздел доступен только администратору",
+            )?);
+        }
+        Ok(slf)
+    }
+}
+
+#[pyfunction]
+pub(super) fn browser_viewer<'py>(
+    request: &Obj<'py>,
+    check_studio: bool,
+) -> PyResult<Bound<'py, Viewer>> {
+    let py = request.py();
+    let deps = py.import("cleaner.web.deps")?;
+    let limits = (
+        deps.getattr("IDLE")?,
+        deps.getattr("MAX_AGE")?,
+        py.import("cleaner.egress.studio_oidc")?
+            .getattr("RECHECK")?,
+    );
+    let cookies = deps.getattr("SESSION_COOKIES")?;
+    let Some((user, session)) = viewer_session(request, cookies.extract()?, check_studio, limits)?
+    else {
+        return Err(PyErr::from_value(deps.call_method0("LoginRequired")?));
+    };
+    Bound::new(py, Viewer::new(user.unbind(), session.unbind()))
+}
+
 fn session_cookie(request: &Obj<'_>, names: (&str, &str)) -> PyResult<(bool, String)> {
     let framed = workspace_request(request)?;
     let name = if framed { names.1 } else { names.0 };
@@ -77,7 +185,6 @@ fn logout_session<'py>(request: &Obj<'py>, names: (&str, &str)) -> PyResult<Opti
     Ok((!session.is_none()).then_some(session))
 }
 
-#[pyfunction]
 fn viewer_session<'py>(
     request: &Obj<'py>,
     names: (&str, &str),
@@ -171,7 +278,6 @@ fn viewer_session<'py>(
     Ok(Some((user, session)))
 }
 
-#[pyfunction]
 fn login_account<'py>(
     state: &Obj<'py>,
     name: &str,
@@ -194,7 +300,6 @@ fn login_account<'py>(
 
 // Opening the session rechecks the verified password hash in SQLite. An
 // account disabled during Argon2 verification cannot obtain a cookie.
-#[pyfunction]
 fn accept_login(
     state: &Obj<'_>,
     name: &str,
@@ -235,7 +340,6 @@ fn accept_login(
     Ok(Some(token))
 }
 
-#[pyfunction]
 fn account_keys<'py>(repo: &Obj<'py>, owner: &Obj<'py>) -> PyResult<Vec<Obj<'py>>> {
     let mut keys = vec![];
     for key in repo.call_method1("api_keys", (owner,))?.try_iter()? {
@@ -271,7 +375,6 @@ fn account_sessions<'py>(
     )
 }
 
-#[pyfunction]
 fn retry_error<'py>(wait: f64, translate: &Obj<'py>) -> PyResult<Obj<'py>> {
     let seconds = wait.ceil() as u64;
     let message = if seconds == 1 {
@@ -403,16 +506,18 @@ fn api_chat_list<'py>(chats: &Obj<'py>) -> PyResult<Vec<Dict<'py>>> {
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     sessions::register(m)?;
+    signin::register(m)?;
+    m.add_class::<Viewer>()?;
+    m.add_function(wrap_pyfunction!(browser_viewer, m)?)?;
     api::register(m)?;
     m.add_function(wrap_pyfunction!(token_hash, m)?)?;
+    m.add_function(wrap_pyfunction!(api_key_name, m)?)?;
+    m.add_function(wrap_pyfunction!(new_api_key, m)?)?;
+    m.add_function(wrap_pyfunction!(password_job, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_password, m)?)?;
     m.add_function(wrap_pyfunction!(workspace_request, m)?)?;
-    m.add_function(wrap_pyfunction!(viewer_session, m)?)?;
     m.add_function(wrap_pyfunction!(logout_session, m)?)?;
-    m.add_function(wrap_pyfunction!(account_keys, m)?)?;
     m.add_function(wrap_pyfunction!(account_sessions, m)?)?;
-    m.add_function(wrap_pyfunction!(retry_error, m)?)?;
-    m.add_function(wrap_pyfunction!(login_account, m)?)?;
-    m.add_function(wrap_pyfunction!(accept_login, m)?)?;
     m.add_function(wrap_pyfunction!(api_grant, m)?)?;
     m.add_function(wrap_pyfunction!(web_chat_allowed, m)?)?;
     m.add_function(wrap_pyfunction!(api_chat_allowed, m)?)?;

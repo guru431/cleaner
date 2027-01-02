@@ -268,7 +268,7 @@ fn impact_finish<'py>(
 }
 
 #[pyfunction]
-fn impact_confirm<'py>(repo: &Obj<'py>, user: &str, receipt: &str) -> PyResult<Obj<'py>> {
+fn impact_confirm<'py>(repo: &Obj<'py>, user_id: &str, receipt: &str) -> PyResult<Obj<'py>> {
     let py = repo.py();
     let _lock = storage::lock(repo)?;
     let pending = repo.getattr("settings_previews")?.cast_into::<PyDict>()?;
@@ -281,7 +281,7 @@ fn impact_confirm<'py>(repo: &Obj<'py>, user: &str, receipt: &str) -> PyResult<O
         &entry.get_item(1)?,
         &format!("settings-impact{receipt}"),
     )?;
-    if payload.get_item("user")?.ne(user)? {
+    if payload.get_item("user")?.ne(user_id)? {
         return Err(PyValueError::new_err("Предпросмотр недействителен"));
     }
     let operation = payload.get_item("operation")?.cast_into::<PyDict>()?;
@@ -306,7 +306,13 @@ fn impact_confirm<'py>(repo: &Obj<'py>, user: &str, receipt: &str) -> PyResult<O
         if !any_changes(&changes)? {
             return Ok(PyList::empty(py));
         }
-        impact_apply(repo, user, &config, &changes, flag(&operation, "import")?)
+        impact_apply(
+            repo,
+            user_id,
+            &config,
+            &changes,
+            flag(&operation, "import")?,
+        )
     })?;
     pending.del_item(receipt)?;
     let destination = operation.call_method1("get", ("return",))?;

@@ -67,17 +67,20 @@ pub(super) fn audit_where(
 }
 
 pub(super) fn audit_rows<'py>(rows: &Bound<'py, PyList>) -> PyResult<Vec<Obj<'py>>> {
-    let factory = class(rows.py(), "AuditRow")?;
     rows.iter()
         .map(|row| {
-            factory.call1((
-                row.get_item(0)?,
-                row.get_item(1)?,
-                row.get_item(2)?,
-                row.get_item(3)?,
-                row.get_item(4)?,
-                loads(&row.get_item(5)?)?,
-            ))
+            Ok(Bound::new(
+                rows.py(),
+                records::AuditRow {
+                    id: row.get_item(0)?.extract()?,
+                    ts: row.get_item(1)?.extract()?,
+                    user_id: row.get_item(2)?.extract()?,
+                    chat_id: row.get_item(3)?.extract()?,
+                    event: row.get_item(4)?.extract()?,
+                    details: loads(&row.get_item(5)?)?.cast_into::<PyDict>()?.unbind(),
+                },
+            )?
+            .into_any())
         })
         .collect()
 }

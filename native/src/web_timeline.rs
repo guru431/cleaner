@@ -53,7 +53,6 @@ struct Timeline<'py> {
     types: Dict<'py>,
     segments: Dict<'py>,
     markup: Obj<'py>,
-    i18n: Bound<'py, PyModule>,
     tr: Obj<'py>,
     editing: bool,
     max_pages: usize,
@@ -62,10 +61,7 @@ struct Timeline<'py> {
 
 impl<'py> Timeline<'py> {
     fn error(&self, meta: &Obj<'py>) -> PyResult<Obj<'py>> {
-        self.i18n.call_method1(
-            "error_text",
-            (&self.tr, meta.call_method1("get", ("error", ""))?),
-        )
+        super::errors::localized_error(&self.tr, &meta.call_method1("get", ("error", ""))?)
     }
     fn input(
         &self,
@@ -99,7 +95,7 @@ impl<'py> Timeline<'py> {
             row.set_item("error", self.error(meta)?)?;
             row.set_item(
                 "progress",
-                self.i18n.call_method1("progress_text", (&self.tr, meta))?,
+                super::protocol::locale::localized_progress(&self.tr, meta.cast()?)?,
             )?;
             row.set_item("retry", retry)?;
             return Ok(());
@@ -214,7 +210,6 @@ pub(super) fn chat_timeline<'py>(
         types: render.getattr("TYPE_NAMES")?.cast_into::<PyDict>()?,
         segments: render.getattr("SEGMENT_NAMES")?.cast_into::<PyDict>()?,
         markup: py.import("markupsafe")?.getattr("Markup")?,
-        i18n: py.import("cleaner.web.i18n")?,
         tr,
         editing,
         max_pages,

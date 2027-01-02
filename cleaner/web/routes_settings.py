@@ -1,29 +1,26 @@
 """Настройки администратора: политики, словарь и импорт, шаблоны, встроенные списки, пользователи, журнал."""
-import ipaddress
 import threading
 from contextlib import ExitStack
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.concurrency import iterate_in_threadpool
 from starlette.types import Receive, Scope, Send
 
-from cleaner.core import cache
-from cleaner.core.detect.base import DetectorError, load_builtin
+from cleaner.core.detect.base import load_builtin
 from cleaner.core.entities import hostmap
-from cleaner.core.pipeline import sanitize
-from cleaner.core.types import EntityType, Policy, default_policies
+from cleaner.core.types import EntityType, Policy
 from cleaner.engines import GATEWAY_KEY_ENV
 from cleaner.eval import coverage, runner
 from cleaner.eval.metrics import CLASSES
 from cleaner.native import rust
 from cleaner.storage.repo import SUFFIXES_KEY
-from cleaner.web import auth, render
+from cleaner.web import auth
 from cleaner.web.deps import templates, Viewer, get_admin, get_form, page, repo_of
 from cleaner.web.i18n import Translation, for_request, identity
 from cleaner.web.network_access import SETTING as NETWORKS_KEY
-from cleaner.web.routes_chats import LAYER_LABELS, LAYER_NAMES, gateway_ready
+from cleaner.web.routes_chats import LAYER_LABELS, LAYER_NAMES
 
 router = APIRouter(prefix="/settings")
 
@@ -52,11 +49,7 @@ PAGES = {href.split("/")[-1]: href for _, links in SECTIONS for href, _, _ in li
 PAGES.update({"layers": PAGES["local-llm"], "label-style": PAGES["labels"]})
 
 
-def _sections(tr):
-    return [(tr(group), [(url, tr(label), tr(hint)) for url, label, hint in links]) for group, links in SECTIONS]
-
-
-templates.env.globals["settings_sections"] = _sections
+templates.env.globals["settings_sections"] = rust.settings_sections
 
 
 POLICY_NAMES = {
@@ -87,21 +80,14 @@ def _redirect(path: str) -> Response:
     return RedirectResponse(path, status_code=303)
 
 
-def _change(request: Request, viewer: Viewer, form: dict[str, str], action: str, entry_id: str = "") -> Response:
-    target, context = rust.settings_action(repo_of(request), viewer.user.id, form, action, entry_id)
-    if context is None:
-        return _redirect(target)
-    return page(request, target, viewer, **context)
-
-
 @router.post("/impact/apply")
 def apply_impact(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    return _change(request, viewer, form, "apply")
+    return rust.settings_response(request, viewer, form, "apply")
 
 
 @router.post("/impact/undo")
 def preview_undo(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    return _change(request, viewer, form, "undo")
+    return rust.settings_response(request, viewer, form, "undo")
 
 
 # Пулы app.state.job_pools по порядку (app.create_app) — подписи для панели «Служба».
@@ -140,17 +126,12 @@ _POLICY_LABELS = {EntityType.PASSPORT: "Паспорт и документы (В
 
 @router.get("/policies")
 def policies(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
-    groups = [(title, [(type_, _POLICY_LABELS.get(type_, render.TYPE_NAMES[type_])) for type_ in types])
-              for title, types in POLICY_GROUPS]
-    return page(
-        request, "policies.html", viewer, current=repo_of(request).policies(), groups=groups, names=POLICY_NAMES,
-        defaults=default_policies(),
-    )
+    return page(request, "policies.html", viewer, **rust.policies_page(repo_of(request)))
 
 
 @router.post("/policies")
 def save_policies(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    return _change(request, viewer, form, "policies")
+    return rust.settings_response(request, viewer, form, "policies")
 
 
 # --- словарь и импорт (FR-10.1–10.3) ------------------------------------------
@@ -159,67 +140,50 @@ DICTIONARY_PAGE = 100
 LIST_NAMES = {"always": "всегда скрывать", "never": "никогда не скрывать"}
 
 
-def _dictionary_page(request: Request, viewer: Viewer, list_: str, type_: str, raw_page: str, wanted: str = "") -> Response:
-    """Словарь страницами по DICTIONARY_PAGE строк (выгрузка AD — тысячи строк): отбор по списку, типу и поиск по значению
-    и вариантам без учёта регистра и «ё». Неизвестные список и тип — отказ, номер страницы — в пределах."""
-    filters = (list_, type_, raw_page, wanted, "")
-    return page(request, "dictionary.html", viewer, **rust.dictionary_view(repo_of(request), filters))
-
-
 @router.get("/dictionary")
 def dictionary(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
-    params = request.query_params
-    return _dictionary_page(request, viewer, params.get("list", ""), params.get("type", ""), params.get("page", "1"))
+    return rust.dictionary_response(request, viewer, None)
 
 
 @router.post("/dictionary/search")
 def search_dictionary(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     """Поиск — формой POST: значение не попадает ни в адрес, ни в журнал запросов. Без искомого — переход к адресу с
     отбором, как у ссылок страниц."""
-    target = rust.dictionary_search_target(form)
-    if target:
-        return _redirect(target)
-    return _dictionary_page(request, viewer, form.get("list", ""), form.get("type", ""), form.get("page", "1"), form["q"])
+    return rust.dictionary_response(request, viewer, form)
 
 
 @router.post("/dictionary")
 def add_entry(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    return _change(request, viewer, form, "add")
+    return rust.settings_response(request, viewer, form, "add")
 
 
 @router.post("/dictionary/{entry_id}/delete")
 def delete_entry(request: Request, entry_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    return _change(request, viewer, form, "delete", entry_id)
+    return rust.settings_response(request, viewer, form, "delete", entry_id)
 
 
 @router.post("/dictionary/{entry_id}/edit")
 def edit_entry(request: Request, entry_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     """Правка записи — варианты, комментарий и отметка падежей — только через оценку влияния; значение, список и тип
     не меняются (другое значение — новая запись). Отметка падежей — по тем же правилам, что при добавлении."""
-    return _change(request, viewer, form, "edit", entry_id)
+    return rust.settings_response(request, viewer, form, "edit", entry_id)
 
 
 @router.post("/dictionary/import")
 def import_csv(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    return _change(request, viewer, form, "import")
+    return rust.settings_response(request, viewer, form, "import")
 
 
 # --- шаблоны (FR-10.4) -----------------------------------------------------------
 
 @router.get("/patterns")
 def patterns(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
-    return page(request, "patterns.html", viewer, rows=repo_of(request).patterns(), types=render.TYPE_NAMES, form={}, matches=None)
+    return rust.patterns_page(request, viewer, None)
 
 
 @router.post("/patterns")
 def save_pattern(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    try:
-        shown = rust.pattern_change(request, viewer.user.id, form, for_request(request), sanitize)
-    except DetectorError as exc:
-        raise HTTPException(400, str(exc)) from None
-    if shown is None:
-        return _redirect("/settings/patterns")
-    return page(request, "patterns.html", viewer, rows=repo_of(request).patterns(), types=render.TYPE_NAMES, form=form, **shown)
+    return rust.patterns_page(request, viewer, form)
 
 
 @router.post("/patterns/{pattern_id}/delete")
@@ -230,15 +194,7 @@ def delete_pattern(request: Request, pattern_id: str, form: dict[str, str] = Dep
 
 # --- встроенные списки (FR-10.5) -------------------------------------------------
 
-def stored_suffixes(repo) -> tuple[str, ...]:
-    """Внутренние суффиксы, которые добавил администратор."""
-    return repo.internal_suffixes()
-
-
-def apply_suffixes(repo) -> None:
-    """Дополнения внутренних суффиксов действуют на всю службу: при старте и после изменения на странице."""
-    hostmap.set_extra_suffixes(stored_suffixes(repo))
-    cache.clear_strings()           # ответы о доменных именах меток (labels) зависят от суффиксов
+apply_suffixes = rust.apply_suffixes
 
 
 @router.get("/builtin")
@@ -249,7 +205,7 @@ def builtin(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
 
 @router.post("/builtin/suffixes")
 def add_suffix(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    rust.change_suffix(repo_of(request), viewer.user.id, form.get("value", ""), True, SUFFIXES_KEY, apply_suffixes)
+    rust.change_suffix(repo_of(request), viewer.user.id, form.get("value", ""), True, SUFFIXES_KEY)
     return _redirect("/settings/builtin")
 
 
@@ -257,7 +213,7 @@ def add_suffix(request: Request, form: dict[str, str] = Depends(get_form), viewe
 def delete_suffix(
     request: Request, value: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin),
 ) -> Response:
-    rust.change_suffix(repo_of(request), viewer.user.id, value, False, SUFFIXES_KEY, apply_suffixes)
+    rust.change_suffix(repo_of(request), viewer.user.id, value, False, SUFFIXES_KEY)
     return _redirect("/settings/builtin")
 
 
@@ -289,7 +245,7 @@ def check_local_llm(request: Request, form: dict[str, str] = Depends(get_form), 
 @router.post("/layers")
 def save_layers(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     """Умолчания слоёв 4 и 5 для чатов, где пользователь не выбирал сам (FR-3.8)."""
-    rust.default_layers(repo_of(request), viewer.user.id, form, gateway_ready(request))
+    rust.default_layers(request.app.state, viewer.user.id, form)
     return _redirect("/settings/local-llm")
 
 
@@ -333,15 +289,12 @@ def check_provider(request: Request, provider_id: str, form: dict[str, str] = De
 
 @router.get("/networks")
 def networks(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
-    access = request.app.state.network_access
-    peer = ipaddress.IPv4Address(request.client.host) if access else None
-    return page(request, "networks.html", viewer, access=access, peer=peer)
+    return rust.network_response(request, viewer, None, NETWORKS_KEY)
 
 
 @router.post("/networks")
 def change_networks(request: Request, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
-    rust.change_networks(request.app.state, viewer.user.id, form, request.client.host if request.client else "", NETWORKS_KEY)
-    return _redirect("/settings/networks")
+    return rust.network_response(request, viewer, form, NETWORKS_KEY)
 
 
 # --- пользователи (FR-12.1) -------------------------------------------------------
@@ -422,14 +375,9 @@ def export_audit(
 ) -> Response:
     """Журнал с отбором страницы, без её предела в 500 строк, — файлом CSV (UTF-8 с BOM: его открывает Excel).
     Время — UTC, как хранится. Сама выгрузка — событие журнала с отбором и числом строк."""
-    def stream(batches, logins):
-        yield "\ufefftime_utc,login,user_id,chat_id,event,details\r\n"
-        for rows in batches:
-            yield rust.audit_chunk(rows, logins)
-
     def prepare(resources):
         filters = (event, user, since, until)
-        return stream(*rust.audit_snapshot(request.app.state, viewer.user.id, filters, resources))
+        return rust.audit_stream(request.app.state, viewer.user.id, filters, resources)
 
     return _AuditExportResponse(prepare)
 
@@ -489,25 +437,14 @@ _QUALITY_LABELS = (
 )
 
 
-def _quality_tables(layers, translate):
-    columns, by_type = rust.quality_tables(
-        list(layers.values()), translate("{entities}; по упоминаниям {mentions}; точность {precision}"),
-    )
-    return list(zip(_QUALITY_LABELS, columns, strict=True)), by_type
-
-
-def _passport_view(request: Request, dataset: str, entry: dict, current: str | None) -> dict:
-    """Паспорт замера для страницы: только счётчики, знаменатели и отпечатки (тексты в паспорт не входят)."""
-    _ = for_request(request)
-    return rust.passport_page(dataset, entry, current, _, _ is not identity,
-                              (runner, CLASSES, dict(coverage.SCENARIOS)), _quality_tables)
+_quality_tables = rust.quality_rows
 
 
 @router.get("/gold")
 def gold(request: Request, viewer: Viewer = Depends(get_admin)) -> Response:
     """Число примеров и разметка по типам — без текстов: чужие тексты администратор не видит (раздел 4 ТЗ).
     Паспорт качества — последний замер собственного набора и открытых наборов, раздельно."""
-    context = rust.gold_page(request, runner, coverage, _passport_view, dict(coverage.SCENARIOS))
+    context = rust.gold_page(request, runner, coverage, CLASSES, dict(coverage.SCENARIOS), _quality_tables)
     return page(request, "gold.html", viewer, target=GOLD_TARGET, **context)
 
 

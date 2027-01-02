@@ -5,8 +5,6 @@
 from __future__ import annotations
 
 import io
-import zipfile
-import zlib
 from collections.abc import Callable, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -14,30 +12,14 @@ from email import message_from_bytes
 from pathlib import PurePath
 from typing import Protocol
 
-from cleaner.config import Config
 from cleaner.core.detect.base import DetectorError
 from cleaner.core.detect.llm import CompletionError
-from cleaner.ingest import visible
 from cleaner.native import rust
 
 OCR_DPI = 200                       # страница A4 — около 1650×2340 точек, в пределах ocr-ru
-# Изображения покрывают не меньше этой доли страницы — на них может быть основное содержимое: скан с цифровым
-# заголовком, частичный слой распознавания сканера. Такая страница распознаётся и при слое текста. Логотип, подпись,
-# печать и фото в тексте занимают заметно меньше; лишнее распознавание дороже по времени, но не теряет текст.
-_IMAGE_SHARE = 0.3
-_PDF_FORM_DEPTH = 8                 # при достижении предела страницу проверяет OCR
-# Не больше стольких пт² площади изображений на один непробельный знак слоя, лежащий в них, — слой покрывает
-# изображения, страница уже распознана (сканер или ПО сканирования: невидимый слой поверх растра) или это бланк
-# с подложкой, и распознавать её заново не нужно (ocr-ru — 72 с на страницу). Машинописная страница A4 (500 000 пт²)
-# — 1500–3500 знаков, по знаку на 140–330 пт²; изображению на всю страницу нужно не меньше 335 знаков, 5–8 строк.
-# Цифровой заголовок вне изображения не засчитывается, а штамп или номер поверх скана (десятки знаков) много ниже
-# порога. Редкий скан почти без текста распознаётся заново — дольше, но без потери текста.
-_LAYER_AREA = 1500
 PdfEstimate = rust.PdfEstimate
 # Непробельные знаки слоя — оценка текста снизу: Markdown Docling добавляет пробелы и разметку.
 _PDF_TOO_LONG = "Документ слишком большой: его текст заведомо длиннее {} знаков. Разделите его на части"
-_OCR_LIMIT = 20 * 1024 * 1024       # предел ocr-ru на одно изображение
-_OCR_SIDE = 12_000                  # предел ocr-ru по стороне изображения, точек
 _MISMATCH = rust.DOCUMENT_MISMATCH
 _LOCKED = rust.DOCUMENT_LOCKED
 # Пределы до Docling (замеры 15.10.2026 на машине разработки): openpyxl грузит книгу целиком, а Docling создаёт
@@ -98,9 +80,7 @@ Ocr = Callable[[bytes, str], str]          # изображение, MIME -> Mar
 Progress = Callable[[int, int], None]      # сделано, всего
 
 
-def detect_kind(filename: str, data: bytes) -> str:
-    """Вид файла по сигнатуре и расширению. Имя файла используется только здесь и нигде не сохраняется."""
-    return rust.upload_kind(PurePath(filename).suffix.lower(), data, ExtractError)
+detect_kind = rust.detect_kind
 
 
 class _OtherPart(Exception):
@@ -113,21 +93,7 @@ def _Text(kind: str, max_chars: int):
     return rust.OfficeReader(kind, (max_chars, _CELL_CHARS, _SHEET_AREA))
 
 
-def _check_package(data: bytes, kind: str, max_chars: int) -> tuple[int, int, int, tuple[int, ...]]:
-    """Отказ до Docling, когда разбор не уместится в память службы (MemoryMax) или его текст всё равно будет
-    отклонён: ZIP-бомба, слишком много XML, таблица с заведомо длинным текстом или огромной областью листов,
-    документ или презентация с заведомо длинным текстом.
-    Ответ — число скрытых листов книги (у DOCX и PPTX — 0) и число рисунков пакета, текст которых не распознаётся."""
-    try:
-        package = zipfile.ZipFile(io.BytesIO(data))
-    except zipfile.BadZipFile:
-        raise ExtractError(_MISMATCH) from None
-    with package:
-        try:
-            return rust.office_preflight(package, kind, PurePath, set(_PICTURES),
-                                         (_UNPACKED, _MARKUP), (max_chars, _CELL_CHARS, _SHEET_AREA))
-        except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError, zlib.error, ValueError):
-            raise ExtractError(_MISMATCH) from None
+_check_package = rust.office_stats
 
 
 @contextmanager
@@ -152,26 +118,8 @@ def _open_pdf(data: bytes):
             pdf.close()
 
 
-def _page_kinds(data: bytes, pdf=None) -> list[tuple[str, bool, int]]:
-    """Вид страницы, есть ли на ней изображения и непробельных знаков в её слое текста. scan — в слое текста нет
-    знаков, а изображение есть: только распознавание; mixed — слой текста есть, но изображения покрывают заметную долю
-    страницы, а слой их не покрывает (_LAYER_AREA): и слой, и распознавание; text — только слой текста."""
-    if pdf is None:
-        with _open_pdf(data) as document:
-            return _page_kinds(data, document)
-    from docling.utils.locks import pypdfium2_lock
-
-    with pypdfium2_lock:
-        import pypdfium2 as pdfium
-        import pypdfium2.raw as pdfium_c
-
-        return rust.pdf_kinds(pdf, pdfium_c, pdfium.PdfiumError, ExtractError, _PDF_FORM_DEPTH,
-                              (_OCR_SIDE, _IMAGE_SHARE, _LAYER_AREA))
-
-
-def estimate_pdf(data: bytes, ocr_all: bool = False) -> PdfEstimate:
-    """Оценка при загрузке (страниц, на распознавание, минут) — до постановки в очередь. ExtractError — PDF не открыть."""
-    return rust.pdf_estimate(_page_kinds(data), ocr_all)
+_page_kinds = rust.page_kinds
+estimate_pdf = rust.estimate_pdf
 
 
 def _merge(recognised: str, layer: str) -> str:
@@ -182,7 +130,7 @@ def _merge(recognised: str, layer: str) -> str:
 def _scale(width: float, height: float) -> float:
     """200 точек на дюйм, но не больше 12 000 точек по стороне — предел ocr-ru. Иначе страница огромного
     размера стала бы картинкой в гигабайты и упёрлась бы в предел памяти службы."""
-    return rust.pdf_scale(width, height, OCR_DPI, _OCR_SIDE)
+    return rust.pdf_scale(width, height, OCR_DPI)
 
 
 def _render(pdf, number: int) -> bytes:
@@ -206,36 +154,4 @@ def _msg_attachment_count(data: bytes) -> int:
         return rust.msg_attachment_count(container.listdir(streams=False, storages=True))
 
 
-class Extractor:
-    def __init__(self, documents: Documents, ocr: Ocr, max_chars: int = 500_000, max_file_mb: int = Config.max_file_mb):
-        self.documents = documents
-        self.ocr = ocr
-        self.max_chars = max_chars          # предел текста элемента (max_text_chars): длиннее служба не очистит
-        self.max_file_mb = max_file_mb
-
-    def extract(
-        self, filename: str, data: bytes, progress: Progress = lambda done, total: None, ocr_all: bool = False,
-        *, encoding: str = "", csv_raw: bool = False,
-    ) -> Extracted:
-        """ocr_all — распознать каждую страницу PDF, и со слоем текста тоже (выбор пользователя при загрузке)."""
-        return rust.extract_document(
-            self, data, PurePath(filename).suffix.lower(), progress, ocr_all, encoding, csv_raw,
-            _check_package, visible.office, message_from_bytes, _msg_attachment_count, Extracted, ExtractError,
-        )
-
-    def _page(self, image: bytes, mime: str, number: int) -> tuple[str, tuple[int, ...]]:
-        return rust.image_page(self.ocr, image, mime, number, _OCR_LIMIT, (DetectorError, CompletionError),
-                               (_PageRefused, ExtractError))
-
-    def _pdf(self, data: bytes, progress: Progress, ocr_all: bool = False) -> Extracted:
-        with _open_pdf(data) as pdf:
-            return self._pdf_open(pdf, data, progress, ocr_all)
-
-    def _pdf_open(self, pdf, data: bytes, progress: Progress, ocr_all: bool) -> Extracted:
-        found = _page_kinds(data, pdf)
-        return rust.extract_pdf(
-            found, ocr_all, self.max_chars,
-            lambda pages, ocr: self.documents.pdf_pages(data, pages, ocr_pages=ocr),
-            lambda number: _render(pdf, number), self.ocr, _OCR_LIMIT, (DetectorError, CompletionError),
-            progress, Extracted, ExtractError, _PDF_TOO_LONG.format(self.max_chars),
-        )
+Extractor = rust.Extractor

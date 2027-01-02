@@ -10,18 +10,7 @@ from cleaner.core.types import ChatState, EntityType
 from cleaner.native import rust
 
 # Любая строка, оформленная как метка, — в том числе пришедшая извне.
-SHAPE = re.compile(r"<[A-Z]+(?:_[A-Z]+)*_\d+>|\[\[[A-Z]+(?:_[A-Z]+)*_\d+\]\]", re.IGNORECASE)
-_HTML_OPEN = r"(?i:&lt;|&#0*60;|&#x0*3c;)"
-_HTML_CLOSE = r"(?i:&gt;|&#0*62;|&#x0*3e;)"
-_WRAPPED_TYPE = r"(?P<type>[a-zA-Z]+(?:_[a-zA-Z]+)*)_(?P<num>\d+)"
-WRAPPED = re.compile(rf"(?:<|{_HTML_OPEN}|\[\[){_WRAPPED_TYPE}(?:>|{_HTML_CLOSE}|\]\])")
-_TYPES = "|".join(t.value.replace("_", r"\\?_") for t in sorted(EntityType, key=lambda t: -len(t.value)))
-DAMAGED = re.compile(rf"(?<!\[)\[(?:{_TYPES})[_-]\d+\](?!\])|<(?:{_TYPES})-\d+>", re.I)
-TOLERANT = re.compile(
-    rf"(?:(?P<open>\\?<|{_HTML_OPEN}|\\?\[\\?\[)\s*|(?<![\w<\[]))"
-    rf"(?P<type>(?ai:{_TYPES}))\s*\\?_\s*(?P<num>\d+)(?!\d)"
-    rf"(?:\s*(?P<close>\\?>|{_HTML_CLOSE}|\\?\]\\?\])|(?!\w))"
-)
+SHAPE, WRAPPED, DAMAGED, TOLERANT = rust.label_patterns()
 
 
 def format_label(style: str, type_: EntityType, number: int | str) -> str:

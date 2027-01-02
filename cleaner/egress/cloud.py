@@ -9,8 +9,7 @@ from __future__ import annotations
 
 import secrets
 import threading
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
 from urllib.parse import urlsplit
 
 import httpx
@@ -19,23 +18,14 @@ from cleaner.core import leakcheck
 from cleaner.core.pipeline import OutgoingContext
 from cleaner.core.types import ChatState, Settings
 from cleaner.egress import ProviderError
-from cleaner.egress.protocols import anthropic, openai, provider_error, responses
-from cleaner.egress.streaming import DONE, EVENT_BYTES, RESPONSE_BYTES, bounded_lines, events
+from cleaner.egress.protocols import anthropic, openai, responses
+from cleaner.egress.streaming import EVENT_BYTES, RESPONSE_BYTES, bounded_lines, events
 from cleaner.native import rust
 
 PROTOCOLS = {"openai": openai, "anthropic": anthropic, "responses": responses}
 # passthrough — доступ шлюза по подписке: ключа подключения нет, вход агента уже в заголовках запроса (раздел 9.4).
 AUTH_STYLES = ("bearer", "x-api-key", "passthrough")
-# Поля, которыми дополнительные параметры подключения могли бы заменить сам запрос или добавить к нему
-# инструменты, файлы и поиск провайдера (FR-8.8). У Responses запрос — input и instructions, а
-# previous_response_id и conversation подтянули бы историю, хранящуюся у провайдера.
-FORBIDDEN_EXTRA = frozenset({
-    "model", "messages", "system", "stream", "tools", "tool_choice", "functions", "function_call",
-    "input", "instructions", "previous_response_id", "conversation",
-    "attachments", "files", "web_search_options", "mcp_servers", "container",
-    # поиск и надстройки маршрутизаторов и провайдеров: OpenRouter, xAI, DashScope
-    "plugins", "search_parameters", "enable_search", "web_search", "search_options", "documents", "file_ids",
-})
+FORBIDDEN_EXTRA = rust.FORBIDDEN_EXTRA
 # Узел адреса подключения → заголовок сессии, который провайдер требует: OpenCode Go без x-opencode-session отвечает
 # 400 MissingSessionID по всем трём протоколам (проба 30.10.2026).
 # Значение — UUID из отпечатка разговора или чата: постоянное в пределах разговора ради кэша промпта провайдера,
@@ -53,52 +43,21 @@ class LeakDetected(Exception):
         self.count = count
 
 
-@dataclass(frozen=True)
-class Connection:
-    protocol: str
-    base_url: str
-    auth_style: str
-    api_key: str
-    max_tokens: int
-    extra_body: Mapping = field(default_factory=dict)
+Connection = rust.Connection
 
-    def __repr__(self) -> str:          # ключ не попадает ни в логи, ни в тексты исключений
-        return f"Connection(protocol={self.protocol!r}, base_url={self.base_url!r})"
+
+def _checked_url(url: str) -> httpx.URL:
+    return rust.agent_checked_url(url, None, urlsplit, httpx)
 
 
 def check_url(url: str) -> None:
     """SEC-13: HTTPS для любого узла, HTTP — только для петли. ValueError с причиной.
     Логин и пароль в адресе — тоже отказ: httpx по ним заменил бы заголовок Authorization с ключом на Basic."""
-    try:
-        parts = urlsplit(url)
-        parsed = httpx.URL(url)
-        port = parts.port
-    except (ValueError, httpx.InvalidURL):
-        raise ValueError("Недопустимый адрес или порт") from None
-    rust.agent_check_url(url, parts, parsed.host, port, None)
+    _checked_url(url)
 
 
-def check_extra_body(extra: object, protocol: str = "") -> None:
-    return rust.agent_check_extra(extra, protocol == "openai", FORBIDDEN_EXTRA)
-
-
-def session_headers(base_url: str, seed: str) -> dict[str, str]:
-    """Заголовок сессии провайдера (SESSION_HEADERS) со значением из seed; у прочих узлов — ничего."""
-    return rust.agent_session_headers(urlsplit(base_url), seed, SESSION_HEADERS)
-
-
-def _headers(connection: Connection) -> dict[str, str]:
-    return rust.agent_auth(connection.auth_style, connection.api_key)
-
-
-def _scrub(error: ProviderError, key: str) -> ProviderError:
-    """Скрывает ключ до сокращения сообщения и форматирования сохраняемого объяснения."""
-    kind, detail = rust.agent_scrub(error.kind, error.detail, key)
-    return ProviderError(status=error.status, kind=kind, detail=detail)
-
-
-def _error(response: httpx.Response, key: str) -> ProviderError:
-    return rust.cloud_error(response, key, _ERROR_BYTES)
+check_extra_body = rust.agent_check_extra
+session_headers = rust.provider_session
 
 
 def _lines(chunks: Iterator[bytes]) -> Iterator[str]:
@@ -108,15 +67,6 @@ def _lines(chunks: Iterator[bytes]) -> Iterator[str]:
 
 def _events(lines: Iterator[str]) -> Iterator[dict]:
     return events(lines, event_bytes=EVENT_BYTES)
-
-
-def _native_answer(source, protocol, cancel, outcome, key):
-    """HTTP and cancellation stay on the calling thread. Rust owns the stop and redaction state."""
-    answer = rust.ModelAnswer(protocol)
-    events_in = iter(source)
-    while (piece := answer.read_from(events_in, DONE, outcome, key, cancel)) is not None:
-        yield piece
-    return answer.ended
 
 
 def send(
@@ -143,12 +93,7 @@ def send(
             with client.stream("POST", url, json=body, headers=headers) as response:
                 if on_open is not None:
                     on_open(response.close)
-                if response.status_code >= 300:
-                    raise _error(response, key)
-                ended = yield from _native_answer(_events(_lines(response.iter_bytes())), protocol, cancel, outcome, key)
-                if not ended:
-                    raise ProviderError("поток ответа оборвался до конца")
-                return
+                yield from rust.ModelAnswer.from_response(response, protocol, cancel, outcome, key)
         except httpx.TimeoutException:
             if cancel is not None and cancel.is_set():
                 return

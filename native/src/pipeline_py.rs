@@ -1,4 +1,4 @@
-use crate::{chat, policy, text};
+use crate::{chat, entities::ResolvedSpan, policy, text};
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
@@ -8,6 +8,7 @@ use std::collections::HashSet;
 
 #[path = "pipeline_index.rs"]
 mod index;
+pub(crate) use index::clear_strings;
 #[path = "pipeline_notices.rs"]
 mod notices;
 
@@ -38,7 +39,6 @@ fn split_detections<'py>(
     state: &Obj<'py>,
     people: &Dict<'py>,
     length: usize,
-    span: &Obj<'py>,
 ) -> PyResult<List<'py>> {
     let entities = state.getattr("entities")?.cast_into::<PyDict>()?;
     let result = PyList::empty(state.py());
@@ -51,7 +51,15 @@ fn split_detections<'py>(
         let start = start.parse::<i64>().map_err(|_| invalid())?;
         let end = end.parse::<i64>().map_err(|_| invalid())?;
         if start >= 0 && start < end && end <= length as i64 {
-            result.append(span.call1((start, end, entity.getattr("type")?, "manual", 1.0))?)?;
+            result.append(crate::detectors::Span::new(
+                start as usize,
+                end as usize,
+                entity.getattr("type")?.unbind(),
+                "manual".into(),
+                1.0,
+                false,
+                true,
+            ))?;
         }
     }
     Ok(result)
@@ -159,12 +167,12 @@ fn detect_passes<'py>(
     rules: &Obj<'py>,
     extra: &List<'py>,
     context: impl Fn() -> PyResult<Obj<'py>>,
-    resolve: impl Fn(&List<'py>, &Obj<'py>) -> PyResult<List<'py>>,
+    resolve: impl Fn(&List<'py>, &Obj<'py>) -> PyResult<Vec<ResolvedSpan>>,
     limit: usize,
-) -> PyResult<(List<'py>, List<'py>)> {
+) -> PyResult<(Vec<ResolvedSpan>, List<'py>)> {
     let py = state.py();
     let cache = PyDict::new(py);
-    let mut resolved = PyList::empty(py);
+    let mut resolved = Vec::new();
     let mut found = PyList::empty(py);
     for pass in 0..limit {
         if pass > 0 {
@@ -209,13 +217,6 @@ fn detect_passes<'py>(
     Ok((resolved, found))
 }
 
-fn bounds(row: &Obj<'_>) -> PyResult<(usize, usize)> {
-    Ok((
-        row.getattr("start")?.extract()?,
-        row.getattr("end")?.extract()?,
-    ))
-}
-
 fn blocked(kinds: &Obj<'_>, denied: &HashSet<String>) -> PyResult<bool> {
     for kind in kinds.try_iter()? {
         if denied.contains(kind?.extract::<&str>()?) {
@@ -233,7 +234,7 @@ type Final<'py> = (String, List<'py>, List<'py>, List<'py>);
 fn finalize_spans<'py>(
     state: &Obj<'py>,
     text: &str,
-    spans: &List<'py>,
+    spans: Vec<ResolvedSpan>,
     found: &List<'py>,
     notices: &List<'py>,
     opened: HashSet<String>,
@@ -244,21 +245,18 @@ fn finalize_spans<'py>(
     let py = state.py();
     let invalid = || PyValueError::new_err("invalid span");
     let entities = state.getattr("entities")?;
-    let positions = spans
-        .iter()
-        .map(|s| bounds(&s))
-        .collect::<PyResult<Vec<_>>>()?;
+    let positions = spans.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>();
     let groups = if spans.is_empty() {
         vec![]
     } else {
         let mut detections = Vec::with_capacity(found.len());
         for hit in found {
-            let (start, end) = bounds(&hit)?;
+            let hit = hit.cast::<crate::detectors::Span>()?.get();
             detections.push((
-                hit.getattr("type")?.extract()?,
-                start,
-                end,
-                hit.getattr("source")?.eq("manual")?,
+                hit.r#type.bind(py).extract()?,
+                hit.start,
+                hit.end,
+                hit.source == "manual",
             ));
         }
         py.detach(|| policy::held(text, &positions, detections, &opened))
@@ -270,39 +268,23 @@ fn finalize_spans<'py>(
     let mut replacements = Vec::with_capacity(spans.len());
     let mut finder = None;
     let table = state.getattr("surrogates")?.cast_into::<PyDict>()?;
-    for ((span, (start, end)), group) in spans.iter().zip(positions).zip(groups) {
-        let id = span.getattr("entity_id")?;
-        let own = entities.get_item(&id)?.getattr("type")?;
+    for (mut span, group) in spans.into_iter().zip(groups) {
+        let own = entities.get_item(&span.entity_id)?.getattr("type")?;
         let own = own.extract::<&str>()?;
-        let surrogate = span.getattr("surrogate")?;
-        let mut extra = vec![];
-        for kind in group {
-            if kind != own {
-                extra.push(entity_type.call1((kind,))?);
-            }
-        }
-        let span = if extra.is_empty() {
-            span
-        } else {
-            span.get_type().call1((
-                start,
-                end,
-                id,
-                &surrogate,
-                span.getattr("sources")?,
-                span.getattr("validated")?,
-                PyTuple::new(py, extra)?,
-            ))?
-        };
-        let nested = span.getattr("held")?;
-        if nested.is_truthy()? {
+        span.held = group.into_iter().filter(|kind| kind != own).collect();
+        if !span.held.is_empty() {
+            let nested = span
+                .held
+                .iter()
+                .map(|kind| entity_type.call1((kind,)))
+                .collect::<PyResult<Vec<_>>>()?;
             if finder.is_none() {
                 state.setattr("surrogate_held", notices::held_types(state, factory)?)?;
                 finder = Some(notices::finder(factory, state)?);
             }
             let keys = notices::held_keys(
                 &table,
-                surrogate.extract()?,
+                &span.surrogate,
                 finder.as_ref().unwrap().get(),
                 true,
             )?;
@@ -317,17 +299,19 @@ fn finalize_spans<'py>(
                         kinds.set_item(kind?, ())?;
                     }
                 }
-                for kind in nested.try_iter()? {
-                    kinds.set_item(kind?, ())?;
+                for kind in &nested {
+                    kinds.set_item(kind, ())?;
                 }
                 history.set_item(key, kinds.keys().to_tuple())?;
             }
         }
-        if denied.contains(own) || blocked(&nested, &denied)? {
+        let blocked = denied.contains(own) || span.held.iter().any(|kind| denied.contains(kind));
+        replacements.push((span.start, span.end, span.surrogate.clone()));
+        let span = Bound::new(py, span)?;
+        if blocked {
             refused.append(&span)?;
         }
         resolved.append(span)?;
-        replacements.push((start, end, surrogate.extract()?));
     }
     for notice in notices {
         if blocked(&notice.getattr("held")?, &denied)? {
@@ -376,13 +360,10 @@ fn known_forms(state: &Obj<'_>) -> PyResult<KnownForms> {
     })
 }
 
-#[derive(FromPyObject)]
 struct Pipeline<'py> {
     stable: Vec<Obj<'py>>,
     rules: Obj<'py>,
-    limit: usize,
     detect_config: Obj<'py>,
-    span: Obj<'py>,
     notice: Obj<'py>,
     kind: Obj<'py>,
     strict_error: Obj<'py>,
@@ -390,18 +371,34 @@ struct Pipeline<'py> {
     context: Obj<'py>,
     lease: Obj<'py>,
     domains: Obj<'py>,
-    unmasked: Obj<'py>,
     visible: Obj<'py>,
     originals: Obj<'py>,
-    merge: Obj<'py>,
-    outside: Obj<'py>,
-    resolver: Obj<'py>,
-    opened: Obj<'py>,
     leaks: Obj<'py>,
     result: Obj<'py>,
 }
 
 impl<'py> Pipeline<'py> {
+    fn new(py: Python<'py>) -> PyResult<Self> {
+        let api = py.import("cleaner.core.pipeline")?;
+        let secrets = api.getattr("secrets")?;
+        Ok(Self {
+            detect_config: secrets.getattr("detect_config")?,
+            stable: vec![secrets, api.getattr("orgs")?, api.getattr("credentials")?],
+            rules: api.getattr("rules")?,
+            notice: api.getattr("Notice")?,
+            kind: api.getattr("EntityType")?,
+            strict_error: api.getattr("StrictConfigError")?,
+            finder: api.getattr("surrogates")?.getattr("Finder")?,
+            context: api.getattr("DetectContext")?,
+            lease: py.import("cleaner.core.cache")?.getattr("lease_of")?,
+            domains: api.getattr("labels")?.getattr("domain_labels")?,
+            visible: api.getattr("ner")?.getattr("visible")?,
+            originals: api.getattr("restore")?.getattr("originals")?,
+            leaks: api.getattr("leakcheck")?.getattr("check")?,
+            result: api.getattr("SanitizeResult")?,
+        })
+    }
+
     fn context(&self, state: &Obj<'py>, settings: &Obj<'py>) -> PyResult<Obj<'py>> {
         let py = state.py();
         let domains = self.domains.call1((state,))?;
@@ -426,7 +423,10 @@ impl<'py> Pipeline<'py> {
                 settings,
                 known_forms(state)?,
                 PyTuple::new(py, manual)?,
-                self.unmasked.call1((state,))?,
+                PyFrozenSet::new(
+                    py,
+                    crate::entities::edits::bindings::unmasked(state.getattr("rules")?.cast()?)?,
+                )?,
                 domains,
                 names,
             ),
@@ -445,10 +445,10 @@ fn sanitize_chat<'py>(
     layers: &Obj<'py>,
     detectors: Vec<Obj<'py>>,
     mode: (bool, Obj<'py>, bool),
-    api: Pipeline<'py>,
 ) -> PyResult<Obj<'py>> {
     let (strict, item, answer) = mode;
     let py = state.py();
+    let api = Pipeline::new(py)?;
     let raw = text.extract::<&str>()?;
     if strict
         && settings
@@ -468,7 +468,7 @@ fn sanitize_chat<'py>(
         .map(|x| x.cast_into::<PyDict>())
         .transpose()?
         .unwrap_or_else(|| PyDict::new(py));
-    let splits = split_detections(state, &people, text.len()?, &api.span)?;
+    let splits = split_detections(state, &people, text.len()?)?;
     let (hits, config) = if strict {
         let spans = api.detect_config.call1((text,))?;
         crate::model_passes::split_config(state, text, spans.cast::<PyList>()?)?
@@ -478,9 +478,7 @@ fn sanitize_chat<'py>(
         (py.detach(|| matcher.0.find(raw, true)), PyList::empty(py))
     };
     let mut protected = hits.iter().map(|(a, b, _)| (*a, *b)).collect::<Vec<_>>();
-    let open = api
-        .opened
-        .call1((state, settings))?
+    let open = crate::entities::edits::bindings::open_values(state, settings)?
         .extract::<HashSet<String>>()?;
     let blocked = notices::blocked_types(settings)?;
     let notices = notices::notices(
@@ -500,7 +498,6 @@ fn sanitize_chat<'py>(
         protected.push((a, b));
     }
     protected.sort_unstable();
-    let ranges = PyList::new(py, protected)?;
     let context = || api.context(state, settings);
     let (resolved, found, extra) = crate::model_passes::model_passes(
         text,
@@ -520,44 +517,29 @@ fn sanitize_chat<'py>(
                 hits,
                 context,
                 |found, ctx| {
-                    let merged = api.merge.call1((text, found, ctx))?.cast_into::<PyList>()?;
-                    let mut split = !ranges.is_empty();
-                    if !split {
-                        for span in &merged {
-                            if span.getattr("parted")?.is_truthy()? {
-                                split = true;
-                                break;
-                            }
-                        }
-                    }
-                    let parts = if split {
-                        api.outside
-                            .call1((text, merged, &ranges, ctx, &originals))?
-                            .cast_into::<PyList>()?
+                    let merged = crate::detectors::merge_findings(raw, found, ctx)?;
+                    let parts = if !protected.is_empty() || merged.iter().any(|span| span.parted) {
+                        crate::detectors::composed::compose(
+                            text, &merged, &protected, ctx, &originals,
+                        )?
                     } else {
                         merged
                     };
                     if parts.is_empty() {
-                        return Ok(parts);
+                        return Ok(Vec::new());
                     }
                     let labels = ctx.getattr("builtin")?.getattr("generic_labels")?;
-                    let options = PyDict::new(py);
-                    options.set_item("reserve_text_labels", false)?;
-                    let resolver = api
-                        .resolver
-                        .call((state, settings, text, labels), Some(&options))?;
-                    Ok(resolver
-                        .call_method1("run", (text, parts, &people))?
-                        .cast_into::<PyList>()?)
+                    crate::entities::resolve_pass(state, settings, text, &parts, &people, &labels)
                 },
-                api.limit,
+                // Retry to find new spellings, with one additional pass for stability.
+                3,
             )
         },
     )?;
     let (cleaned, resolved, refused, pasted) = finalize_spans(
         state,
         raw,
-        &resolved,
+        resolved,
         &found,
         &notices,
         open,
@@ -580,25 +562,63 @@ type Outgoing<'py> = (
     Dict<'py>,
     Dict<'py>,
 );
-type Delivery<'py> = (Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>);
+
+// Whitespace normalization could join names from different protocol
+// blocks into a single match. Separate blocks with an explicit NUL.
+#[pyfunction]
+fn checked_leaks<'py>(
+    checked: &Obj<'py>,
+    state: &Obj<'py>,
+    settings: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let py = checked.py();
+    if !checked.is_truthy()? {
+        return Ok(PyList::empty(py).into_any());
+    }
+    let combined = pyo3::types::PyString::new(py, "\n\0\n").call_method1("join", (checked,))?;
+    py.import("cleaner.core.leakcheck")?
+        .call_method1("check", (combined, state, settings))
+}
+
+#[pyfunction]
+fn local_context<'py>(chat_id: &str, model: &str, messages: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let py = messages.py();
+    let api = py.import("cleaner.core.pipeline")?;
+    let message = api.getattr("OutMessage")?;
+    let rows = messages
+        .try_iter()?
+        .map(|row| {
+            let row = row?;
+            message.call1((row.get_item("role")?, row.get_item("content")?))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    api.call_method1("LocalContext", (chat_id, model, PyTuple::new(py, rows)?))
+}
 
 #[pyfunction]
 fn outgoing_turns<'py>(
     turns: &List<'py>,
-    prompt: String,
     state: &Obj<'py>,
     settings: &Obj<'py>,
-    callbacks: Delivery<'py>,
-) -> PyResult<Option<Outgoing<'py>>> {
+) -> PyResult<Outgoing<'py>> {
     let py = turns.py();
-    let (sanitize, dictionary, layers, message, check) = callbacks;
+    let api = py.import("cleaner.core.pipeline")?;
+    let prompt = crate::entities::system_prompt(state.getattr("label_style")?.extract()?)?;
     let roles = turns
         .iter()
         .map(|t| t.getattr("role")?.extract())
         .collect::<PyResult<Vec<String>>>()?;
     let Some(skipped) = chat::skip_answers(&roles) else {
-        return Ok(None);
+        return Err(PyErr::from_value(api.call_method1(
+            "NotSendable",
+            ("Последним в чате должен быть вопрос: вставьте текст и дождитесь очистки",),
+        )?));
     };
+    let sanitize = api.getattr("sanitize")?;
+    let dictionary = api.getattr("dictionary")?;
+    let layers = api.getattr("Layers")?;
+    let message = api.getattr("OutMessage")?;
+    let check = api.getattr("leakcheck")?.getattr("check")?;
     let mut rows = vec![("system".to_string(), prompt)];
     let elements = PyDict::new(py);
     let counts = PyDict::new(py);
@@ -654,7 +674,7 @@ fn outgoing_turns<'py>(
             messages.push(message.call1((role, written))?);
         }
     }
-    Ok(Some((
+    Ok((
         system,
         PyTuple::new(py, messages)?,
         leaks,
@@ -662,24 +682,48 @@ fn outgoing_turns<'py>(
         skipped,
         elements,
         counts,
-    )))
+    ))
+}
+
+const SECRET: &str = "Zx9!kLm2#Qp";
+const CANARIES: &[&str] = &[
+    "KONTORA",
+    "sidorov",
+    "p.sidorov@kontora-test.ru",
+    "+7 (900) 555-01-02",
+    "ws-0142.office.kontora-test.ru",
+    "kontora-test.ru",
+    "10.20.30.40",
+    "10.20.30.1",
+    "7707083893",
+    SECRET,
+];
+
+fn selfcheck_input() -> String {
+    format!(
+        "Сотрудник KONTORA\\sidorov (p.sidorov@kontora-test.ru, +7 (900) 555-01-02) пишет с узла \
+        ws-0142.office.kontora-test.ru, адрес 10.20.30.40, шлюз 10.20.30.1. \
+        ИНН 7707083893. Password={SECRET}; профиль C:\\Users\\sidorov\\AppData."
+    )
 }
 
 #[pyfunction]
-fn cleaning_selfcheck(
-    state: &Obj<'_>,
-    settings: &Obj<'_>,
-    text: &str,
-    secret: &str,
-    canaries: Vec<String>,
-    callbacks: (Obj<'_>, Obj<'_>, Obj<'_>),
-) -> PyResult<u8> {
-    let (sanitize, restore, report) = callbacks;
-    let result = sanitize.call1((state, text, settings))?;
+fn cleaning_selfcheck(report: &Obj<'_>) -> PyResult<u8> {
+    let py = report.py();
+    let types = py.import("cleaner.core.types")?;
+    let opts = PyDict::new(py);
+    opts.set_item("chat_id", "selfcheck")?;
+    opts.set_item("net_key", pyo3::types::PyBytes::new(py, &[0; 32]))?;
+    let state = types.call_method("ChatState", (), Some(&opts))?;
+    let settings = types.call_method0("Settings")?;
+    let text = selfcheck_input();
+    let result = py
+        .import("cleaner.core.pipeline")?
+        .call_method1("sanitize", (&state, &text, &settings))?;
     let sanitized = result.getattr("sanitized")?;
     let lower = sanitized.extract::<&str>()?.to_lowercase();
     let mut failures = vec![];
-    for value in &canaries {
+    for value in CANARIES {
         if lower.contains(&value.to_lowercase()) {
             failures.push(format!("не скрыто: {value}"));
         }
@@ -687,7 +731,7 @@ fn cleaning_selfcheck(
     if !result.getattr("deliverable")?.is_truthy()? {
         failures.push("проверка утечек нашла оригинал в очищенном тексте".into());
     }
-    let mut label = secret.to_owned();
+    let mut label = SECRET.to_owned();
     let entities = state.getattr("entities")?;
     for span in result.getattr("spans")?.try_iter()? {
         let span = span?;
@@ -697,17 +741,18 @@ fn cleaning_selfcheck(
             break;
         }
     }
-    if !restore
-        .call1((state, sanitized, settings))?
+    if !py
+        .import("cleaner.core.restore")?
+        .call_method1("restore", (state, sanitized, settings))?
         .getattr("text")?
-        .eq(text.replace(secret, &label))?
+        .eq(text.replace(SECRET, &label))?
     {
         failures.push("восстановленный текст отличается от исходного".into());
     }
     if failures.is_empty() {
         report.call1((format!(
             "OK: подложенные значения скрыты и восстановлены ({})",
-            canaries.len()
+            CANARIES.len()
         ),))?;
         return Ok(0);
     }
@@ -725,6 +770,11 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(domain_labels, m)?)?;
     m.add_function(wrap_pyfunction!(issued_names, m)?)?;
     m.add_function(wrap_pyfunction!(outgoing_turns, m)?)?;
+    m.add_function(wrap_pyfunction!(checked_leaks, m)?)?;
+    m.add_function(wrap_pyfunction!(local_context, m)?)?;
     m.add_function(wrap_pyfunction!(cleaning_selfcheck, m)?)?;
+    m.add("SELFCHECK_TEXT", selfcheck_input())?;
+    m.add("SELFCHECK_SECRET", SECRET)?;
+    m.add("SELFCHECK_CANARIES", PyTuple::new(m.py(), CANARIES)?)?;
     Ok(())
 }

@@ -7,6 +7,35 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+#[derive(PartialEq, Eq, Hash)]
+#[pyclass(module = "cleaner.version", frozen, get_all, eq, hash)]
+struct Build {
+    digest: String,
+    date: String,
+}
+
+#[pymethods]
+impl Build {
+    #[new]
+    fn new(digest: String, date: String) -> Self {
+        Self { digest, date }
+    }
+
+    #[getter]
+    fn short(&self) -> String {
+        self.digest.chars().take(12).collect()
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "Код: {} от {} (sha256 исходников {})",
+            self.short(),
+            self.date,
+            self.digest
+        )
+    }
+}
+
 fn collect(root: &Path, dir: &Path, paths: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -81,6 +110,24 @@ fn source_fingerprint(
 ) -> PyResult<(String, f64)> {
     Ok(py.detach(|| fingerprint(&root, &subdirs, stamp.as_deref()))?)
 }
+#[pyfunction]
+fn installed_build(py: Python<'_>, root: PathBuf, stamp: Option<String>) -> PyResult<Build> {
+    let (digest, newest) = py.detach(|| fingerprint(&root, &[], stamp.as_deref()))?;
+    let dt = py.import("datetime")?;
+    let date = dt
+        .getattr("datetime")?
+        .call_method1(
+            "fromtimestamp",
+            (newest, dt.getattr("timezone")?.getattr("utc")?),
+        )?
+        .call_method0("date")?
+        .call_method0("isoformat")?
+        .extract()?;
+    Ok(Build { digest, date })
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Build>()?;
+    m.add_function(wrap_pyfunction!(installed_build, m)?)?;
     m.add_function(wrap_pyfunction!(source_fingerprint, m)?)
 }

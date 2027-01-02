@@ -13,7 +13,6 @@ from collections.abc import Callable
 
 from cleaner.native import rust
 from cleaner.core.agent import ledger
-from cleaner.core.agent.walk import Unit
 
 MEDIA = frozenset({"input_image", "input_file", "input_audio"})
 OPAQUE = frozenset({"reasoning", "compaction", "context_compaction", "web_search_call", "image_generation_call"})
@@ -30,7 +29,7 @@ def _tool_def(node: dict, clean: Callable[[str], str]) -> dict:
 
 
 ResponsesStream = rust.ResponsesStream
-PROTOCOL = rust.AgentProtocol("responses", Unit, ResponsesStream, ledger.REASONS["media"])
+PROTOCOL = rust.AgentProtocol("responses", ResponsesStream, ledger.REASONS["media"])
 responses_units = PROTOCOL.units
 first_user = PROTOCOL.first_user
 structural = PROTOCOL.structural

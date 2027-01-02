@@ -253,10 +253,25 @@ fn gold_page<'py>(
     request: &Obj<'py>,
     runner: &Obj<'py>,
     coverage: &Obj<'py>,
-    passport: &Obj<'py>,
+    targets: &Obj<'py>,
     scenarios: &Dict<'py>,
+    quality: &Obj<'py>,
 ) -> PyResult<Dict<'py>> {
     let py = request.py();
+    let i18n = py.import("cleaner.web.i18n")?;
+    let tr = super::protocol::locale::translator(request)?;
+    let translate = !tr.is(&i18n.getattr("identity")?);
+    let passport = |name: &str, entry: &Obj<'py>, current: Option<&str>| {
+        super::passport::passport_page(
+            name,
+            entry,
+            current,
+            &tr,
+            translate,
+            (runner.clone(), targets.clone(), scenarios.clone()),
+            quality,
+        )
+    };
     let state = request.getattr("app")?.getattr("state")?;
     let repo = state.getattr("repo")?;
     let users = super::audit::logins(&repo.call_method0("users")?)?;
@@ -306,7 +321,7 @@ fn gold_page<'py>(
         )?;
         let current =
             runner.call_method1("fingerprint", (examples, repo.getattr("global_key")?))?;
-        let row = passport.call1((request, name, entry, current))?;
+        let row = passport(name, &entry, current.extract()?)?;
         if i == 0 {
             own = Some(row);
         } else {
@@ -319,12 +334,7 @@ fn gold_page<'py>(
     names.sort();
     for name in names {
         if name.starts_with(prefix.extract::<&str>()?) {
-            open.push(passport.call1((
-                request,
-                &name,
-                stored.as_any().get_item(&name)?,
-                py.None(),
-            ))?);
+            open.push(passport(&name, &stored.as_any().get_item(&name)?, None)?);
         }
     }
     Ok(

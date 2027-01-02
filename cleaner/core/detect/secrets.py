@@ -4,39 +4,15 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 
-from cleaner.core.detect.base import DetectContext, DetectorError
+from cleaner.core.detect.base import DetectContext
 from cleaner.core.entities.names import part_of_speech
-from cleaner.core.types import EntityType, Span
+from cleaner.core.types import Span
 from cleaner.native import rust
 
 name = "secrets"
 
-_LINKING_WORDS = frozenset({"это", "is", "was", "not", "see", "не", "см"})
-# Слова, которые в тексте стоят после «Пароль —» вместо пароля. Русские служебные слова, местоимения,
-# прилагательные, наречия, числительные и глаголы распознаёт словарь, здесь — только то, что он
-# читает существительным; английские — списком.
-_PROSE_WORDS = _LINKING_WORDS | frozenset({
-    "минимум", "рабочий", "строка", "набор", "комбинация", "сочетание", "слово", "фраза", "дата", "номер", "имя",
-    "фамилия",
-    "the", "a", "an", "this", "that", "it", "same", "your", "my", "our", "his", "her", "their", "any", "one",
-    "at", "of", "for", "from", "in", "on", "to", "by", "with", "without", "as", "like", "and", "or", "but",
-    "also", "only", "just", "still", "are", "be", "has", "have", "will", "should", "must", "can", "never",
-    "minimum", "min", "maximum", "more", "less", "old", "new", "empty", "blank", "temporary", "current",
-    "previous", "initial", "usual", "standard", "unchanged", "changed", "expired", "reset", "sent", "stored",
-    "here", "there", "below", "above", "attached", "needs", "needed", "please", "incorrect", "wrong", "invalid",
-    "error", "unknown", "expires", "missing", "updated", "n/a", "tbd", "todo",
-    # Отрезанные апострофом: значение без кавычек кончается перед «'» («doesn't work» -> doesn).
-    "isn", "doesn", "don", "didn", "wasn",
-})
-_NOT_SECRET = frozenset({
-    "true", "false", "yes", "no", "none", "null", "nil", "on", "off", "required", "optional",
-    "enabled", "disabled", "bearer", "basic", "string", "text", "prompt", "да", "нет", "ok",
-})
-# Первое имя, которое в пароле не встречается: объекты и настройки из кода. Любое другое имя из строчных букв
-# («admin», «my», «north», «user») — часть пароля: лишняя замена атрибута дешевле открытого пароля.
-_CODE_OBJECTS = frozenset({
-    "self", "this", "cls", "settings", "config", "cfg", "os", "env", "process", "options", "opts", "args", "params",
-})
+detect_config = rust.detect_config
+
 # Правила по энтропии и по ключевым словам шумят на обычном тексте; контекст у нас свой.
 # Правила npm, JWT и OpenAI без начала слова перебирают строку от каждого «//», «eyJ», «sk-» —
 # квадратичное время под общей блокировкой интерпретатора, то есть остановка службы для всех.
@@ -76,18 +52,5 @@ def _library_rules() -> tuple[tuple[re.Pattern[str], bool], ...]:
     return rust.secret_plugins(get_mapping_from_secret_type_to_class().values(), _SKIPPED_PLUGINS, _WORD_GROUPS)
 
 
-def detect_config(text: str) -> list[Span]:
-    """В режиме .env каждое значение и текст комментария скрываются независимо от имени и вида значения."""
-    try:
-        return [Span(start, end, EntityType.SECRET, name, searchable=searchable)
-                for start, end, searchable in rust.detect_config(text)]
-    except ValueError as exc:
-        raise DetectorError(f"Строка {exc.args[0]} не подходит для строгой очистки .env") from None
-
-
 def detect(text: str, ctx: DetectContext) -> list[Span]:
-    return rust.detect_secrets(
-        text, (_NOT_SECRET, _PROSE_WORDS, _CODE_OBJECTS),
-        lambda a, b, searchable, validated: Span(a, b, EntityType.SECRET, name, 1.0, validated, searchable),
-        part_of_speech, (_library_rules(), _RULE_WORDS, _REPEATS),
-    )
+    return rust.detect_secrets(text, part_of_speech, (_library_rules(), _RULE_WORDS, _REPEATS))

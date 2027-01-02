@@ -73,7 +73,6 @@ pub fn markdown(rows: &[Vec<String>]) -> String {
     result.join("\n")
 }
 
-type PageKind = (String, bool, usize);
 type Rect = (f64, f64, f64, f64);
 
 pub fn classify(
@@ -106,11 +105,15 @@ pub fn classify(
     )
 }
 
-pub fn plan(pages: &[PageKind], all: bool) -> (Vec<usize>, Vec<usize>, usize) {
+pub fn plan(
+    pages: &[(impl AsRef<str>, bool, usize)],
+    all: bool,
+) -> (Vec<usize>, Vec<usize>, usize) {
     let mut text = vec![];
     let mut ocr = vec![];
     let mut chars = 0;
     for (i, (kind, _, count)) in pages.iter().enumerate() {
+        let kind = kind.as_ref();
         if all || kind != "text" {
             ocr.push(i + 1);
         }
@@ -285,8 +288,16 @@ mod python {
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
     #[pyfunction]
-    fn markdown_table(py: Python<'_>, rows: Vec<Vec<String>>) -> String {
-        py.detach(|| markdown(&rows))
+    fn markdown_table(rows: &Bound<'_, PyAny>) -> PyResult<String> {
+        let values = rows
+            .try_iter()?
+            .map(|row| {
+                row?.try_iter()?
+                    .map(|cell| cell?.str()?.extract::<String>())
+                    .collect::<PyResult<Vec<_>>>()
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(rows.py().detach(|| markdown(&values)))
     }
     #[pyfunction]
     fn pdf_classify(
@@ -300,7 +311,7 @@ mod python {
         classify(text, page, &boxes, found, truncated, share)
     }
     #[pyfunction]
-    fn pdf_plan(pages: Vec<PageKind>, all: bool) -> (Vec<usize>, Vec<usize>, usize) {
+    fn pdf_plan(pages: Vec<(String, bool, usize)>, all: bool) -> (Vec<usize>, Vec<usize>, usize) {
         plan(&pages, all)
     }
     #[pyfunction]

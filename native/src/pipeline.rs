@@ -60,6 +60,8 @@ pub fn scan_labels<E>(
 #[path = "pipeline_py.rs"]
 mod python;
 #[cfg(feature = "python")]
+pub(crate) use python::clear_strings;
+#[cfg(feature = "python")]
 pub use python::register;
 
 #[cfg(test)]

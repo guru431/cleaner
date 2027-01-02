@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 from functools import lru_cache
 
 from cleaner.core.types import Entity
@@ -15,13 +14,7 @@ from cleaner.native import rust
 FIXED_RANK = 1_000_000          # значение для восстановления задал пользователь — разбор его больше не меняет
 
 
-@dataclass(frozen=True)
-class Word:
-    """Слово упоминания: варианты (роль, начальная форма) по всем разборам — или инициал."""
-
-    options: tuple[tuple[str, str], ...] = ()   # роли: last | first | middle | word (роль не определена)
-    initial: str = ""                           # инициал — буква в нижнем регистре
-    nominative: bool = True
+Word = rust.Word
 
 
 @lru_cache(maxsize=1)
@@ -33,8 +26,7 @@ def _morph():
 
 @lru_cache(maxsize=8192)
 def _word(token: str) -> Word:
-    options, initial, nominative = rust.name_word(token, _morph)
-    return Word(tuple(options), initial, nominative)
+    return rust.name_word(token, _morph)
 
 
 def parse(mention: str) -> tuple[Word, ...]:
@@ -76,21 +68,9 @@ def compatible(mention: tuple[Word, ...], entity: Entity) -> bool:
     return rust.compatible_person(mention, entity, parse)
 
 
-def entity_keys(entity: Entity) -> set[str]:
-    """Ключи сущности для отбора кандидатов в compatible (word_keys): «=часть», «.инициал», «-роль», которой у неё нет, и
-    «-.» — нет ни имени, ни отчества. У сущности без частей из старых версий ключ один — пустая строка."""
-    return rust.person_keys(list(entity.parts.items()), entity.words)
-
-
-def word_keys(word: Word) -> set[str]:
-    """Ключи сущностей, которым слово упоминания не противоречит (_outcome — match или new): сущность, совместимая с
-    упоминанием, есть среди сущностей с ключами каждого его слова."""
-    return rust.person_word_keys((word.options, word.initial, word.nominative))
-
-
-def rank(mention: tuple[Word, ...]) -> int:
-    """Полнота написания; именительный падеж важнее полноты (раздел 5.9)."""
-    return rust.person_rank(analyses(mention))
+entity_keys = rust.person_keys
+word_keys = rust.person_word_keys
+rank = rust.mention_rank
 
 
 def absorb(entity: Entity, mention: tuple[Word, ...], value: str) -> None:

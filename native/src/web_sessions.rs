@@ -42,7 +42,6 @@ fn seconds(value: &Obj<'_>) -> PyResult<String> {
         .extract()
 }
 
-#[pyfunction]
 pub(super) fn drop_expired(state: &Obj<'_>, limits: (Obj<'_>, Obj<'_>)) -> PyResult<()> {
     let now = state.getattr("clock")?.call_method0("now")?;
     let cutoff = |delta: &Obj<'_>| seconds(&now.call_method1("__sub__", (delta,))?);
@@ -53,8 +52,7 @@ pub(super) fn drop_expired(state: &Obj<'_>, limits: (Obj<'_>, Obj<'_>)) -> PyRes
     Ok(())
 }
 
-#[pyfunction]
-fn end_sessions(repo: &Obj<'_>, user: &str, token: Option<&str>) -> PyResult<()> {
+pub(super) fn end_sessions(repo: &Obj<'_>, user: &str, token: Option<&str>) -> PyResult<()> {
     if let Some(hash) = token {
         repo.call_method1("delete_session", (hash,))?;
         repo.call_method1("audit", ("logout", user))?;
@@ -66,8 +64,7 @@ fn end_sessions(repo: &Obj<'_>, user: &str, token: Option<&str>) -> PyResult<()>
     Ok(())
 }
 
-#[pyfunction]
-fn change_own_password(
+pub(super) fn change_own_password(
     state: &Obj<'_>,
     viewer: &Obj<'_>,
     verified: bool,
@@ -231,8 +228,7 @@ fn studio_aad(oidc: &Obj<'_>) -> PyResult<String> {
     ))
 }
 
-#[pyfunction]
-fn studio_login<'py>(
+pub(super) fn studio_login<'py>(
     state: &Obj<'py>,
     oidc: &Obj<'py>,
     lifetime: &Obj<'py>,
@@ -250,8 +246,7 @@ fn studio_login<'py>(
     ))
 }
 
-#[pyfunction]
-fn studio_callback(
+pub(super) fn studio_callback(
     request: &Obj<'_>,
     oidc: &Obj<'_>,
     cookie: &str,
@@ -286,17 +281,30 @@ fn studio_callback(
     )
 }
 
+#[derive(PartialEq, Eq, Hash)]
+#[pyclass(module = "cleaner.web.routes_manual", frozen, get_all, eq, hash)]
+struct ManualCaller {
+    user_id: String,
+    studio: bool,
+}
+
+#[pymethods]
+impl ManualCaller {
+    #[new]
+    #[pyo3(signature = (user_id, studio=false))]
+    fn new(user_id: String, studio: bool) -> Self {
+        Self { user_id, studio }
+    }
+}
+
 #[pyfunction]
-fn manual_access(
-    request: &Obj<'_>,
-    token: &str,
-    authenticate: &Obj<'_>,
-) -> PyResult<(String, bool)> {
+fn manual_access(request: &Obj<'_>) -> PyResult<ManualCaller> {
     let py = request.py();
+    let token = crate::web::requests::request_bearer(request)?;
     let oidc = py.import("cleaner.egress.studio_oidc")?;
     if !token.starts_with(oidc.getattr("MANUAL_PREFIX")?.extract::<&str>()?) {
-        let caller = authenticate.call1((request,))?;
-        let upstream = caller.getattr("key")?.getattr("upstream")?;
+        let caller = super::api::authenticate_api(request)?;
+        let upstream = caller.key.bind(py).getattr("upstream")?;
         if upstream.is_truthy()? && !upstream.extract::<&str>()?.starts_with("provider:") {
             return Err(http_error(
                 py,
@@ -304,7 +312,10 @@ fn manual_access(
                 "Для ручной очистки выберите ключ Cleaner «Личный API» или «Агент через подключение». Ключи подписок, Studio client и изолированной очистки не подходят.",
             )?);
         }
-        return Ok((caller.getattr("user")?.getattr("id")?.extract()?, false));
+        return Ok(ManualCaller::new(
+            caller.user.bind(py).getattr("id")?.extract()?,
+            false,
+        ));
     }
     let state = request.getattr("app")?.getattr("state")?;
     let provider = state.getattr("studio_oidc")?;
@@ -347,11 +358,10 @@ fn manual_access(
             "Доступ к Cleaner для этой учётной записи Studio отключён",
         )?);
     }
-    Ok((user.extract()?, true))
+    Ok(ManualCaller::new(user.extract()?, true))
 }
 
-#[pyfunction]
-fn workspace_login(
+pub(super) fn workspace_login(
     request: &Obj<'_>,
     provider: &Obj<'_>,
     grant: &str,
@@ -497,8 +507,7 @@ fn workspace_session(
     ))
 }
 
-#[pyfunction]
-fn change_studio_access(
+pub(super) fn change_studio_access(
     repo: &Obj<'_>,
     issuer: &str,
     subject: &str,
@@ -534,8 +543,10 @@ fn change_studio_access(
     Ok(())
 }
 
-#[pyfunction]
-fn login_fields<'py>(form: &Obj<'py>, expected: &str) -> PyResult<Option<(String, Obj<'py>)>> {
+pub(super) fn login_fields<'py>(
+    form: &Obj<'py>,
+    expected: &str,
+) -> PyResult<Option<(String, Obj<'py>)>> {
     let provided = form.call_method1("get", ("csrf", ""))?;
     if expected.is_empty() || !same_secret(form.py(), provided.extract()?, expected)? {
         return Ok(None);
@@ -550,8 +561,7 @@ fn login_fields<'py>(form: &Obj<'py>, expected: &str) -> PyResult<Option<(String
     )))
 }
 
-#[pyfunction]
-fn password_form<'py>(
+pub(super) fn password_form<'py>(
     user: &Obj<'py>,
     form: Option<&Obj<'py>>,
     minimum: usize,
@@ -582,16 +592,9 @@ fn password_form<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(login_fields, m)?)?;
-    m.add_function(wrap_pyfunction!(password_form, m)?)?;
+    m.add_class::<ManualCaller>()?;
     m.add_function(wrap_pyfunction!(new_token, m)?)?;
-    m.add_function(wrap_pyfunction!(drop_expired, m)?)?;
-    m.add_function(wrap_pyfunction!(end_sessions, m)?)?;
-    m.add_function(wrap_pyfunction!(change_own_password, m)?)?;
     m.add_function(wrap_pyfunction!(studio_aad, m)?)?;
-    m.add_function(wrap_pyfunction!(studio_login, m)?)?;
-    m.add_function(wrap_pyfunction!(studio_callback, m)?)?;
     m.add_function(wrap_pyfunction!(manual_access, m)?)?;
-    m.add_function(wrap_pyfunction!(workspace_login, m)?)?;
-    m.add_function(wrap_pyfunction!(change_studio_access, m)?)
+    Ok(())
 }

@@ -369,8 +369,7 @@ pub(super) fn label_report<'py>(
     Ok(result.into_iter().map(|(_, row)| row).collect())
 }
 
-#[pyfunction]
-fn audit_chunk(rows: &Obj<'_>, logins: &Dict<'_>) -> PyResult<String> {
+pub(super) fn audit_chunk(rows: &Obj<'_>, logins: &Dict<'_>) -> PyResult<String> {
     let py = rows.py();
     let options = PyDict::new(py);
     options.set_item("ensure_ascii", false)?;
@@ -394,7 +393,6 @@ fn audit_chunk(rows: &Obj<'_>, logins: &Dict<'_>) -> PyResult<String> {
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(audit_chunk, m)?)?;
     m.add_function(wrap_pyfunction!(dictionary_page, m)?)?;
     m.add_function(wrap_pyfunction!(dictionary_csv, m)?)?;
     m.add_function(wrap_pyfunction!(audit_csv, m)?)?;

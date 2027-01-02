@@ -2,14 +2,15 @@
 use super::{Dict, Obj};
 use indexmap::IndexMap;
 use pyo3::{
-    exceptions::PyValueError,
     prelude::*,
-    types::{PyDict, PyList, PyString},
+    types::{PyDict, PyList},
 };
-use regex::Regex;
 
-#[pyfunction]
-fn model_list(py: Python<'_>, names: Vec<String>, anthropic: bool) -> PyResult<Dict<'_>> {
+pub(super) fn model_list(
+    py: Python<'_>,
+    names: Vec<String>,
+    anthropic: bool,
+) -> PyResult<Dict<'_>> {
     let response = PyDict::new(py);
     let data = PyList::empty(py);
     for name in &names {
@@ -38,7 +39,10 @@ fn model_list(py: Python<'_>, names: Vec<String>, anthropic: bool) -> PyResult<D
 }
 
 #[pyfunction]
-fn receipt_counts(digests: Vec<String>, entries: &Dict<'_>) -> PyResult<IndexMap<String, i128>> {
+pub(crate) fn receipt_counts(
+    digests: Vec<String>,
+    entries: &Dict<'_>,
+) -> PyResult<IndexMap<String, i128>> {
     let mut totals = IndexMap::<String, i128>::new();
     for digest in digests {
         if let Some(entry) = entries.get_item(&digest)? {
@@ -76,7 +80,6 @@ pub(super) fn parameter(url: &mut String, key: &str, value: &str) {
     quote(value, url);
 }
 
-#[pyfunction]
 pub(super) fn language_link(
     method: &str,
     path: &str,
@@ -147,8 +150,7 @@ pub(super) fn audit_links(
     )
 }
 
-#[pyfunction]
-fn plural_form(count: i128, english: bool) -> usize {
+pub(super) fn plural_form(count: i128, english: bool) -> usize {
     if english {
         return if count == 1 { 0 } else { 2 };
     }
@@ -162,75 +164,7 @@ fn plural_form(count: i128, english: bool) -> usize {
     }
 }
 
-// Compile once at startup from the localization module's single source of
-// messages. Only translate full matches. Prefixes may be nested.
-#[pyclass(module = "_cleaner_core")]
-struct ErrorMessages {
-    details: Vec<(Regex, String)>,
-    prefixes: IndexMap<String, String>,
-}
-
-#[pymethods]
-impl ErrorMessages {
-    #[new]
-    fn new(patterns: Vec<(String, String)>, prefixes: IndexMap<String, String>) -> PyResult<Self> {
-        let mut details = vec![];
-        for (pattern, template) in patterns {
-            let re = Regex::new(&format!(r"\A(?:{pattern})\z"))
-                .map_err(|err| PyValueError::new_err(err.to_string()))?;
-            details.push((re, template));
-        }
-        Ok(Self { details, prefixes })
-    }
-
-    fn translate(&self, message: &str, catalog: &Dict<'_>) -> PyResult<String> {
-        let mut text = message;
-        let mut result = String::new();
-        loop {
-            if let Some(value) = catalog.get_item(text)?
-                && !value.eq(text)?
-            {
-                result.push_str(value.extract()?);
-                return Ok(result);
-            }
-            for (re, template) in &self.details {
-                if let Some(captures) = re.captures(text) {
-                    let fields = PyDict::new(catalog.py());
-                    for name in re.capture_names().flatten() {
-                        if let Some(found) = captures.name(name) {
-                            fields.set_item(
-                                name,
-                                catalog.call_method1("get", (found.as_str(), found.as_str()))?,
-                            )?;
-                        }
-                    }
-                    let message = PyString::new(catalog.py(), template).call_method(
-                        "format",
-                        (),
-                        Some(&fields),
-                    )?;
-                    result.push_str(message.extract()?);
-                    return Ok(result);
-                }
-            }
-            if let Some((prefix, label)) = self
-                .prefixes
-                .iter()
-                .find(|(k, _)| !k.is_empty() && text.starts_with(k.as_str()))
-            {
-                result.push_str(label);
-                result.push_str(": ");
-                text = &text[prefix.len()..];
-            } else {
-                result.push_str(text);
-                return Ok(result);
-            }
-        }
-    }
-}
-
-#[pyfunction]
-fn error_navigation(
+pub(super) fn error_navigation(
     request: &Obj<'_>,
     viewer: &Obj<'_>,
     pages: &Dict<'_>,
@@ -276,12 +210,7 @@ fn error_navigation(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(model_list, m)?)?;
     m.add_function(wrap_pyfunction!(receipt_counts, m)?)?;
-    m.add_function(wrap_pyfunction!(language_link, m)?)?;
     m.add_function(wrap_pyfunction!(audit_links, m)?)?;
-    m.add_function(wrap_pyfunction!(plural_form, m)?)?;
-    m.add_function(wrap_pyfunction!(error_navigation, m)?)?;
-    m.add_class::<ErrorMessages>()?;
     Ok(())
 }

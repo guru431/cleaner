@@ -1,19 +1,12 @@
 """Проверка утечек: нет ли в тексте, который уходит наружу, известных оригиналов."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from cleaner.core import surrogates
-from cleaner.core.entities import ops
 from cleaner.core.types import ChatState, Settings
 from cleaner.native import rust
 
 
-@dataclass(frozen=True)
-class Leak:
-    start: int
-    end: int
-    entity_id: str | None      # None — значение из словаря организации
+Leak = rust.Leak
 
 
 # Таблицы последней проверки каждого чата (не больше _INDEXES чатов, как STATE_CACHE шлюза): на 20 000 сущностях их
@@ -30,9 +23,7 @@ def forget_chat(chat_id: str) -> None:
 
 
 def _index(state: ChatState, settings: Settings) -> rust.Leaks:
-    from cleaner.core.cache import lease_of
-
-    return _indexes.leaks(state, settings, ops.open_values(state, settings), lease_of(state), _build)
+    return _indexes.leaks(state, settings, _build)
 
 
 def _build(open_values, rows, disabled) -> rust.Leaks:
@@ -41,4 +32,4 @@ def _build(open_values, rows, disabled) -> rust.Leaks:
 
 def check(text: str, state: ChatState, settings: Settings) -> list[Leak]:
     index = _index(state, settings)
-    return [Leak(*hit) for hit in index.check(text, surrogates._tables_of(state).native)]
+    return index.check(text, surrogates._tables_of(state).native)

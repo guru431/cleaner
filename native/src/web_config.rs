@@ -6,6 +6,7 @@ use super::{
     dashboard::internal_suffix,
     dictionary::entity,
     requests::provider_fields,
+    response::{redirect, state, web_page},
 };
 use crate::{service::fields, storage, text::space};
 use pyo3::{
@@ -67,7 +68,6 @@ fn admin_create(repo: &Obj<'_>, actor: &str, form: &Dict<'_>) -> PyResult<()> {
     Ok(())
 }
 
-#[pyfunction]
 fn change_networks(
     state: &Obj<'_>,
     actor: &str,
@@ -116,12 +116,46 @@ fn change_networks(
 }
 
 #[pyfunction]
-fn default_layers(repo: &Obj<'_>, actor: &str, form: &Dict<'_>, gateway: bool) -> PyResult<()> {
+fn network_response<'py>(
+    request: &Obj<'py>,
+    viewer: &Obj<'py>,
+    form: Option<&Dict<'py>>,
+    key: &str,
+) -> PyResult<Obj<'py>> {
+    let py = request.py();
+    let state = state(request)?;
+    let client = request.getattr("client")?;
+    if let Some(fields) = form {
+        let host = if client.is_none() {
+            String::new()
+        } else {
+            client.getattr("host")?.extract()?
+        };
+        let actor = viewer.getattr("user")?.getattr("id")?;
+        change_networks(&state, actor.extract()?, fields, &host, key)?;
+        return redirect(py, "/settings/networks");
+    }
+    let access = state.getattr("network_access")?;
+    let peer = if access.is_none() {
+        None
+    } else {
+        Some(
+            py.import("ipaddress")?
+                .call_method1("IPv4Address", (client.getattr("host")?,))?,
+        )
+    };
+    let fields = fields!(py, "access" => access, "peer" => peer);
+    web_page(request, "networks.html", viewer, 200, Some(&fields))
+}
+
+#[pyfunction]
+fn default_layers(state: &Obj<'_>, actor: &str, form: &Dict<'_>) -> PyResult<()> {
+    let repo = state.getattr("repo")?;
     let py = repo.py();
     let ner = field(form, "ner")? == "yes";
     let llm = field(form, "llm")? == "yes";
     if llm
-        && !gateway
+        && !super::actions::gateway_ready(state)?
         && !repo
             .call_method0("layer_defaults")?
             .get_item("llm")?
@@ -144,14 +178,18 @@ fn default_layers(repo: &Obj<'_>, actor: &str, form: &Dict<'_>, gateway: bool) -
 }
 
 #[pyfunction]
-fn change_suffix(
-    repo: &Obj<'_>,
-    actor: &str,
-    raw: &str,
-    add: bool,
-    key: &str,
-    apply: &Obj<'_>,
-) -> PyResult<()> {
+pub(super) fn apply_suffixes(repo: &Obj<'_>) -> PyResult<()> {
+    let py = repo.py();
+    py.import("cleaner.core.entities.hostmap")?.call_method1(
+        "set_extra_suffixes",
+        (repo.call_method0("internal_suffixes")?,),
+    )?;
+    // Cached domain decisions depend on the administrator's suffixes.
+    crate::pipeline::clear_strings(py)
+}
+
+#[pyfunction]
+fn change_suffix(repo: &Obj<'_>, actor: &str, raw: &str, add: bool, key: &str) -> PyResult<()> {
     let py = repo.py();
     {
         let _lock = storage::lock(repo)?;
@@ -185,7 +223,7 @@ fn change_suffix(
             "set_setting",
             (key, py.import("json")?.call_method1("dumps", (current,))?),
         )?;
-        apply.call1((repo,))?;
+        apply_suffixes(repo)?;
     }
     repo.call_method(
         "audit",
@@ -325,7 +363,6 @@ fn trial_matches<'py>(
     }
 }
 
-#[pyfunction]
 fn pattern_change<'py>(
     request: &Obj<'py>,
     actor: &str,
@@ -452,12 +489,81 @@ fn builtin_page<'py>(
     )
 }
 
+#[pyfunction]
+fn patterns_page<'py>(
+    request: &Obj<'py>,
+    viewer: &Obj<'py>,
+    form: Option<&Dict<'py>>,
+) -> PyResult<Obj<'py>> {
+    let py = request.py();
+    let context = if let Some(form) = form {
+        let tr = super::protocol::locale::translator(request)?;
+        let sanitize = py.import("cleaner.core.pipeline")?.getattr("sanitize")?;
+        let actor = viewer.getattr("user")?.getattr("id")?;
+        let result = pattern_change(request, actor.extract()?, form, &tr, &sanitize);
+        match result {
+            Ok(Some(fields)) => {
+                fields.set_item("form", form)?;
+                fields
+            }
+            Ok(None) => return redirect(py, "/settings/patterns"),
+            Err(error)
+                if error.is_instance(
+                    py,
+                    &py.import("cleaner.core.detect.base")?
+                        .getattr("DetectorError")?,
+                ) =>
+            {
+                return Err(http_error(py, 400, error.value(py).str()?.extract()?)?);
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        fields!(py, "form" => PyDict::new(py), "matches" => py.None())
+    };
+    context.set_item(
+        "types",
+        py.import("cleaner.web.render")?.getattr("TYPE_NAMES")?,
+    )?;
+    context.set_item(
+        "rows",
+        state(request)?.getattr("repo")?.call_method0("patterns")?,
+    )?;
+    web_page(request, "patterns.html", viewer, 200, Some(&context))
+}
+
+#[pyfunction]
+fn policies_page<'py>(repo: &Obj<'py>) -> PyResult<Dict<'py>> {
+    let py = repo.py();
+    let ui = py.import("cleaner.web.routes_settings")?;
+    let labels = ui.getattr("_POLICY_LABELS")?;
+    let names = py.import("cleaner.web.render")?.getattr("TYPE_NAMES")?;
+    let groups = PyList::empty(py);
+    for group in ui.getattr("POLICY_GROUPS")?.try_iter()? {
+        let group = group?;
+        let mut entries = vec![];
+        for kind in group.get_item(1)?.try_iter()? {
+            let kind = kind?;
+            let label = labels.call_method1("get", (&kind, names.get_item(&kind)?))?;
+            entries.push((kind, label));
+        }
+        groups.append((group.get_item(0)?, entries))?;
+    }
+    Ok(
+        fields!(py, "current" => repo.call_method0("policies")?, "groups" => groups,
+        "names" => ui.getattr("POLICY_NAMES")?, "defaults" => py.import("cleaner.core.types")?.call_method0("default_policies")?),
+    )
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(patterns_page, m)?)?;
+    m.add_function(wrap_pyfunction!(policies_page, m)?)?;
     m.add_function(wrap_pyfunction!(builtin_page, m)?)?;
     m.add_function(wrap_pyfunction!(admin_create, m)?)?;
-    m.add_function(wrap_pyfunction!(change_networks, m)?)?;
+    m.add_function(wrap_pyfunction!(network_response, m)?)?;
     m.add_function(wrap_pyfunction!(default_layers, m)?)?;
     m.add_function(wrap_pyfunction!(change_suffix, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_suffixes, m)?)?;
     m.add_function(wrap_pyfunction!(save_provider, m)?)?;
-    m.add_function(wrap_pyfunction!(pattern_change, m)?)
+    Ok(())
 }

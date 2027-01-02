@@ -2,7 +2,12 @@
 //! rewritten, even when it starts like a generated title.
 use crate::{
     service::fields,
-    web::{Dict, Obj, access::workspace_request, http::language_link},
+    web::{
+        Dict, Obj,
+        access::workspace_request,
+        http::{language_link, plural_form},
+        response::redirect,
+    },
 };
 use indexmap::IndexMap;
 use pyo3::{
@@ -14,6 +19,52 @@ use serde::de::{Deserializer, MapAccess, Visitor};
 use std::path::PathBuf;
 
 type Messages = IndexMap<String, String>;
+
+// Jinja and native page builders use the same callable. Keep the original
+// object (including Markup) when no translation or formatting is requested.
+#[pyclass(module = "_cleaner_core", frozen)]
+pub(in crate::web) struct WebTranslation {
+    pub catalog: Option<Py<PyDict>>,
+}
+
+#[pymethods]
+impl WebTranslation {
+    #[new]
+    fn new(catalog: Option<Py<PyDict>>) -> Self {
+        Self { catalog }
+    }
+
+    #[pyo3(signature=(message, /, **values))]
+    fn __call__<'py>(&self, message: &Obj<'py>, values: Option<&Dict<'py>>) -> PyResult<Obj<'py>> {
+        let label = match &self.catalog {
+            Some(catalog) => catalog
+                .bind(message.py())
+                .get_item(message)?
+                .unwrap_or_else(|| message.clone()),
+            None => message.clone(),
+        };
+        match values {
+            Some(values) if !values.is_empty() => label.call_method("format", (), Some(values)),
+            _ => Ok(label),
+        }
+    }
+
+    fn plural<'py>(
+        &self,
+        count: i128,
+        one: &Obj<'py>,
+        few: &Obj<'py>,
+        many: &Obj<'py>,
+    ) -> PyResult<Obj<'py>> {
+        let form = [one, few, many][plural_form(count, self.catalog.is_some())];
+        self.__call__(form, None)
+    }
+}
+
+fn english(tr: &Obj<'_>) -> bool {
+    tr.cast::<WebTranslation>()
+        .is_ok_and(|tr| tr.get().catalog.is_some())
+}
 
 struct UniqueMessages;
 impl<'de> Visitor<'de> for UniqueMessages {
@@ -70,12 +121,51 @@ fn locale_catalog(directory: PathBuf) -> PyResult<(Messages, Messages)> {
     ))
 }
 
-#[pyfunction]
-fn requested_language(method: &str, values: Vec<String>) -> Option<String> {
-    match values.as_slice() {
-        [one] if method == "GET" && matches!(one.as_str(), "ru" | "en") => Some(one.clone()),
+fn requested_language(request: &Obj<'_>) -> PyResult<Option<String>> {
+    let values = request
+        .getattr("query_params")?
+        .call_method1("getlist", ("lang",))?
+        .extract::<Vec<String>>()?;
+    Ok(match values.as_slice() {
+        [one] if request.getattr("method")?.eq("GET")? && matches!(one.as_str(), "ru" | "en") => {
+            Some(one.clone())
+        }
         _ => None,
+    })
+}
+
+#[pyfunction]
+fn home_response<'py>(request: &Obj<'py>) -> PyResult<Obj<'py>> {
+    match requested_language(request)? {
+        Some(code) => redirect(request.py(), &format!("/chats?lang={code}")),
+        None => redirect(request.py(), "/chats"),
     }
+}
+
+#[pyfunction]
+fn switch_url(
+    request: &Obj<'_>,
+    template: &str,
+    language: &str,
+    back: Option<Obj<'_>>,
+) -> PyResult<String> {
+    let back = match back {
+        Some(value) if value.is_instance_of::<PyTuple>() && !value.is_empty()? => {
+            Some(value.get_item(0)?.str()?.to_string())
+        }
+        _ => None,
+    };
+    Ok(language_link(
+        request.getattr("method")?.extract()?,
+        request.getattr("url")?.getattr("path")?.extract()?,
+        template,
+        language,
+        request
+            .getattr("query_params")?
+            .call_method0("multi_items")?
+            .extract()?,
+        back.as_deref(),
+    ))
 }
 
 struct Language {
@@ -89,13 +179,7 @@ fn language(request: &Obj<'_>, names: (&str, &str)) -> PyResult<Language> {
     let stored = request
         .getattr("cookies")?
         .call_method1("get", (if workspace { names.1 } else { names.0 }, "ru"))?;
-    let explicit = requested_language(
-        request.getattr("method")?.extract()?,
-        request
-            .getattr("query_params")?
-            .call_method1("getlist", ("lang",))?
-            .extract()?,
-    );
+    let explicit = requested_language(request)?;
     let english = match explicit.as_deref() {
         Some(code) => code == "en",
         None => stored.eq("en")?,
@@ -108,7 +192,6 @@ fn language(request: &Obj<'_>, names: (&str, &str)) -> PyResult<Language> {
     })
 }
 
-#[pyfunction]
 fn english_request(request: &Obj<'_>, names: (&str, &str)) -> PyResult<bool> {
     let path = request.getattr("scope")?.call_method1("get", ("path",))?;
     if path.is_none() {
@@ -120,10 +203,49 @@ fn english_request(request: &Obj<'_>, names: (&str, &str)) -> PyResult<bool> {
         && language(request, names)?.code == "en")
 }
 
-type Page<'py> = (Dict<'py>, &'static str, bool, bool);
+#[pyfunction]
+pub(in crate::web) fn translator<'py>(request: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let i18n = request.py().import("cleaner.web.i18n")?;
+    let english = english_request(request, i18n.getattr("LANGUAGE_COOKIES")?.extract()?)?;
+    i18n.getattr(if english { "english" } else { "identity" })
+}
+
+// Resolve locale and time zone once for a whole list. In particular a
+// Studio history request never adopts the browser's preferred language.
+pub(in crate::web) struct ChatDisplay<'py> {
+    zone: Obj<'py>,
+    pub tr: Obj<'py>,
+    english: bool,
+}
+
+impl<'py> ChatDisplay<'py> {
+    pub fn new(request: &Obj<'py>) -> PyResult<Self> {
+        let tr = translator(request)?;
+        let english = english(&tr);
+        let zone = request.getattr("app")?.getattr("state")?.getattr("tz")?;
+        Ok(Self { zone, tr, english })
+    }
+
+    pub fn chat(&self, chat: &Obj<'py>) -> PyResult<Obj<'py>> {
+        display_chat(chat, &self.zone, &self.tr, self.english)
+    }
+
+    pub fn progress(&self, meta: &Dict<'py>) -> PyResult<Obj<'py>> {
+        progress_text(meta, &self.tr, self.english)
+    }
+}
 
 #[pyfunction]
-fn page_context<'py>(
+pub(in crate::web) fn localized_progress<'py>(
+    translate: &Obj<'py>,
+    meta: &Dict<'py>,
+) -> PyResult<Obj<'py>> {
+    progress_text(meta, translate, english(translate))
+}
+
+type Page<'py> = (Dict<'py>, &'static str, bool, bool);
+
+pub(in crate::web) fn page_context<'py>(
     request: &Obj<'py>,
     name: &str,
     viewer: &Obj<'py>,
@@ -151,23 +273,7 @@ fn page_context<'py>(
     } else {
         String::new()
     };
-    let back = match context.get_item("back")? {
-        Some(value) if value.is_instance_of::<PyTuple>() && !value.is_empty()? => {
-            Some(value.get_item(0)?.str()?.to_string())
-        }
-        _ => None,
-    };
-    let url = language_link(
-        request.getattr("method")?.extract()?,
-        request.getattr("url")?.getattr("path")?.extract()?,
-        name,
-        code,
-        request
-            .getattr("query_params")?
-            .call_method0("multi_items")?
-            .extract()?,
-        back.as_deref(),
-    );
+    let url = switch_url(request, name, code, context.get_item("back")?)?;
     let messages = if code == "en" {
         i18n.getattr("CLIENT_MESSAGES")?
     } else {
@@ -200,7 +306,6 @@ fn local_date(iso: &str, tz: &Obj<'_>, language: &str) -> PyResult<String> {
         .extract()
 }
 
-#[pyfunction]
 fn progress_text<'py>(meta: &Dict<'py>, translate: &Obj<'py>, english: bool) -> PyResult<Obj<'py>> {
     let progress = meta.call_method1("get", ("progress", ""))?;
     if english
@@ -222,7 +327,6 @@ fn progress_text<'py>(meta: &Dict<'py>, translate: &Obj<'py>, english: bool) -> 
     Ok(progress)
 }
 
-#[pyfunction]
 fn display_chat<'py>(
     chat: &Obj<'py>,
     tz: &Obj<'py>,
@@ -238,18 +342,18 @@ fn display_chat<'py>(
             .getattr("datetime")?
             .call_method1("fromisoformat", (&created,))
     };
-    let fields = PyDict::new(py);
-    let values = PyDict::new(py);
     let date_pattern = date_pattern(english);
-    let default = |local: &Obj<'py>| -> PyResult<()> {
-        values.set_item("date", local.call_method1("strftime", (date_pattern,))?)?;
-        fields.set_item("title", tr.call(("Чат от {date}",), Some(&values))?)
+    let default = |local: &Obj<'py>| -> PyResult<Obj<'py>> {
+        let values = fields!(py, "date" => local.call_method1("strftime", (date_pattern,))?);
+        tr.call(("Чат от {date}",), Some(&values))
     };
     if kind.eq("studio_manual")? {
-        fields.set_item("kind", "chat")?;
-        if title == "Studio" {
-            default(&parsed()?.call_method1("astimezone", (tz,))?)?;
-        }
+        let shown = if title == "Studio" {
+            default(&parsed()?.call_method1("astimezone", (tz,))?)?
+        } else {
+            chat.getattr("title")?
+        };
+        return chat.call_method1("with_title", (shown, "chat"));
     } else if kind.eq("chat")?
         && created.is_truthy()?
         && let Some(suffix) = title
@@ -261,7 +365,7 @@ fn display_chat<'py>(
             .call_method1("strftime", ("%d.%m.%Y %H:%M",))?
             .eq(suffix)?
         {
-            default(&local)?;
+            return chat.call_method1("with_title", (default(&local)?,));
         }
     } else if english
         && kind.eq("agent")?
@@ -272,24 +376,21 @@ fn display_chat<'py>(
     {
         let time = parsed()?;
         if time.call_method1("strftime", ("%d.%m.%Y",))?.eq(date)? {
-            values.set_item("name", name)?;
-            values.set_item("date", time.call_method1("strftime", ("%Y-%m-%d",))?)?;
-            fields.set_item("title", tr.call(("Агент: {name}, {date}",), Some(&values))?)?;
+            let values = fields!(py, "name" => name, "date" => time.call_method1("strftime", ("%Y-%m-%d",))?);
+            let title = tr.call(("Агент: {name}, {date}",), Some(&values))?;
+            return chat.call_method1("with_title", (title,));
         }
     }
-    if fields.is_empty() {
-        return Ok(chat.clone());
-    }
-    py.import("dataclasses")?
-        .call_method("replace", (chat,), Some(&fields))
+    Ok(chat.clone())
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(locale_catalog, m)?)?;
-    m.add_function(wrap_pyfunction!(requested_language, m)?)?;
-    m.add_function(wrap_pyfunction!(english_request, m)?)?;
-    m.add_function(wrap_pyfunction!(page_context, m)?)?;
+    m.add_class::<WebTranslation>()?;
+    m.add_function(wrap_pyfunction!(home_response, m)?)?;
+    m.add_function(wrap_pyfunction!(switch_url, m)?)?;
+    m.add_function(wrap_pyfunction!(translator, m)?)?;
+    m.add_function(wrap_pyfunction!(localized_progress, m)?)?;
     m.add_function(wrap_pyfunction!(local_date, m)?)?;
-    m.add_function(wrap_pyfunction!(progress_text, m)?)?;
-    m.add_function(wrap_pyfunction!(display_chat, m)?)
+    Ok(())
 }

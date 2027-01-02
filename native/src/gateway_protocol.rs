@@ -85,25 +85,17 @@ struct AgentProtocol {
     name: String,
     #[pyo3(get)]
     stream: Py<PyAny>,
-    unit: Py<PyAny>,
     media: Py<PyString>,
 }
 
 #[pymethods]
 impl AgentProtocol {
     #[new]
-    fn new(
-        py: Python<'_>,
-        name: String,
-        unit: Py<PyAny>,
-        stream: Py<PyAny>,
-        media: &str,
-    ) -> PyResult<Self> {
+    fn new(py: Python<'_>, name: String, stream: Py<PyAny>, media: &str) -> PyResult<Self> {
         Ok(Self {
             proto: Protocol::parse(&name)?,
             name,
             stream,
-            unit,
             media: PyString::new(py, &agent_marker(media)).unbind(),
         })
     }
@@ -146,12 +138,12 @@ impl AgentProtocol {
         let py = body.py();
         let units = PyList::empty(py);
         for unit in walk::units(self.proto, body)? {
-            units.append(self.unit.bind(py).call1((
-                walk::path(py, &unit.path)?,
+            units.append(walk::AgentUnit::new(
+                walk::path(py, &unit.path)?.unbind(),
                 unit.role,
-                unit.kind,
-                unit.node,
-            ))?)?;
+                unit.kind.into(),
+                unit.node.unbind(),
+            ))?;
         }
         Ok(units)
     }

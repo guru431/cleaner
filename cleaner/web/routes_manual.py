@@ -1,5 +1,4 @@
 """Studio's manual-text workspace, with no completion or provider route."""
-from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -9,7 +8,7 @@ from pydantic import Field
 from cleaner.native import rust
 from cleaner.service import InputView
 from cleaner.web import render
-from cleaner.web.deps import bearer_token, display_chat, get_api_caller, repo_of, service_of
+from cleaner.web.deps import repo_of, service_of
 from cleaner.web.i18n import identity
 from cleaner.web.routes_api import RuleIn, StudioBody, edit_rule
 
@@ -18,14 +17,11 @@ _ID = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 _Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
-@dataclass(frozen=True)
-class ManualCaller:
-    user_id: str
-    studio: bool = False
+ManualCaller = rust.ManualCaller
 
 
 def _personal(request: Request) -> ManualCaller:
-    return ManualCaller(*rust.manual_access(request, bearer_token(request), get_api_caller))
+    return rust.manual_access(request)
 
 
 def _owner(request: Request, chat_id: str, caller: ManualCaller = Depends(_personal)) -> ManualCaller:
@@ -40,12 +36,12 @@ def access(caller: ManualCaller = Depends(_personal)) -> dict:
 
 @router.get("/history")
 def history(request: Request, caller: ManualCaller = Depends(_personal)) -> dict:
-    return rust.manual_chats(request, caller.user_id, True, display_chat)
+    return rust.manual_chats(request, caller.user_id, True)
 
 
 @router.get("/history/{chat_id}")
 def history_view(request: Request, chat_id: str, caller: ManualCaller = Depends(_personal)) -> dict:
-    return rust.manual_dialogue(request, chat_id, caller.user_id, render, identity, display_chat)
+    return rust.manual_dialogue(request, chat_id, caller.user_id, render, identity)
 
 
 class NewChat(StudioBody):
@@ -85,7 +81,7 @@ def create(request: Request, body: NewChat, caller: ManualCaller = Depends(_pers
 
 @router.get("/chats")
 def chats(request: Request, caller: ManualCaller = Depends(_personal)) -> dict:
-    return rust.manual_chats(request, caller.user_id, False, display_chat)
+    return rust.manual_chats(request, caller.user_id, False)
 
 
 @router.delete("/chats/{chat_id}", status_code=204)
@@ -96,7 +92,7 @@ def delete_chat(request: Request, chat_id: str, caller: ManualCaller = Depends(_
 
 @router.get("/chats/{chat_id}")
 def view(request: Request, chat_id: str, caller: ManualCaller = Depends(_owner)) -> dict:
-    return rust.manual_dialogue(request, chat_id, None, render, identity, display_chat)
+    return rust.manual_dialogue(request, chat_id, None, render, identity)
 
 
 def _input_output(entry: InputView, state) -> dict:

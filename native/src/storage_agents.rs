@@ -4,15 +4,19 @@ use indexmap::IndexSet;
 
 #[pyfunction]
 fn conversation<'py>(row: &Obj<'py>) -> PyResult<Obj<'py>> {
-    class(row.py(), "Conversation")?.call1((
-        row.get_item("id")?,
-        row.get_item("chat_id")?,
-        row.get_item("key_id")?,
-        row.get_item("session")?,
-        row.get_item("first_seen")?,
-        row.get_item("last_seen")?,
-        row.get_item("requests")?,
-    ))
+    Ok(Bound::new(
+        row.py(),
+        records::Conversation {
+            id: row.get_item("id")?.extract()?,
+            chat_id: row.get_item("chat_id")?.extract()?,
+            key_id: row.get_item("key_id")?.extract()?,
+            session: row.get_item("session")?.extract()?,
+            first_seen: row.get_item("first_seen")?.extract()?,
+            last_seen: row.get_item("last_seen")?.extract()?,
+            requests: row.get_item("requests")?.extract()?,
+        },
+    )?
+    .into_any())
 }
 
 #[pyfunction]

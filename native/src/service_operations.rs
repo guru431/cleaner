@@ -183,15 +183,7 @@ impl ChatOperations {
         layer: &str,
         enabled: bool,
     ) -> PyResult<()> {
-        let names = slf.py().import("cleaner.service")?.getattr("LAYERS")?;
-        input::chat_set_layer(
-            &slf.getattr("repo")?,
-            chat_id,
-            user_id,
-            layer,
-            enabled,
-            &names,
-        )
+        input::chat_set_layer(&slf.getattr("repo")?, chat_id, user_id, layer, enabled)
     }
 
     fn _live_layers<'py>(
@@ -202,7 +194,6 @@ impl ChatOperations {
         input::chat_live_layers(
             &slf.getattr("engines")?,
             &Self::_enabled(slf, chat_id)?,
-            classes.getattr("LAYERS")?.extract()?,
             &classes.getattr("Layers")?,
         )
     }
@@ -351,8 +342,7 @@ impl ChatOperations {
         reservation: Option<Obj<'py>>,
     ) -> PyResult<()> {
         admit(slf, chat_id, user_id, "risk", 0, reservation, || {
-            let idle = slf.py().import("cleaner.service")?.getattr("_RISK_IDLE")?;
-            let job = input::chat_queue_risk(slf, chat_id, item_id, &idle)?;
+            let job = input::chat_queue_risk(slf, chat_id, item_id)?;
             slf.call_method1(
                 "_submit",
                 (
@@ -620,7 +610,7 @@ impl ChatOperations {
         let py = slf.py();
         let module = py.import("cleaner.service")?;
         let context = module.call_method1("probe_context", (provider.getattr("id")?, model))?;
-        let link = module.call_method1("link", (provider,))?;
+        let link = super::provider_connection(provider)?;
         let stream = slf.call_method1("cloud_send", (context, link, py.None(), py.None()))?;
         // Drain the stream but never buffer more than the displayed reply.
         let mut reply = String::new();

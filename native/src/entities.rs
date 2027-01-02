@@ -36,9 +36,11 @@ pub mod readers;
 #[path = "entities_resolver.rs"]
 mod resolver;
 #[cfg(feature = "python")]
-pub(crate) use python::host_parts;
-#[cfg(feature = "python")]
 pub use python::register;
+#[cfg(feature = "python")]
+pub(crate) use python::{host_parts, labels::system_prompt};
+#[cfg(feature = "python")]
+pub(crate) use resolver::snapshot::{NameParts, ResolvedSpan, resolve_pass};
 
 #[cfg(feature = "python")]
 fn entity_id() -> Option<String> {

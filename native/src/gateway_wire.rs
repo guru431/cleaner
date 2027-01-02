@@ -98,7 +98,7 @@ pub(super) fn agent_chat_options<'py>(
 }
 
 #[pyfunction]
-fn agent_endpoint<'py>(
+pub(super) fn agent_endpoint<'py>(
     protocol: &str,
     context: &Obj<'py>,
     base: &str,
@@ -163,7 +163,7 @@ pub(super) fn agent_login_values<'py>(headers: &Dict<'py>) -> PyResult<Bound<'py
 // Attach the validated query only after the pin check. Host is always derived
 // from the verified target, even when a caller supplied a differently cased key.
 #[pyfunction]
-fn agent_route<'py>(
+pub(super) fn agent_route<'py>(
     url: &str,
     query: &str,
     headers: &Dict<'py>,
@@ -178,10 +178,8 @@ fn agent_route<'py>(
         };
         return Ok((endpoint, headers.clone(), PyDict::new(py)));
     }
-    let (mut endpoint, host, extensions): (Obj<'_>, Dict<'_>, Dict<'_>) = py
-        .import("cleaner.egress.forward")?
-        .call_method1("_pin", (url, target))?
-        .extract()?;
+    let (mut endpoint, host, extensions) =
+        endpoints::agent_pin(&endpoints::provider_url(py, url)?, target)?;
     if !query.is_empty() {
         if !query.is_ascii() {
             return Err(invalid("unsupported_query"));
@@ -222,7 +220,7 @@ pub(super) fn agent_reply_headers<'py>(
 }
 
 #[pyfunction]
-fn agent_error_details<'py>(error: &Obj<'py>) -> PyResult<(Obj<'py>, Obj<'py>)> {
+pub(super) fn agent_error_details<'py>(error: &Obj<'py>) -> PyResult<(Obj<'py>, Obj<'py>)> {
     let empty = text(error.py(), "");
     let display = |s: Obj<'py>| -> PyResult<Obj<'py>> {
         if s.is_truthy()? {
@@ -280,13 +278,15 @@ fn agent_recheck<'py>(out: &Obj<'py>) -> PyResult<(String, Bound<'py, PyTuple>)>
 
 // Keep both SEC-1 type checks next to the last leak checks. No transport
 // callback or credential is needed until every outbound field has passed.
+type Outbound<'py> = (String, String, Dict<'py>, Bound<'py, PyTuple>);
+
 #[pyfunction]
-fn agent_outbound<'py>(
+pub(super) fn agent_outbound<'py>(
     out: &Obj<'py>,
     connection: &Obj<'py>,
     state: &Obj<'py>,
     settings: &Obj<'py>,
-) -> PyResult<Obj<'py>> {
+) -> PyResult<Outbound<'py>> {
     let py = out.py();
     let module = py.import("cleaner.egress.forward")?;
     if !out.is_instance(&module.getattr("AgentOutgoing")?)? {
@@ -301,26 +301,20 @@ fn agent_outbound<'py>(
             module.call_method1("LeakDetected", (leaks.len()?,))?,
         ));
     }
-    let base = connection.getattr("base_url")?;
-    module.call_method1("check_url", (&base,))?;
+    let connection = connection.cast::<egress::Connection>()?.get();
+    endpoints::provider_url(py, &connection.base_url)?;
     let url = format!(
         "{}{}",
-        base.extract::<&str>()?.trim_end_matches('/'),
+        connection.base_url.trim_end_matches('/'),
         out.getattr("path")?
     );
     let headers = PyDict::new(py);
     headers.call_method1("update", (out.getattr("headers")?,))?;
     let secrets = agent_login_values(&headers)?;
-    secrets.insert(0, connection.getattr("api_key")?)?;
-    headers.update(
-        module
-            .call_method1("_headers", (connection,))?
-            .cast::<PyDict>()?
-            .as_mapping(),
-    )?;
-    Ok((url, query, headers, secrets.to_tuple())
-        .into_pyobject(py)?
-        .into_any())
+    let key = connection.api_key.bind(py);
+    secrets.insert(0, key)?;
+    headers.update(agent_auth(&connection.auth_style, key)?.as_mapping())?;
+    Ok((url, query, headers, secrets.to_tuple()))
 }
 
 #[pyfunction]
@@ -349,12 +343,12 @@ fn cloud_outbound<'py>(
             ));
         }
     }
-    let base = connection.getattr("base_url")?;
-    module.call_method1("check_url", (&base,))?;
-    let name = connection.getattr("protocol")?;
+    let connection = connection.cast::<egress::Connection>()?.get();
+    endpoints::provider_url(py, &connection.base_url)?;
+    let protocol = connection.protocol.as_str();
     let extra = PyDict::new(py);
-    extra.call_method1("update", (connection.getattr("extra_body")?,))?;
-    if let Err(err) = module.call_method1("check_extra_body", (&extra, &name)) {
+    extra.call_method1("update", (connection.extra_body.bind(py),))?;
+    if let Err(err) = transport::agent_check_extra(&extra, protocol) {
         if err.is_instance_of::<PyValueError>(py) {
             return Err(PyErr::from_value(
                 module.call_method1("ProviderError", (err.value(py).str()?,))?,
@@ -362,8 +356,7 @@ fn cloud_outbound<'py>(
         }
         return Err(err);
     }
-    let adapter = module.getattr("PROTOCOLS")?.get_item(&name)?;
-    let protocol = name.extract::<&str>()?;
+    let adapter = module.getattr("PROTOCOLS")?.get_item(protocol)?;
     let version = if protocol == "anthropic" {
         adapter.getattr("VERSION")?.extract::<String>()?
     } else {
@@ -376,8 +369,8 @@ fn cloud_outbound<'py>(
             protocol
         },
         ctx,
-        base.extract()?,
-        &connection.getattr("max_tokens")?,
+        &connection.base_url,
+        connection.max_tokens.bind(py),
         &extra,
         &version,
     )?;
@@ -387,14 +380,11 @@ fn cloud_outbound<'py>(
             .getattr("secrets")?
             .call_method1("token_hex", (16,))?;
     }
-    let session = module.call_method1("session_headers", (base, seed))?;
-    headers.update(session.cast::<PyDict>()?.as_mapping())?;
     headers.update(
-        module
-            .call_method1("_headers", (connection,))?
-            .cast::<PyDict>()?
-            .as_mapping(),
+        endpoints::provider_session(py, &connection.base_url, seed.extract()?)?.as_mapping(),
     )?;
+    headers
+        .update(agent_auth(&connection.auth_style, connection.api_key.bind(py))?.as_mapping())?;
     Ok((protocol, url, headers, body).into_pyobject(py)?.into_any())
 }
 

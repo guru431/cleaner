@@ -29,13 +29,11 @@ request_scope и только в потоке этого запроса (реш�
 """
 from __future__ import annotations
 
-import ipaddress
 import socket
 import sys
-import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, nullcontext
 
 from cleaner.native import rust
 
@@ -55,14 +53,11 @@ class EgressRefused(ConnectionError):
     """Сторож службы не пустил соединение: адреса нет среди разрешённых."""
 
 
-_name = rust.agent_dns_host
-
-
 def _origin() -> str:
     return rust.agent_watch_origin(sys._getframe(1), _PLUMBING)
 
 
-class Watch:
+class Watch(rust.AgentWatch):
     """targets — узлы из настроек (имена и адреса), report(kind, port, origin) — запись отказа в журнал,
     resolve — getaddrinfo для адресов разрешённых имён."""
 
@@ -74,50 +69,12 @@ class Watch:
         self._report = report
         self._resolve = resolve
         self._now = now
-        self._resolved = rust.AgentDns()
-        self._reported: set[tuple[str, object, str]] = set()
-        self._lock = threading.Lock()
-        self._inside = threading.local()
-        self._scope = threading.local()                      # name, addresses — запрос с адресом провайдера клиента
-
-    @contextmanager
-    def scope(self, name: str) -> Iterator[None]:
-        previous = (getattr(self._scope, "name", None), getattr(self._scope, "addresses", None))
-        self._scope.name, self._scope.addresses = _name(name), set()
-        try:
-            yield
-        finally:
-            self._scope.name, self._scope.addresses = previous
-
-    def pin(self, host: str, address: str) -> None:
-        """Адрес, проверенный pinned.public_target для имени scope этого потока: с ним одним соединение и пускается.
-        Вне scope или для другого имени — ничего (соединение получит отказ)."""
-        rust.agent_dns_pin(self, host, address)
-
-    def _learn(self, name: str, port: object) -> None:
-        """Адреса разрешённого имени. Свой getaddrinfo проходит сторожа (то же имя), но без повторного запроса."""
-        if getattr(self._inside, "active", False):
-            return
-        self._inside.active = True
-        try:
-            infos = self._resolve(name, 443 if port is None else port, proto=socket.IPPROTO_TCP)
-        except OSError:
-            return              # имя не разрешилось — не разрешится и у вызывающего, он получит свою ошибку
-        finally:
-            self._inside.active = False
-        rust.agent_dns_observe(self, name, infos, _KEEP_ADDRESSES)
-
-    def _remember(self, name: str, found: set[str]) -> None:
-        """Сверх предела вытесняются самые старые адреса, а не все: иначе ответ соседнему потоку стёр бы адрес, к
-        которому этот поток соединяется сразу после своего getaddrinfo."""
-        with self._lock:
-            self._resolved.remember(name, list(found), self._now(), _KEEP_ADDRESSES)
 
     def wrap(self, getaddrinfo: Callable[..., list]) -> Callable[..., list]:
         """socket.getaddrinfo, который запоминает и ответ вызывающему. Балансировка DNS отдаёт на каждый запрос свой
-        набор адресов пула, и ответ на запрос сторожа (_learn) может не содержать адреса, к которому пойдёт соединение.
+        набор адресов пула, и ответ на запрос сторожа может не содержать адреса, к которому пойдёт соединение.
         Обхода это не открывает: getaddrinfo сам вызывает событие аудита, и неразрешённое имя получает отказ до
-        запроса — запоминаются только адреса из ответа для имени из настроек, как и у _learn, в любом потоке. Ответ для
+        запроса — запоминаются только адреса из ответа для имени из настроек в любом потоке. Ответ для
         имени из request_scope не запоминается: его адрес пускает только pin после проверки."""
         def guarded(host, port, *args, **kwargs):
             infos = getaddrinfo(host, port, *args, **kwargs)
@@ -126,16 +83,9 @@ class Watch:
 
         return guarded
 
-    def decide(self, event: str, args: tuple) -> str | None:
-        """None — можно; иначе вид назначения для журнала: name, private или public."""
-        denied = rust.agent_watch(self, event, args, ipaddress.ip_address)
-        return denied[0] if denied else None
-
     def hook(self, event: str, args: tuple) -> None:
         if event in _EVENTS:
-            denied = rust.agent_watch(self, event, args, ipaddress.ip_address)
-            if denied is not None:
-                rust.agent_watch_refuse(self, *denied, _origin(), _KEEP_REPORTS, EgressRefused)
+            self._check(event, args)
 
 
 _installed: Watch | None = None                  # сторож процесса службы (install), для request_scope

@@ -3,6 +3,42 @@
 use super::*;
 use crate::service::{fields, managed};
 
+// Reader lifetimes cover opening *and closing* the snapshot connection.
+// The final reader performs any deferred WAL checkpoint, even on error.
+#[pyclass(module = "_cleaner_core.storage")]
+pub(super) struct Reading {
+    pub(super) repo: Py<PyAny>,
+    pub(super) active: bool,
+}
+
+#[pymethods]
+impl Reading {
+    fn __enter__(&mut self, py: Python<'_>) -> PyResult<()> {
+        if self.active {
+            return Err(PyRuntimeError::new_err("snapshot already open"));
+        }
+        let repo = self.repo.bind(py);
+        let _lock = lock(repo)?;
+        let count = repo.getattr("_readers")?.extract::<usize>()?;
+        repo.setattr("_readers", count + 1)?;
+        self.active = true;
+        Ok(())
+    }
+
+    fn __exit__(
+        &mut self,
+        py: Python<'_>,
+        _ty: &Obj<'_>,
+        _value: &Obj<'_>,
+        _tb: &Obj<'_>,
+    ) -> PyResult<()> {
+        if std::mem::take(&mut self.active) {
+            self.repo.call_method0(py, "_finish_reading")?;
+        }
+        Ok(())
+    }
+}
+
 fn source<'py, T>(
     repo: &Obj<'py>,
     path: &str,

@@ -1,7 +1,7 @@
 //! Studio "what was sent" and the sealed receipt. Only known metadata and
 //! ledger positions are persisted. Retrieval rechecks the context owner and
 //! never falls back to original messages if a ledger block has expired.
-use super::access::{error, service_module};
+use super::access::error;
 use super::*;
 use pyo3::exceptions::{PyKeyError, PyTypeError};
 
@@ -67,9 +67,7 @@ pub(super) fn agent_save_receipt(
         extra.set_item("delivery", "not_sent")?;
         None
     };
-    let subscription = service_module(py)?
-        .getattr("SUBSCRIPTIONS")?
-        .contains(key.getattr("upstream")?)?;
+    let subscription = access::subscription(label(&key.getattr("upstream")?)?).is_some();
     let details = wire::agent_receipt(
         (proto.getattr("name")?.extract()?, id, model),
         (status, reason, elapsed),
@@ -104,38 +102,6 @@ fn unavailable<T>(py: Python<'_>) -> PyResult<T> {
     )
 }
 
-#[pyclass]
-struct ReceiptBlocks {
-    blocks: Py<PyList>,
-    incoming: Py<PyDict>,
-    outgoing: Py<PyDict>,
-}
-
-#[pymethods]
-impl ReceiptBlocks {
-    fn __call__<'py>(&self, number: &Obj<'py>) -> PyResult<Obj<'py>> {
-        let py = number.py();
-        let blocks = self.blocks.bind(py);
-        let Ok(i) = number.extract::<usize>() else {
-            return unavailable(py);
-        };
-        if !number.is_exact_instance_of::<PyInt>() || i >= blocks.len() {
-            return unavailable(py);
-        }
-        let block = blocks.get_item(i)?;
-        let rows = match label(&field(&block, "direction")?)? {
-            "in" => self.incoming.bind(py),
-            "out" => self.outgoing.bind(py),
-            _ => return unavailable(py),
-        };
-        let Some(row) = rows.get_item(block.get_item("digest")?)? else {
-            return gone(py);
-        };
-        py.import("json")?
-            .call_method1("loads", (row.getattr("wire")?,))
-    }
-}
-
 fn reconstruct<'py>(repo: &Obj<'py>, chat: &str, receipt: &Obj<'py>) -> PyResult<Obj<'py>> {
     let py = repo.py();
     let outline = field(receipt, "sent")?;
@@ -158,31 +124,43 @@ fn reconstruct<'py>(repo: &Obj<'py>, chat: &str, receipt: &Obj<'py>) -> PyResult
             record!(py, "messages" => PyList::empty(py), "tools" => 0, "counts" => PyDict::new(py), "delivery" => delivery),
         );
     }
-    let runtime = service_module(py)?.getattr("rust")?;
-    let messages = outline.get_item("messages")?;
+    let messages = outline.get_item("messages")?.extract::<Vec<Dict<'_>>>()?;
     let blocks = receipt
         .call_method1("get", ("blocks", PyList::empty(py)))?
-        .cast_into::<PyList>()?;
-    let (incoming, outgoing): (Obj<'_>, Obj<'_>) = runtime
-        .call_method1("receipt_references", (&blocks, &messages))?
-        .extract()?;
+        .cast_into::<PyList>()?
+        .extract::<Vec<Dict<'_>>>()?;
+    let (incoming, outgoing) = crate::api::receipt_indices(&blocks, &messages)?;
     let conversation = receipt.get_item("conversation")?;
-    let lookup = |direction: &str, digests: &Obj<'py>| -> PyResult<Dict<'py>> {
+    let lookup = |direction: &str, digests: &[String]| -> PyResult<Dict<'py>> {
         Ok(repo
-            .call_method1("ledger_get", (chat, &conversation, direction, digests))?
+            .call_method1(
+                "ledger_get",
+                (chat, &conversation, direction, PyList::new(py, digests)?),
+            )?
             .cast_into::<PyDict>()?)
     };
     let entries = lookup("in", &incoming)?;
-    let counts = runtime.call_method1("receipt_counts", (&incoming, &entries))?;
-    let wire = Bound::new(
-        py,
-        ReceiptBlocks {
-            blocks: blocks.unbind(),
-            incoming: entries.unbind(),
-            outgoing: lookup("out", &outgoing)?.unbind(),
-        },
-    )?;
-    let shown = runtime.call_method1("receipt_messages", (messages, wire))?;
+    let counts = crate::web::receipt_counts(incoming, &entries)?;
+    let answers = lookup("out", &outgoing)?;
+    let loads = py.import("json")?.getattr("loads")?;
+    let shown = crate::api::assemble_receipt(py, messages, |number| {
+        let Ok(i) = number.extract::<usize>() else {
+            return unavailable(py);
+        };
+        if !number.is_exact_instance_of::<PyInt>() || i >= blocks.len() {
+            return unavailable(py);
+        }
+        let block = &blocks[i];
+        let rows = match label(&field(block, "direction")?)? {
+            "in" => &entries,
+            "out" => &answers,
+            _ => return unavailable(py),
+        };
+        let Some(row) = rows.get_item(block.as_any().get_item("digest")?)? else {
+            return gone(py);
+        };
+        loads.call1((row.getattr("wire")?,))
+    })?;
     Ok(
         record!(py, "messages" => shown, "tools" => outline.call_method1("get", ("tools", 0))?,
                "counts" => counts, "delivery" => delivery),
@@ -190,7 +168,7 @@ fn reconstruct<'py>(repo: &Obj<'py>, chat: &str, receipt: &Obj<'py>) -> PyResult
 }
 
 #[pyfunction]
-fn agent_sent<'py>(
+pub(crate) fn agent_sent<'py>(
     repo: &Obj<'py>,
     service: &Obj<'py>,
     caller: &Obj<'py>,

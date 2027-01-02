@@ -2,6 +2,7 @@
 //! argument and text fragments instead accumulate their counters until the
 //! entire reply is recorded. Neither path passes a list of pieces back through
 //! Python only to re-import it for the final join.
+use super::super::Segment;
 use super::{Counts, Engine, Obj, RestoreExtras, Set};
 use crate::entities::{marks, post};
 use pyo3::{
@@ -106,7 +107,6 @@ fn retained_segments<'py>(
     before: &str,
     after: &str,
     segments: &Bound<'py, PyList>,
-    replace: &Obj<'py>,
 ) -> PyResult<Bound<'py, PyList>> {
     if segments.is_empty() || before == after {
         return Ok(segments.clone());
@@ -115,19 +115,19 @@ fn retained_segments<'py>(
     let spans = segments
         .iter()
         .map(|s| {
-            Ok((
-                s.getattr("start")?.extract::<usize>()?,
-                s.getattr("end")?.extract::<usize>()?,
-            ))
+            let segment = s.cast::<Segment>()?.get();
+            Ok((segment.start, segment.end))
         })
         .collect::<PyResult<Vec<_>>>()?;
     let retained = py.detach(|| marks::retained(before, after, &spans));
     let out = PyList::empty(py);
-    let options = PyDict::new(py);
     for (i, start, end) in retained {
-        options.set_item("start", start)?;
-        options.set_item("end", end)?;
-        out.append(replace.call((segments.get_item(i)?,), Some(&options))?)?;
+        let previous = segments.get_item(i)?;
+        out.append(Segment {
+            start,
+            end,
+            ..previous.cast::<Segment>()?.get().clone()
+        })?;
     }
     Ok(out)
 }
@@ -173,7 +173,7 @@ fn engine<'py>(restorer: &Obj<'py>, api: &Bound<'py, PyModule>) -> PyResult<Engi
     Engine::new(
         restorer,
         api.getattr("FIXED_RANK")?.extract()?,
-        api.call_method0("_grammar")?.extract()?,
+        api.getattr("_GRAMMAR")?.extract()?,
     )
 }
 
@@ -195,13 +195,8 @@ fn restore_result<'py>(
     )?;
     let (pieces, delta) = engine(restorer, &api)?.run(answer.extract()?, true, true, None)?;
     accumulate(restorer, delta)?;
-    let (text, segments, raw) = super::super::restored_text(
-        pieces,
-        answer,
-        &restorer.getattr("state")?,
-        &api.getattr("Segment")?,
-        raw_marks,
-    )?;
+    let (text, segments, raw) =
+        super::super::restored_text(pieces, answer, &restorer.getattr("state")?, raw_marks)?;
     api.call_method1("RestoreResult", (text, segments, counts, raw))
 }
 
@@ -236,7 +231,7 @@ impl LazyTable {
 }
 
 #[pyclass(module = "_cleaner_core")]
-struct ChatAnswers {
+pub(crate) struct ChatAnswers {
     table: LazyTable,
     raw_marks: bool,
 }
@@ -244,7 +239,7 @@ struct ChatAnswers {
 #[pymethods]
 impl ChatAnswers {
     #[new]
-    fn new(state: Py<PyAny>, settings: Py<PyAny>, raw_marks: bool) -> Self {
+    pub(crate) fn new(state: Py<PyAny>, settings: Py<PyAny>, raw_marks: bool) -> Self {
         Self {
             table: LazyTable {
                 state,
@@ -256,7 +251,11 @@ impl ChatAnswers {
     }
 
     #[pyo3(signature=(answer, streaming=false))]
-    fn __call__<'py>(&mut self, answer: &Obj<'py>, streaming: bool) -> PyResult<Obj<'py>> {
+    pub(crate) fn __call__<'py>(
+        &mut self,
+        answer: &Obj<'py>,
+        streaming: bool,
+    ) -> PyResult<Obj<'py>> {
         let restorer = self.table.get(answer.py(), true, None)?;
         restore_result(&restorer, answer, streaming, self.raw_marks)
     }

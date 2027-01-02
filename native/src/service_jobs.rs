@@ -41,9 +41,17 @@ fn failed(repo: &Obj<'_>, chat: &str, id: &str, user: &str, error: &PyErr) -> Py
     {
         error.value(py).str()?.into_any()
     } else if error.matches(py, classes.getattr("StaleState")?)? {
-        classes.getattr("_BUSY")?
+        PyString::new(
+            py,
+            "Чат меняли одновременно, текст не обработан — запустите его ещё раз",
+        )
+        .into_any()
     } else {
-        classes.getattr("_INTERNAL")?
+        PyString::new(
+            py,
+            "Внутренняя ошибка очистки: текст не обработан и никуда не передан",
+        )
+        .into_any()
     };
     log_error(py, "обработка текста", error)?;
     match repo.call_method1("set_item_status", (chat, id, "failed", reason)) {

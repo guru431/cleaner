@@ -2,12 +2,10 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from argon2 import PasswordHasher
-from argon2.exceptions import InvalidHashError, VerificationError
-from starlette.responses import Response
 
 from cleaner.clock import Clock
 from cleaner.native import rust
@@ -17,25 +15,12 @@ MIN_PASSWORD = 12
 API_KEY_NAME = 100
 
 
-def set_workspace_cookie(response: Response, key: str, value: str, *, max_age: int | None = None) -> None:
-    """Emit Partitioned on Python 3.12 as well as newer interpreters."""
-    response.set_cookie(key, value, max_age=max_age, expires=0 if max_age == 0 else None,
-                        path="/", secure=True, httponly=True, samesite="none")
-    name, cookie = response.raw_headers[-1]
-    response.raw_headers[-1] = (name, cookie + b"; Partitioned")
-
-
 def local_login(value: str) -> str:
     return rust.account_name(value, 100, True)
 
 
 def api_key_name(value: str) -> str:
-    try:
-        return rust.account_name(value, API_KEY_NAME, False)
-    except ValueError as exc:
-        if str(exc) != "length":
-            raise
-        raise ValueError(f"Имя ключа — от 1 до {API_KEY_NAME} знаков") from None
+    return rust.api_key_name(value, API_KEY_NAME)
 
 
 _hasher = PasswordHasher()          # Argon2id с параметрами библиотеки по умолчанию
@@ -52,32 +37,17 @@ class Busy(Exception):
     """Места для проверки пароля заняты дольше HASH_WAIT: пароль не проверялся."""
 
 
-def _password_job(password: str) -> Future[str]:
-    if len(password) < MIN_PASSWORD:
-        raise ValueError(f"пароль короче {MIN_PASSWORD} знаков")
-    return _hashing.submit(_hasher.hash, password)
+verify_password = rust.verify_password
 
 
 def hash_password(password: str) -> str:
     """Хэш нового пароля. Ждёт места без срока: впереди в очереди только входы, а каждый из них
     уходит из неё не позже чем через HASH_WAIT."""
-    return _password_job(password).result()
-
-
-def verify_password(password_hash: str | None, password: str) -> bool:
-    """Для неизвестного логина хэш всё равно считается: по времени ответа логины не различить.
-    Выполняется в пуле Argon2 (check_password)."""
-    if not password_hash:
-        _hasher.hash(password)
-        return False
-    try:
-        return _hasher.verify(password_hash, password)
-    except (VerificationError, InvalidHashError):
-        return False
+    return rust.password_job(password).result()
 
 
 async def new_password_hash(password: str) -> str:
-    return await asyncio.wrap_future(_password_job(password))
+    return await asyncio.wrap_future(rust.password_job(password))
 
 
 async def check_password(password_hash: str | None, password: str) -> bool:
@@ -90,20 +60,15 @@ async def check_password(password_hash: str | None, password: str) -> bool:
     return await result
 
 
-def new_token() -> str:
-    return rust.new_token()
+new_token = rust.new_token
 
 
 def new_api_key() -> str:
     """Ключ доступа программы (FR-13.1): приставка и 256 бит, 46 знаков. В базе — token_hash и последние четыре знака."""
-    return API_KEY_PREFIX + new_token()
+    return rust.new_api_key(API_KEY_PREFIX)
 
 
-def token_hash(token: str) -> str:
-    """В базе хранится только хэш токена: копия базы не даёт войти."""
-    return rust.token_hash(token)
-
-
+token_hash = rust.token_hash
 throttle_key = rust.throttle_key
 
 

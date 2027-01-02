@@ -64,6 +64,8 @@ pub fn numeric_text(field: &str, value: &str) -> (&'static str, String) {
 mod bridge;
 #[cfg(feature = "python")]
 pub use bridge::register;
+#[cfg(feature = "python")]
+pub(crate) use bridge::{agent_call, agent_model_names, agent_sent, encode_json};
 
 #[cfg(test)]
 mod tests {

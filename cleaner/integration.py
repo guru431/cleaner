@@ -6,27 +6,15 @@ Sending uses the ordinary pipeline and egress, never the agent gateway's termina
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
 from cleaner.native import rust
 from cleaner.service import LAYERS as LAYERS
-from cleaner.service import ChatService, SendRefused
-from cleaner.storage import crypto
+from cleaner.service import ChatService
 
-RECEIPT_SECONDS = 600
-
-
-def _expires_at(payload: dict) -> str:
-    return datetime.fromtimestamp(payload["expires"], timezone.utc).isoformat()
+RECEIPT_SECONDS = rust.RECEIPT_SECONDS
 
 
-def _receipt(secret: bytes, chat_id: str, payload: dict) -> str:
-    raw = rust.agent_json(payload)
-    return crypto.seal_receipt(secret, raw, f"request:{chat_id}")
-
-
-def provider_for(repo, key, model: str | None = None):
-    return rust.studio_provider(repo, key, model)
+_receipt = rust.studio_receipt
+provider_for = rust.studio_provider
 
 
 class IntegrationService(ChatService):
@@ -37,11 +25,6 @@ class IntegrationService(ChatService):
         result = cls.__new__(cls)
         result.__dict__ = service.__dict__
         return result
-
-    def _local_client(self):
-        if self.engines is None:
-            raise SendRefused("Локальная модель не подключена")
-        return self.engines.client()  # Revalidates SEC-12; credentials stay on the server.
 
     _local_binding = staticmethod(rust.studio_local_binding)
 

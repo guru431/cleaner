@@ -9,15 +9,39 @@ use pyo3::{
 type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
 
+const NEGATIVES: &[(&str, [&str; 2])] = &[
+    (
+        "log",
+        [
+            "INFO: очередь пуста, ожидаем новую работу",
+            "DEBUG: проверка завершилась успешно",
+        ],
+    ),
+    (
+        "config",
+        [
+            "enabled = true\nmode = automatic",
+            "retry_count: 3\npreview: false",
+        ],
+    ),
+    (
+        "correspondence",
+        [
+            "Добрый день! Черновик готов к проверке.",
+            "Спасибо за комментарии. Продолжим после обеда.",
+        ],
+    ),
+];
+
 #[pyfunction]
-fn eval_negatives<'py>(cases: &Dict<'py>, predict: &Obj<'py>) -> PyResult<Dict<'py>> {
-    let py = cases.py();
+fn eval_negatives<'py>(predict: &Obj<'py>) -> PyResult<Dict<'py>> {
+    let py = predict.py();
     let result = PyDict::new(py);
-    for (scenario, texts) in cases.iter() {
+    for (scenario, texts) in NEGATIVES {
         let mut changed = 0usize;
         let mut chars = 0i64;
-        for text in texts.try_iter()? {
-            let spans = predict.call1((text?,))?;
+        for text in texts {
+            let spans = predict.call1((text,))?;
             changed += usize::from(spans.is_truthy()?);
             for span in spans.try_iter()? {
                 let span = span?;
@@ -27,7 +51,7 @@ fn eval_negatives<'py>(cases: &Dict<'py>, predict: &Obj<'py>) -> PyResult<Dict<'
         }
         result.set_item(
             scenario,
-            fields!(py, "documents" => texts.len()?, "changed" => changed, "chars" => chars),
+            fields!(py, "documents" => texts.len(), "changed" => changed, "chars" => chars),
         )?;
     }
     Ok(result)
@@ -42,42 +66,72 @@ struct Cycle {
     errors: usize,
 }
 
+const CONTACT: &str = "Адрес для связи: example@example.test";
+const ORIGINAL: &str = "Адрес: example@example.test";
+const PHONE: &str = "+7 900 000-00-01 добавочный 5";
+
 #[pyfunction]
-fn eval_restoration<'py>(
-    cases: &Obj<'py>,
-    sanitize: &Obj<'py>,
-    restore: &Obj<'py>,
-    mask: &Obj<'py>,
-) -> PyResult<Bound<'py, PyList>> {
-    let py = cases.py();
+fn eval_restoration(py: Python<'_>) -> PyResult<Bound<'_, PyList>> {
+    let sanitize = py.import("cleaner.core.pipeline")?.getattr("sanitize")?;
+    let restore = py.import("cleaner.core.restore")?.getattr("restore")?;
     let types = py.import("cleaner.core.types")?;
-    let hide = types.getattr("Policy")?.getattr("HIDE")?;
-    let mut groups = IndexMap::<(String, String), Cycle>::new();
-    for case in cases.try_iter()? {
-        let case = case?;
+    let mut groups = IndexMap::<(&str, &str), Cycle>::new();
+    let nested = format!("Запись: {PHONE}");
+    for (scenario, prompt, answer, expected_text, expected, issued) in [
+        (
+            "correspondence",
+            CONTACT,
+            "Адрес: <EMAIL_1>",
+            ORIGINAL,
+            "restored",
+            "<EMAIL_1>",
+        ),
+        (
+            "correspondence",
+            CONTACT,
+            "Адрес: [[email _ 01]]",
+            ORIGINAL,
+            "altered",
+            "<EMAIL_1>",
+        ),
+        (
+            "document",
+            nested.as_str(),
+            "Запись: <TERM_1>",
+            "Запись: <TERM_1>",
+            "kept_by_policy",
+            "<TERM_1>",
+        ),
+        (
+            "log",
+            "Очередь готова.",
+            "Повтор: <PERSON_42>",
+            "Повтор: <PERSON_42>",
+            "unknown",
+            "",
+        ),
+    ] {
         let state = types.call_method1("ChatState", ("control", PyBytes::new(py, &[0; 32])))?;
         let policies = PyDict::new(py);
-        for kind in case.getattr("hidden")?.try_iter()? {
-            policies.set_item(kind?, &hide)?;
-        }
+        let policy = if expected == "kept_by_policy" {
+            let kind = types.getattr("EntityType")?;
+            policies.set_item(
+                kind.getattr("PHONE")?,
+                types.getattr("Policy")?.getattr("HIDE")?,
+            )?;
+            py.import("cleaner.core.entities.ops")?
+                .call_method1("mask", (&state, PHONE, kind.getattr("TERM")?))?;
+            "nested_hide"
+        } else {
+            "mask"
+        };
         let settings =
             types.call_method("Settings", (), Some(&fields!(py, "policies" => policies)))?;
-        for rule in case.getattr("rules")?.try_iter()? {
-            let rule = rule?;
-            mask.call1((&state, rule.get_item(0)?, rule.get_item(1)?))?;
-        }
         let cleaned = sanitize
-            .call1((&state, case.getattr("prompt")?, &settings))?
+            .call1((&state, prompt, &settings))?
             .getattr("sanitized")?;
-        let result = restore.call1((state, case.getattr("answer")?, settings))?;
-        let expected = case.getattr("kind")?.extract::<String>()?;
-        let issued = case.getattr("issued")?;
-        let group = groups
-            .entry((
-                case.getattr("scenario")?.extract()?,
-                case.getattr("policy")?.extract()?,
-            ))
-            .or_default();
+        let result = restore.call1((state, answer, settings))?;
+        let group = groups.entry((scenario, policy)).or_default();
         group.cases += 1;
         let mut kinds: Vec<String> = vec![];
         for segment in result.getattr("segments")?.try_iter()? {
@@ -86,14 +140,14 @@ fn eval_restoration<'py>(
                 kinds.push(kind.extract()?);
             }
         }
-        if (issued.is_truthy()? && !cleaned.contains(issued)?)
-            || result.getattr("text")?.ne(case.getattr("expected")?)?
+        if (!issued.is_empty() && !cleaned.contains(issued)?)
+            || result.getattr("text")?.ne(expected_text)?
             || kinds.len() != 1
             || kinds[0] != expected
         {
             group.errors += 1;
         } else {
-            match expected.as_str() {
+            match expected {
                 "kept_by_policy" => group.kept += 1,
                 "unknown" => group.unknown += 1,
                 _ => group.restored += 1,
@@ -109,8 +163,9 @@ fn eval_restoration<'py>(
 }
 
 #[pyfunction]
-fn eval_variants<'py>(sanitize: &Obj<'py>, restore: &Obj<'py>) -> PyResult<Dict<'py>> {
-    let py = sanitize.py();
+fn eval_variants(py: Python<'_>) -> PyResult<Dict<'_>> {
+    let sanitize = py.import("cleaner.core.pipeline")?.getattr("sanitize")?;
+    let restore = py.import("cleaner.core.restore")?.getattr("restore")?;
     let types = py.import("cleaner.core.types")?;
     let kind = types.getattr("EntityType")?;
     let policies = types.getattr("Policy")?;

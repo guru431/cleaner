@@ -11,13 +11,52 @@ use crate::{
     },
 };
 use pyo3::{
-    exceptions::PyKeyError,
+    exceptions::{PyKeyError, PyValueError},
     prelude::*,
-    types::{PyDict, PyList},
+    types::{PyDict, PyList, PyString},
 };
 
 const READ_ONLY: &str = "Чат агента только для просмотра: в него пишет шлюз, правки распознавания — в таблице соответствий";
 const MISSING: &str = "Чат не найден";
+
+// Pydantic may accept an unpaired JSON surrogate. Check CPython's UTF-8
+// view in place instead of encoding a second full copy of every string.
+#[pyfunction]
+fn api_field<'py>(value: Obj<'py>) -> PyResult<Obj<'py>> {
+    if let Ok(text) = value.cast::<PyString>() {
+        text.to_str()
+            .map_err(|_| PyValueError::new_err("строка не в UTF-8"))?;
+    }
+    Ok(value)
+}
+
+#[pyclass(module = "cleaner.web.deps", frozen, get_all)]
+pub(super) struct ApiCaller {
+    pub(super) user: Py<PyAny>,
+    pub(super) key: Py<PyAny>,
+}
+
+#[pymethods]
+impl ApiCaller {
+    #[new]
+    fn new(user: Py<PyAny>, key: Py<PyAny>) -> Self {
+        Self { user, key }
+    }
+}
+
+#[pyfunction]
+pub(super) fn authenticate_api(request: &Obj<'_>) -> PyResult<ApiCaller> {
+    let prefix = request
+        .py()
+        .import("cleaner.web.auth")?
+        .getattr("API_KEY_PREFIX")?;
+    let presented = crate::web::requests::request_key(request, prefix.extract()?)?;
+    let header = request
+        .getattr("headers")?
+        .call_method1("get", ("x-cleaner-key", ""))?;
+    let (user, key) = api_caller(request, &presented, prefix.extract()?, header.extract()?)?;
+    Ok(ApiCaller::new(user.unbind(), key.unbind()))
+}
 
 fn if_present<T>(py: Python<'_>, result: PyResult<T>) -> PyResult<T> {
     match result {
@@ -127,7 +166,6 @@ fn failed_key(request: &Obj<'_>, message: &str) -> PyResult<PyErr> {
     http_error(py, 401, message)
 }
 
-#[pyfunction]
 fn api_caller<'py>(
     request: &Obj<'py>,
     presented: &str,
@@ -207,7 +245,7 @@ fn api_scope(
 }
 
 #[pyfunction]
-fn authorized_chat<'py>(
+pub(in crate::web) fn authorized_chat<'py>(
     repo: &Obj<'py>,
     chat_id: &str,
     actor: &Obj<'py>,
@@ -239,18 +277,27 @@ fn authorized_chat<'py>(
 }
 
 #[pyfunction]
-fn api_delete(
-    request: &Obj<'_>,
+pub(in crate::web) fn browser_chat<'py>(
+    request: &Obj<'py>,
     chat_id: &str,
-    token: &str,
-    authenticate: &Obj<'_>,
-) -> PyResult<()> {
+    viewer: &Obj<'py>,
+    allow_client: bool,
+    write: bool,
+) -> PyResult<Obj<'py>> {
+    let repo = crate::web::response::state(request)?.getattr("repo")?;
+    let chat = authorized_chat(&repo, chat_id, viewer, true, allow_client, write)?;
+    crate::web::protocol::locale::ChatDisplay::new(request)?.chat(&chat)
+}
+
+#[pyfunction]
+fn api_delete(request: &Obj<'_>, chat_id: &str) -> PyResult<()> {
+    let token = crate::web::requests::request_bearer(request)?;
     let state = request.getattr("app")?.getattr("state")?;
     let repo = state.getattr("repo")?;
     let opts = PyDict::new(request.py());
     opts.set_item("via", "api")?;
-    let owner = if deletion_token(token) {
-        let digest = token_hash(token, false);
+    let owner = if deletion_token(&token) {
+        let digest = token_hash(&token, false);
         let _lock = storage::lock(&repo)?;
         let owner = repo.call_method1("studio_manual_owner", (chat_id, &digest))?;
         if owner.is_none() {
@@ -259,7 +306,7 @@ fn api_delete(
         opts.set_item("cleanup_digest", digest)?;
         owner
     } else {
-        let caller = authenticate.call1((request,))?;
+        let caller = Bound::new(request.py(), authenticate_api(request)?)?;
         let upstream = caller.getattr("key")?.getattr("upstream")?;
         let manual = !upstream.is_truthy()? || upstream.extract::<&str>()?.starts_with("provider:");
         authorized_chat(&repo, chat_id, &caller, false, manual, false)?.getattr("user_id")?
@@ -354,6 +401,39 @@ fn api_item<'py>(service: &Obj<'py>, chat: &str, item: &str) -> PyResult<Dict<'p
     let view = if_present(service.py(), service.call_method1("view", (chat, item)))?;
     let input = input_view(&view, item)?;
     api_text_result(&input, view.getattr("state")?.getattr("entities")?.cast()?)
+}
+
+// Do not decrypt an item (or the rest of the dialogue) to poll a job.
+#[pyfunction]
+fn api_item_status<'py>(request: &Obj<'py>, chat_id: &str, item_id: &str) -> PyResult<Obj<'py>> {
+    crate::web::response::state(request)?
+        .getattr("repo")?
+        .call_method1("item_status", (chat_id, item_id))
+}
+
+#[pyfunction]
+fn api_poll<'py>(
+    request: &Obj<'py>,
+    chat: &str,
+    item: &str,
+    deadline: f64,
+    monotonic: &Obj<'py>,
+) -> PyResult<Option<Obj<'py>>> {
+    use crate::web::response::{json, state};
+    let py = request.py();
+    let status = api_item_status(request, chat, item)?;
+    if status.is_none() {
+        return Err(http_error(py, 404, MISSING)?);
+    }
+    if matches!(status.extract::<&str>()?, "queued" | "running") {
+        if monotonic.call0()?.extract::<f64>()? < deadline {
+            return Ok(None);
+        }
+        let body = fields!(py, "item_id" => item, "status" => status);
+        return json(&body, 202, None).map(Some);
+    }
+    let body = api_item(&state(request)?.getattr("service")?, chat, item)?;
+    json(&body, 200, None).map(Some)
 }
 
 #[pyfunction]
@@ -507,14 +587,19 @@ fn api_send<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(api_field, m)?)?;
+    m.add_class::<ApiCaller>()?;
+    m.add_function(wrap_pyfunction!(authenticate_api, m)?)?;
     m.add_function(wrap_pyfunction!(api_stop, m)?)?;
-    m.add_function(wrap_pyfunction!(api_caller, m)?)?;
     m.add_function(wrap_pyfunction!(api_scope, m)?)?;
     m.add_function(wrap_pyfunction!(authorized_chat, m)?)?;
+    m.add_function(wrap_pyfunction!(browser_chat, m)?)?;
     m.add_function(wrap_pyfunction!(api_delete, m)?)?;
     m.add_function(wrap_pyfunction!(api_upload, m)?)?;
     m.add_function(wrap_pyfunction!(api_input, m)?)?;
     m.add_function(wrap_pyfunction!(api_item, m)?)?;
+    m.add_function(wrap_pyfunction!(api_item_status, m)?)?;
+    m.add_function(wrap_pyfunction!(api_poll, m)?)?;
     m.add_function(wrap_pyfunction!(api_entity_list, m)?)?;
     m.add_function(wrap_pyfunction!(api_models, m)?)?;
     m.add_function(wrap_pyfunction!(api_preview, m)?)?;

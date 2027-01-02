@@ -78,9 +78,6 @@ fn eval_baselines<'py>(repo: &Obj<'py>, key: &str) -> PyResult<Dict<'py>> {
 fn eval_passport<'py>(repo: &Obj<'py>, key: &str) -> PyResult<Dict<'py>> {
     let stored = load(repo, key)?;
     let py = repo.py();
-    let metadata = py
-        .import("cleaner.eval.datasets")?
-        .getattr("snapshot_metadata")?;
     for (_, entry) in stored.iter() {
         let source = entry.call_method1("get", ("source",))?;
         let source = if source.is_truthy()? {
@@ -88,12 +85,16 @@ fn eval_passport<'py>(repo: &Obj<'py>, key: &str) -> PyResult<Dict<'py>> {
         } else {
             PyDict::new(py).into_any()
         };
-        entry.set_item("source", metadata.call1((source,))?)?;
+        entry.set_item(
+            "source",
+            crate::annotations::snapshots::snapshot_metadata(source.cast::<PyDict>()?)?,
+        )?;
     }
     Ok(stored)
 }
 
 #[pyfunction]
+#[pyo3(signature=(repo, dataset, results, fp, examples, *, replace=false))]
 pub(super) fn eval_save<'py>(
     repo: &Obj<'py>,
     dataset: &str,
@@ -193,9 +194,7 @@ fn eval_measure<'py>(
             String::new(),
         )
     };
-    let meta = py
-        .import("cleaner.eval.datasets")?
-        .call_method1("snapshot_metadata", (source,))?;
+    let meta = crate::annotations::snapshots::snapshot_metadata(source)?;
     let entry = eval_measurement(
         examples,
         &results,
@@ -204,7 +203,7 @@ fn eval_measure<'py>(
         &transitions,
         negatives.as_ref(),
         unit,
-        meta.cast::<PyDict>()?,
+        &meta,
         &time,
         &id,
         py.import("cleaner.eval.controls")?.as_any(),

@@ -21,7 +21,6 @@ fn agent_check_plan<'py>(
     let rows = PyList::empty(py);
     add(&rows, "key", Some(true), "ключ действует")?;
     let upstream = key.getattr("upstream")?;
-    let subscriptions = service_module(py)?.getattr("SUBSCRIPTIONS")?;
     let mut unrestricted = false;
     let (protocol, url, allowed): (String, String, Vec<String>) = if upstream.eq("client")? {
         add(
@@ -45,7 +44,7 @@ fn agent_check_plan<'py>(
             "у ключа нет доступа к модели — он только для /api/v1",
         )?;
         return Ok((rows, String::new()));
-    } else if subscriptions.contains(&upstream)? {
+    } else if let Some(protocol) = access::subscription(label(&upstream)?) {
         let admin = user.getattr("role")?.eq("admin")?;
         add(
             &rows,
@@ -70,7 +69,7 @@ fn agent_check_plan<'py>(
         let models = key.getattr("models")?;
         unrestricted = !models.is_truthy()?;
         (
-            subscriptions.get_item(&upstream)?.get_item(0)?.extract()?,
+            protocol.to_owned(),
             service
                 .getattr("subscription_urls")?
                 .get_item(&upstream)?
@@ -264,11 +263,8 @@ fn check_client<'py>(
 ) -> PyResult<Obj<'py>> {
     let py = service.py();
     let module = service_module(py)?;
-    let host = match module
-        .getattr("pinned")?
-        .call_method1("upstream_address", (url,))
-    {
-        Ok(parts) => parts.get_item(0)?,
+    let host = match endpoints::upstream_address(py, url) {
+        Ok((host, _)) => host,
         Err(err) if err.is_instance_of::<PyValueError>(py) => return Ok(text(py, "refused")),
         Err(err) => return Err(err),
     };

@@ -614,7 +614,7 @@ impl Resolver<'_, '_> {
     }
 
     fn parse_name(&self, value: &str) -> PyResult<Mention> {
-        self.resources.call_method1("mention", (value,))?.extract()
+        super::morphology::parse_person(self.resources.py(), value)
     }
 
     fn ensure(&mut self, i: usize) -> PyResult<()> {

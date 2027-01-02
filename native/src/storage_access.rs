@@ -290,36 +290,31 @@ pub(super) fn api_key<'py>(key: &[u8], row: &Obj<'py>, defaults: &Dict<'py>) -> 
     )?;
     let layers = defaults.copy()?;
     layers.call_method1("update", (loads(&row.get_item("layers")?)?,))?;
-    let fields = PyDict::new(py);
-    fields.set_item("id", id)?;
-    fields.set_item("name", name)?;
-    fields.set_item("layers", layers)?;
-    fields.set_item(
-        "models",
-        loads(&row.get_item("models")?)?
-            .cast_into::<PyList>()?
-            .to_tuple(),
-    )?;
-    for field in [
-        "user_id",
-        "tail",
-        "created_at",
-        "upstream",
-        "chat_id",
-        "agent_epoch",
-    ] {
-        fields.set_item(field, row.get_item(field)?)?;
-    }
-    for field in ["disabled", "hold_secrets"] {
-        fields.set_item(field, row.get_item(field)?.is_truthy()?)?;
-    }
-    fields.set_item(
-        "last_used_at",
-        row.get_item("last_used_at")?
-            .extract::<Option<String>>()?
-            .unwrap_or_default(),
-    )?;
-    class(py, "ApiKey")?.call((), Some(&fields))
+    let models = loads(&row.get_item("models")?)?
+        .cast_into::<PyList>()?
+        .to_tuple();
+    Ok(Bound::new(
+        py,
+        records::ApiKey {
+            id,
+            name: name.extract()?,
+            layers: layers.unbind(),
+            models: models.unbind(),
+            user_id: row.get_item("user_id")?.extract()?,
+            tail: row.get_item("tail")?.extract()?,
+            created_at: row.get_item("created_at")?.extract()?,
+            upstream: row.get_item("upstream")?.extract()?,
+            chat_id: row.get_item("chat_id")?.extract()?,
+            agent_epoch: row.get_item("agent_epoch")?.extract()?,
+            disabled: row.get_item("disabled")?.is_truthy()?,
+            hold_secrets: row.get_item("hold_secrets")?.is_truthy()?,
+            last_used_at: row
+                .get_item("last_used_at")?
+                .extract::<Option<String>>()?
+                .unwrap_or_default(),
+        },
+    )?
+    .into_any())
 }
 
 #[pyfunction]
@@ -361,7 +356,7 @@ pub(super) fn add_api_key(
 }
 
 #[pyfunction]
-fn local_settings<'py>(repo: &Obj<'py>, factory: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(crate) fn local_settings<'py>(repo: &Obj<'py>, factory: &Obj<'py>) -> PyResult<Obj<'py>> {
     let _guard = lock(repo)?;
     let py = repo.py();
     let defaults = factory.call0()?;

@@ -291,25 +291,34 @@ impl Pdf {
     }
 }
 
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
+fn report(progress: Option<&Obj<'_>>, done: usize, total: usize) -> PyResult<()> {
+    if let Some(callback) = progress {
+        callback.call1((done, total))?;
+    }
+    Ok(())
+}
+
 fn extract_pdf<'py>(
-    found: Vec<(String, bool, usize)>,
+    owner: &intake::Extractor,
+    module: &Bound<'py, PyModule>,
+    document: &Obj<'py>,
+    data: &Obj<'py>,
     all: bool,
-    max_chars: usize,
-    digital: &Obj<'py>,
-    render: &Obj<'py>,
-    recognize: &Obj<'py>,
-    image_limit: usize,
-    errors: (Obj<'py>, Obj<'py>),
-    progress: &Obj<'py>,
-    extracted: &Obj<'py>,
-    error: &Obj<'py>,
-    too_long: &str,
+    progress: Option<&Obj<'py>>,
 ) -> PyResult<Obj<'py>> {
-    let py = digital.py();
+    let py = data.py();
+    let max_chars = owner.max_chars;
+    let found = pages::scan(document)?;
+    let error = module.getattr("ExtractError")?;
+    let errors = ocr::errors(module)?;
+    let recognize = owner.ocr.bind(py);
     let (text_pages, ocr_pages, chars) = plan(&found, all);
-    let oversize = || -> PyResult<Obj<'py>> { Err(PyErr::from_value(error.call1((too_long,))?)) };
+    let oversize = || -> PyResult<Obj<'py>> {
+        let reason = module
+            .getattr("_PDF_TOO_LONG")?
+            .call_method1("format", (max_chars,))?;
+        Err(PyErr::from_value(error.call1((reason,))?))
+    };
     if chars > max_chars {
         return oversize();
     }
@@ -318,8 +327,12 @@ fn extract_pdf<'py>(
         ..Default::default()
     };
     if !text_pages.is_empty() {
-        let values = digital
-            .call1((text_pages, &ocr_pages))?
+        let options = PyDict::new(py);
+        options.set_item("ocr_pages", &ocr_pages)?;
+        let values = owner
+            .documents
+            .bind(py)
+            .call_method("pdf_pages", (data, text_pages), Some(&options))?
             .cast_into::<PyDict>()?;
         for (n, value) in values.iter() {
             if !pdf.set(n.extract()?, value.extract()?, max_chars) {
@@ -330,8 +343,8 @@ fn extract_pdf<'py>(
     let mut refused = None;
     let mut down = false;
     for (done, &number) in ocr_pages.iter().enumerate() {
-        progress.call1((done, ocr_pages.len()))?;
-        let (kind, image, _) = &found[number - 1];
+        report(progress, done, ocr_pages.len())?;
+        let (kind, image, _) = found[number - 1];
         let layer = &pdf.pages[number - 1];
         let scan = kind == "scan" && layer.trim_matches(space).is_empty();
         if down && !scan {
@@ -341,9 +354,8 @@ fn extract_pdf<'py>(
         use ocr::Recognition;
         let result = ocr::recognize(
             recognize,
-            &render.call1((number,))?,
+            &module.call_method1("_render", (document, number))?,
             "image/png",
-            image_limit,
             &errors,
         )?;
         let value = match result {
@@ -358,7 +370,7 @@ fn extract_pdf<'py>(
             Recognition::Empty => {
                 if scan {
                     pdf.unread.push(number);
-                } else if *image {
+                } else if image {
                     pdf.doubtful.push(number);
                 }
                 continue;
@@ -383,7 +395,7 @@ fn extract_pdf<'py>(
         pdf.ocr.push(number);
     }
     if !ocr_pages.is_empty() {
-        progress.call1((ocr_pages.len(), ocr_pages.len()))?;
+        report(progress, ocr_pages.len(), ocr_pages.len())?;
     }
     let (text, bounds) = py.detach(|| assemble(&pdf.pages));
     if text.is_empty()
@@ -402,7 +414,7 @@ fn extract_pdf<'py>(
         kwargs.set_item(key, PyTuple::new(py, values)?)?;
     }
     kwargs.set_item("page_bounds", PyTuple::new(py, bounds)?)?;
-    extracted.call((text, "pdf", found.len()), Some(&kwargs))
+    module.call_method("Extracted", (text, "pdf", found.len()), Some(&kwargs))
 }
 
 #[path = "document_docling.rs"]
@@ -434,6 +446,5 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(visible_sheet, m)?)?;
     m.add_function(wrap_pyfunction!(hidden_worksheets, m)?)?;
     m.add_class::<NumberStyles>()?;
-    m.add_function(wrap_pyfunction!(extract_pdf, m)?)?;
     Ok(())
 }

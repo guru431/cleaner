@@ -2,7 +2,6 @@
 //! callback. Stream finalization drops the snapshot even if a client retains
 //! a reference to the close callback.
 use super::access::{error, reject, service_module};
-use super::request::under;
 use super::*;
 use pyo3::exceptions::{PyAttributeError, PyException, PyKeyError, PyTypeError};
 use pyo3::types::PyFrozenSet;
@@ -290,9 +289,7 @@ impl AgentDelivery {
         raw: &Obj<'py>,
     ) -> PyResult<Obj<'py>> {
         self.status(py, status, "")?;
-        service_module(py)?
-            .getattr("AgentReply")?
-            .call1((status, headers.copy()?, raw))
+        service::reply(status, headers.copy()?, raw.cast::<PyBytes>()?.clone())
     }
 
     fn stream<'py>(
@@ -380,9 +377,7 @@ impl AgentDelivery {
             false,
             prepared.getattr("journal_error")?.is_truthy()?,
         )?;
-        module
-            .getattr("AgentReply")?
-            .call1((status, headers, agent_json(&message)?))
+        service::reply(status, headers, agent_json(&message)?)
     }
 
     fn finish(
@@ -436,7 +431,7 @@ struct Running {
     delivery: AgentDelivery,
     upstream: Py<PyAny>,
     stream: Py<PyAny>,
-    active: Py<PyAny>,
+    active: service::Receipt,
 }
 
 // The generator and the HTTP cancellation path can race. Extract ownership
@@ -458,12 +453,7 @@ impl End {
                     .delivery
                     .finish(py, running.stream.bind(py), finished, usage)
             });
-        under(service.getattr("_guard")?, || {
-            service
-                .getattr("_active_receipts")?
-                .call_method1("discard", (running.active,))?;
-            Ok(())
-        })?;
+        service::guard(service)?.active.remove(&running.active);
         result
     }
 }
@@ -576,24 +566,21 @@ pub(super) fn send<'py>(
         true,
         prepared.getattr("journal_error")?.is_truthy()?,
     )?;
-    let active = (chat, request, call.getattr("key")?.getattr("id")?)
-        .into_pyobject(py)?
-        .into_any();
+    let active = (
+        chat.to_owned(),
+        request.to_owned(),
+        call.getattr("key")?.getattr("id")?.extract::<String>()?,
+    );
     let end = Bound::new(
         py,
         End(Mutex::new(Some(Running {
             delivery,
             upstream: upstream.clone().unbind(),
             stream: stream.clone().unbind(),
-            active: active.clone().unbind(),
+            active: active.clone(),
         }))),
     )?;
-    under(service.getattr("_guard")?, || {
-        service
-            .getattr("_active_receipts")?
-            .call_method1("add", (active,))?;
-        Ok(())
-    })?;
+    service::guard(service)?.active.insert(active);
     let reply = service.call_method1("_stream_reply", (proto, headers, upstream, stream, &end));
     if reply.is_err() {
         end.get().__call__(py, false, &PyDict::new(py))?;

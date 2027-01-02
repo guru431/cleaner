@@ -11,6 +11,30 @@ from cleaner.service import ChatService, LiveAnswers
 from cleaner.storage.repo import Item, StaleState
 
 
+def test_native_session_records_preserve_binary_tokens_without_printing_them():
+    from cleaner.storage.repo import Session, StudioSession, User
+
+    user = User("id", "sample", "dummy-hash", "user", False)
+    session = Session("hash", user.id, "dummy-csrf", "test")
+    token = b"dummy-token\x00\xff"
+    studio = StudioSession("issuer", "subject", "test", token)
+    assert user.auth_source == "local" and session.created_at == ""
+    assert studio.access_token_enc == token
+    assert all("dummy" not in repr(row) for row in (user, session, studio))
+    with pytest.raises(AttributeError):
+        user.role = "admin"
+
+
+def test_last_reader_finishes_deferred_checkpoint_on_exception(repo):
+    with repo.reading():
+        with pytest.raises(RuntimeError, match="interrupted"), repo.reading():
+            assert repo._readers == 2
+            assert repo.truncate_wal() == "deferred"
+            raise RuntimeError("interrupted")
+        assert repo._readers == 1 and repo._wal_due
+    assert repo._readers == 0 and not repo._wal_due
+
+
 def test_failed_preview_closes_its_snapshot_without_issuing_a_receipt(repo, monkeypatch):
     owner = repo.create_user("test", "hash", "admin")
     chat = repo.create_chat(owner, "Пример")

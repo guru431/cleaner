@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
 from pathlib import Path
 
 from cleaner.native import rust
@@ -28,24 +27,11 @@ def schema_version(conn: sqlite3.Connection, latest: int = SCHEMA_VERSION) -> in
     return rust.storage.schema_version(conn, latest)
 
 
-def connect(path: Path | str, *, read_only: bool = False) -> sqlite3.Connection:
-    """Соединение без неявных транзакций: границы задаёт transaction()."""
-    target = Path(path).absolute().as_uri() + "?mode=ro" if read_only else str(path)
-    conn = sqlite3.connect(target, uri=read_only, isolation_level=None, check_same_thread=False)
-    rust.storage.configure(conn, read_only)
-    return conn
-
-
-def backup(source: sqlite3.Connection, target: Path) -> None:
-    with closing(sqlite3.connect(target)) as copy:
-        source.backup(copy)
-
-
-def _apply(conn: sqlite3.Connection, script: str, version: int) -> None:
-    """Скрипт и номер версии — одной транзакцией: сбой посередине не оставляет половину схемы.
-    Версия перечитывается под замком: другой процесс мог применить этот номер, пока мы ждали."""
-    with transaction(conn):
-        return rust.storage.apply_migration(conn, script, version)
+connect = rust.storage.connect
+backup = rust.storage.backup
+_apply = rust.storage.apply_migration
+verify_structure = rust.storage.verify_structure
+transaction = rust.storage.Transaction
 
 
 def migrate(
@@ -54,13 +40,3 @@ def migrate(
 ) -> None:
     """Пустая база получает схему версии 1, затем все миграции по порядку, каждую — своей транзакцией."""
     rust.storage.migrate(conn, migrations(directory), target, _SCHEMA, global_key, _apply)
-
-
-def verify_structure(conn: sqlite3.Connection, version: int) -> None:
-    """Сверить обязательные столбцы с настоящими миграциями указанной версии."""
-    with closing(sqlite3.connect(":memory:", isolation_level=None)) as expected:
-        migrate(expected, target=version)
-        return rust.storage.verify_structure(expected, conn)
-
-
-transaction = rust.storage.Transaction

@@ -2,7 +2,23 @@ import hashlib
 import json
 from collections import Counter
 
-from cleaner.eval.datasets import CONVERTER, bio_to_spans, check_snapshot, convert, manifest_path, read_snapshot, write_snapshot
+from cleaner.eval.datasets import CONVERTER, bio_to_spans, check_snapshot, convert, convert_rows, manifest_path, read_snapshot, write_snapshot
+
+
+def test_source_formats_use_the_same_offsets_labels_and_skip_counts():
+    text = "🌿 Test"
+    words = {"tokens": ["🌿", "Test"], "ner_tags": ["O", "B-ORG"]}
+    csv_row = {"text": text, **{key: json.dumps(value) for key, value in words.items()}}
+    invalid = {**csv_row, "text": "absent"}
+    spans = {"text": text, "entities": [
+        {"start": 2, "end": 6, "type": "ORGANIZATION"}, {"start": 0, "end": 1, "type": "ICON"},
+    ]}
+    counter = Counter()
+    expected = [{"text": text, "spans": [{"start": 2, "end": 6, "type": "ORG", "entity": 0}]}]
+    assert convert_rows("pii_benchmark", iter([invalid, csv_row]), counter) == (expected, 1)
+    assert convert_rows("jayguard", [words, {**words, "ner_tags": []}], counter) == (expected, 1)
+    assert convert_rows("hivetrace", [spans], counter) == (expected, 0)
+    assert counter == {"ICON": 1}
 
 
 def test_tokens_are_found_in_the_text_and_parts_join():

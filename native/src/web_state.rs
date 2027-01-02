@@ -18,6 +18,8 @@ mod admission;
 mod jobs;
 #[path = "web_keys.rs"]
 mod keys;
+#[path = "server_start.rs"]
+mod start;
 #[path = "server_stream.rs"]
 mod stream;
 
@@ -64,7 +66,6 @@ fn upload(path: &str, prefix: &str, suffix: &str) -> bool {
         .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
-#[pyfunction]
 fn body_admission(
     method: &str,
     path: &str,
@@ -372,9 +373,9 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AgentSlots>()?;
     m.add_class::<IssuedKeys>()?;
     m.add_class::<ManualCopies>()?;
-    m.add_function(wrap_pyfunction!(body_admission, m)?)?;
     m.add_function(wrap_pyfunction!(key_options, m)?)?;
     jobs::register(m)?;
+    start::register(m)?;
     stream::register(m)?;
     admission::register(m)?;
     m.add_function(wrap_pyfunction!(job_positions, m)?)?;

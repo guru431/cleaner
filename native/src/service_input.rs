@@ -10,6 +10,8 @@ use pyo3::{
     types::{PyDict, PyList, PyTuple},
 };
 
+pub(super) const INPUT_SOURCES: [&str; 4] = ["paste", "instruction", "program", "config"];
+
 pub(super) fn chat_layers<'py>(repo: &Obj<'py>, chat: &str) -> PyResult<Dict<'py>> {
     let choice = repo.call_method1("chat_layers", (chat,))?;
     let result = PyDict::new(repo.py());
@@ -29,10 +31,9 @@ pub(super) fn chat_set_layer(
     user: &str,
     layer: &str,
     enabled: bool,
-    names: &Obj<'_>,
 ) -> PyResult<()> {
     let py = repo.py();
-    if !names.contains(layer)? {
+    if !super::LAYERS.contains(&layer) {
         return reject(py, "отключать можно только слои 4 и 5");
     }
     repo.call_method1("set_chat_layer", (chat, layer, enabled))?;
@@ -47,15 +48,14 @@ pub(super) fn chat_set_layer(
 pub(super) fn chat_live_layers<'py>(
     engines: &Obj<'py>,
     enabled: &Dict<'py>,
-    names: Vec<String>,
     layers: &Obj<'py>,
 ) -> PyResult<(Obj<'py>, Vec<String>)> {
     let args = PyDict::new(engines.py());
     let mut ran = vec![];
-    for name in names {
-        if enabled.as_any().get_item(&name)?.is_truthy()? {
-            args.set_item(&name, engines.call_method0(name.as_str())?)?;
-            ran.push(name);
+    for name in super::LAYERS {
+        if enabled.as_any().get_item(name)?.is_truthy()? {
+            args.set_item(name, engines.call_method0(name)?)?;
+            ran.push(name.to_owned());
         }
     }
     Ok((layers.call((), Some(&args))?, ran))
@@ -85,7 +85,7 @@ pub(super) fn chat_queue_input<'py>(
         }
         meta
     } else {
-        if !service.getattr("INPUT_SOURCES")?.contains(source)? {
+        if !INPUT_SOURCES.contains(&source) {
             return reject(py, "неизвестный вид текста");
         }
         PyDict::new(py)
@@ -296,17 +296,13 @@ pub(super) fn chat_retry_input(repo: &Obj<'_>, chat: &str, id: &str) -> PyResult
     Ok(())
 }
 
-pub(super) fn chat_queue_risk<'py>(
-    service: &Obj<'py>,
-    chat: &str,
-    id: &str,
-    idle: &Obj<'py>,
-) -> PyResult<Obj<'py>> {
+pub(super) fn chat_queue_risk<'py>(service: &Obj<'py>, chat: &str, id: &str) -> PyResult<Obj<'py>> {
     let repo = service.getattr("repo")?;
     input(&repo, chat, id, true)?;
     if service.getattr("engines")?.is_none() {
         return reject(repo.py(), "локальная модель не подключена");
     }
+    let idle = ("", "done", "failed", "interrupted", "expired", "cancelled");
     let job = repo.call_method1("queue_risk", (chat, id, idle))?;
     if job.is_none() {
         return reject(repo.py(), "проверка уже идёт");

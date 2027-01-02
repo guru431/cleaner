@@ -3,10 +3,11 @@
 //! Dictionary entries must follow every chat spelling, so force a full
 //! rebuild when a dictionary is present and the chat changes.
 use super::Obj;
+use crate::python::Surrogates;
 use indexmap::IndexMap;
 use pyo3::{
     prelude::*,
-    types::{PyFrozenSet, PyList, PyString, PyTuple},
+    types::{PyDict, PyFrozenSet, PyList, PyString, PyTuple},
 };
 
 type Tuple<'py> = Bound<'py, PyTuple>;
@@ -128,6 +129,8 @@ fn leak_update<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(clear_strings, m)?)?;
+    m.add_function(wrap_pyfunction!(forget_chat, m)?)?;
     m.add_class::<CacheLease>()?;
     m.add_class::<ChatLeases>()?;
     m.add_class::<ChatIndexes>()?;
@@ -216,10 +219,72 @@ impl ChatLeases {
             Ok(())
         })
     }
+
+    fn invalidate_chat(&self, py: Python<'_>, chat_id: &str) -> PyResult<()> {
+        // A pending index build can release the GIL. Invalidate its shared
+        // lease first, then evict the rows and all ownerless spellings.
+        self.revoke(py, chat_id)?;
+        forget_chat(py, chat_id)
+    }
+}
+
+#[pyfunction]
+fn forget_chat(py: Python<'_>, chat_id: &str) -> PyResult<()> {
+    for (module, attribute) in [
+        ("cleaner.core.leakcheck", "_indexes"),
+        ("cleaner.core.surrogates", "_tables"),
+    ] {
+        let index = py.import(module)?.getattr(attribute)?;
+        index
+            .cast::<ChatIndexes>()?
+            .try_borrow_mut()?
+            .forget(chat_id);
+    }
+    py.import("cleaner.core.detect.dictionary")?
+        .call_method0("clear_cache")?;
+    clear_strings(py)
+}
+
+#[pyfunction]
+pub(crate) fn clear_strings(py: Python<'_>) -> PyResult<()> {
+    py.import("cleaner.core.entities.netmap")?
+        .getattr("_KEYS")?
+        .call_method0("clear")?;
+    for (module, functions) in [
+        ("cleaner.core.entities.hostmap", &["_known_suffix"][..]),
+        ("cleaner.core.entities.labels", &["_domain_name"][..]),
+        (
+            "cleaner.core.entities.names",
+            &["_word", "_kind", "part_of_speech", "animate"][..],
+        ),
+    ] {
+        let module = py.import(module)?;
+        for &function in functions {
+            module.getattr(function)?.call_method0("cache_clear")?;
+        }
+    }
+    Ok(())
 }
 
 // Each cache owns at most one snapshot per chat. Never hold a PyO3 borrow
 // across index construction: it releases the GIL and deletion may race it.
+#[pyclass(frozen, get_all, module = "cleaner.core.surrogates")]
+struct Tables {
+    table: Py<PyDict>,
+    native: Py<Surrogates>,
+}
+
+fn lease_of<'py>(state: &Obj<'py>) -> PyResult<Obj<'py>> {
+    let lease = state.getattr("cache_lease")?;
+    if lease.is_none() {
+        return state
+            .py()
+            .import("cleaner.core.cache")?
+            .call_method1("lease_of", (state,));
+    }
+    Ok(lease)
+}
+
 #[pyclass(module = "_cleaner_core")]
 struct ChatIndexes {
     capacity: usize,
@@ -254,9 +319,7 @@ impl ChatIndexes {
         let mut cache = slf.try_borrow_mut()?;
         if !active || generation != cache.generation {
             drop(cache);
-            slf.py()
-                .import("cleaner.core.cache")?
-                .call_method0("clear_strings")?;
+            clear_strings(slf.py())?;
             return Ok(());
         }
         if let Some(value) = value {
@@ -294,23 +357,30 @@ impl ChatIndexes {
     fn tables<'py>(
         slf: &Bound<'py, Self>,
         state: &Obj<'py>,
-        lease: &Obj<'py>,
-        factory: &Obj<'py>,
-    ) -> PyResult<Obj<'py>> {
+        max_name: usize,
+    ) -> PyResult<Bound<'py, Tables>> {
+        let py = state.py();
+        let lease = &lease_of(state)?;
         let id = state.getattr("chat_id")?;
         let id: &str = id.extract()?;
         let (generation, cached) = Self::lookup(slf, id, lease)?;
-        let table = state
-            .getattr("surrogates")?
-            .cast_into::<pyo3::types::PyDict>()?;
-        if let Some(cached) = cached
-            && cached.getattr("table")?.eq(&table)?
+        let table = state.getattr("surrogates")?.cast_into::<PyDict>()?;
+        if let Some(cached) = cached.map(|c| c.cast_into::<Tables>()).transpose()?
+            && cached.get().table.bind(py).eq(&table)?
         {
             Self::publish(slf, generation, id, lease, None)?;
             return Ok(cached);
         }
-        let built = factory.call1((table.copy()?,))?;
-        Self::publish(slf, generation, id, lease, Some(built.clone()))?;
+        let table = table.copy()?;
+        let native = Py::new(py, Surrogates::new(py, &table, max_name)?)?;
+        let built = Bound::new(
+            py,
+            Tables {
+                table: table.unbind(),
+                native,
+            },
+        )?;
+        Self::publish(slf, generation, id, lease, Some(built.clone().into_any()))?;
         Ok(built)
     }
 
@@ -318,14 +388,14 @@ impl ChatIndexes {
         slf: &Bound<'py, Self>,
         state: &Obj<'py>,
         settings: &Obj<'py>,
-        opened: &Obj<'py>,
-        lease: &Obj<'py>,
         build: &Obj<'py>,
     ) -> PyResult<Obj<'py>> {
+        let opened = crate::entities::edits::bindings::open_values(state, settings)?;
+        let lease = &lease_of(state)?;
         let id = state.getattr("chat_id")?;
         let id: &str = id.extract()?;
         let (generation, cached) = Self::lookup(slf, id, lease)?;
-        let snapshot = leak_snapshot(state, settings, opened)?;
+        let snapshot = leak_snapshot(state, settings, &opened)?;
         let (index, reused) =
             leak_update(&snapshot, cached.map(|c| c.extract()).transpose()?, build)?;
         let entry = if reused {

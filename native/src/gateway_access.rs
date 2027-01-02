@@ -6,6 +6,93 @@ use crate::text::space;
 use indexmap::IndexSet;
 use pyo3::types::PyFrozenSet;
 
+// Neither a request nor a provider setting may redirect subscription
+// credentials. Test services can still inject their own loopback transports.
+const SUBSCRIPTIONS: [(&str, &str, &str); 2] = [
+    (
+        "claude-subscription",
+        "anthropic",
+        "https://api.anthropic.com",
+    ),
+    (
+        "chatgpt-subscription",
+        "responses",
+        "https://chatgpt.com/backend-api/codex",
+    ),
+];
+
+pub(super) fn subscription(key: &str) -> Option<&'static str> {
+    SUBSCRIPTIONS
+        .into_iter()
+        .find(|(name, _, _)| *name == key)
+        .map(|(_, protocol, _)| protocol)
+}
+
+#[pyfunction]
+fn subscription_urls<'py>(overrides: &Obj<'py>) -> PyResult<Dict<'py>> {
+    let urls = PyDict::new(overrides.py());
+    for (name, _, url) in SUBSCRIPTIONS {
+        urls.set_item(name, url)?;
+    }
+    if overrides.is_truthy()? {
+        urls.call_method1("update", (overrides,))?;
+    }
+    Ok(urls)
+}
+
+// Only the checked address may change between authentication and dispatch.
+// The original grant remains immutable outside the request's DNS scope.
+#[pyclass(frozen, get_all, module = "_cleaner_core")]
+struct AgentAccess {
+    id: String,
+    connection: Py<PyAny>,
+    headers: Py<PyAny>,
+    target: Option<Py<PyAny>>,
+    hold: Py<PyFrozenSet>,
+}
+
+#[pymethods]
+impl AgentAccess {
+    #[new]
+    #[pyo3(signature=(id, connection, headers, target=None, hold=None))]
+    fn new(
+        py: Python<'_>,
+        id: String,
+        connection: Py<PyAny>,
+        headers: Py<PyAny>,
+        target: Option<Py<PyAny>>,
+        hold: Option<Py<PyFrozenSet>>,
+    ) -> PyResult<Self> {
+        let hold = match hold {
+            Some(names) => names,
+            None => PyFrozenSet::empty(py)?.unbind(),
+        };
+        Ok(Self {
+            id,
+            connection,
+            headers,
+            target,
+            hold,
+        })
+    }
+}
+
+pub(super) fn pinned<'py>(access: &Obj<'py>, target: Obj<'py>) -> PyResult<Obj<'py>> {
+    let py = access.py();
+    let grant = access.cast::<AgentAccess>()?.get();
+    Ok(Bound::new(
+        py,
+        AgentAccess {
+            id: grant.id.clone(),
+            connection: grant.connection.clone_ref(py),
+            headers: grant.headers.clone_ref(py),
+            target: Some(target.unbind()),
+            hold: grant.hold.clone_ref(py),
+        },
+    )?
+    .into_any())
+}
+
 pub(super) fn service_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     py.import("cleaner.agent_service")
 }
@@ -71,6 +158,7 @@ pub(super) fn provider<'py>(repo: &Obj<'py>, upstream: &str) -> PyResult<Option<
 }
 
 #[pyfunction]
+#[pyo3(signature=(repo, access, models, *, admin))]
 fn agent_key_access<'py>(
     repo: &Obj<'py>,
     access: &str,
@@ -89,7 +177,7 @@ fn agent_key_access<'py>(
         }
         return Ok((access.to_owned(), PyTuple::empty(py)));
     }
-    if module.getattr("SUBSCRIPTIONS")?.contains(access)? {
+    if subscription(access).is_some() {
         if !admin {
             return Err(invalid("доступ по подписке — только у администратора"));
         }
@@ -122,13 +210,10 @@ fn agent_key_access<'py>(
 }
 
 #[pyfunction]
-fn agent_model_names<'py>(repo: &Obj<'py>, key: &Obj<'py>) -> PyResult<Obj<'py>> {
+pub(crate) fn agent_model_names<'py>(repo: &Obj<'py>, key: &Obj<'py>) -> PyResult<Obj<'py>> {
     let py = repo.py();
     let upstream = key.getattr("upstream")?;
-    if service_module(py)?
-        .getattr("SUBSCRIPTIONS")?
-        .contains(&upstream)?
-    {
+    if subscription(label(&upstream)?).is_some() {
         return error(
             py,
             404,
@@ -175,8 +260,15 @@ pub(super) fn agent_access<'py>(
 ) -> PyResult<Obj<'py>> {
     let py = service.py();
     let module = service_module(py)?;
-    let access = module.getattr("_Access")?;
-    let connect = module.getattr("cloud")?.getattr("Connection")?;
+    let grant =
+        |id: String, connection: Obj<'py>, headers: Obj<'py>, hold: Option<Py<PyFrozenSet>>| {
+            Ok(Bound::new(
+                py,
+                AgentAccess::new(py, id, connection.unbind(), headers.unbind(), None, hold)?,
+            )?
+            .into_any())
+        };
+    let connect = py.get_type::<egress::Connection>();
     let key = call.getattr("key")?;
     let upstream = key.getattr("upstream")?;
     let name = proto.getattr("name")?;
@@ -195,7 +287,6 @@ pub(super) fn agent_access<'py>(
     let refuse =
         |status, reason, message: &str| reject(service, call, None, status, reason, message);
     let no_model = || refuse(400, "model", "эта модель ключу не разрешена");
-    let subscriptions = module.getattr("SUBSCRIPTIONS")?;
     if upstream.eq("client")? {
         if !name.eq("chat")? {
             return refuse(
@@ -228,13 +319,12 @@ pub(super) fn agent_access<'py>(
         let connection =
             connect.call1((protocol, url.trim_matches(space), "passthrough", cleaner, 0))?;
         let passed = allowed.call_method1("union", (("authorization",),))?;
-        return access.call1((
-            "client",
+        return grant(
+            "client".to_owned(),
             connection,
             passed,
-            py.None(),
-            PyFrozenSet::new(py, names)?,
-        ));
+            Some(PyFrozenSet::new(py, names)?.unbind()),
+        );
     }
     if !upstream.is_truthy()? || upstream.eq("isolated")? {
         return refuse(
@@ -245,7 +335,7 @@ pub(super) fn agent_access<'py>(
     }
     let model = field(&call.getattr("body")?, "model")?;
     let models = key.getattr("models")?;
-    if subscriptions.contains(&upstream)? {
+    if let Some(expected) = subscription(label(&upstream)?) {
         if !call.getattr("user")?.getattr("role")?.eq("admin")? {
             return refuse(
                 403,
@@ -253,7 +343,7 @@ pub(super) fn agent_access<'py>(
                 "доступ по подписке — только у администратора",
             );
         }
-        if !name.eq(subscriptions.get_item(&upstream)?.get_item(0)?)? {
+        if !name.eq(expected)? {
             return refuse(400, "protocol", "протокол агента и подписки не совпадает");
         }
         if !has_login()? {
@@ -265,7 +355,7 @@ pub(super) fn agent_access<'py>(
         let url = service.getattr("subscription_urls")?.get_item(&upstream)?;
         let connection = connect.call1((protocol, url, "passthrough", "", 0))?;
         let passed = allowed.call_method1("union", (proto.getattr("subscription_headers")?,))?;
-        return access.call1((upstream, connection, passed));
+        return grant(upstream.extract()?, connection, passed, None);
     }
     let provider = provider(&service.getattr("repo")?, upstream.extract()?)?;
     let gone = || {
@@ -294,18 +384,23 @@ pub(super) fn agent_access<'py>(
             "протокол агента и подключения не совпадает",
         );
     }
-    let connection = connect.call1((
-        protocol,
-        provider.getattr("base_url")?,
-        provider.getattr("auth_style")?,
-        provider.getattr("api_key")?,
-        provider.getattr("max_tokens")?,
-        provider.getattr("extra_body")?,
-    ))?;
-    access.call1((provider.getattr("id")?, connection, allowed))
+    let connection = crate::service::provider_connection(&provider)?;
+    grant(
+        provider.getattr("id")?.extract()?,
+        connection,
+        allowed,
+        None,
+    )
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<AgentAccess>()?;
+    let subscriptions = PyDict::new(m.py());
+    for (name, protocol, url) in SUBSCRIPTIONS {
+        subscriptions.set_item(name, (protocol, url))?;
+    }
+    m.add("SUBSCRIPTIONS", subscriptions)?;
+    m.add_function(wrap_pyfunction!(subscription_urls, m)?)?;
     export!(
         m,
         agent_key_access,

@@ -11,6 +11,19 @@ use zeroize::Zeroizing;
 
 type Obj<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
+const MASTER_KEY_ENV: &str = "CLEANER_MASTER_KEY";
+const LABEL_STYLES: [&str; 2] = ["angle", "square"];
+const SUFFIXES_KEY: &str = "internal_suffixes.extra";
+const LEDGER_DAYS: i64 = 30;
+const AUDIT_DAYS: i64 = 365;
+
+fn key_layers(py: Python<'_>) -> PyResult<Dict<'_>> {
+    Ok(crate::service::fields!(py, "ner" => false, "llm" => false))
+}
+
+fn default_chat_layers(py: Python<'_>) -> PyResult<Dict<'_>> {
+    Ok(crate::service::fields!(py, "ner" => true, "llm" => false))
+}
 
 // Use the very same reentrant lock as the Python connection owner. The
 // guard releases it even when a nested operation returns an exception.
@@ -77,6 +90,27 @@ fn class<'py>(py: Python<'py>, name: &str) -> PyResult<Obj<'py>> {
 fn encode_key(key: &[u8]) -> String {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     STANDARD.encode(key)
+}
+
+#[pyfunction]
+pub(crate) fn key_line(key: &[u8]) -> String {
+    format!("{MASTER_KEY_ENV}={}", encode_key(key))
+}
+
+#[pyfunction]
+#[pyo3(signature=(environ=None))]
+pub(crate) fn master_key_from_env<'py>(
+    py: Python<'py>,
+    environ: Option<Obj<'py>>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let environ = match environ {
+        Some(mapping) => mapping,
+        None => py.import("os")?.getattr("environ")?,
+    };
+    master_key(
+        MASTER_KEY_ENV,
+        &environ.call_method1("get", (MASTER_KEY_ENV, ""))?,
+    )
 }
 
 #[pyfunction]
@@ -183,6 +217,7 @@ fn placeholders(n: usize) -> String {
 
 #[path = "storage_access.rs"]
 mod access;
+pub(crate) use access::local_settings;
 #[path = "storage_accounts.rs"]
 mod accounts;
 #[path = "storage_agents.rs"]
@@ -199,6 +234,8 @@ mod gold;
 mod item_rows;
 #[path = "storage_queries.rs"]
 mod queries;
+#[path = "storage_records.rs"]
+mod records;
 #[path = "storage_dictionary.rs"]
 pub(crate) mod shared;
 #[path = "storage_snapshots.rs"]
@@ -425,9 +462,19 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(enqueue_item, m)?)?;
     m.add_function(wrap_pyfunction!(store_ledger, m)?)?;
     let storage = PyModule::new(m.py(), "storage")?;
+    storage.add("MASTER_KEY_ENV", MASTER_KEY_ENV)?;
+    storage.add("LEDGER_DAYS", LEDGER_DAYS)?;
+    storage.add("AUDIT_DAYS", AUDIT_DAYS)?;
+    storage.add("SUFFIXES_KEY", SUFFIXES_KEY)?;
+    storage.add("LABEL_STYLES", PyTuple::new(m.py(), LABEL_STYLES)?)?;
+    storage.add("KEY_LAYERS", key_layers(m.py())?)?;
+    storage.add("DEFAULT_LAYERS", default_chat_layers(m.py())?)?;
+    storage.add_function(wrap_pyfunction!(key_line, &storage)?)?;
+    storage.add_function(wrap_pyfunction!(master_key_from_env, &storage)?)?;
     storage.add_function(wrap_pyfunction!(encode_key, &storage)?)?;
     storage.add_function(wrap_pyfunction!(master_key, &storage)?)?;
     queries::register(&storage)?;
+    records::register(&storage)?;
     item_rows::register(&storage)?;
     audit::register(&storage)?;
     database::register(&storage)?;

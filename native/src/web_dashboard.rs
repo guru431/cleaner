@@ -260,7 +260,6 @@ fn share([part, total]: [i64; 2]) -> String {
 
 type Quality = (Vec<Vec<String>>, Vec<(String, Vec<String>)>);
 
-#[pyfunction]
 fn quality_tables(layers: Vec<Layer>, template: &str) -> Quality {
     let mut metrics = vec![Vec::new(); 6];
     let mut names = BTreeSet::new();
@@ -298,6 +297,23 @@ fn quality_tables(layers: Vec<Layer>, template: &str) -> Quality {
         })
         .collect();
     (metrics, by_type)
+}
+
+#[pyfunction]
+fn quality_rows<'py>(layers: &Dict<'py>, translate: &Obj<'py>) -> PyResult<(Obj<'py>, Obj<'py>)> {
+    let py = layers.py();
+    let template =
+        translate.call1(("{entities}; по упоминаниям {mentions}; точность {precision}",))?;
+    let (columns, by_type) = quality_tables(layers.values().extract()?, template.extract()?);
+    let labels: [String; 6] = py
+        .import("cleaner.web.routes_settings")?
+        .getattr("_QUALITY_LABELS")?
+        .extract()?;
+    let rows = labels.into_iter().zip(columns).collect::<Vec<_>>();
+    Ok((
+        rows.into_pyobject(py)?.into_any(),
+        by_type.into_pyobject(py)?.into_any(),
+    ))
 }
 
 #[pyfunction]
@@ -680,7 +696,32 @@ fn settings_overview<'py>(state: &Obj<'py>, tr: &Obj<'py>, full: bool) -> PyResu
     Ok(page)
 }
 
+#[pyfunction]
+fn settings_sections<'py>(tr: &Obj<'py>) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+    let py = tr.py();
+    let sections = py
+        .import("cleaner.web.routes_settings")?
+        .getattr("SECTIONS")?;
+    let groups = pyo3::types::PyList::empty(py);
+    for section in sections.try_iter()? {
+        let section = section?;
+        let title = tr.call1((section.get_item(0)?,))?;
+        let mut links = vec![];
+        for link in section.get_item(1)?.try_iter()? {
+            let link = link?;
+            links.push((
+                link.get_item(0)?,
+                tr.call1((link.get_item(1)?,))?,
+                tr.call1((link.get_item(2)?,))?,
+            ));
+        }
+        groups.append((title, links))?;
+    }
+    Ok(groups)
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(settings_sections, m)?)?;
     m.add_function(wrap_pyfunction!(settings_overview, m)?)?;
     m.add_function(wrap_pyfunction!(settings_cards, m)?)?;
     m.add_function(wrap_pyfunction!(labels_card, m)?)?;
@@ -689,6 +730,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(service_panel, m)?)?;
     m.add_function(wrap_pyfunction!(settings_totals, m)?)?;
     m.add_function(wrap_pyfunction!(internal_suffix, m)?)?;
-    m.add_function(wrap_pyfunction!(quality_tables, m)?)?;
+    m.add_function(wrap_pyfunction!(quality_rows, m)?)?;
     Ok(())
 }

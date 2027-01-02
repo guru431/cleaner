@@ -6,21 +6,11 @@
 from __future__ import annotations
 
 from cleaner.core.entities import hostmap
-from cleaner.core.types import ChatState, EntityType, Surrogate
+from cleaner.core.types import ChatState, EntityType
 from cleaner.native import rust
 
 
 Hit = rust.SurrogateHit
-
-
-class _Tables:
-    """Таблицы поиска замен одной таблицы чата; table — её копия. После сборки не меняются — общие для потоков."""
-
-    __slots__ = ("table", "native")
-
-    def __init__(self, table: dict[str, Surrogate]):
-        self.table = table
-        self.native = rust.Surrogates(table, hostmap.MAX_NAME)
 
 
 # Таблицы последней таблицы замен каждого чата (не больше _TABLES чатов): на 20 000 сущностях сборка стоила 10–20 мс, а
@@ -34,10 +24,8 @@ def forget_chat(chat_id: str) -> None:
     _tables.forget(chat_id)
 
 
-def _tables_of(state: ChatState) -> _Tables:
-    from cleaner.core.cache import lease_of
-
-    return _tables.tables(state, lease_of(state), _Tables)
+def _tables_of(state: ChatState):
+    return _tables.tables(state, hostmap.MAX_NAME)
 
 
 class Finder:

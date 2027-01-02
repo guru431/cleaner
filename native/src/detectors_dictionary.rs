@@ -7,6 +7,8 @@ use std::sync::Arc;
 #[cfg(feature = "python")]
 #[path = "detectors_cache.rs"]
 mod cache;
+#[cfg(feature = "python")]
+pub(crate) use cache::dictionary_entry;
 
 struct Base {
     written: Forms,

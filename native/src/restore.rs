@@ -22,8 +22,8 @@ pub struct Value {
 }
 
 pub const TYPES: &str = "PERSON|ORG|ADDRESS|EMAIL|PHONE|BIRTHDATE|PASSPORT|INN|SNILS|OGRN|KPP|OMS|CARD|BANK_ACCOUNT|SECRET|ACCOUNT|IP|MAC|HOST|DOMAIN|SID|DN|TERM";
-const OPEN: &str = r"(?i:&lt;|&#0*60;|&#x0*3c;)";
-const CLOSE: &str = r"(?i:&gt;|&#0*62;|&#x0*3e;)";
+pub(crate) const OPEN: &str = r"(?i:&lt;|&#0*60;|&#x0*3c;)";
+pub(crate) const CLOSE: &str = r"(?i:&gt;|&#0*62;|&#x0*3e;)";
 pub(crate) static TOLERANT: LazyLock<Regex> = LazyLock::new(|| {
     let names = TYPES.replace('_', r"\\?_");
     // Python's Unicode \s also includes the four information separators.

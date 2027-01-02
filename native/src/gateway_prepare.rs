@@ -4,9 +4,72 @@ use super::access::{error, reject, service_module};
 use super::history::AgentHistory;
 use super::*;
 
+// This state outlives the chat lock while both the transport and the answer
+// read its detached snapshot. Do not expose the secret in a generated repr.
+#[pyclass(module = "_cleaner_core", get_all, set_all)]
+struct AgentPrepared {
+    secret: Py<PyBytes>,
+    settings: Py<PyAny>,
+    state: Py<PyAny>,
+    repeated: Py<PyDict>,
+    out: Option<Py<PyAny>>,
+    new: usize,
+    withheld: Py<PyDict>,
+    replaced: Py<PyDict>,
+    blocks: Py<PyList>,
+    guard: Option<Py<PyAny>>,
+    trusted: Py<PyString>,
+    unfamiliar: Py<PyList>,
+    model_blocks: usize,
+    model_fresh: usize,
+    sent: Option<Py<PyAny>>,
+    delivery: String,
+    pending: Py<PyList>,
+    journal_error: bool,
+    request_journal_error: bool,
+    usage: Py<PyDict>,
+}
+
+#[pymethods]
+impl AgentPrepared {
+    #[new]
+    fn new(
+        py: Python<'_>,
+        secret: Py<PyBytes>,
+        settings: Py<PyAny>,
+        state: Py<PyAny>,
+        repeated: Py<PyDict>,
+    ) -> PyResult<Self> {
+        let counter = py.import("collections")?.getattr("Counter")?;
+        Ok(Self {
+            secret,
+            settings,
+            state,
+            repeated,
+            out: None,
+            new: 0,
+            withheld: counter.call0()?.cast_into::<PyDict>()?.unbind(),
+            replaced: counter.call0()?.cast_into::<PyDict>()?.unbind(),
+            blocks: PyList::empty(py).unbind(),
+            guard: None,
+            trusted: PyString::new(py, "").unbind(),
+            unfamiliar: PyList::empty(py).unbind(),
+            model_blocks: 0,
+            model_fresh: 0,
+            sent: None,
+            delivery: "not_sent".to_owned(),
+            pending: PyList::empty(py).unbind(),
+            journal_error: false,
+            request_journal_error: false,
+            usage: PyDict::new(py).unbind(),
+        })
+    }
+}
+
 #[pyfunction]
-fn agent_snapshot<'py>(state: &Obj<'py>, replace: &Obj<'py>) -> PyResult<Obj<'py>> {
+fn agent_snapshot<'py>(state: &Obj<'py>) -> PyResult<Obj<'py>> {
     let py = state.py();
+    let replace = py.import("dataclasses")?.getattr("replace")?;
     let changes = PyDict::new(py);
     for name in [
         "surrogates",
@@ -171,15 +234,19 @@ pub(super) fn agent_clean<'py>(
     let module = service_module(py)?;
     let repo = service.getattr("repo")?;
     let repeated = record!(py, "in" => PyList::empty(py), "out" => PyList::empty(py));
-    let prepared = module.call_method1(
-        "_Prepared",
-        (
-            repo.call_method1("chat_secret", (chat,))?,
-            settings,
-            state,
-            repeated,
-        ),
-    )?;
+    let prepared = Bound::new(
+        py,
+        AgentPrepared::new(
+            py,
+            repo.call_method1("chat_secret", (chat,))?
+                .cast_into::<PyBytes>()?
+                .unbind(),
+            settings.clone().unbind(),
+            state.clone().unbind(),
+            repeated.cast_into::<PyDict>()?.unbind(),
+        )?,
+    )?
+    .into_any();
     let lookup = py
         .import("functools")?
         .call_method1("partial", (repo.getattr("ledger_wire")?, chat, conv))?;
@@ -211,9 +278,13 @@ pub(super) fn agent_clean<'py>(
     for name in hold {
         structural.append(name)?;
     }
-    let session = module.getattr("cloud")?.call_method1(
-        "session_headers",
-        (access.getattr("connection")?.getattr("base_url")?, conv),
+    let session = endpoints::provider_session(
+        py,
+        access
+            .getattr("connection")?
+            .getattr("base_url")?
+            .extract()?,
+        conv,
     )?;
     let key = call.getattr("key")?;
     let checks = check::checks(&key)?
@@ -325,6 +396,7 @@ pub(super) fn agent_clean<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<AgentPrepared>()?;
     export!(m, agent_snapshot, agent_prepare, agent_clean);
     Ok(())
 }

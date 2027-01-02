@@ -149,12 +149,23 @@ impl Forms {
     }
 }
 
+pub const DIGIT_TYPES: [&str; 9] = [
+    "PHONE",
+    "INN",
+    "SNILS",
+    "OGRN",
+    "KPP",
+    "OMS",
+    "CARD",
+    "PASSPORT",
+    "BANK_ACCOUNT",
+];
+
 pub fn digit_keys(kind: &str, form: &str) -> Vec<String> {
-    match kind {
-        "PASSPORT" | "BANK_ACCOUNT" if form.chars().any(letter) => return Vec::new(),
-        "PHONE" | "INN" | "SNILS" | "OGRN" | "KPP" | "OMS" | "CARD" | "PASSPORT"
-        | "BANK_ACCOUNT" => (),
-        _ => return Vec::new(),
+    if !DIGIT_TYPES.contains(&kind)
+        || matches!(kind, "PASSPORT" | "BANK_ACCOUNT") && form.chars().any(letter)
+    {
+        return Vec::new();
     }
     let digits: String = form.chars().filter(char::is_ascii_digit).collect();
     if digits.len() < 9 {

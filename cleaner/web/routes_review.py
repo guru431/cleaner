@@ -32,11 +32,7 @@ _SENIORITY = (
 )
 
 
-def _back(chat_id: str, form: dict[str, str]) -> str:
-    """Возврат после правки: к экрану проверки текста, на страницу переноса вручную (back=manual — её «Очистить тексты
-    чата заново»), иначе в таблицу замен — на ту же страницу с тем же фильтром. Адрес собирается здесь, не из формы:
-    из поля back берутся только известные слово, код типа и число."""
-    return rust.review_return(chat_id, form.get("item_id", ""), form.get("back", ""), EntityType.__members__)
+_back = rust.review_destination
 
 
 def _why(item: Item, state: ChatState, policies: Mapping[EntityType, Policy], *, tr=identity) -> dict[str, dict]:
@@ -48,12 +44,7 @@ def _why(item: Item, state: ChatState, policies: Mapping[EntityType, Policy], *,
 def _edit(request: Request, chat_id: str, viewer: Viewer, form: dict[str, str], action: str, entity_id: str = "") -> Response:
     """Предпросмотр и применение используют одну правку. Секреты остаются в теле POST."""
     chat = own_chat(request, chat_id, viewer)
-    details = rust.review_edit(request.app.state, chat_id, viewer.user.id, form,
-                               (action, entity_id, request.url.path), for_request(request), render.TYPE_NAMES)
-    back = _back(chat_id, form)
-    if details is None:
-        return RedirectResponse(back, status_code=303)
-    return page(request, "edit_preview.html", viewer, chat=chat, back=back, **details)
+    return rust.edit_response(request, chat, viewer, form, action, entity_id)
 
 
 @router.get("/chats/{chat_id}/items/{item_id}")
@@ -153,7 +144,4 @@ def unmask_entity(request: Request, chat_id: str, entity_id: str, form: dict[str
 @router.post("/chats/{chat_id}/dictionary")
 def to_dictionary(request: Request, chat_id: str, form: dict[str, str] = Depends(get_form), viewer: Viewer = Depends(get_admin)) -> Response:
     own_chat(request, chat_id, viewer)
-    failure = rust.review_dictionary(request.app.state, chat_id, viewer.user.id, form, for_request(request))
-    if failure:
-        return page(request, "error.html", viewer, status_code=409, **failure)
-    return RedirectResponse(_back(chat_id, form), status_code=303)
+    return rust.review_dictionary_response(request, chat_id, viewer, form, for_request(request))

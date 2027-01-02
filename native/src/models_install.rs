@@ -15,38 +15,112 @@ use std::path::{Component, PathBuf};
 type Obj<'py> = Bound<'py, PyAny>;
 
 #[pyfunction]
-fn model_specs(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
-    let output = PyDict::new(py);
-    for spec in specs() {
-        let row = PyDict::new(py);
-        row.set_item("source", spec.source)?;
-        row.set_item("revision", spec.revision)?;
-        row.set_item("required", PyTuple::new(py, spec.required)?)?;
-        row.set_item("hashes", PyTuple::new(py, spec.hashes)?)?;
-        output.set_item(spec.directory, row)?;
+fn model_reset_download(env: &Obj<'_>, previous: &Bound<'_, PyDict>) -> PyResult<()> {
+    for (name, value) in previous.iter() {
+        if value.is_none() {
+            env.call_method1("pop", (name, env.py().None()))?;
+        } else {
+            env.set_item(name, value)?;
+        }
     }
-    Ok(output)
+    Ok(())
+}
+
+// Use the Python environment mapping: the model libraries read it when first
+// imported. Save only the variables this command changes, including absence.
+#[pyfunction]
+fn model_download_env<'py>(env: &Obj<'py>, cache: &Obj<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let py = env.py();
+    let hub = cache.call_method1("joinpath", ("hub",))?.str()?;
+    let xet = cache.call_method1("joinpath", ("xet",))?.str()?;
+    let updates = [
+        ("HF_HOME", Some(cache.str()?)),
+        ("HF_HUB_CACHE", Some(hub.clone())),
+        ("HUGGINGFACE_HUB_CACHE", Some(hub)),
+        ("HF_XET_CACHE", Some(xet)),
+        (
+            "HF_HUB_DISABLE_TELEMETRY",
+            Some(pyo3::types::PyString::new(py, "1")),
+        ),
+        ("HF_HUB_OFFLINE", None),
+        ("TRANSFORMERS_OFFLINE", None),
+    ];
+    let previous = PyDict::new(py);
+    for (name, value) in updates {
+        let update = || {
+            previous.set_item(name, env.call_method1("get", (name,))?)?;
+            if let Some(value) = value {
+                env.set_item(name, value)
+            } else {
+                env.call_method1("pop", (name, py.None())).map(|_| ())
+            }
+        };
+        if let Err(error) = update() {
+            model_reset_download(env, &previous)?;
+            return Err(error);
+        }
+    }
+    Ok(previous)
+}
+
+#[pyclass(frozen, module = "_cleaner_core")]
+struct ModelRevision(String);
+
+#[pymethods]
+impl ModelRevision {
+    fn __call__(&self) -> &str {
+        &self.0
+    }
 }
 
 #[pyfunction]
-fn model_downloads<'py>(
-    py: Python<'py>,
+fn model_catalog<'py>(
+    factory: &Obj<'py>,
+    fetch: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let py = factory.py();
+    let output = PyList::empty(py);
+    for spec in specs() {
+        // Docling resolves the installed package version at verification
+        // time. The two NER revisions are pinned by model-specs.json.
+        let revision = if spec.directory == "docling" {
+            py.import("functools")?.call_method1(
+                "partial",
+                (
+                    py.import("importlib.metadata")?.getattr("version")?,
+                    "docling-slim",
+                ),
+            )?
+        } else {
+            Bound::new(py, ModelRevision(spec.revision))?.into_any()
+        };
+        let download = fetch.as_any().get_item(&spec.directory)?;
+        output.append(factory.call1((
+            spec.directory,
+            spec.source,
+            revision,
+            download,
+            PyTuple::new(py, spec.required)?,
+            PyTuple::new(py, spec.hashes)?,
+        ))?)?;
+    }
+    Ok(output.to_tuple())
+}
+
+fn model_downloads(
     directory: &str,
-    target: PathBuf,
-) -> PyResult<Bound<'py, PyList>> {
+    target: &Path,
+    add: impl Fn(&str, &str, &Path, &[&str]) -> PyResult<()>,
+) -> PyResult<()> {
     let spec = specs()
         .into_iter()
         .find(|spec| spec.directory == directory)
         .ok_or_else(|| PyValueError::new_err("неизвестная модель"))?;
-    let downloads = PyList::empty(py);
-    let add = |source: &str, revision: &str, dir: &Path, patterns: &[&str]| {
-        downloads.append((source, revision, dir, PyList::new(py, patterns)?))
-    };
     match directory {
         "rubert-base-pii-ner" => add(
             &spec.source,
             &spec.revision,
-            &target,
+            target,
             &[
                 "config.json",
                 "model.safetensors",
@@ -59,7 +133,7 @@ fn model_downloads<'py>(
         "gliner-pii-base-v1.0" => add(
             &spec.source,
             &spec.revision,
-            &target,
+            target,
             &[
                 "gliner_config.json",
                 "pytorch_model.bin",
@@ -94,7 +168,7 @@ fn model_downloads<'py>(
         }
         _ => return Err(PyValueError::new_err("неизвестная модель")),
     }
-    Ok(downloads)
+    Ok(())
 }
 
 fn checked(path: &Path, directory: bool) -> PyResult<()> {
@@ -106,16 +180,63 @@ fn checked(path: &Path, directory: bool) -> PyResult<()> {
 }
 
 #[pyfunction]
+fn model_fetch(
+    py: Python<'_>,
+    directory: &str,
+    target: PathBuf,
+    snapshot: &Obj<'_>,
+    convert: &Obj<'_>,
+) -> PyResult<()> {
+    let path = py.import("pathlib")?.getattr("Path")?;
+    let download = |source: &str, revision: &str, dest: &Path, patterns: &[&str]| -> PyResult<()> {
+        let options = PyDict::new(py);
+        options.set_item("revision", revision)?;
+        options.set_item("local_dir", path.call1((dest,))?)?;
+        options.set_item("allow_patterns", PyList::new(py, patterns)?)?;
+        snapshot.call((source,), Some(&options))?;
+        Ok(())
+    };
+    if directory != "gliner-pii-base-v1.0" {
+        return model_downloads(directory, &target, download);
+    }
+    let options = PyDict::new(py);
+    options.set_item("dir", target.parent())?;
+    options.set_item("prefix", ".gliner-source-")?;
+    let temp = py
+        .import("tempfile")?
+        .call_method("TemporaryDirectory", (), Some(&options))?;
+    let stage = || {
+        let source: PathBuf = temp.getattr("name")?.extract()?;
+        model_downloads(directory, &source, download)?;
+        gliner(py, &source, &target, || {
+            convert.call1((&source, &target)).map(|_| ())
+        })
+    };
+    let result = stage();
+    temp.call_method0("cleanup")?;
+    result
+}
+
+#[pyfunction]
 fn model_gliner(
     py: Python<'_>,
     source: PathBuf,
     target: PathBuf,
     convert: &Obj<'_>,
 ) -> PyResult<()> {
+    gliner(py, &source, &target, || convert.call0().map(|_| ()))
+}
+
+fn gliner(
+    py: Python<'_>,
+    source: &Path,
+    target: &Path,
+    convert: impl FnOnce() -> PyResult<()>,
+) -> PyResult<()> {
     // Check the binary weights *before* loading them in PyTorch. The converted
     // safetensors, ONNX model and tokenizer have a separate pinned tree hash.
     py.detach(|| -> PyResult<()> {
-        checked(&source, true)?;
+        checked(source, true)?;
         checked(&source.join("gliner_config.json"), false)?;
         let config: serde_json::Value =
             serde_json::from_reader(File::open(source.join("gliner_config.json"))?)
@@ -138,11 +259,11 @@ fn model_gliner(
         }
         checked(&source.join("onnx"), true)?;
         checked(&source.join("onnx/model_quint8.onnx"), false)?;
-        checked(&target, true)
+        checked(target, true)
     })?;
-    convert.call0()?;
+    convert()?;
     py.detach(|| {
-        checked(&target, true)?;
+        checked(target, true)?;
         let dir = target.join("onnx");
         if !dir.try_exists()? {
             fs::create_dir(&dir)?;
@@ -246,20 +367,39 @@ fn publish(work: &Path, incoming: &Path, models: &Path, spec: &Spec) -> PyResult
     }
 }
 
-#[pyfunction]
-fn model_install(
-    py: Python<'_>,
-    models: PathBuf,
-    spec: &Obj<'_>,
-    fetch: &Obj<'_>,
-) -> PyResult<PathBuf> {
-    let spec = Spec {
+fn model_spec(spec: &Obj<'_>) -> PyResult<Spec> {
+    Ok(Spec {
         directory: spec.getattr("directory")?.extract()?,
         source: spec.getattr("source")?.extract()?,
         revision: spec.call_method0("revision")?.extract()?,
         required: spec.getattr("required")?.extract()?,
         hashes: spec.getattr("hashes")?.extract()?,
+    })
+}
+
+#[pyfunction]
+pub(crate) fn verify_spec(
+    py: Python<'_>,
+    models_dir: PathBuf,
+    spec: &Obj<'_>,
+) -> PyResult<Vec<String>> {
+    let spec = model_spec(spec)?;
+    Ok(py.detach(|| issues(&models_dir, &spec)))
+}
+
+#[pyfunction(name="model_install", signature=(models_dir, spec, fetch=None))]
+pub(crate) fn install_spec(
+    py: Python<'_>,
+    models_dir: PathBuf,
+    spec: &Obj<'_>,
+    fetch: Option<&Obj<'_>>,
+) -> PyResult<PathBuf> {
+    let models = models_dir;
+    let fetch = match fetch {
+        Some(fetch) if fetch.is_truthy()? => fetch.clone(),
+        _ => spec.getattr("fetch")?,
     };
+    let spec = model_spec(spec)?;
     directory(&spec.directory)?;
     let target = models.join(&spec.directory);
     if py.detach(|| present(&target))? {
@@ -287,7 +427,7 @@ fn model_install(
 }
 
 #[pyfunction]
-fn model_status<'py>(
+pub(crate) fn model_status<'py>(
     py: Python<'py>,
     root: PathBuf,
     specs: &Obj<'py>,
@@ -317,9 +457,12 @@ fn model_status<'py>(
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(model_download_env, m)?)?;
+    m.add_function(wrap_pyfunction!(model_reset_download, m)?)?;
+    m.add_function(wrap_pyfunction!(model_fetch, m)?)?;
     m.add_function(wrap_pyfunction!(model_status, m)?)?;
-    m.add_function(wrap_pyfunction!(model_specs, m)?)?;
-    m.add_function(wrap_pyfunction!(model_downloads, m)?)?;
+    m.add_function(wrap_pyfunction!(model_catalog, m)?)?;
     m.add_function(wrap_pyfunction!(model_gliner, m)?)?;
-    m.add_function(wrap_pyfunction!(model_install, m)?)
+    m.add_function(wrap_pyfunction!(verify_spec, m)?)?;
+    m.add_function(wrap_pyfunction!(install_spec, m)?)
 }

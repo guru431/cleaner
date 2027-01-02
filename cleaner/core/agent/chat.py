@@ -10,7 +10,6 @@ from collections.abc import Callable
 
 from cleaner.native import rust
 from cleaner.core.agent import ledger
-from cleaner.core.agent.walk import Unit
 
 MEDIA = frozenset({"image_url", "input_audio", "file"})
 _MESSAGE_KEYS = frozenset({"role", "content", "tool_calls", "reasoning_content"})
@@ -31,7 +30,7 @@ def _tool_def(node: dict, clean: Callable[[str], str]) -> dict:
 
 # У ключа client имена из hold не получают восстановленные значения.
 ChatStream = rust.ChatStream
-PROTOCOL = rust.AgentProtocol("chat", Unit, ChatStream, ledger.REASONS["media"])
+PROTOCOL = rust.AgentProtocol("chat", ChatStream, ledger.REASONS["media"])
 chat_units = PROTOCOL.units
 structural = PROTOCOL.structural
 sanitize_unit = PROTOCOL.sanitize_unit

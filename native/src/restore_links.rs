@@ -198,7 +198,11 @@ impl<'py> Engine<'py> {
             return Ok(false);
         }
         if outside.is_none() {
-            *outside = Some(self.grammar.arguments.call1((text,))?.extract()?);
+            *outside = Some(super::markup::outside_tags(
+                &text,
+                &self.grammar.tolerant,
+                &self.grammar.shape,
+            )?);
         }
         let spans = outside.as_ref().unwrap();
         let count = spans.partition_point(|(s, _)| *s <= start);

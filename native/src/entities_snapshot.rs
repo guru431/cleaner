@@ -2,6 +2,8 @@
 //! share untouched objects with the previous version, never mutating them.
 use super::{Changes, Input, Map, Row, Set, Written, entity};
 use crate::{
+    detectors::MergedSpan,
+    entities::python::labels,
     restore::{TOLERANT, label_bounds},
     text::normalize,
 };
@@ -37,6 +39,31 @@ pub(super) fn entity_row(entity: &Obj<'_>) -> PyResult<Row> {
 
 fn name_type(kind: &str) -> bool {
     matches!(kind, "HOST" | "DOMAIN")
+}
+
+// Both merging and splitting use the same domain rules, including a
+// manual mask on a tenant suffix. No generator or callback per component.
+pub(crate) struct NameParts<'py> {
+    rules: Obj<'py>,
+    tenant: Obj<'py>,
+    parts: Obj<'py>,
+}
+
+impl<'py> NameParts<'py> {
+    pub fn from_context(ctx: &Obj<'py>) -> PyResult<Self> {
+        let py = ctx.py();
+        let api = py.import("cleaner.core.entities.resolve")?;
+        let names = name_rules(&ctx.getattr("manual")?)?;
+        Ok(Self {
+            rules: pyo3::types::PyFrozenSet::new(py, names)?.into_any(),
+            tenant: api.getattr("infra")?.getattr("tenant_suffix")?,
+            parts: api.getattr("hostmap")?.getattr("parts")?,
+        })
+    }
+
+    pub fn split(&self, value: &str, precedes: bool) -> PyResult<(Vec<String>, String)> {
+        name_parts(value, precedes, &self.rules, &self.tenant, &self.parts)
+    }
 }
 
 #[pyfunction]
@@ -145,12 +172,11 @@ fn aliases(always: &Obj<'_>, generic: &Set, parts: &Obj<'_>, mapped: bool) -> Py
     Ok(result)
 }
 
-fn inputs(text: &Obj<'_>, spans: &List<'_>, people: &Dict<'_>) -> PyResult<Vec<Input>> {
+fn inputs(text: &Obj<'_>, spans: &[MergedSpan], people: &Dict<'_>) -> PyResult<Vec<Input>> {
     let mut rows = Vec::with_capacity(spans.len());
     for span in spans {
-        let start = span.getattr("start")?.extract::<isize>()?;
-        let end = span.getattr("end")?.extract::<isize>()?;
-        let raw = text.get_item(PySlice::new(text.py(), start, end, 1))?;
+        let (start, end) = (span.start, span.end);
+        let raw = text.get_item(PySlice::new(text.py(), start as isize, end as isize, 1))?;
         let target = if people.is_empty() {
             None
         } else {
@@ -160,41 +186,103 @@ fn inputs(text: &Obj<'_>, spans: &List<'_>, people: &Dict<'_>) -> PyResult<Vec<I
                 .transpose()?
         };
         rows.push((
-            span.getattr("type")?.extract()?,
+            span.kind.clone(),
             raw.extract()?,
-            span.getattr("value")?.extract()?,
-            span.getattr("sources")?.extract()?,
-            span.getattr("searchable")?.extract()?,
-            span.getattr("forms")?.extract()?,
-            span.getattr("follows")?.extract()?,
-            span.getattr("precedes")?.extract()?,
+            span.value.clone(),
+            span.sources.clone(),
+            span.searchable,
+            span.forms.clone(),
+            span.follows,
+            span.precedes,
             target,
         ));
     }
     Ok(rows)
 }
 
-type Classes<'py> = (Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>);
+// Nested holds belong to the span even if an enclosing manual rule
+// changes the displayed type. Public fields use tuples and enum members.
+#[pyclass(frozen, eq, hash, module = "cleaner.core.entities.resolve")]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ResolvedSpan {
+    #[pyo3(get)]
+    pub start: usize,
+    #[pyo3(get)]
+    pub end: usize,
+    #[pyo3(get)]
+    pub entity_id: String,
+    #[pyo3(get)]
+    pub surrogate: String,
+    sources: Vec<String>,
+    #[pyo3(get)]
+    validated: bool,
+    pub held: Vec<String>,
+}
+
+#[pymethods]
+impl ResolvedSpan {
+    #[new]
+    #[pyo3(signature=(start, end, entity_id, surrogate, sources, validated=false, held=None))]
+    fn new(
+        start: usize,
+        end: usize,
+        entity_id: String,
+        surrogate: String,
+        sources: Vec<String>,
+        validated: bool,
+        held: Option<Vec<String>>,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            entity_id,
+            surrogate,
+            sources,
+            validated,
+            held: held.unwrap_or_default(),
+        }
+    }
+    #[getter]
+    fn sources<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.sources)
+    }
+    #[getter]
+    fn held<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        if self.held.is_empty() {
+            return Ok(PyTuple::empty(py));
+        }
+        let entity = py.import("cleaner.core.types")?.getattr("EntityType")?;
+        let values = self
+            .held
+            .iter()
+            .map(|t| entity.call1((t,)))
+            .collect::<PyResult<Vec<_>>>()?;
+        PyTuple::new(py, values)
+    }
+}
 
 fn publish<'py>(
     state: &Obj<'py>,
-    spans: &List<'py>,
+    spans: &[MergedSpan],
     written: bool,
-    classes: Classes<'py>,
     changes: Changes,
-) -> PyResult<List<'py>> {
-    let (kind, entity, surrogate, resolved) = classes;
+) -> PyResult<Vec<ResolvedSpan>> {
+    let types = state.py().import("cleaner.core.types")?;
+    let kind = types.getattr("EntityType")?;
+    let entity = types.getattr("Entity")?;
+    let surrogate = types.getattr("Surrogate")?;
     let (output, rows, issued, replacements, counters, net6) = changes;
-    let result = PyList::empty(state.py());
+    let mut result = Vec::with_capacity(output.len());
     for (span, (id, fake)) in spans.iter().zip(output) {
-        result.append(resolved.call1((
-            span.getattr("start")?,
-            span.getattr("end")?,
+        result.push(ResolvedSpan::new(
+            span.start,
+            span.end,
             id,
             fake,
-            span.getattr("sources")?,
-            span.getattr("validated")?,
-        ))?)?;
+            span.sources.clone(),
+            span.validated,
+            None,
+        ));
     }
     let table = state.getattr("entities")?.cast_into::<PyDict>()?;
     for (id, ty, number, key, value, origin, forms, parts, words, rank) in rows {
@@ -241,27 +329,122 @@ fn publish<'py>(
     Ok(result)
 }
 
-#[pyfunction]
-pub(in crate::entities) fn resolve_entities<'py>(
-    resources: &Obj<'py>,
+#[pyclass(module = "cleaner.core.entities.resolve", dict, get_all)]
+pub(in crate::entities) struct Resolver {
+    state: Py<PyAny>,
+    settings: Py<PyAny>,
+    text: Py<PyAny>,
+    generic: Py<PyAny>,
+    reserve_text_labels: bool,
+    name_rules: Py<PyAny>,
+}
+
+#[pymethods]
+impl Resolver {
+    #[new]
+    #[pyo3(signature=(state,settings,text,generic_labels,*,reserve_text_labels=true))]
+    fn new(
+        state: &Obj<'_>,
+        settings: &Obj<'_>,
+        text: &Obj<'_>,
+        generic_labels: &Obj<'_>,
+        reserve_text_labels: bool,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            state: state.clone().unbind(),
+            settings: settings.clone().unbind(),
+            text: text.clone().unbind(),
+            generic: generic_labels.clone().unbind(),
+            reserve_text_labels,
+            name_rules: labels::masked_names(&state.getattr("rules")?)?
+                .into_any()
+                .unbind(),
+        })
+    }
+
+    #[pyo3(signature=(text, spans, people=None))]
+    fn run<'py>(
+        slf: &Bound<'py, Self>,
+        text: &Obj<'py>,
+        spans: &List<'py>,
+        people: Option<Dict<'py>>,
+    ) -> PyResult<Vec<ResolvedSpan>> {
+        let spans = spans
+            .iter()
+            .map(|s| Ok(s.cast::<MergedSpan>()?.get().clone()))
+            .collect::<PyResult<Vec<_>>>()?;
+        let people = people.unwrap_or_else(|| PyDict::new(text.py()));
+        apply(slf, text, &spans, &people)
+    }
+
+    #[staticmethod]
+    fn reserve_names(state: &Obj<'_>, text: &str) -> PyResult<()> {
+        labels::reserve_text_names(state, text)
+    }
+
+    #[staticmethod]
+    fn mention<'py>(py: Python<'py>, value: &str) -> PyResult<Obj<'py>> {
+        let names = py.import("cleaner.core.entities.names")?;
+        names.call_method1("analyses", (names.call_method1("parse", (value,))?,))
+    }
+
+    fn split_name(
+        &self,
+        py: Python<'_>,
+        value: &str,
+        precedes: bool,
+    ) -> PyResult<(Vec<String>, String)> {
+        let module = py.import("cleaner.core.entities.resolve")?;
+        name_parts(
+            value,
+            precedes,
+            self.name_rules.bind(py),
+            &module.getattr("infra")?.getattr("tenant_suffix")?,
+            &module.getattr("hostmap")?.getattr("parts")?,
+        )
+    }
+}
+
+pub(crate) fn resolve_pass<'py>(
+    state: &Obj<'py>,
+    settings: &Obj<'py>,
     text: &Obj<'py>,
-    spans: &List<'py>,
+    spans: &[MergedSpan],
     people: &Dict<'py>,
-    classes: Classes<'py>,
-    limits: (bool, usize, usize, Obj<'py>, Obj<'py>),
-    open: Set,
-) -> PyResult<List<'py>> {
+    generic: &Obj<'py>,
+) -> PyResult<Vec<ResolvedSpan>> {
+    let resources = Bound::new(
+        state.py(),
+        Resolver::new(state, settings, text, generic, false)?,
+    )?;
+    apply(&resources, text, spans, people)
+}
+
+fn apply<'py>(
+    resources: &Bound<'py, Resolver>,
+    text: &Obj<'py>,
+    spans: &[MergedSpan],
+    people: &Dict<'py>,
+) -> PyResult<Vec<ResolvedSpan>> {
     let py = text.py();
     if spans.is_empty() {
-        return Ok(PyList::empty(py));
+        return Ok(Vec::new());
     }
-    let (mapped, name_words, max_name, strictness, parts) = limits;
-    let state = resources.getattr("state")?;
-    let settings = resources.getattr("settings")?;
-    let source = resources.getattr("text")?;
-    let source = source.extract::<&str>()?;
+    let module = py.import("cleaner.core.entities.resolve")?;
+    let mapped = module
+        .getattr("netmap")?
+        .getattr("MAPPED_DOTTED")?
+        .extract()?;
+    let hosts = module.getattr("hostmap")?;
+    let max_name = hosts.getattr("MAX_NAME")?.extract()?;
+    let parts = hosts.getattr("parts")?;
+    let owner = resources.borrow();
+    let state = owner.state.bind(py);
+    let settings = owner.settings.bind(py);
+    let source = owner.text.bind(py).extract::<&str>()?;
+    let open = crate::entities::edits::bindings::open_values(state, settings)?.extract()?;
     let written = state.getattr("written")?.is_truthy()?;
-    let generic = resources.getattr("generic")?.extract::<Set>()?;
+    let generic = owner.generic.bind(py).extract::<Set>()?;
     let entries = if written {
         Aliases::new()
     } else {
@@ -287,13 +470,11 @@ pub(in crate::entities) fn resolve_entities<'py>(
         let pair = row.cast::<PyTuple>()?;
         strict.insert(
             pair.get_item(0)?.extract::<String>()?,
-            strictness
-                .call_method1("get", (pair.get_item(1)?, 0))?
-                .extract::<u8>()?,
+            crate::policy::rank(pair.get_item(1)?.extract()?),
         );
     }
     let mut reserved = Set::new();
-    if resources.getattr("reserve_text_labels")?.is_truthy()? && source.contains('_') {
+    if owner.reserve_text_labels && source.contains('_') {
         for caps in TOLERANT.captures_iter(source) {
             if label_bounds(source, &caps) {
                 reserved.insert(entity::bare_label(&caps[2], &caps[3]));
@@ -346,7 +527,7 @@ pub(in crate::entities) fn resolve_entities<'py>(
         written,
         state.getattr("label_style")?.eq("square")?,
         mapped,
-        name_words,
+        crate::annotations::NAME_WORDS,
         max_name,
         entries,
         manual,
@@ -364,5 +545,5 @@ pub(in crate::entities) fn resolve_entities<'py>(
         inputs,
         original,
     )?;
-    publish(&state, spans, written, classes, changes)
+    publish(state, spans, written, changes)
 }

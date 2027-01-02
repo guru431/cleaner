@@ -4,11 +4,12 @@
 use super::walk::{Step, Unit, path, units};
 use super::*;
 use crate::{exchange, ledger};
+use indexmap::IndexMap;
 use pyo3::exceptions::PyException;
 use std::collections::{BTreeSet, HashSet};
-use std::fmt::Write;
 use std::ops::Range;
 
+#[pyfunction(name = "block_digest")]
 fn digest(
     secret: &[u8],
     protocol: &str,
@@ -23,11 +24,7 @@ fn digest(
     } else {
         compute()
     };
-    let mut hex = String::with_capacity(64);
-    for b in bytes {
-        let _ = write!(hex, "{b:02x}");
-    }
-    Ok(hex)
+    Ok(ledger::hex(bytes))
 }
 
 fn json(node: &Obj<'_>) -> PyResult<String> {
@@ -341,10 +338,8 @@ impl AgentHistory {
         let replaced = self.repeated.bind(py).copy()?;
         let checked = structural.get_slice(0, structural.len());
         let entries = PyList::empty(py);
-        let totals = prepared.getattr("replaced")?;
-        let withheld = prepared.getattr("withheld")?;
-        totals.call_method0("clear")?;
-        withheld.call_method0("clear")?;
+        let mut totals = IndexMap::<String, usize>::new();
+        let mut withheld = IndexMap::<String, usize>::new();
         let mut adjusted = std::collections::HashMap::new();
         let mut crossing = std::collections::HashMap::new();
         let mut failures = HashSet::new();
@@ -438,11 +433,18 @@ impl AgentHistory {
                 &reason,
                 &counts,
             ))?)?;
-            totals.call_method1("update", (&counts,))?;
+            for (key, value) in counts.iter() {
+                *totals.entry(key.extract()?).or_default() += value.extract::<usize>()?;
+            }
             if !reason.is_empty() {
                 held.insert(&part.digest);
-                bump(withheld.cast::<PyDict>()?, &reason)?;
+                *withheld.entry(reason).or_default() += 1;
             }
+        }
+        for (field, values) in [("replaced", totals), ("withheld", withheld)] {
+            let counter = prepared.getattr(field)?;
+            counter.call_method0("clear")?;
+            counter.call_method1("update", (values,))?;
         }
         for group in &self.adjacent {
             let mut joined = String::new();
@@ -883,6 +885,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AgentHistory>()?;
     export!(
         m,
+        digest,
         agent_ledger_node,
         agent_trusted_text,
         agent_record,

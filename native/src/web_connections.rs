@@ -14,8 +14,7 @@ use pyo3::{
 
 fn error_text<'py>(tr: &Obj<'py>, error: &PyErr) -> PyResult<Obj<'py>> {
     let py = tr.py();
-    py.import("cleaner.web.i18n")?
-        .call_method1("error_text", (tr, error.value(py).str()?))
+    super::errors::localized_error(tr, error.value(py).str()?.as_any())
 }
 
 fn checked_settings(tr: &Obj<'_>, result: PyResult<()>, label: &str) -> PyResult<()> {

@@ -53,6 +53,23 @@ def test_update_gate_counts_only_admitted_requests_until_the_last_response(tmp_p
         gate.leave()
 
 
+def test_drain_owner_holds_admission_while_idle_and_rejected_clients_cannot_reopen_it():
+    gate = rust.UpdateGate()
+    scope = {"app": SimpleNamespace(state=SimpleNamespace(network_access=None)), "method": "POST", "path": "/chats"}
+    budget, agents = Budget(), SimpleNamespace(pending=lambda: 0)
+    owner, second = object(), object()
+    reservation = budget.reserve("user")
+    assert gate.drain_report(owner, budget, agents) == (b"1\n", True, .25)
+    reservation.release()
+    assert gate.drain_report(owner, budget, agents) == (b"0\n", True, None)
+    assert gate.drain_report(second, budget, agents) == (b"busy\n", False, None)
+    gate.disconnect(second)
+    assert gate.enter(scope, None, False) == "busy"
+    gate.disconnect(owner)
+    assert gate.enter(scope, None, False) == "admit"
+    gate.leave()
+
+
 def test_multipart_growth_is_charged_before_the_next_file_or_chunk():
     budget = Budget(user_bytes=64)
     state = SimpleNamespace(max_file_bytes=128, service=SimpleNamespace(max_text_chars=3),
