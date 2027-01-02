@@ -86,6 +86,18 @@ def test_answer_is_restored_with_the_view_as_received(ivan):
     assert "a@x.example" not in raw                                    # вид «как получено» (FR-7.11)
 
 
+def test_only_the_owner_can_cancel_the_current_manual_transfer(ivan, boss, repo):
+    chat = ivan.chat()
+    url = f"/chats/{chat}/manual/cancel"
+    state, _ = repo.load_state(chat)
+    repo.save_manual_transfer(chat, "current", "digest", 0, state)
+    assert boss.post(url, transfer="current").status_code == 404
+    assert ivan.post(url, transfer="previous").status_code == 303
+    assert repo.manual_transfer(chat)["id"] == "current"
+    assert ivan.post(url, transfer="current").status_code == 303
+    assert repo.manual_transfer(chat) is None
+
+
 def test_manual_conversation_adds_both_directions_to_the_same_history(ivan, boss, repo):
     chat_id = ivan.chat()
     base = f"/chats/{chat_id}"

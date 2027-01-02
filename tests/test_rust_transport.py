@@ -20,16 +20,18 @@ def test_wire_rechecks_body_and_transport_separately(name, state, settings):
     key = "input" if name == "responses" else "messages"
     body = {key: [{"role": "user", "content": "пример"}], "model": "demo", "unknown": {"field": 21}}
     path = "/v1/messages" if name == "anthropic" else "/responses" if name == "responses" else "/chat/completions"
-    headers = {"authorization": "Bearer synthetic", "accept": "application/json"}
+    headers = {"authorization": "Bearer synthetic", "accept": "application/json", "X-Api-Key": "private",
+               "Proxy-Authorization": "private", "Cookie": "private", "Set-Cookie": "private"}
     request, leaks = pipeline.build_agent_outgoing(
         state, settings, chat_id=state.chat_id, provider_id="test", path=path, protocol=proto.name,
-        query="beta=true" if name == "anthropic" else "", headers=headers, allowed=frozenset(headers),
+        query="beta=true" if name == "anthropic" else "", headers=headers, allowed=proto.headers | {"authorization"},
         body=body, checked=["extra"],
     )
     assert not leaks
     query, transport = pipeline.agent_transport(request.query, request.headers, path)
     expected = (*request.checked, *transport, *coverage.checked(body, name, request.frozen))
-    assert "Bearer synthetic" not in expected
+    assert dict(request.headers) == {"authorization": "Bearer synthetic", "accept": "application/json"}
+    assert "Bearer synthetic" not in expected and "private" not in expected
     assert RUST.agent_recheck(request) == (query, expected)
 
 

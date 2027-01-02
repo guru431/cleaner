@@ -21,6 +21,23 @@ def test_native_pass_does_not_publish_partial_results_when_a_resource_fails(stat
     assert not state.entities and not state.surrogates and not state.issued and not state.counters
 
 
+def test_edits_after_undo_do_not_mutate_the_snapshot(state, settings):
+    from cleaner.core.pipeline import sanitize
+
+    for word in ("Каштан", "Сосна"):
+        ops.mask(state, word, T.TERM)
+    first, second = sanitize(state, "Каштан и Сосна", settings).spans
+    ops.split_person(state, "item", {"0:6"}, "Кедр", T.TERM)
+    before = deepcopy(state)
+    original = deepcopy(before)
+    ops.unmask(state, "Каштан")
+    ops.revert(state, before)
+    ops.unmask(state, "Сосна")
+    ops.split_person(state, "item", {"0:6"}, "Липа", T.TERM)
+    ops.merge_entities(state, first.entity_id, second.entity_id)
+    assert before == original
+
+
 def test_native_undo_preserves_previously_issued_labels_and_subnets():
     def run():
         state = ChatState("manual", bytes(range(32)))

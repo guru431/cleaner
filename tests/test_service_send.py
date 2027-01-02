@@ -90,6 +90,22 @@ def test_send_records_a_running_answer_and_finishes_it(repo, chat, provider):
     assert service.live.get(item.id) is None
 
 
+def test_stream_does_not_finish_if_the_answer_could_not_be_saved(repo, chat, provider, monkeypatch):
+    service = ready(repo, chat, provider, FakeCloud("Фрагмент"))
+    buffers = []
+
+    def fail_write(chat_id, item_id, *args):
+        buffers.append(service.live.get(item_id))
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(repo, "finish_answer", fail_write)
+    with pytest.raises(OSError, match="storage unavailable"):
+        send(service, chat)
+    stored = answer(repo, chat)
+    assert stored.status == "running" and not buffers[0].finished
+    assert service.live.get(stored.id) is None
+
+
 def test_audit_has_no_text_or_key(repo, chat, provider):
     service = ready(repo, chat, provider, FakeCloud("Ответ <EMAIL_1>"))
     send(service, chat)

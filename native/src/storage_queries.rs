@@ -1128,9 +1128,15 @@ impl RepositoryQueries {
         layer: &str,
         enabled: bool,
     ) -> PyResult<()> {
-        write(slf.as_any(), || {
-            access::set_chat_layer(&slf.getattr("conn")?, chat_id, layer, enabled)
-        })
+        let _lock = lock(slf)?;
+        let conn = slf.getattr("conn")?;
+        let set = || access::set_chat_layer(&conn, chat_id, layer, enabled);
+        // Initial layer choices participate in the chat creation transaction.
+        if conn.getattr("in_transaction")?.is_truthy()? {
+            set()
+        } else {
+            database::atomic(&conn, set)
+        }
     }
 
     fn provider_usage<'py>(slf: &Bound<'py, Self>, provider: &Obj<'py>) -> PyResult<Dict<'py>> {

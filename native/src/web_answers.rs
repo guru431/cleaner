@@ -10,6 +10,8 @@ use pyo3::{
     types::{PyDict, PySlice},
 };
 
+const QUEUE_TIMEOUT: &str = "Истекло время ожидания ответа в очереди. Проверьте состояние запроса.";
+
 fn json<T: serde::Serialize + ?Sized>(text: &T) -> PyResult<String> {
     serde_json::to_string(text)
         .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid stream value"))
@@ -76,12 +78,7 @@ impl AnswerEvents {
         self.waiting = status == Some("queued");
         if self.api {
             return if self.waiting && now >= self.deadline {
-                Ok(Some((
-                    true,
-                    self.failed(
-                        "Истекло время ожидания ответа в очереди. Проверьте состояние запроса.",
-                    )?,
-                )))
+                Ok(Some((true, self.failed(QUEUE_TIMEOUT)?)))
             } else {
                 Ok(None)
             };
@@ -121,6 +118,15 @@ impl AnswerEvents {
 }
 
 impl AnswerEvents {
+    fn interrupted(&self, message: &str) -> PyResult<(Vec<String>, bool)> {
+        let frame = if self.api {
+            self.failed(message)?
+        } else {
+            "event: timeout\ndata: {}\n\n".into()
+        };
+        Ok((vec![frame], true))
+    }
+
     // Final restoration uses the latest policies and chat snapshot. A
     // missing chat or failed restoration must not expose the raw response.
     fn finish<'py>(
@@ -211,7 +217,7 @@ impl AnswerSubscription {
         let repo = state.getattr("repo")?;
         let mut frames = Vec::new();
         let events = &mut self.events;
-        if self.live.is_none(py) && events.api {
+        if self.live.is_none(py) {
             self.live = state
                 .getattr("service")?
                 .getattr("live")?
@@ -220,9 +226,20 @@ impl AnswerSubscription {
         }
         let live = self.live.bind(py);
         let now = || clock.call0()?.extract::<f64>();
-        if (events.api || !live.is_none()) && events.should_poll(now()?) {
+        if live.is_none() {
+            // A worker can publish its buffer after the subscriber saw the row.
             let status = repo.call_method1("item_status", (&self.chat, &self.item))?;
-            let finished = !live.is_none() && live.getattr("finished")?.is_truthy()?;
+            if status.eq("queued")? || status.eq("running")? {
+                if now()? >= events.deadline {
+                    return events.interrupted(QUEUE_TIMEOUT);
+                }
+                return Ok((vec![": keepalive\n\n".into()], false));
+            }
+        } else if live.hasattr("save_failed")? && live.getattr("save_failed")?.is_truthy()? {
+            return events.interrupted("Не удалось сохранить состояние ответа");
+        } else if events.should_poll(now()?) {
+            let status = repo.call_method1("item_status", (&self.chat, &self.item))?;
+            let finished = live.getattr("finished")?.is_truthy()?;
             if let Some((terminal, frame)) = events.queued(status.extract()?, finished, now()?)? {
                 frames.push(frame);
                 if terminal {
@@ -340,18 +357,20 @@ fn new_api_chat(
             .call_method1("strftime", ("API %d.%m.%Y %H:%M",))?
             .extract()?;
     }
-    let id = repo.call_method1(
-        "create_chat",
-        (&user, title, body.getattr("label_style")?, kind),
-    )?;
     let service = state.getattr("service")?;
-    for (name, enabled) in layers.iter() {
-        service.call_method1("set_layer", (&id, &user, name, enabled))?;
-    }
-    let options = PyDict::new(state.py());
-    options.set_item("via", "api")?;
-    repo.call_method("audit", ("chat_created", user, &id), Some(&options))?;
-    id.extract()
+    crate::storage::write(&repo, || {
+        let id = repo.call_method1(
+            "create_chat",
+            (&user, title, body.getattr("label_style")?, kind),
+        )?;
+        for (name, enabled) in layers.iter() {
+            service.call_method1("set_layer", (&id, &user, name, enabled))?;
+        }
+        let options = PyDict::new(state.py());
+        options.set_item("via", "api")?;
+        repo.call_method("audit", ("chat_created", user, &id), Some(&options))?;
+        id.extract()
+    })
 }
 
 #[pyfunction]

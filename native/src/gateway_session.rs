@@ -183,6 +183,16 @@ pub(super) fn agent_require_client(
     )
 }
 
+// SQLite timestamps without an offset use UTC. Preserve explicit offsets.
+fn utc_if_naive(time: Obj<'_>) -> PyResult<Obj<'_>> {
+    if !time.getattr("tzinfo")?.is_none() {
+        return Ok(time);
+    }
+    let options = PyDict::new(time.py());
+    options.set_item("tzinfo", time.py().import("datetime")?.getattr("UTC")?)?;
+    time.call_method("replace", (), Some(&options))
+}
+
 #[pyfunction]
 pub(super) fn agent_chat<'py>(
     service: &Obj<'py>,
@@ -213,14 +223,14 @@ pub(super) fn agent_chat<'py>(
         let mut current = repo
             .call_method1("api_key", (&key_id,))?
             .getattr("chat_id")?;
-        let now = service.call_method0("_now")?;
+        let now = utc_if_naive(service.call_method0("_now")?)?;
         let fresh = if current.is_truthy()? {
             let chat = repo.call_method1("chat", (&current,))?;
             if !chat.is_none() && chat.getattr("kind")?.eq("agent")? {
                 let created = now
                     .get_type()
                     .call_method1("fromisoformat", (chat.getattr("created_at")?,))?;
-                now.sub(created)?.lt(lifetime)?
+                now.sub(utc_if_naive(created)?)?.lt(lifetime)?
             } else {
                 false
             }

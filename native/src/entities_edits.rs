@@ -385,7 +385,14 @@ pub mod bindings {
         previous: &Dict<'_>,
     ) -> PyResult<()> {
         let py = state.py();
-        let entities = table(before, "entities")?.copy()?;
+        // Entity records and per-item assignments are edited in place.
+        let deepcopy = py.import("copy")?.getattr("deepcopy")?;
+        let entities = deepcopy
+            .call1((table(before, "entities")?,))?
+            .cast_into::<PyDict>()?;
+        let splits = deepcopy.call1((table(before, "person_splits")?,))?;
+        let rules = before.getattr("rules")?.call_method0("copy")?;
+        let aliases = table(before, "key_alias")?.copy()?;
         let mut hidden = vec![];
         for (id, e) in table(state, "entities")? {
             if !entities.contains(&id)? {
@@ -434,9 +441,9 @@ pub mod bindings {
         for (field, rows) in maps {
             state.setattr(field, rows)?;
         }
-        for field in ["rules", "person_splits", "key_alias"] {
-            state.setattr(field, before.getattr(field)?)?;
-        }
+        state.setattr("rules", rules)?;
+        state.setattr("person_splits", splits)?;
+        state.setattr("key_alias", aliases)?;
         state.setattr("counters", counters)?;
         state.setattr("foreign_labels", foreign)
     }

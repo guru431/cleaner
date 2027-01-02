@@ -196,6 +196,21 @@ def test_created_chat_gets_default_title_layers_and_label_style(api, app, repo):
     assert repo.chat(chat_id).title == "API 14.10.2026 09:00"
 
 
+@pytest.mark.parametrize("event", ["layer_changed", "chat_created"])
+def test_chat_creation_rolls_back_layers_and_audit_on_write_failure(api, repo, event):
+    program = api()
+    repo.conn.execute(f"""
+        CREATE TEMP TRIGGER fail_chat BEFORE INSERT ON audit
+        WHEN NEW.event = '{event}'
+        BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END
+    """)
+    response = program.post("/api/v1/chats", json={"layers": {"ner": False, "llm": True}})
+    assert response.status_code == 500
+    assert not repo.conn.in_transaction
+    assert repo.chats(program.user_id) == []
+    assert not repo.audit_events("layer_changed") and not repo.audit_events("chat_created")
+
+
 def test_api_errors_are_json_without_request_values(api):
     program = api()
     responses = [

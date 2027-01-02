@@ -393,6 +393,8 @@ struct AnswerBuffer {
     reason: String,
     #[pyo3(get, set)]
     finished: bool,
+    #[pyo3(get)]
+    save_failed: bool,
     cancel: Py<PyAny>,
     closer: Option<Py<PyAny>>,
 }
@@ -406,6 +408,7 @@ impl AnswerBuffer {
             size: 0,
             reason: String::new(),
             finished: false,
+            save_failed: false,
             cancel: py.import("threading")?.getattr("Event")?.call0()?.unbind(),
             closer: None,
         })
@@ -546,6 +549,14 @@ impl LiveAnswers {
         Ok(())
     }
 
+    fn fail_save(&self, py: Python<'_>, item_id: &str) -> PyResult<()> {
+        let row = self.active.lock().unwrap().remove(item_id);
+        if let Some(answer) = row {
+            answer.bind(py).try_borrow_mut()?.save_failed = true;
+        }
+        Ok(())
+    }
+
     fn cancel_all(&self, py: Python<'_>) -> PyResult<()> {
         let reason = "Служба остановлена во время ответа: сохранена полученная часть";
         let answers: Vec<_> = self
@@ -560,6 +571,19 @@ impl LiveAnswers {
         }
         Ok(())
     }
+}
+
+// Readers can still own the buffer after removal. Only a persisted status
+// or deletion allows them to report completion.
+pub(super) fn publish_status(answers: &Obj<'_>, id: &str, status: PyResult<()>) -> PyResult<()> {
+    if let Err(error) = status
+        && !error.is_instance_of::<PyKeyError>(answers.py())
+    {
+        answers.call_method1("fail_save", (id,))?;
+        return Err(error);
+    }
+    answers.call_method1("finish", (id,))?;
+    Ok(())
 }
 
 #[pyfunction]

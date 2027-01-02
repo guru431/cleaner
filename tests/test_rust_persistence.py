@@ -5,6 +5,7 @@ import weakref
 import pytest
 
 from cleaner import settings_impact
+from cleaner.core.restore import StreamRestorer, restore
 from cleaner.core.types import EntityType, Policy
 from cleaner.native import rust
 from cleaner.service import ChatService, LiveAnswers
@@ -115,6 +116,49 @@ def test_cancellation_keeps_job_identity_without_retaining_upload(repo):
     pool.cancel("Отменено")
     assert repo.item(chat, item.id).status == "failed"
     assert repo.audit_events("job_cancelled")[0].details == {"item_id": item.id}
+
+
+def test_browser_subscription_finds_the_buffer_after_queuing(app, repo):
+    owner = repo.create_user("worker", "hash", "user")
+    chat = repo.create_chat(owner, "Пример")
+    item = repo.add_item(chat, Item("answer", 0, "answer", "", None, source="api", status="queued"))
+    stream = rust.AnswerSubscription(app.state, chat, item.id, 0, 10, StreamRestorer, None)
+    assert stream.poll(app.state, lambda: 1) == ([": keepalive\n\n"], False)
+    repo.set_item_status(chat, item.id, "running")
+    assert not stream.poll(app.state, lambda: 2)[1]
+    live = app.state.service.live.start(item.id)
+    live.append("Фрагмент ")
+    frames, done = stream.poll(app.state, lambda: 3)
+    assert not done and any('"text": "Фрагмент "' in frame for frame in frames)
+    repo.finish_answer(chat, item.id, "Фрагмент ", "done", {})
+    app.state.service.live.finish(item.id)
+    assert stream.poll(app.state, lambda: 4) == (["event: done\ndata: {}\n\n"], True)
+
+
+def test_cancellation_storage_error_interrupts_streams_without_publishing_success(app, repo, monkeypatch):
+    class Pool:
+        def submit_reserved(self, fn, args, reservation, *, cancelled, **fields):
+            self.cancel = cancelled
+
+    def fail_write(*args, **kwargs):
+        raise sqlite3.OperationalError("storage unavailable")
+
+    owner = repo.create_user("worker", "hash", "user")
+    chat = repo.create_chat(owner, "Пример")
+    item = repo.add_item(chat, Item("answer", 0, "answer", "", None, source="api", status="queued"))
+    pool, service = Pool(), app.state.service
+    live = service.live.start(item.id)
+    browser, api = [rust.AnswerSubscription(app.state, chat, item.id, 0, 10, StreamRestorer, fn)
+                    for fn in (None, restore)]
+    rust.submit_reserved(service, pool, service.run_send, (chat, item.id, owner), (None, owner, chat, "send"))
+    monkeypatch.setattr(repo, "set_item_status", fail_write)
+    with pytest.raises(sqlite3.OperationalError, match="storage unavailable"):
+        pool.cancel("Отменено")
+    assert repo.item_status(chat, item.id) == "queued" and not repo.audit_events("job_cancelled")
+    assert not live.finished and service.live.get(item.id) is None
+    assert browser.poll(app.state, lambda: 1) == (["event: timeout\ndata: {}\n\n"], True)
+    frames, done = api.poll(app.state, lambda: 1)
+    assert done and '"status": "failed"' in frames[0] and '"text": "", "raw": ""' in frames[0]
 
 
 def test_early_cancellation_survives_worker_start_and_reentrant_close():

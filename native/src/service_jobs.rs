@@ -1,6 +1,6 @@
 //! Admission of files, state transitions and error reporting. Exceptions
 //! from external libraries may contain originals; never persist those strings.
-use super::{Dict, List, Obj, input, mutation, replace};
+use super::{Dict, List, Obj, delivery, input, mutation, replace};
 use crate::storage::lock;
 use pyo3::{
     exceptions::{PyException, PyKeyError},
@@ -354,25 +354,17 @@ fn cancelled(
 ) -> PyResult<()> {
     let py = service.py();
     let repo = service.getattr("repo")?;
-    let record = || -> PyResult<()> {
-        input::chat_cancelled(&repo, chat, id, kind, risk_job, reason)?;
-        let _lock = lock(&repo)?;
-        if !repo.call_method1("chat", (chat,))?.is_none() {
-            repo.call_method(
-                "audit",
-                ("job_cancelled", user, chat),
-                Some(&fields!(py, "item_id" => id)),
-            )?;
-        }
-        Ok(())
-    };
-    let status = record();
-    // Let SSE report completion only after changing the stored status.
-    service.getattr("live")?.call_method1("finish", (id,))?;
-    match status {
-        Err(e) if e.is_instance_of::<PyKeyError>(py) => Ok(()),
-        result => result,
+    let status = input::chat_cancelled(&repo, chat, id, kind, risk_job, reason);
+    delivery::publish_status(&service.getattr("live")?, id, status)?;
+    let _lock = lock(&repo)?;
+    if !repo.call_method1("chat", (chat,))?.is_none() {
+        repo.call_method(
+            "audit",
+            ("job_cancelled", user, chat),
+            Some(&fields!(py, "item_id" => id)),
+        )?;
     }
+    Ok(())
 }
 
 #[pyfunction]

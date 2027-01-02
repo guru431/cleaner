@@ -519,6 +519,21 @@ def test_planted_original_is_caught_in_egress(gw, repo, monkeypatch, channel):
     assert repo.audit_events("agent_refused")[0].details["reason"] == "leak_egress"
 
 
+@pytest.mark.parametrize("suffix", ["", "Z", "+00:00"])
+def test_agent_chat_age_treats_legacy_timestamps_as_utc(gw, repo, clock, suffix):
+    gw.send(body("Исходный разговор"))
+    chat_id = repo.api_key(gw.key_id).chat_id
+    start = clock.now() - timedelta(days=30, seconds=-1)
+    created = start.replace(tzinfo=None).isoformat(" ") + suffix
+    repo.conn.execute("UPDATE chats SET created_at = ? WHERE id = ?", (created, chat_id))
+    first, second = body("До границы"), body("На границе")
+    gw.send(first)
+    assert gw.chat_of(first) == chat_id
+    clock.advance(seconds=1)
+    gw.send(second)
+    assert gw.chat_of(second) != chat_id
+
+
 def test_chat_rotates_by_age_and_size_but_conversations_stay(gw, repo, clock, monkeypatch):
     gw.stub.script += [model_turn(str(n)) for n in range(6)]
     old = body("Разговор A")

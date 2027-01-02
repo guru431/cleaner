@@ -382,14 +382,8 @@ pub(super) fn run_send<'py>(
         Err(e) => return Err(e),
     };
     let text = live.call_method0("text")?;
-    // SSE can publish the final event only after the row is persisted.
     let finished = delivery::finish_stream(&repo, chat, id, &text, &error, aborted);
-    answers.call_method1("finish", (id,))?;
-    if let Err(e) = finished
-        && !e.is_instance_of::<PyKeyError>(py)
-    {
-        return Err(e);
-    }
+    delivery::publish_status(&answers, id, finished)?;
     if live
         .getattr("cancel")?
         .call_method0("is_set")?
